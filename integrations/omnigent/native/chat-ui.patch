@@ -2687,10 +2687,10 @@ index 0000000..10647d9
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..f653aa0
+index 0000000..5bc4284
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,522 @@
+@@ -0,0 +1,536 @@
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -2789,16 +2789,30 @@ index 0000000..f653aa0
 +    enabled: !!source,
 +    refetchInterval: 5000,
 +  });
-+  const current = receipt.data?.projects
-+    .find((p) => p.id === project.id)
-+    ?.tasks.find((t) => t.run?.id === run.id)?.run;
++  const standalone = useQuery({
++    queryKey: ["factory-board-run", project.id, run.id],
++    queryFn: async ({ signal }) =>
++      (await factoryBoard({ operation: "getRun", id: run.id }, signal, new Set())) as {
++        run: FactoryRun & { project_id: string };
++        events: RunEvent[];
++      },
++    enabled: !source,
++    refetchInterval: 5000,
++  });
++  const detail = standalone.data;
++  const current = source
++    ? receipt.data?.projects.find((p) => p.id === project.id)?.tasks.find((t) => t.run?.id === run.id)?.run
++    : detail?.run?.project_id === project.id && detail.run.id === run.id
++      ? { ...detail.run, events: detail.events }
++      : undefined;
++  const evidence = current && verificationForCandidate(current)?.data;
 +  if (
-+    !current ||
-+    current.state !== "draft" ||
-+    !current.candidate_sha ||
-+    current.pr?.commit !== current.candidate_sha ||
-+    current.pr.ci === "stale" ||
-+    !hasVerifiedDraft(current)
++    (source ? receipt.isError : standalone.isError) ||
++    !current || current.state !== "draft" || !hasVerifiedDraft(current) ||
++    !run.base_sha || !run.candidate_sha || run.pr?.commit !== run.candidate_sha || run.pr.ci === "stale" ||
++    (run.pr.ci_required && run.pr.ci !== "passed") ||
++    current.base_sha !== run.base_sha || current.candidate_sha !== run.candidate_sha ||
++    evidence?.base_sha !== run.base_sha
 +  )
 +    return null;
 +  return (

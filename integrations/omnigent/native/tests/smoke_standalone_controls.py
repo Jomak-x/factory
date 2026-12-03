@@ -6,6 +6,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from playwright.sync_api import expect
 
+from factory import demo
 from factory.accounts import AccountRoutes
 from factory.app import make_app
 from factory.profiles import Profiles
@@ -59,7 +60,7 @@ def check_standalone_controls(context, root):
             profiles = Profiles({"profiles": {"orders": {"checks": ["Orders local"]}}})
             with (patch.object(controller, "accounts", accounts), patch.object(controller, "profiles", profiles),
                   patch.object(controller, "live", preview)):
-                before = controller.create({**plan, "profile": "orders", "tasks": state()["tasks"]})
+                before = controller.create({**plan, "profile": "orders", "tasks": demo.TASKS[:1]})
                 project(before["id"])
                 click("Review approval")
                 expect(page.get_by_text("Local checks · Orders local", exact=True)).to_be_visible()

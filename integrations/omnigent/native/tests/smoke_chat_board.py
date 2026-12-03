@@ -15,6 +15,7 @@ from playwright.sync_api import expect, sync_playwright
 from factory.engine import Controller
 from factory.gitops import git
 from smoke_standalone_controls import check_standalone_controls
+from smoke_run_poll import check_run_poll
 from smoke_chat_factory import chat, receipt, screenshot, settled_mobile_drawer
 from smoke_real_omnigent import FACTORY_ROOT, free_port, readiness, service
 
@@ -103,6 +104,8 @@ def check_standalone_draft_receipts(context, origin, factory_root):
         for row in rows:
             expect(row.get_by_text("GitHub CI · failed", exact=True)).to_be_visible(timeout=15_000)
             expect(row.get_by_text("Verified commit " + candidate, exact=True)).to_be_visible()
+
+        check_run_poll(context, record, detail)
 
         # A fresh PR head can reach the list/detail before the controller marks the run stale.
         with controller.connect(True) as db:

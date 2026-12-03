@@ -2766,12 +2766,12 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..7121e8d
+index 0000000..1635956
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,574 @@
+@@ -0,0 +1,585 @@
 +import { useState } from "react";
-+import { useMutation, useQuery } from "@tanstack/react-query";
++import { hashKey, useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
 +  Select,
@@ -2801,6 +2801,11 @@ index 0000000..7121e8d
 +
 +type Method = (params: unknown, signal: AbortSignal) => unknown | Promise<unknown>;
 +type Project = ChatProject & { source_session?: string };
++interface RunDetail {
++  run: FactoryRun & { project_id: string };
++  events: RunEvent[];
++}
++
 +interface ReplayResult {
 +  passed?: number;
 +  total?: number;
@@ -2861,9 +2866,15 @@ index 0000000..7121e8d
 +  return new Set(versions).size > 1;
 +}
 +
++function sameRunCycle(left: FactoryRun, right: FactoryRun) {
++  return left.id === right.id && left.state === right.state && left.round === right.round &&
++    left.attempt === right.attempt && left.worker_fence === right.worker_fence &&
++    left.base_sha === right.base_sha && left.candidate_sha === right.candidate_sha;
++}
++
 +function sameDraft(left: FactoryRun, right: FactoryRun) {
 +  return !!(draftMatchesRun(left) && draftMatchesRun(right) &&
-+    left.base_sha === right.base_sha && left.candidate_sha === right.candidate_sha &&
++    sameRunCycle(left, right) &&
 +    left.pr?.number === right.pr?.number && left.pr?.url === right.pr?.url);
 +}
 +
@@ -2879,10 +2890,7 @@ index 0000000..7121e8d
 +  const standalone = useQuery({
 +    queryKey: ["factory-board-run", project.id, run.id],
 +    queryFn: async ({ signal }) =>
-+      (await factoryBoard({ operation: "getRun", id: run.id }, signal, new Set())) as {
-+        run: FactoryRun & { project_id: string };
-+        events: RunEvent[];
-+      },
++      (await factoryBoard({ operation: "getRun", id: run.id }, signal, new Set())) as RunDetail,
 +    enabled: !source,
 +    refetchInterval: 5000,
 +  });
@@ -2997,12 +3005,13 @@ index 0000000..7121e8d
 +  }
 +  const detail = useQuery({
 +    queryKey: ["factory-board-run", selected?.id, pickedRun?.id],
-+    queryFn: async ({ signal }) =>
-+      (await methods["factory.board"]({ operation: "getRun", id: pickedRun?.id }, signal)) as {
-+        run: FactoryRun;
-+        events: RunEvent[];
-+      },
-+    enabled: board && !!pickedRun,
++    queryFn: async ({ signal }) => {
++      const input = { operation: "getRun", id: pickedRun?.id };
++      return (board
++        ? await methods["factory.board"](input, signal)
++        : await factoryBoard(input, signal, new Set())) as RunDetail;
++    },
++    enabled: !!pickedRun,
 +    refetchInterval: 5000,
 +  });
 +  const health = useQuery({
@@ -3048,14 +3057,16 @@ index 0000000..7121e8d
 +      project.id === provenance?.project_id && run.id === provenance?.run_id);
 +    return origin && sourceLink(origin.project, origin.run);
 +  }
-+  const run =
-+    board && pickedRun && detail.data?.run.id === pickedRun.id
-+      ? { ...detail.data.run, events: detail.data.events }
-+      : pickedRun;
++  // The state poll owns current status and controls. A separate detail read supplies
++  // event history only after it identifies the same project, attempt, revisions and PR.
++  const enriched = selected && pickedRun && !snapshot.isError && !detail.isError &&
++    detail.data?.run?.project_id === selected.id && sameRunCycle(pickedRun, detail.data.run) &&
++    hashKey([pickedRun.pr]) === hashKey([detail.data.run.pr])
++    ? { ...pickedRun, events: detail.data.events }
++    : undefined;
++  const run = enriched ?? pickedRun;
 +  const changed = useFactoryDraftChanged(selected?.source_session, run ?? undefined);
-+  const evidence = run && pickedRun && !changed &&
-+    run.base_sha === pickedRun.base_sha && run.candidate_sha === pickedRun.candidate_sha &&
-+    (!(run.pr || pickedRun.pr) || sameDraft(run, pickedRun)) && verificationForCandidate(run);
++  const evidence = enriched && !changed && verificationForCandidate(enriched);
 +  if (unavailable) {
 +    return (
 +      <main data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
@@ -3152,7 +3163,7 @@ index 0000000..7121e8d
 +                <h3 className="font-medium">{run.title}</h3>
 +                <p>{factoryRunLabel(run, changed)}</p>
 +                {run.error && <p>{run.error}</p>}
-+                {board && canReplay(run) && (
++                {board && enriched && canReplay(enriched) && (
 +                  <Button
 +                    variant="outline"
 +                    disabled={replay.isPending}
@@ -3161,7 +3172,7 @@ index 0000000..7121e8d
 +                    Replay candidates
 +                  </Button>
 +                )}
-+                {board && !selected.source_session && detail.data?.run.id === run.id && (
++                {board && !selected.source_session && enriched && (
 +                  <FactoryStandaloneControls
 +                    key={JSON.stringify([run.id, run.attempt, run.state, run.round, run.base_sha, run.candidate_sha, run.worker_fence, selected.status])}
 +                    project={selected} run={run} demo={snapshot.data?.backend === "demo"}
@@ -3178,7 +3189,7 @@ index 0000000..7121e8d
 +                    ))}
 +                  </p>
 +                )}
-+                {run.events?.slice(-6).map((event, i) => (
++                {enriched?.events.slice(-6).map((event, i) => (
 +                  <p className="text-sm text-muted-foreground" key={i}>
 +                    {event.message}
 +                  </p>

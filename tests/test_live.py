@@ -133,6 +133,14 @@ class LivePublishTest(TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "verifier_pids_limit"):
                 FactoryLive({**self.live.config, "verifier_pids_limit": value}, self.root / "verifier-mirror")
 
+    def test_parallel_verification_requires_explicit_boolean_opt_in(self):
+        self.assertFalse(self.live.parallel_verification)
+        config = {**self.live.config, "parallel_verification": True}
+        self.assertTrue(FactoryLive(config, self.root / "parallel-mirror").parallel_verification)
+        for value in (None, 1, "true"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "parallel_verification"):
+                FactoryLive({**config, "parallel_verification": value}, self.root / "parallel-mirror")
+
     def publish(self, candidate=None, base="main", previous_sha=None, **options):
         return self.live.publish(
             self.repo, "factory/project/item", base, candidate or self.candidate,

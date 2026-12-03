@@ -226,6 +226,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 if worker:
                     for thread in threads:
                         await asyncio.to_thread(thread.join)
+                    await asyncio.to_thread(service.close_verification)
                 await asyncio.to_thread(service.accounts.close)
                 await asyncio.to_thread(service.telemetry.close)
                 if live:

@@ -1,4 +1,4 @@
-"""Durable single-worker controller. Each stage commits its receipt with its next state."""
+"""Durable controller. Each stage commits its receipt with its next state."""
 import hashlib
 import json
 import logging
@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import partial
@@ -30,6 +31,9 @@ QUESTION_ERROR = "The worker is waiting for your answer"
 STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
 GITHUB_SYNC_INTERVAL = 60
 LOGGER = logging.getLogger(__name__)
+STAGE_IDENTITY = ("state", "attempt", "round", "base_branch", "base_sha", "candidate_sha")
+VERIFY_APPROVAL = ("approved_revision", "profile", "profile_signature", "approved_checks_sha256",
+                   "routing", "chat_snapshot", "required_ci")
 
 
 class Conflict(Exception):
@@ -92,6 +96,10 @@ class Controller:
         self.execution_guard = threading.Lock()
         self.publish_guard = threading.Lock()
         self.sync_guard = threading.Lock()
+        self.fence_recording = threading.Lock()
+        self.verification_executor = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="factory-verifier")
+                                      if getattr(live, "parallel_verification", False) is True else None)
+        self.verification_in_flight = None
         self.demo_delay = 0.35
         self.next_intake = time.monotonic() + 10
         self.halt = threading.Event()
@@ -508,10 +516,12 @@ class Controller:
                 ROUND(AVG(elapsed_ms),1) mean_ms,MAX(elapsed_ms) max_ms
                 FROM (SELECT * FROM stage_samples ORDER BY id DESC LIMIT 10000)
                 GROUP BY stage ORDER BY stage""")]
-            quarantined = db.execute("SELECT 1 FROM runs WHERE worker_fence IS NOT NULL").fetchone() is not None
+            quarantined = self.worker_fenced(db)
+            verification = self.verification_in_flight
             return {
                 **grouped, "checks": dict(check_rows.fetchone()), "stages": stages,
-                "worker": {"active": self.execution_guard.locked(), "last_tick": self.last_tick,
+                "worker": {"active": self.execution_guard.locked() or bool(verification and not verification[1].done()),
+                           "last_tick": self.last_tick,
                            "last_error": ("A worker is quarantined until termination is confirmed"
                                           if quarantined else self.last_worker_error)},
             }
@@ -524,6 +534,9 @@ class Controller:
         if not self.execution_guard.acquire(blocking=False):
             raise Conflict("Wait for the active job before requesting a plan")
         try:
+            self.active_verification()
+            if self.model_work_interrupted():
+                raise Conflict("Factory is stopping or waiting for worker termination")
             with TemporaryDirectory(dir=self.root) as scratch:
                 work = Path(scratch) / "planner"
                 with self.git_guard:
@@ -542,7 +555,7 @@ class Controller:
                                 self.telemetry.record_model(account.route.id, usage)
 
                             options = {"account": account, "on_usage": record_usage}
-                        return self.live.plan(work, payload, instructions, self.halt.is_set, **options)
+                        return self.live.plan(work, payload, instructions, self.model_work_interrupted, **options)
                 except AccountPause as error:
                     raise Conflict(str(error)) from None
         finally:
@@ -813,20 +826,35 @@ class Controller:
         return all(execute(["git", "merge-base", "--is-ancestor", commit, base], cwd=self.repo)[0] == 0
                    for commit in merged_commits)
 
-    def next_run(self):
+    def worker_fenced(self, db):
+        return (self.fence_recording.locked()
+                or db.execute("SELECT 1 FROM runs WHERE worker_fence IS NOT NULL LIMIT 1").fetchone() is not None)
+
+    def model_work_interrupted(self):
+        if self.halt.is_set():
+            return True
+        if self.verification_executor is not None:
+            with self.connect() as db:
+                return self.worker_fenced(db)
+        return False
+
+    def next_run(self, verifying=None):
         with self.connect(True) as db:
-            if db.execute("SELECT 1 FROM runs WHERE worker_fence IS NOT NULL").fetchone():
+            if self.worker_fenced(db):
                 return None
             for row in db.execute("""SELECT runs.* FROM runs JOIN projects ON runs.project_id=projects.id
                 WHERE runs.state IN ('queued','build','verify','review','publish','stopping')
                 ORDER BY (runs.state='stopping') DESC, (runs.state!='queued') DESC, runs.rowid"""):
                 run = decode(row, "pr")
+                if verifying is not None and (run["id"] == verifying or run["state"] in {"verify", "review", "publish"}):
+                    continue
                 project = self.row(db, "projects", run["project_id"])
                 if run["state"] == "stopping":
                     return run, project, None, None
                 if project["status"] != "active" and (
                     project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]
                     or (run["pr"] or {}).get("ci_required")
+                    or (run["state"] == "verify" and self.verification_executor is not None)
                 ):
                     continue
                 task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
@@ -839,11 +867,22 @@ class Controller:
                     return run, project, task, dep
         return None
 
-    def update(self, run, kind, message, *, fields=None, require_expired=False, **data):
+    def update(self, run, kind, message, *, fields=None, require_expired=False, verification_project=None, **data):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
             if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
                 return False
+            if verification_project is not None:
+                project = self.row(db, "projects", run["project_id"])
+                if (
+                    self.halt.is_set() or time.time() >= deadline(project)
+                    or any(current[key] != run[key] for key in STAGE_IDENTITY)
+                    or any(project[key] != verification_project[key] for key in VERIFY_APPROVAL)
+                    or (self.verification_executor is not None
+                        and (project["status"] != "active" or self.worker_fenced(db)))
+                    or (bool((run["pr"] or {}).get("ci_required")) and project["status"] != "active")
+                ):
+                    return False
             if require_expired and time.time() < deadline(self.row(db, "projects", run["project_id"])):
                 return False
             if fields:
@@ -864,6 +903,8 @@ class Controller:
                 current["state"] != run["state"] or current["attempt"] != run["attempt"]
                 or time.time() >= deadline(project)
                 or (bool((run["pr"] or {}).get("ci_required")) and project["status"] != "active")
+                or (self.verification_executor is not None and self.worker_fenced(db))
+                or (self.verification_executor is not None and run["state"] == "verify" and project["status"] != "active")
             )
 
     def takeover_path(self, run_id, attempt=0):
@@ -948,11 +989,41 @@ class Controller:
         finally:
             self.execution_guard.release()
 
+    def active_verification(self):
+        # Admission and retirement share execution_guard with the primary worker.
+        verification = self.verification_in_flight
+        if verification is not None and verification[1].done():
+            self.verification_in_flight = None
+            try:
+                verification[1].result()
+            except Exception:
+                LOGGER.exception("The offline verification worker could not finish recording its stage")
+            return None
+        return verification[0] if verification is not None else None
+
+    def close_verification(self):
+        if self.verification_executor is not None:
+            self.verification_executor.shutdown(wait=True)
+
     def locked_step(self):
-        item = self.next_run()
+        if self.halt.is_set():
+            return False
+        verifying = self.active_verification()
+        item = self.next_run() if verifying is None else self.next_run(verifying=verifying)
         if not item:
             return False
+        run = item[0]
+        if self.verification_executor is not None and run["state"] == "verify":
+            future = self.verification_executor.submit(self.run_stage, item)
+            self.verification_in_flight = (run["id"], future)
+            future.add_done_callback(lambda _: self.wakeup.set())
+        else:
+            self.run_stage(item)
+        return True
+
+    def run_stage(self, item):
         run, project, task, dep = item
+        verification_project = project if run["state"] == "verify" else None
         started = time.monotonic()
         try:
             with self.telemetry.stage(run, project) as span:
@@ -965,12 +1036,7 @@ class Controller:
                     self.pause_account(run, exc)
                 except WorkerFenceError as exc:
                     outcome = "quarantined"
-                    with self.connect(True) as db:
-                        db.execute("""UPDATE runs SET state='needs_you',worker_fence=?,error=?
-                            WHERE id=?""", (exc.fence_scope, str(exc)[:1500], run["id"]))
-                        db.execute("""UPDATE projects SET status='paused'
-                            WHERE id=? AND status='active'""", (run["project_id"],))
-                        self.event(db, run["id"], "worker_fence", "Worker termination could not be confirmed")
+                    self.quarantine_worker(run, exc)
                 except DraftBaseMoved as exc:
                     outcome = "needs_you"
                     fields = {"state": "needs_you", "error": STALE_BASE_ERROR}
@@ -984,11 +1050,13 @@ class Controller:
                         outcome = "retry"
                         self.update(run, "infra_retry", f"Temporary service failure. Retrying in {delay} seconds",
                                     fields={"infra_retries": count, "retry_after": time.time() + delay},
+                                    verification_project=verification_project,
                                     reason=str(exc)[:500], retry=count, stage=run["state"])
                     else:
                         outcome = "needs_you"
                         self.update(run, "error", "Stage stopped for operator review",
-                                    fields={"state": "needs_you", "error": str(exc)[:1500]})
+                                    fields={"state": "needs_you", "error": str(exc)[:1500]},
+                                    verification_project=verification_project)
                 else:
                     outcome = "recorded"
                 if span and span.is_recording():
@@ -999,10 +1067,35 @@ class Controller:
             with self.connect(True) as db:
                 db.execute("INSERT INTO stage_samples(stage,elapsed_ms) VALUES(?,?)",
                            (run["state"], round((time.monotonic() - started) * 1000)))
-        return True
+
+    def quarantine_worker(self, run, error):
+        # Fence admissions before waiting for SQLite. The stage still owns its slot.
+        with self.fence_recording:
+            try:
+                with self.connect(True) as db:
+                    current = self.row(db, "runs", run["id"])
+                    if (self.verification_executor is None
+                            or all(current[key] == run[key] for key in STAGE_IDENTITY)):
+                        db.execute("""UPDATE runs SET state='needs_you',worker_fence=?,error=?
+                            WHERE id=?""", (error.fence_scope, str(error)[:1500], run["id"]))
+                        db.execute("""UPDATE projects SET status='paused'
+                            WHERE id=? AND status='active'""", (run["project_id"],))
+                    else:
+                        db.execute("UPDATE runs SET worker_fence=? WHERE id=?", (error.fence_scope, run["id"]))
+                    self.event(db, run["id"], "worker_fence", "Worker termination could not be confirmed",
+                               stage=run["state"], attempt=run["attempt"], round=run["round"],
+                               base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
+            except Exception:
+                self.last_worker_error = "Worker termination could not be recorded. Restart on the same runtime."
+                self.halt.set()
+                self.wakeup.set()
+                self.github_wakeup.set()
+                raise
 
     def advance(self, run, project, task, dep):
         stage = run["state"]
+        if self.verification_executor is not None and self.model_work_interrupted():
+            raise Interrupted()
         if stage == "stopping":
             self.stop_run(run)
         elif time.time() >= deadline(project):
@@ -1319,10 +1412,12 @@ class Controller:
         fields = {"state": "review"}
         if absent:
             fields = {"state": "needs_you", "error": "Base did not fail as specified: " + ", ".join(absent)}
-        self.update(run, "verification", "Independent verification recorded", fields=fields,
-                    base_sha=run["base_sha"], candidate_sha=run["candidate_sha"], base=baseline,
-                    candidate=observed, passed=passed, missing_regressions=absent,
-                    round=run["round"], attempt=run["attempt"])
+        if not self.update(run, "verification", "Independent verification recorded", fields=fields,
+                           verification_project=project,
+                           base_sha=run["base_sha"], candidate_sha=run["candidate_sha"], base=baseline,
+                           candidate=observed, passed=passed, missing_regressions=absent,
+                           round=run["round"], attempt=run["attempt"]):
+            raise Interrupted()
 
     def review(self, run, project, task, account=None):
         events = self.detail(run["id"])["events"]
@@ -1704,6 +1799,10 @@ class Controller:
         if not self.execution_guard.acquire(blocking=False):
             raise Conflict("Wait for the active stage before starting a replay")
         try:
+            if self.active_verification() is not None:
+                raise Conflict("Wait for the active verification before starting a replay")
+            if self.model_work_interrupted():
+                raise Conflict("Factory is stopping or waiting for worker termination")
             return self.record_replay(run_id)
         finally:
             self.execution_guard.release()
@@ -1862,12 +1961,16 @@ class Controller:
             self.last_tick = iso()
             try:
                 advanced = self.step()
+                if self.halt.is_set():
+                    return
                 self.last_worker_error = None
                 if self.issue_intake_available() and time.monotonic() >= self.next_intake:
                     self.next_intake = time.monotonic() + 90
                     self.poll_issues()
             except Exception:
                 LOGGER.exception("Controller could not acquire or advance work")
+                if self.halt.is_set():
+                    return
                 self.last_worker_error = "Worker loop could not advance or refresh work"
                 advanced = False
             self.wakeup.wait(self.demo_delay if advanced else 0.8)

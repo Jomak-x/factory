@@ -93,6 +93,10 @@ Put trusted verification scripts and all dependencies inside a pinned verifier i
 
 Trusted checks that spawn Chromium or many subprocesses can set `live.verifier_pids_limit` from 1 to 4096. The default is 128. For the native Factory Chromium acceptance workload, opt in to 512. The same candidate hit the 256-process limit ten times without an OOM. Two trials with the same image, check and timeouts passed at 512, peaking at 261 and 262 processes without hitting the limit. The verifier retains its existing network and filesystem isolation.
 
+## Parallel verification
+
+Set `live.parallel_verification` to `true` to let the controller run one offline verification while another run builds. The default is `false`. Plan capacity for the configured verifier and builder limits together. Review, replay, and publication wait for the verifier to exit. A running verification keeps its run reserved through container cleanup, so Factory can report **Stopping** until it can safely hand the workspace back. A cleanup failure fences new work until the original runtime can confirm that its labeled workers stopped. Use one controller for the data directory. [Docker container resource limits](https://docs.docker.com/engine/containers/resource_constraints/)
+
 ## Back up and restore
 
 Back up the complete data directory when the controller is stopped. The helper holds the controller lock and checks SQLite and Git integrity before archiving. Store the private archive separately. Back up the operator config and secrets using the account's secure secret backup mechanism. Keep private keys out of the Factory data directory.

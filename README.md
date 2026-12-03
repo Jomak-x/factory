@@ -79,7 +79,7 @@ Use the App ID that actually publishes your repository’s check. The project pi
 
 Factory records each check’s name, App ID, run ID when available, and outcome. A draft waits until every required check succeeds for the verified commit. Missing or queued reports, infrastructure errors, and inconclusive check runs keep the draft waiting. A completed failure can send that exact candidate through a repair round within the approved time and round limits. The builder receives the check identities and the failed commit. Factory reruns the execution profile’s approved local checks and independent review before updating the owned draft, then waits for the same approved GitHub check identities on the new head. GitHub Actions logs are outside this receipt. The operator still merges on GitHub.
 
-Factory refreshes open drafts while other approved tasks build or run local checks. The controller still runs one build, verification, or review stage at a time and serializes draft reconciliation and publication.
+Factory refreshes open drafts while other approved tasks build or run local checks. The live controller can opt in to running one offline verification alongside another run’s build. It keeps one model lane and serializes draft reconciliation and publication. [Parallel verification setup](deploy/README.md#parallel-verification)
 
 ## Execution profiles
 

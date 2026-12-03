@@ -294,6 +294,9 @@ class FactoryLive:
         self.verifier_pids_limit = config.get("verifier_pids_limit", 128)
         if type(self.verifier_pids_limit) is not int or not 1 <= self.verifier_pids_limit <= 4096:
             raise ValueError("verifier_pids_limit must be an integer from 1 to 4096")
+        self.parallel_verification = config.get("parallel_verification", False)
+        if type(self.parallel_verification) is not bool:
+            raise ValueError("parallel_verification must be a boolean")
         self.goose_image = None
         if not split_subscription:
             self.goose_image = self.pinned_image(config["goose_image"])

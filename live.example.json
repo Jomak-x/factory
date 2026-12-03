@@ -22,7 +22,8 @@
     "runner_timeout_seconds": 240,
     "runner_memory": "1536m",
     "runner_cpus": 1,
-    "verifier_pids_limit": 128
+    "verifier_pids_limit": 128,
+    "parallel_verification": false
   },
   "profiles": {
     "repository-acceptance": {

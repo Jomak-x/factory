@@ -237,6 +237,44 @@ def check_moving_task_focus(page, request, origin, source, title, output, viewpo
         page.unroute("**" + url, without_row)
 
 
+def check_source_selection_across_poll(context, origin, source, task_title, output):
+    page = context.new_page()
+    try:
+        page.goto("/extensions/jomak.factory-board/home")
+        surface = page.get_by_test_id("factory-board-surface")
+        picker = surface.get_by_role("combobox", name="Source chat")
+        expect(picker).to_contain_text(source)
+        surface.get_by_role("button", name=re.compile(re.escape(task_title) + r".*Complete")).click()
+        dialog = page.get_by_role("dialog", name="Task detail")
+        reply = dialog.get_by_role("textbox", name="Reply to task")
+        draft = "This reply belongs to the first source chat."
+        reply.fill(draft)
+
+        newer_title = "Newer project in a separate owned chat"
+        newer = chat(context.request, origin, "Second source chat")
+        staged = context.request.post(f"/v1/extensions/factory-chat/{newer}",
+            headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"},
+            data={"action": "stage", "plan": {"title": newer_title, "goal": newer_title, "mode": "plan"}})
+        assert staged.ok, (staged.status, staged.text())
+        # The new project link proves the live board polled the reordered controller snapshot.
+        expect(surface.locator("a").filter(has_text=newer_title)).to_have_count(1, timeout=12_000)
+        expect(dialog.get_by_role("heading", name=task_title, exact=True)).to_be_visible()
+        expect(reply).to_have_value(draft)
+        screenshot(page, output / "reply-after-new-source.png")
+
+        page.keyboard.press("Escape")
+        expect(picker).to_contain_text(source)
+        picker.click()
+        page.get_by_role("option", name=re.compile(re.escape(newer_title))).click()
+        expect(page).to_have_url(re.compile(rf"[?&]chat={newer}$"))
+        expect(picker).to_contain_text(newer)
+        expect(surface.get_by_text("Create the first task for this chat.")).to_be_visible()
+        page.reload()
+        expect(picker).to_contain_text(newer)
+    finally:
+        page.close()
+
+
 def smoke(checkout, output):
     output.mkdir(parents=True, exist_ok=True)
     factory_port, host_port = free_port(), free_port()
@@ -338,6 +376,7 @@ def smoke(checkout, output):
             run = receipt(request, origin, source)["tasks"][0]["run"]
             assert proof["tasks"][0]["candidate"] == run["pr"]["commit"]
             assert run["pr"]["commit"] == run["candidate_sha"]
+            check_source_selection_across_poll(context, origin, source, title, output)
 
             board.get_by_role("button", name="Investigate", exact=True).click()
             expect(board.get_by_label("Pinned commit")).to_have_value(pinned)

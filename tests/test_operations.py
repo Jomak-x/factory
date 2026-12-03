@@ -262,11 +262,15 @@ class OperationsTest(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual(retained_path, str(original))
 
-        (workspace / "orders.py").write_text("def total(items):\n    return sum(items or [])\n")
+        (workspace / "orders.py").write_text(original_source.replace("sum(items)", "sum(items or [])"))
         restored_chat.action("reverify", project["id"], run_id=run_id)
         edited = restored.detail(run_id)["run"]
         self.assertEqual(edited["state"], "verify")
         self.assertIn("sum(items or [])", git(restored.repo, "show", f"{edited['candidate_sha']}:orders.py"))
+        self.assertTrue(restored.step())
+        verified, = [event["data"] for event in restored.detail(run_id)["events"] if event["kind"] == "verification"]
+        self.assertEqual((verified["base_sha"], verified["candidate_sha"], verified["passed"]),
+                         (edited["base_sha"], edited["candidate_sha"], True))
         self.assertEqual((original / "orders.py").read_text(), original_source)
 
     def test_renew_keeps_the_pinned_candidate_and_approved_revision(self):

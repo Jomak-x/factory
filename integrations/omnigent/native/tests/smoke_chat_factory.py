@@ -63,6 +63,65 @@ def settled_mobile_drawer(page, drawer):
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
 
 
+def check_replay_actions(context, project, run, output):
+    page = context.new_page()
+    requests = []
+
+    def live_snapshot(route):
+        payload = route.request.post_data_json
+        if payload["operation"] == "state":
+            response = route.fetch()
+            assert response.ok
+            snapshot = response.json()
+            snapshot["backend"] = "live"
+            route.fulfill(response=response, json=snapshot)
+        else:
+            if payload["operation"] in ("replay", "proposal"):
+                requests.append(payload)
+            route.continue_()
+
+    try:
+        # Keep the real owner bridge, stored verification events and replay writes.
+        # Only the presentation mode changes, so a live click cannot pass via the demo fallback.
+        page.route("**/v1/extensions/factory-board", live_snapshot)
+        query = f"project={project['id']}&run={run['id']}"
+        route = "/extensions/jomak.factory-board/home"
+        page.goto(f"{route}?view=projects&{query}")
+        surface = page.get_by_test_id("factory-board-surface")
+        replay = surface.get_by_role("button", name="Replay candidates", exact=True)
+        expect(replay).to_be_visible()
+        surface.get_by_role("button", name=re.compile("^replay$", re.I)).click()
+        expect(surface.get_by_role("button", name="Run demo replay")).to_have_count(0)
+        replay.click()
+        record = surface.get_by_role("article").filter(has=page.get_by_role("heading", name=run["title"]))
+        expect(record.get_by_text(run["candidate_sha"], exact=True)).to_be_visible()
+        expect(record.get_by_text("Clean control", exact=False)).to_be_visible()
+        expect(record.get_by_role("link", name="Open run")).to_have_attribute("href", f"{route}?view=projects&{query}")
+        assert requests == [{"operation": "replay", "body": {"run_id": run["id"]}}]
+        screenshot(page, output / "live-candidate-replay.png")
+        def is_proposal(response):
+            return (response.url.endswith("/v1/extensions/factory-board") and
+                    response.request.post_data_json.get("operation") == "proposal")
+
+        with page.expect_response(is_proposal) as created:
+            record.get_by_role("button", name="Draft improvement plan").click()
+        assert created.value.ok
+        plan_id = created.value.json()["id"]
+        assert requests[1]["operation"] == "proposal" and requests[1]["id"]
+        expect(page).to_have_url(re.compile(rf"view=projects&project={plan_id}$"))
+        expect(surface.get_by_role("heading", name="Preserve the verified improvement", level=3)).to_be_visible()
+
+        page.unroute("**/v1/extensions/factory-board", live_snapshot)
+        page.goto(f"{route}?view=replay")
+        with page.expect_request(lambda request: request.url.endswith("/v1/extensions/factory-board")
+                                 and request.post_data_json.get("operation") == "replay") as demo:
+            surface.get_by_role("button", name="Run demo replay", exact=True).click()
+        assert demo.value.post_data_json == {"operation": "replay", "body": {}}
+        expect(surface.get_by_role("heading", name="Preserve non-empty order totals")).to_be_visible()
+    finally:
+        page.close()
+
+
 def smoke(checkout, output):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
@@ -162,6 +221,7 @@ def smoke(checkout, output):
             project_surface = project_page.get_by_test_id("factory-board-surface")
             expect(project_surface.get_by_role("heading", name=state["title"], exact=True)).to_be_visible()
             project_page.close()
+            check_replay_actions(context, state, run, output)
 
             mobile = browser.new_context(
                 base_url=base, storage_state=context.storage_state(),

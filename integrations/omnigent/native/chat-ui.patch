@@ -2653,10 +2653,10 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..3528bfa
+index 0000000..209d3ee
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,505 @@
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -2683,6 +2683,12 @@ index 0000000..3528bfa
 +
 +type Method = (params: unknown, signal: AbortSignal) => unknown | Promise<unknown>;
 +type Project = ChatProject & { source_session?: string };
++interface ReplayResult {
++  passed?: number;
++  total?: number;
++  candidate_sha?: string;
++}
++
 +interface BoardData {
 +  backend: "demo" | "live";
 +  projects: Project[];
@@ -2690,8 +2696,10 @@ index 0000000..3528bfa
 +    id: string;
 +    case_name: string;
 +    created_at: string;
-+    baseline: { passed?: number; total?: number };
-+    proposed: { passed?: number; total?: number };
++    baseline: ReplayResult;
++    proposed: ReplayResult;
++    control?: { status?: string; passed?: number; total?: number };
++    provenance?: { project_id?: string; run_id?: string };
 +  }[];
 +}
 +
@@ -2722,6 +2730,16 @@ index 0000000..3528bfa
 +  if (drafts.length === 2) required.push(`one of ${drafts.join(" or ")} to merge`);
 +  if (drafts.length > 2) required.push(`all but one of ${drafts.join(", ")} to merge`);
 +  return required.length ? " · Waiting for " + required.join(", ") : "";
++}
++
++function canReplay(run: FactoryRun) {
++  if (!["draft", "merged", "needs_you"].includes(run.state) || !run.base_sha || !run.candidate_sha)
++    return false;
++  const versions = (run.events ?? [])
++    .filter((event) => event.kind === "verification" && event.data?.base_sha === run.base_sha)
++    .map((event) => event.data?.candidate_sha)
++    .filter((sha): sha is string => !!sha);
++  return versions.at(-1) === run.candidate_sha && new Set(versions).size > 1;
 +}
 +
 +function DraftReceipt({ project, run }: { project: Project; run: FactoryRun }) {
@@ -2785,9 +2803,26 @@ index 0000000..3528bfa
 +    refetchInterval: 5000,
 +  });
 +  const replay = useMutation({
-+    mutationFn: async () =>
-+      methods["factory.board"]({ operation: "replay", body: {} }, new AbortController().signal),
-+    onSuccess: () => snapshot.refetch(),
++    mutationFn: async (target?: { project: string; run: string }) =>
++      methods["factory.board"](
++        { operation: "replay", body: target ? { run_id: target.run } : {} },
++        new AbortController().signal,
++      ),
++    onSuccess: async (_, target) => {
++      await snapshot.refetch();
++      setParams({ view: "replay", ...target });
++    },
++  });
++  const proposal = useMutation({
++    mutationFn: async (id: string) =>
++      (await methods["factory.board"](
++        { operation: "proposal", id, body: {} },
++        new AbortController().signal,
++      )) as { id: string },
++    onSuccess: async (result) => {
++      await snapshot.refetch();
++      setParams({ view: "projects", project: result.id });
++    },
 +  });
 +  const projects = snapshot.data?.projects ?? [];
 +  const projectId = params.get("project");
@@ -2830,7 +2865,13 @@ index 0000000..3528bfa
 +  const runs = projects.flatMap((project) =>
 +    project.tasks.flatMap((task) => (task.run ? [{ project, task, run: task.run }] : [])),
 +  );
-+  const error = replay.error ?? snapshot.error ?? sessions.error ?? detail.error ?? health.error;
++  const error =
++    replay.error ??
++    proposal.error ??
++    snapshot.error ??
++    sessions.error ??
++    detail.error ??
++    health.error;
 +  function projectPath(p: Project, run?: FactoryRun) {
 +    const query = new URLSearchParams({ view: "projects", project: p.id });
 +    if (run) query.set("run", run.id);
@@ -2936,6 +2977,15 @@ index 0000000..3528bfa
 +                <h3 className="font-medium">{run.title}</h3>
 +                <p>{factoryRunLabel(run)}</p>
 +                {run.error && <p>{run.error}</p>}
++                {board && canReplay(run) && (
++                  <Button
++                    variant="outline"
++                    disabled={replay.isPending}
++                    onClick={() => replay.mutate({ project: selected.id, run: run.id })}
++                  >
++                    Replay candidates
++                  </Button>
++                )}
 +                {evidence && (
 +                  <p>
 +                    {evidence.data?.passed ? "Independent checks passed" : "Checks failed"} ·{" "}
@@ -2964,23 +3014,63 @@ index 0000000..3528bfa
 +            {health.data.worker.last_error}
 +          </section>
 +        )}
-+        {view === "replay" && (
++        {board && view === "replay" && (
 +          <section>
 +            <h2 className="font-medium">Replay history</h2>
 +            {snapshot.data?.backend === "demo" && (
-+              <Button disabled={replay.isPending} onClick={() => replay.mutate()}>
++              <Button disabled={replay.isPending} onClick={() => replay.mutate(undefined)}>
 +                Run demo replay
 +              </Button>
 +            )}
++            {snapshot.data?.backend === "live" && !pickedRun && (
++              <Link className="inline-flex min-h-9 items-center underline" to="?view=runs">
++                Choose a run
++              </Link>
++            )}
 +            {snapshot.data?.replays.length ? (
 +              snapshot.data.replays.map((r) => (
-+                <p key={r.id}>
-+                  {r.case_name} · {r.created_at}
-+                  <span className="block text-sm">
-+                    Baseline {r.baseline.passed}/{r.baseline.total} · Proposed {r.proposed.passed}/
-+                    {r.proposed.total}
-+                  </span>
-+                </p>
++                <article key={r.id} className="space-y-1 border-b py-3">
++                  <h3 className="font-medium">{r.case_name}</h3>
++                  <p className="text-sm text-muted-foreground">{r.created_at}</p>
++                  {Object.entries({ Baseline: r.baseline, Proposed: r.proposed }).map(
++                    ([label, result]) => (
++                      <p key={label} className="text-sm">
++                        {label} · {result.passed}/{result.total} passed
++                        {result.candidate_sha && (
++                          <code className="ml-2 break-all">{result.candidate_sha}</code>
++                        )}
++                      </p>
++                    ),
++                  )}
++                  <p className="text-sm">
++                    Clean control · {r.control?.status ?? "unavailable"}
++                    {r.control?.total != null && ` · ${r.control.passed}/${r.control.total} passed`}
++                  </p>
++                  <div className="flex flex-wrap items-center gap-3">
++                    {r.provenance?.project_id && r.provenance.run_id && (
++                      <Link
++                        className="inline-flex min-h-9 items-center underline"
++                        to={
++                          "?" +
++                          new URLSearchParams({
++                            view: "projects",
++                            project: r.provenance.project_id,
++                            run: r.provenance.run_id,
++                          })
++                        }
++                      >
++                        Open run
++                      </Link>
++                    )}
++                    <Button
++                      variant="outline"
++                      disabled={proposal.isPending}
++                      onClick={() => proposal.mutate(r.id)}
++                    >
++                      Draft improvement plan
++                    </Button>
++                  </div>
++                </article>
 +              ))
 +            ) : (
 +              <p>No recorded replays.</p>
@@ -3074,10 +3164,10 @@ index 0000000..3528bfa
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..866d5b5
+index 0000000..9377447
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,206 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -3105,6 +3195,7 @@ index 0000000..866d5b5
 +  message: string;
 +  created_at?: string;
 +  data?: {
++    base_sha?: string;
 +    candidate_sha?: string;
 +    passed?: boolean;
 +    url?: string;

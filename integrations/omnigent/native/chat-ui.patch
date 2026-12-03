@@ -3332,10 +3332,10 @@ index 0000000..834bd6c
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..574cf3f
+index 0000000..16539f5
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,731 @@
+@@ -0,0 +1,735 @@
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
 +import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
@@ -3828,11 +3828,15 @@ index 0000000..574cf3f
 +                <SelectTrigger className="w-full min-w-0 min-h-10" id="factory-source-chat">
 +                  <SelectValue placeholder="Choose a source chat" />
 +                </SelectTrigger>
-+                <SelectContent>
++                <SelectContent
++                  position="popper"
++                  align="start"
++                  className="w-(--radix-select-trigger-width) max-w-(--radix-select-content-available-width)"
++                >
 +                  {sources.map((id) => {
 +                    const title = projects.find((p) => p.source_session === id)?.title;
 +                    return (
-+                      <SelectItem key={id} value={id}>
++                      <SelectItem key={id} value={id} className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">
 +                        {title ? `${title} · ${id}` : id}
 +                      </SelectItem>
 +                    );

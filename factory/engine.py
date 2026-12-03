@@ -348,6 +348,30 @@ class Controller:
         return self.repository_receipt(refresh=True, profile=plan["profile"],
                                        task_keys=[task["key"] for task in plan["tasks"]])
 
+    def public_profiles(self):
+        return [{**profile, "approval_preview": self.profile_preview(profile["id"])}
+                for profile in self.profiles.public()]
+
+    def profile_preview(self, profile, *, checks=None):
+        item = self.profiles.require(profile)
+        selection = item["checks"]
+        if self.live:
+            source = "selected" if selection is not None else "inherited"
+            if checks is None:
+                checks = select_checks(getattr(self.live, "verify_checks", []), selection)
+            scope = []
+            for check in checks:
+                keys = check.get("task_keys")
+                scope.append({"name": check["name"], "task_keys": list(keys) if keys is not None else None})
+        else:
+            source = "fixture"
+            scope = [{"name": name, "task_keys": [key]} for key, entries in demo.CHECKS.items()
+                     for name, _ in entries]
+        return {
+            "profile": profile, "check_source": source, "checks": scope,
+            "skills": [{"name": skill["name"], "roles": list(skill["roles"])} for skill in item["skills"]],
+        }
+
     def repository_receipt(self, *, refresh=False, task_keys=None, profile="default"):
         selection = self.profiles.require(profile)["checks"]
         if self.live:
@@ -380,6 +404,7 @@ class Controller:
         rules = getattr(self.live, "required_ci_checks", [])
         return {"label": label, "base_branch": base_branch, "base_sha": base,
                 "checks": names, "checks_sha256": signature, "profile_sha256": self.profiles.signature(profile),
+                "approval_preview": self.profile_preview(profile, checks=checks),
                 **({"required_ci": rules} if rules else {})}
 
     def require_check_coverage(self, profile, task_keys):
@@ -526,7 +551,7 @@ class Controller:
             replays = [decode(row, "baseline", "proposed", "control", "provenance") for row in db.execute(
                 "SELECT * FROM replays ORDER BY created_at DESC, rowid DESC LIMIT 12")]
         return {"backend": "live" if self.live else "demo", "projects": projects, "replays": replays,
-                "issue_intake_available": self.issue_intake_available(), "profiles": self.profiles.public(),
+                "issue_intake_available": self.issue_intake_available(), "profiles": self.public_profiles(),
                 "planner_available": bool(self.live and hasattr(self.live, "plan")),
                 **({"required_ci": self.live.required_ci_checks} if getattr(self.live, "required_ci_checks", []) else {})}
 

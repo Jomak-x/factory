@@ -47,6 +47,23 @@ def event_receipt(event):
     return event
 
 
+def approved_profile_receipt(project):
+    if project["approved_revision"] != project["revision"]:
+        return None
+    snapshot = project["chat_snapshot"] or {}
+    preview = snapshot.get("approval_preview")
+    if not isinstance(preview, dict) or preview.get("profile") != project["profile"]:
+        return None
+    signature = project["profile_signature"]
+    if not signature or signature != snapshot.get("profile_sha256"):
+        return None
+    checks = snapshot.get("checks_sha256")
+    approved = project["approved_checks_sha256"]
+    if checks and (checks == approved or (approved is None and preview.get("check_source") == "fixture")):
+        return preview
+    return None
+
+
 class ChatFactory:
     def __init__(self, controller, chat_id):
         self.svc = controller
@@ -133,6 +150,7 @@ class ChatFactory:
                 expires = deadline(project)
                 project = {
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],
+                    "approved_profile": approved_profile_receipt(project),
                     "time_window_expired": expires is not None and expires <= now,
                 }
                 runs = {run["task_key"]: self.run_receipt(db, run) for run in db.execute(
@@ -146,6 +164,6 @@ class ChatFactory:
                               }), None)
         return {
             "backend": "live" if self.svc.live else "demo", "projects": projects,
-            "repository": self.svc.repository_receipt(), "profiles": self.svc.profiles.public(),
+            "repository": self.svc.repository_receipt(), "profiles": self.svc.public_profiles(),
             "accounts": self.svc.account_catalog(active_run_id),
         }

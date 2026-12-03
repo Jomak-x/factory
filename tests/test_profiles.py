@@ -63,6 +63,92 @@ class TrustedProfileTest(TestCase):
         project = next(project for project in self.service.state()["projects"] if project["id"] == project_id)
         return project["tasks"][0]["run"]
 
+    def test_profile_previews_are_safe_and_approval_details_are_frozen(self):
+        skill = self.root / "private-skills" / "owner-only" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: orders-review\n---\nPrivate reviewer instructions.\n")
+        config = deepcopy(self.config)
+        config["skills_dir"] = str(skill.parent.parent)
+        config["profiles"]["orders"]["skills"] = [
+            {"file": "owner-only/SKILL.md", "sha256": hashlib.sha256(skill.read_bytes()).hexdigest(),
+             "roles": ["reviewer", "planner"]},
+        ]
+        self.connect(config)
+        expected = {
+            "profile": "orders", "check_source": "selected",
+            "checks": [{"name": "Lint", "task_keys": None}, {"name": "Regression", "task_keys": None},
+                       {"name": "Names", "task_keys": ["names"]}],
+            "skills": [{"name": "orders-review", "roles": ["planner", "reviewer"]}],
+        }
+        registry = {profile["id"]: profile["approval_preview"] for profile in self.service.state()["profiles"]}
+        self.assertEqual(registry["orders"], expected)
+        self.assertEqual(registry["default"]["check_source"], "inherited")
+        self.assertEqual([check["name"] for check in registry["default"]["checks"]],
+                         ["Global", "Regression", "Lint", "Names"])
+        self.assertEqual(self.chat.state()["profiles"], self.service.state()["profiles"])
+        self.chat.stage(self.plan())
+        staged = self.chat.state()["projects"][0]
+        snapshot = staged["chat_snapshot"]
+        self.assertEqual(snapshot["checks"], ["Lint", "Regression"])
+        self.assertEqual(snapshot["approval_preview"], expected)
+        self.assertIsNone(staged["approved_profile"])
+        self.chat.action("send", staged["id"], staged["revision"])
+        standalone = self.direct_approval()
+        legacy = ChatFactory(self.service, "conv_legacy")
+        legacy.stage(self.plan())
+        old_project = legacy.state()["projects"][0]
+        legacy.action("send", old_project["id"], old_project["revision"])
+        old_snapshot = {key: value for key, value in snapshot.items() if key != "approval_preview"}
+        with self.service.connect(True) as db:
+            db.execute("UPDATE projects SET chat_snapshot=? WHERE id=?", (json.dumps(old_snapshot), old_project["id"]))
+
+        changed = deepcopy(config)
+        changed["profiles"]["orders"]["checks"] = ["Global"]
+        changed["profiles"]["orders"]["skills"][0]["roles"] = ["builder"]
+        self.connect(changed)
+        chat = self.chat.state()
+        state = self.service.state()
+        previews = {profile["id"]: profile["approval_preview"] for profile in chat["profiles"]}
+        self.assertEqual(previews["orders"]["checks"], [{"name": "Global", "task_keys": None}])
+        self.assertEqual(previews["orders"]["skills"], [{"name": "orders-review", "roles": ["builder"]}])
+        self.assertEqual(chat["projects"][0]["approved_profile"], expected)
+        self.assertEqual(chat["projects"][0]["chat_snapshot"], snapshot)
+        projects = {project["id"]: project for project in state["projects"]}
+        self.assertNotIn("approved_profile", projects[standalone])
+        self.assertEqual(projects[standalone]["approved_checks_sha256"], snapshot["checks_sha256"])
+        legacy_project = ChatFactory(self.service, "conv_legacy").state()["projects"][0]
+        self.assertEqual(legacy_project["chat_snapshot"]["checks"], ["Lint", "Regression"])
+        self.assertIsNone(legacy_project["approved_profile"])
+        public = json.dumps([chat, state])
+        for private in ("/trusted/", "missing totals", "Private reviewer instructions.",
+                        "owner-only/SKILL.md", str(skill), str(self.root / "app.pem")):
+            self.assertNotIn(private, public)
+
+    def test_fixture_and_checks_without_applicable_tasks_keep_their_source(self):
+        fixture = Controller(self.root / "fixture")
+        registry = fixture.state()["profiles"][0]["approval_preview"]
+        self.assertEqual(registry, {
+            "profile": "default", "check_source": "fixture", "skills": [],
+            "checks": [{"name": name, "task_keys": [key]} for key, checks in demo.CHECKS.items()
+                       for name, _ in checks],
+        })
+        fixture_chat = ChatFactory(fixture, "conv_fixture")
+        fixture_chat.stage(self.plan("default"))
+        fixture_project = fixture_chat.state()["projects"][0]
+        fixture_chat.action("send", fixture_project["id"], fixture_project["revision"])
+        self.assertEqual(fixture_chat.state()["projects"][0]["approved_profile"], registry)
+        config = deepcopy(self.config)
+        config["profiles"]["orders"]["checks"] = ["Names"]
+        self.connect(config)
+        self.chat.stage({**self.plan(), "mode": "plan"})
+        project = self.chat.state()["projects"][0]
+        self.assertEqual(project["chat_snapshot"]["checks"], [])
+        expected = {"profile": "orders", "check_source": "selected", "skills": [],
+                    "checks": [{"name": "Names", "task_keys": ["names"]}]}
+        self.assertEqual(project["chat_snapshot"]["approval_preview"], expected)
+        self.chat.action("send", project["id"], project["revision"])
+        self.assertEqual(self.chat.state()["projects"][0]["approved_profile"], expected)
+
     def test_selected_checks_verify_both_commits_and_repeat_for_review_and_replay(self):
         self.chat.stage({**self.plan(), "max_rounds": 1})
         staged = self.chat.state()["projects"][0]

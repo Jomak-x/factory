@@ -385,6 +385,38 @@ class RequiredCILifecycleTests(TestCase):
     def test_stop_discards_an_inflight_manual_observation(self):
         self.assert_stop_discards_observation(active_only=False)
 
+    def test_stop_preempts_the_launch_boundary_repair_read(self):
+        self.approve()
+        self.fail_ci()
+        self.sync()
+        read_started, release_read = threading.Event(), threading.Event()
+        failed = self.forge.report
+        reads = 0
+
+        def report(commit):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                read_started.set()
+                release_read.wait(5)
+            return failed(commit)
+
+        self.forge.report = report
+        with ThreadPoolExecutor(max_workers=2) as threads, patch.object(self.live, "build") as build:
+            repair = threads.submit(self.controller.step)
+            try:
+                self.assertTrue(read_started.wait(3), "Repair did not reach the launch recheck")
+                stop = threads.submit(self.controller.project_action, self.project_id, "stop")
+                self.assertEqual(stop.result(timeout=2), {"id": self.project_id})
+            finally:
+                release_read.set()
+            self.assertTrue(repair.result(timeout=3))
+        self.assertEqual(build.call_count, 0)
+        run = self.run_row()
+        self.assertEqual(run["state"], "stopping")
+        events = self.controller.detail(run["id"])["events"]
+        self.assertFalse(any(event["kind"] == "ci_repair_dispatched" for event in events))
+
     def test_manual_sync_records_a_failed_check_after_pause_without_admitting_repair(self):
         self.approve()
         self.fail_ci()

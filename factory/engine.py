@@ -1233,8 +1233,7 @@ class Controller:
             if project["required_ci"] and run["pr"] and run["pr"].get("ci") == "failed" and (
                 run["candidate_sha"] == run["pr"]["commit"]
             ):
-                with self.publish_guard:
-                    reservation_id = self.recheck_ci_repair(run, project)
+                reservation_id = self.recheck_ci_repair(run, project)
                 if reservation_id is None:
                     return
             route = self.parallel_builder_route(run, project)
@@ -1391,10 +1390,9 @@ class Controller:
                     if managed:
                         options["capture_interrupted"] = lambda: self.takeover_requested(run)
                     if ci_repair_reservation is not None:
-                        with self.publish_guard:
-                            if self.recheck_ci_repair(run, project) != ci_repair_reservation:
-                                return
-                            ci_repair_dispatch = self.record_ci_repair_dispatch(run, project, ci_repair_reservation)
+                        ci_repair_dispatch = self.recheck_ci_repair(run, project, admit=ci_repair_reservation)
+                        if ci_repair_dispatch is None:
+                            return
                     result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
                     if stage_project is not None and cancel():
@@ -1726,23 +1724,37 @@ class Controller:
             run["id"], dispatch_id, run["attempt"], run["round"], run["base_sha"], run["candidate_sha"],
         )).fetchone() is not None
 
-    def recheck_ci_repair(self, run, project):
-        if self.interrupted(run):
-            raise Interrupted()
-        with self.connect() as db:
-            reservation = self.ci_repair_reservation(db, run, project)
-            tracked = reservation is not None and reservation["reservation_only"]
-            dispatch_id = self.last_ci_repair_dispatch(db, run, reservation["idx"]) if tracked else None
-            may_dispatch = tracked and self.can_continue_ci_repair(db, run, dispatch_id)
+    def recheck_ci_repair(self, run, project, *, admit=None):
+        with self.draft_sync_lock(run["id"]):
+            with self.github_read_slots:
+                if self.interrupted(run, stage_project=project):
+                    raise Interrupted()
+                with self.connect() as db:
+                    reservation = self.ci_repair_reservation(db, run, project)
+                    tracked = reservation is not None and reservation["reservation_only"]
+                    dispatch_id = self.last_ci_repair_dispatch(db, run, reservation["idx"]) if tracked else None
+                    may_dispatch = tracked and self.can_continue_ci_repair(db, run, dispatch_id)
+                receipt = self.observe_ci(run, project) if reservation is not None else None
+            with self.publish_guard:
+                with self.connect() as db:
+                    current = self.row(db, "runs", run["id"])
+                    if current["pr"] != run["pr"] or self.stage_obsolete(db, run, current, project):
+                        raise Interrupted()
+                selected = self.apply_ci_repair_observation(run, project, receipt, reservation, dispatch_id, may_dispatch)
+                if admit is None or selected is None:
+                    return selected
+                if selected != admit:
+                    raise Interrupted()
+                return self.record_ci_repair_dispatch(run, project, admit)
+
+    def apply_ci_repair_observation(self, run, project, receipt, reservation, dispatch_id, may_dispatch):
         if reservation is None:
             message = "Missing the required CI repair receipt for this attempt and commit"
             self.update(run, "ci_blocked", message, fields={"state": "needs_you", "error": message},
                         stage_project=project)
             return None
 
-        receipt = self.observe_ci(run, project)
-        if self.interrupted(run):
-            raise Interrupted()
+        tracked = reservation["reservation_only"]
         if may_dispatch and (repeated := repeated_failed_check(run["pr"], receipt)):
             if dispatch_id is not None:
                 self.update(run, "ci_repair_refreshed", "Refreshed the failed check for the approved repair",
@@ -1885,15 +1897,19 @@ class Controller:
             return None
         raise Conflict("Draft state changed. Refresh and try again.")
 
+    def draft_sync_lock(self, run_id):
+        with self.sync_locks_guard:
+            guard = self.sync_locks.get(run_id)
+            if guard is None:
+                guard = self.sync_locks[run_id] = threading.Lock()
+            return guard
+
     def merge_or_sync(self, run_id, action, *, active_only=False):
         if not self.live:
             return self.reconcile_draft(run_id, action)
         if action != "sync":
             raise Conflict("Merge in GitHub, then sync the draft here")
-        with self.sync_locks_guard:
-            guard = self.sync_locks.get(run_id)
-            if guard is None:
-                guard = self.sync_locks[run_id] = threading.Lock()
+        guard = self.draft_sync_lock(run_id)
         if not guard.acquire(blocking=not active_only):
             return {"id": run_id}
         try:

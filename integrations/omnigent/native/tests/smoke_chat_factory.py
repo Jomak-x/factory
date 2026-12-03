@@ -63,6 +63,48 @@ def settled_mobile_drawer(page, drawer):
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
 
 
+def manual_auto_intake(request, origin, page, panel):
+    source = chat(request, origin, "Manual task intake")
+    staged = request.post(
+        f"/v1/extensions/factory-chat/{source}",
+        headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"},
+        data={"action": "stage", "plan": {
+            "title": "Manual task intake", "goal": "Maintain order processing", "mode": "auto", "max_tasks": 2,
+            "tasks": [{"key": "totals", "title": "Fix totals", "description": "Keep non-empty totals."}],
+        }},
+    )
+    assert staged.ok, (staged.status, staged.text())
+    project_id = staged.json()["projects"][0]["id"]
+    page.goto(f"/c/{source}?project={project_id}")
+    expect(panel).to_be_visible()
+    add = panel.get_by_role("button", name="Add intake task")
+    expect(add).to_have_count(0)
+    panel.get_by_role("button", name="Send off").click()
+    expect(add).to_be_visible()
+
+    add.click()
+    form = panel.get_by_role("form", name="Add intake task")
+    form.get_by_label("Source reference").fill("issue-42")
+    form.get_by_role("button", name="Cancel").click()
+    expect(form).to_have_count(0)
+    assert len(receipt(request, origin, source)["tasks"]) == 1
+
+    add.click()
+    form.get_by_label("Source reference").fill("issue-42")
+    form.get_by_label("Task key").fill("names")
+    form.get_by_label("Title", exact=True).fill("Clean order names")
+    form.get_by_label("Description").fill("Normalize names while preserving existing orders.")
+    form.get_by_label("Dependency keys").fill("totals")
+    form.get_by_role("button", name="Queue task").click()
+    expect(panel.get_by_text("Queued names.", exact=True)).to_be_visible()
+    expect(add).to_have_count(0)
+    project = receipt(request, origin, source)
+    first, added = project["tasks"]
+    assert first["key"] == "totals" and added["key"] == "names"
+    assert added["depends"] == ["totals"] and added["run"]["state"] == "queued"
+    assert project["approved_revision"] == 1
+
+
 def smoke(checkout, output):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
@@ -226,6 +268,8 @@ def smoke(checkout, output):
                 assert plans["tags"]["pr"]["base"] == plans["totals"]["pr"]["head"]
                 assert plans["tags"]["base_sha"] == plans["totals"]["candidate_sha"]
 
+            manual_auto_intake(request, base, page, side)
+
             collaboration = chat(request, base, "Investigate order changes")
             page.goto(f"/c/{collaboration}")
             page.get_by_role("button", name="Plan work").click()
@@ -242,7 +286,8 @@ def smoke(checkout, output):
             expect(thread.get_by_text("Use the independent verifier for each example.")).to_be_visible()
             screenshot(page, output / "chat-desktop-board.png")
             browser.close()
-    print("Actual Omnigent passed same-chat handoff and discussion draft, exact-commit evidence, all four modes, mobile, and board collaboration.")
+    print("Actual Omnigent passed same-chat handoff and discussion draft, exact-commit evidence, "
+          "all four modes, manual Auto intake, mobile, and board collaboration.")
 
 
 if __name__ == "__main__":

@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..31a5e4c
+index 0000000..fdf8410
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,763 @@
+@@ -0,0 +1,781 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -97,6 +97,7 @@ index 0000000..31a5e4c
 +
 +import { FactoryAccountInfo } from "./FactoryAccountInfo";
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
++import { FactoryIntakeForm } from "./FactoryIntakeForm";
 +import { runAttention } from "./FactoryRunAttention";
 +import {
 +  FactoryChatRun,
@@ -571,6 +572,23 @@ index 0000000..31a5e4c
 +            ) : project ? (
 +              <>
 +                <PlanSummary project={project} />
++                {project.mode === "auto" && project.approved_revision !== null && (
++                  <FactoryIntakeForm
++                    key={project.id}
++                    project={project}
++                    busy={command.isPending}
++                    onReset={command.reset}
++                    onQueue={async (intake) => {
++                      const next = await command.mutateAsync({
++                        action: "intake",
++                        project_id: project.id,
++                        intake,
++                      });
++                      if (next?.intake_receipt) setRunId(undefined);
++                      return next?.intake_receipt;
++                    }}
++                  />
++                )}
 +                {project.time_window_expired &&
 +                  (project.status === "active" || project.status === "paused") && (
 +                    <section
@@ -1991,6 +2009,146 @@ index 0000000..7b34c8b
 +    </section>
 +  );
 +}
+diff --git a/web/src/components/factory/FactoryIntakeForm.tsx b/web/src/components/factory/FactoryIntakeForm.tsx
+new file mode 100644
+index 0000000..f076848
+--- /dev/null
++++ b/web/src/components/factory/FactoryIntakeForm.tsx
+@@ -0,0 +1,134 @@
++import { useId, useRef, useState, type FormEvent } from "react";
++
++import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
++import { Textarea } from "@/components/ui/textarea";
++
++import type { ChatProject, IntakeReceipt, TaskIntake } from "./factoryChatApi";
++
++export function FactoryIntakeForm({
++  project,
++  busy,
++  onReset,
++  onQueue,
++}: {
++  project: ChatProject;
++  busy: boolean;
++  onReset: () => void;
++  onQueue: (intake: TaskIntake) => Promise<IntakeReceipt | undefined>;
++}) {
++  const formId = useId();
++  const trigger = useRef<HTMLButtonElement>(null);
++  const [open, setOpen] = useState(false);
++  const [receipt, setReceipt] = useState<IntakeReceipt>();
++  const canQueue =
++    (project.status === "active" || project.status === "paused") &&
++    !project.time_window_expired &&
++    project.tasks.length < project.max_tasks;
++
++  function close() {
++    setOpen(false);
++    trigger.current?.focus();
++  }
++
++  async function submit(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    if (!canQueue || busy) return;
++    const values = new FormData(event.currentTarget);
++    const field = (name: string) => String(values.get(name) ?? "").trim();
++    try {
++      const queued = await onQueue({
++        source: field("source"),
++        task: {
++          key: field("key"),
++          title: field("title"),
++          description: field("description"),
++          depends: field("depends").split(",").map((key) => key.trim()).filter(Boolean),
++        },
++      });
++      if (queued) {
++        setReceipt(queued);
++        close();
++      }
++    } catch {
++      // The chat shows the controller error and keeps the form available for corrections.
++    }
++  }
++
++  if (!canQueue && !receipt) return null;
++  return (
++    <section aria-label="Auto task intake" className="space-y-2">
++      {canQueue && (
++        <Button
++          ref={trigger}
++          type="button"
++          size="sm"
++          variant="outline"
++          aria-expanded={open}
++          aria-controls={open ? formId : undefined}
++          disabled={busy}
++          onClick={() => {
++            onReset();
++            setOpen(!open);
++            setReceipt(undefined);
++          }}
++        >
++          Add intake task
++        </Button>
++      )}
++      {canQueue && open && (
++        <form
++          id={formId}
++          aria-label="Add intake task"
++          className="space-y-2 rounded-lg border border-border p-3"
++          onSubmit={submit}
++        >
++          <label className="block space-y-1 text-sm">
++            Source reference
++            <Input name="source" required maxLength={100} placeholder="issue-42" disabled={busy} />
++          </label>
++          <label className="block space-y-1 text-sm">
++            Task key
++            <Input name="key" required pattern="[a-z](?:[a-z0-9]|-){0,31}" maxLength={32} disabled={busy} />
++          </label>
++          <label className="block space-y-1 text-sm">
++            Title
++            <Input name="title" required maxLength={100} disabled={busy} />
++          </label>
++          <label className="block space-y-1 text-sm">
++            Description
++            <Textarea name="description" required rows={3} maxLength={4000} disabled={busy} />
++          </label>
++          <label className="block space-y-1 text-sm">
++            Dependency keys
++            <Input name="depends" placeholder="Comma-separated task keys" disabled={busy} />
++          </label>
++          <div className="flex flex-wrap gap-2">
++            <Button type="submit" size="sm" loading={busy}>
++              Queue task
++            </Button>
++            <Button
++              type="button"
++              size="sm"
++              variant="ghost"
++              disabled={busy}
++              onClick={() => {
++                close();
++                onReset();
++              }}
++            >
++              Cancel
++            </Button>
++          </div>
++        </form>
++      )}
++      {receipt && (
++        <p role="status" className="break-words text-sm text-muted-foreground">
++          {receipt.duplicate
++            ? `Already received as ${receipt.task_key}.`
++            : `Queued ${receipt.task_key}.`}
++        </p>
++      )}
++    </section>
++  );
++}
 diff --git a/web/src/components/factory/FactoryMobileDrawer.tsx b/web/src/components/factory/FactoryMobileDrawer.tsx
 new file mode 100644
 index 0000000..694bd81
@@ -3074,10 +3232,10 @@ index 0000000..3528bfa
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..866d5b5
+index 0000000..7dffcc3
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,217 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -3086,6 +3244,16 @@ index 0000000..866d5b5
 +  title: string;
 +  description: string;
 +  depends: string[];
++}
++
++export interface TaskIntake {
++  source: string;
++  task: PlanTask;
++}
++
++export interface IntakeReceipt {
++  task_key: string;
++  duplicate: boolean;
 +}
 +
 +export interface PlanDraft {
@@ -3191,6 +3359,7 @@ index 0000000..866d5b5
 +  repository?: ChatProject["chat_snapshot"];
 +  profiles?: { id: string; title: string }[];
 +  accounts?: FactoryAccounts;
++  intake_receipt?: IntakeReceipt;
 +}
 +
 +export type FactoryAction =
@@ -3204,6 +3373,7 @@ index 0000000..866d5b5
 +    }
 +  | { action: "send"; project_id: string; revision: number }
 +  | { action: "follow_up"; project_id: string; plan: PlanDraft; request_id?: string }
++  | { action: "intake"; project_id: string; intake: TaskIntake }
 +  | { action: "pause" | "resume"; project_id: string }
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
 +  | { action: "renew"; project_id: string; minutes: number }

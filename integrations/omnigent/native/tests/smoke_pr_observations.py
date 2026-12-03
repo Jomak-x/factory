@@ -390,6 +390,19 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
         source_run["pr"] = {**prior_pr, "ci_required": True, "ci": "passed", "ci_checks": [rule]}
         page.goto(path)
         expect(phase).to_have_text(verified)
+        activity.get_by_role("button", name="Run details", exact=True).click()
+        panel = page.get_by_test_id("factory-chat-side-panel")
+        pr_line = panel.locator("p").filter(has_text="Draft PR #42")
+        current = "Draft PR #42 · CI passed · Orders head (passed)"
+        expect(pr_line).to_have_text(current)
+        for moved in (changed_head, changed_base):
+            seed([moved])
+            expect(phase).to_have_text(changed)
+            expect(pr_line).to_have_text("Draft PR #42")
+            expect(panel.get_by_text("Previous candidate passed independent checks", exact=False)).to_be_visible()
+            seed([matched])
+            expect(pr_line).to_have_text(current)
+        panel.get_by_role("button", name="Close Factory plan").click()
         pending.clear()
         page.route(pr_api, hold_review)
         try:

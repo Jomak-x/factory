@@ -1087,7 +1087,7 @@ index 0000000..a93fea2
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..6757eef
+index 0000000..123b063
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
 @@ -0,0 +1,516 @@
@@ -1563,7 +1563,7 @@ index 0000000..6757eef
 +            ? "Fixture draft"
 +            : `${merged ? "PR" : "Draft PR"}${run.pr.number ? ` #${run.pr.number}` : ""}`}
 +          {ciLabel ? ` · CI ${ciLabel.replaceAll("_", " ")}` : ""}
-+          {run.pr?.ci_checks?.map(check => ` · ${check.name} (${check.state})`).join("")}
++          {ciLabel && run.pr.ci_checks?.map(check => ` · ${check.name} (${check.state})`).join("")}
 +        </p>
 +      )}
 +      <div className="flex flex-wrap items-center gap-1.5">

@@ -202,6 +202,135 @@ def check_lagging_chat_receipt(context, origin, source, factory_root):
             page.close()
 
 
+def check_task_detail_retry(context, origin, width):
+    request = context.request
+    source = chat(request, origin, "Task detail refresh fixture")
+    path = f"/v1/extensions/factory-chat/{source}/board"
+    headers = {"Origin": origin, "X-Omnigent-Factory-Chat": "1"}
+
+    def board_action(action, **fields):
+        response = request.post(path, headers=headers, data={"action": action, **fields})
+        assert response.ok, (response.status, response.text())
+        return response.json()
+
+    first, second = [
+        board_action("create", title=title, description="Read the current task receipt.")["task"]
+        for title in ("Task with a failing detail read", "Independent task details")
+    ]
+    original_note = "Previously verified evidence"
+    board_action("reply", task_id=first["id"], message=original_note)
+    page = context.new_page()
+    page.set_viewport_size({"width": width, "height": 844})
+    modes = {first["id"]: 503}
+    held = []
+    held_replies = []
+    hold_reply = False
+
+    def intercept(route):
+        data = route.request.post_data_json
+        if data["action"] == "state" and data.get("task_id") in modes:
+            mode = modes[data["task_id"]]
+            if mode == "hold":
+                held.append(route)
+            else:
+                route.fulfill(status=mode, json={"detail": f"Fixture task read {mode}"})
+        elif data["action"] == "reply" and hold_reply:
+            held_replies.append(route)
+        else:
+            route.continue_()
+
+    try:
+        page.route("**" + path, intercept)
+        page.goto(f"/extensions/jomak.factory-board/home?chat={source}")
+        surface = page.get_by_test_id("factory-board-surface")
+        rows = [surface.get_by_role("button", name=re.compile(re.escape(task["title"]))) for task in (first, second)]
+        dialog = page.get_by_role("dialog", name="Task detail")
+        alert = dialog.get_by_role("alert")
+        retry = dialog.get_by_role("button", name="Retry", exact=True)
+        task_details = dialog.get_by_role("region", name="Selected task details")
+        reply = dialog.get_by_role("textbox", name="Reply to task")
+
+        def unavailable():
+            expect(dialog.get_by_text(original_note, exact=True)).to_have_count(0)
+            expect(dialog.get_by_role("button", name="Plan in this chat", exact=True)).to_have_count(0)
+            expect(dialog.get_by_role("button", name="Claim task", exact=True)).to_have_count(0)
+            expect(reply).to_have_count(0)
+
+        def keyboard_retry():
+            for _ in range(6):
+                if retry.evaluate("(node) => node === document.activeElement"):
+                    break
+                page.keyboard.press("Tab")
+            expect(retry).to_be_focused()
+            page.keyboard.press("Enter")
+
+        rows[0].press("Enter")
+        expect(alert).to_contain_text("Fixture task read 503", timeout=12_000)
+        unavailable()
+        expect(retry).to_be_enabled()
+        del modes[first["id"]]
+        keyboard_retry()
+        expect(dialog.get_by_role("heading", name=first["title"], exact=True)).to_be_visible()
+        expect(task_details).to_be_focused()
+
+        reply.fill("Keep my unsent reply during the failed refresh")
+        modes[first["id"]] = 503
+        expect(alert).to_contain_text("Fixture task read 503", timeout=12_000)
+        unavailable()
+        del modes[first["id"]]
+        retry.press("Enter")
+        expect(reply).to_have_value("Keep my unsent reply during the failed refresh")
+        expect(dialog.get_by_text(original_note, exact=True)).to_be_visible()
+
+        hold_reply = True
+        dialog.get_by_role("button", name="Reply", exact=True).click()
+        expect(dialog.get_by_role("button", name="Loading Reply", exact=True)).to_be_disabled()
+        assert len(held_replies) == 1
+        held_replies.pop().fulfill(status=409, json={"detail": "This task's reply could not be saved"})
+        expect(alert).to_have_text("This task's reply could not be saved")
+        expect(page.get_by_text("This task's reply could not be saved", exact=True)).to_have_count(1)
+        expect(reply).to_have_value("Keep my unsent reply during the failed refresh")
+        dialog.get_by_role("button", name="Reply", exact=True).click()
+        expect(dialog.get_by_role("button", name="Loading Reply", exact=True)).to_be_disabled()
+        assert len(held_replies) == 1
+        page.keyboard.press("Escape")
+        expect(rows[0]).to_be_focused()
+        modes[second["id"]] = "hold"
+        rows[1].press("Enter")
+        expect(dialog.get_by_role("status")).to_have_text("Loading task details…")
+        assert len(held) == 1
+        pending = held.pop()
+        empty = pending.fetch()
+        assert empty.ok
+        pending.fulfill(response=empty, json={**empty.json(), "thread": None})
+        del modes[second["id"]]
+        hold_reply = False
+        held_replies.pop().fulfill(status=409, json={"detail": "Late error from the other task"})
+        expect(dialog.get_by_role("status")).to_have_text("Task details are unavailable.")
+        expect(alert).to_have_count(0)
+        page.keyboard.press("Escape")
+        expect(rows[1]).to_be_focused()
+
+        rows[0].press("Enter")
+        expect(reply).to_have_value("Keep my unsent reply during the failed refresh")
+        modes[first["id"]] = 403
+        expect(alert).to_contain_text("Fixture task read 403", timeout=12_000)
+        unavailable()
+        with page.expect_response(lambda response: response.url.endswith(path) and response.status == 503,
+                                  timeout=12_000):
+            modes[first["id"]] = 503
+        expect(alert).to_contain_text("Fixture task read 403")
+        unavailable()
+        del modes[first["id"]]
+        expect(reply).to_have_value("", timeout=12_000)
+        page.keyboard.press("Escape")
+        expect(rows[0]).to_be_focused()
+    finally:
+        for route in held + held_replies:
+            route.abort()
+        page.close()
+
+
 def check_moving_task_focus(page, request, origin, source, title, output, viewport):
     row = page.locator("li button").filter(has_text=title)
     dialog = page.get_by_role("dialog", name="Task detail")
@@ -788,7 +917,7 @@ def check_source_selection_across_poll(context, origin, source, task_title, outp
         page.close()
 
 
-def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None):
+def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task_detail_only=False):
     output.mkdir(parents=True, exist_ok=True)
     factory_port, host_port = free_port(), free_port()
     origin = f"http://127.0.0.1:{host_port}"
@@ -849,6 +978,13 @@ def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None):
             request = context.request
             sign_in = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert sign_in.ok, sign_in.status
+            if task_detail_only or not (poll_draft_only or form_draft_only):
+                for width in (1540, 390):
+                    check_task_detail_retry(context, origin, width)
+            if task_detail_only:
+                browser.close()
+                print("Verified task detail loading, errors, draft protection and keyboard Retry at desktop and phone widths.")
+                return
             if not (poll_draft_only or form_draft_only):
                 check_pending_replies(context, origin)
                 check_board_write_navigation(context, origin, pinned)
@@ -991,6 +1127,8 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, default=Path("/tmp/factory-chat-board"))
     parser.add_argument("--poll-draft-only", action="store_true")
     parser.add_argument("--form-draft-only", choices=("task", "investigation", "both"))
+    parser.add_argument("--task-detail-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(),
-          poll_draft_only=args.poll_draft_only, form_draft_only=args.form_draft_only)
+          poll_draft_only=args.poll_draft_only, form_draft_only=args.form_draft_only,
+          task_detail_only=args.task_detail_only)

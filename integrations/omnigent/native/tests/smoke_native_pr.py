@@ -140,7 +140,7 @@ def source_receipt(fallback_id, candidate=HEAD_SHA):
             "run": {
                 "id": "d" * 12, "title": FACTORY_TITLE, "state": "draft", "round": 0,
                 "candidate_sha": candidate, "base_sha": BASE_SHA,
-                "pr": {"number": 42, "url": PR_URL, "review_session_id": fallback_id,
+                "pr": {"number": 42, "url": PR_URL, "is_draft": True, "review_session_id": fallback_id,
                        "commit": candidate, "ci": "passed"},
                 "events": [{"kind": "verification", "message": "Independent checks recorded",
                             "data": {"base_sha": BASE_SHA, "candidate_sha": candidate, "passed": True,
@@ -315,6 +315,8 @@ def smoke(checkout, output):
             session_id = create_chat("Factory native PR review")
             source_id = create_chat("Original Factory planning chat")
             stale_id = create_chat("Original control with stale PR evidence")
+            observed_source = create_chat("Factory draft with changing forge state")
+            projects[observed_source] = [source_receipt(session_id)]
             projects[source_id] = [source_receipt(session_id)]
             projects[stale_id] = [source_receipt(session_id, "e" * 40)]
             spool = data / "spool"
@@ -351,7 +353,7 @@ def smoke(checkout, output):
                     expect(page.get_by_text("return 0", exact=True)).to_be_visible()
                     page.screenshot(path=output / "omnigent-native-pr-changes.png")
 
-                    check_pr_observations(page, source_id, projects[source_id][0], PR_URL, HEAD_SHA, BASE_SHA)
+                    check_pr_observations(page, observed_source, projects[observed_source][0], PR_URL, HEAD_SHA, BASE_SHA, source_id)
                     check_source_targets(page, source_id, projects, session_id)
 
                     # The latest observation governs, including when an older green record

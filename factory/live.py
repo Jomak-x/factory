@@ -177,6 +177,7 @@ class GitHubApp:
         return {
             "url": f"https://github.com/{self.repository}/pull/{number}",
             "number": number, "title": str(raw["title"])[:300],
+            **({"is_draft": raw["draft"]} if type(raw.get("draft")) is bool else {}),
             "state": "merged" if raw.get("merged") else raw["state"],
             "base": raw["base"]["ref"], "head": raw["head"]["ref"],
             "base_sha": raw["base"].get("sha"),

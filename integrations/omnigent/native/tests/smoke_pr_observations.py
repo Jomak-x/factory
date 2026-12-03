@@ -2,7 +2,7 @@
 from playwright.sync_api import expect
 
 
-def check_pr_observations(page, source, project, url, head, base):
+def check_pr_observations(page, source, project, url, head, base, other_source):
     path = "/c/" + source
     run = {**project["tasks"][0]["run"], "project_id": project["id"]}
     # A real browser navigation creates a fresh document. Seed the app's actual query client
@@ -13,8 +13,8 @@ def check_pr_observations(page, source, project, url, head, base):
           dispatchEvent(new PopStateEvent("popstate"));
         }""", destination)
 
-    def seed(records):
-        page.evaluate("""({session, url, records}) => {
+    def seed(records, owner=source, clock=None):
+        page.evaluate("""({session, url, records, clock}) => {
           const element = document.querySelector("main") ?? document.querySelector("#root > *");
           const key = Object.keys(element).find(name => name.startsWith("__reactFiber$"));
           let fiber = element[key];
@@ -24,13 +24,13 @@ def check_pr_observations(page, source, project, url, head, base):
           const client = fiber.memoizedProps.client;
           const keys = [["github-info", session], ["pr-page-github-info", session, url],
                         ["github-info", session, url], ["pr-page-github-info", session]];
-          const now = Date.now();
+          const now = clock ?? Date.now();
           keys.forEach((key, index) => {
             const entry = records[index];
             client.setQueryData(key, {pr: entry ? {url, ...entry.pr} : null},
                                 {updatedAt: now + (entry?.time ?? 0)});
           });
-        }""", {"session": source, "url": url, "records": records})
+        }""", {"session": owner, "url": url, "records": records, "clock": clock})
 
     def read(time, **pr):
         return {"time": time, "pr": pr}
@@ -52,7 +52,7 @@ def check_pr_observations(page, source, project, url, head, base):
         ([changed_head, base_only, matched], verified),
         ([changed_base, head_only, matched], verified),
         ([matched, read(4, head_sha="1" * 40)], changed),
-        ([read(1, url=url + "1", head_sha="1" * 40), base_only], verified),
+        ([read(1, url=url + "1", head_sha="1" * 40), base_only, read(3, head_sha=head)], verified),
     ):
         seed(records)
         navigate(path)
@@ -68,6 +68,57 @@ def check_pr_observations(page, source, project, url, head, base):
                 expect(control).to_have_count(0)
             else:
                 expect(control).to_be_visible()
+
+    # Replacing the same key cannot forget a move; older full reads and other identities
+    # cannot repair it. Equal-time disagreements remain ambiguous until a later confirmation.
+    for field, expected_sha in (("head_sha", head), ("base_sha", base)):
+        anchor = page.evaluate("Date.now()")
+        seed([None, None, read(10, **{field: "c" * 40})], clock=anchor)
+        expect(phase).to_have_text(changed)
+        seed([None, None, read(12, state="OPEN", is_draft=True)], clock=anchor)
+        seed([read(8, head_sha=head, base_sha=base)], clock=anchor)
+        seed([read(15, head_sha=head, base_sha=base)], owner=other_source, clock=anchor)
+        seed([read(16, url=url + "1", head_sha=head, base_sha=base)], clock=anchor)
+        expect(phase).to_have_text(changed)
+        seed([None, None, read(10, **{field: expected_sha})], clock=anchor)
+        expect(phase).to_have_text(changed)
+        seed([None, None, read(20, **{field: expected_sha})], clock=anchor)
+        expect(phase).to_have_text(verified)
+
+    def native_cache(operation):
+        return page.evaluate("""({source, operation}) => {
+          const element = document.querySelector("main") ?? document.querySelector("#root > *");
+          let fiber = element[Object.keys(element).find(name => name.startsWith("__reactFiber$"))];
+          while (fiber && !fiber.memoizedProps?.client?.setQueryData) fiber = fiber.return;
+          const client = fiber.memoizedProps.client;
+          const key = ["github-info", source];
+          if (operation === "refetch-source") {
+            return client.invalidateQueries({queryKey:["factory-chat",source], exact:true});
+          }
+          if (operation === "refetch-pr") {
+            const data = client.getQueryData(key);
+            return client.fetchQuery({queryKey:key, queryFn:async () => data, staleTime:0});
+          }
+          const retainedTime = operation.preserveTime
+            ? {updatedAt:client.getQueryState(key).dataUpdatedAt} : undefined;
+          client.setQueryData(key, old => ({...old, pr: {...old.pr, ...operation}}), retainedTime);
+        }""", {"source": source, "operation": operation})
+
+    # Native metadata writes may carry an obsolete full snapshot from their own key.
+    # Changing draft status observes that one field. Only a real later read confirms the SHA.
+    seed([read(1, state="OPEN", is_draft=True, head_sha=head, base_sha=base),
+          read(2, head_sha="e" * 40)])
+    expect(phase).to_have_text(changed)
+    native_cache({"labels": [{"name":"bug"}]})
+    expect(phase).to_have_text(changed)
+    native_cache({"is_draft": False})
+    expect(phase).to_have_text("PR marked ready")
+    native_cache({"is_draft": True})
+    expect(phase).to_have_text(changed)
+    native_cache({"labels": [], "preserveTime": True})
+    expect(phase).to_have_text(changed)
+    native_cache("refetch-pr")
+    expect(phase).to_have_text(verified)
 
     listing = {**project, "source_session": source}
     state = {"backend": "live", "projects": [listing], "replays": []}
@@ -102,6 +153,152 @@ def check_pr_observations(page, source, project, url, head, base):
             expect(selected.get_by_text(changed, exact=True)).to_be_visible()
             seed([changed_head, base_only, matched])
             expect(selected.get_by_text("Draft ready", exact=True)).to_be_visible()
+        # The owner observes closure independently of revisions, even when another read
+        # supplies the exact verified SHAs or overwrites the original key without a state.
+        navigate(path)
+        statuses = (
+            ("CLOSED", False, "PR closed", "The pull request is closed."),
+            ("MERGED", False, "PR merged", "The pull request is merged."),
+            ("OPEN", False, "PR marked ready", "The pull request is marked ready for review."),
+        )
+        for state_value, draft, label, _ in statuses:
+            seed([read(1, state=state_value, is_draft=draft), matched])
+            expect(phase).to_have_text(label)
+            seed([read(2, head_sha=head), read(3, base_sha=base), read(4, state="OPEN", is_draft=True, url=url+"1")])
+            expect(phase).to_have_text(label)
+            expect(picker_row).to_contain_text(label)
+            for action in ("Open review", "Discuss in chat"):
+                expect(activity.get_by_role("button", name=action, exact=True)).to_have_count(0)
+            expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+            for extension in ("jomak.factory", "jomak.factory-board"):
+                navigate(f'/extensions/{extension}/home?project={project["id"]}&run={run["id"]}')
+                selected = page.get_by_role("heading", name=run["title"], exact=True).last.locator("..")
+                expect(selected.get_by_text(label, exact=True)).to_be_visible()
+                expect(link).to_contain_text(label)
+                expect(link.locator("..").get_by_text("Verified commit " + head)).to_have_count(0)
+            navigate(path)
+            seed([read(4, state="OPEN", head_sha=head, base_sha=base)])
+            expect(phase).to_have_text("PR marked ready")
+            seed([read(5, is_draft=True, head_sha=head, base_sha=base)])
+            expect(phase).to_have_text(verified)
+            expect(activity.get_by_role("button", name="Open review", exact=True)).to_be_visible()
+
+        # The review fetch itself can be the first observation of closure. Preserve the
+        # authenticated host response and replace only the forge lifecycle in this fixture.
+        pr_api = f"**/v1/sessions/{source}/resources/github?*"
+        for state_value, draft, label, message in statuses:
+            page.goto(path)
+            expect(phase).to_have_text(verified)
+            def terminal_read(route):
+                response = route.fetch()
+                assert response.ok
+                info = response.json()
+                assert info["pr"]["head_sha"] == head and info["pr"]["base_sha"] == base
+                info["pr"].update(state=state_value, is_draft=draft)
+                route.fulfill(response=response, json=info)
+            page.route(pr_api, terminal_read)
+            try:
+                activity.get_by_role("button", name="Open review", exact=True).click()
+                expect(activity.get_by_text(message, exact=True)).to_be_visible(timeout=25_000)
+                expect(phase).to_have_text(label)
+                expect(page.get_by_role("tablist", name="Pull request", exact=True)).to_have_count(0)
+                expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+            finally:
+                page.unroute(pr_api)
+        # Direct proof failures close review and discussion, including the fallback link.
+        for replacement, expected in (
+            ({"head_sha": "c" * 40}, changed), ({"base_sha": "d" * 40}, changed),
+            ({"head_sha": None}, "PR revision unconfirmed"), ({"base_sha": None}, "PR revision unconfirmed"),
+            ({"url": url + "1"}, "PR revision unconfirmed"), (None, "PR revision unconfirmed"),
+        ):
+            page.goto(path)
+            expect(phase).to_have_text(verified)
+            def incomplete_read(route):
+                response = route.fetch()
+                assert response.ok
+                info = response.json()
+                info["pr"] = {**info["pr"], **replacement} if replacement is not None else None
+                route.fulfill(response=response, json=info)
+            page.route(pr_api, incomplete_read)
+            try:
+                activity.get_by_role("button", name="Open review", exact=True).click()
+                expect(activity.get_by_role("alert")).to_be_visible(timeout=25_000)
+                expect(phase).to_have_text(expected)
+                seed([None, None, read(3, state="OPEN", is_draft=True)])
+                expect(phase).to_have_text(expected)
+                expect(activity.get_by_role("button", name="Discuss in chat")).to_have_count(0)
+                expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+                expect(page.get_by_role("tablist", name="Pull request", exact=True)).to_have_count(0)
+                seed([read(5, state="OPEN", is_draft=True, head_sha=head, base_sha=base)])
+                expect(phase).to_have_text(verified)
+                expect(activity.get_by_role("button", name="Open review", exact=True)).to_be_visible()
+            finally:
+                page.unroute(pr_api)
+        # A successful PR response cannot navigate after the owner's latest verification fails.
+        page.goto(path)
+        expect(phase).to_have_text(verified)
+        pending = []
+        events = project["tasks"][0]["run"]["events"]
+        previous_events = list(events)
+        def hold_review(route):
+            pending.append(route)
+            page.evaluate("window.factoryPendingReview = true")
+        page.route(pr_api, hold_review)
+        try:
+            with page.expect_request(lambda request: "/resources/github?" in request.url):
+                activity.get_by_role("button", name="Open review", exact=True).click()
+            page.wait_for_function("window.factoryPendingReview === true")
+            previous = events[-1]
+            events.append({**previous, "data": {**previous["data"], "passed": False}})
+            native_cache("refetch-source")
+            expect(activity.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+            expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
+            for route in pending:
+                response = route.fetch()
+                assert response.ok and response.json()["pr"]["head_sha"] == head
+                route.fulfill(response=response)
+            expect(activity.get_by_text("Factory verification changed.", exact=True)).to_be_visible()
+            expect(page.get_by_role("tablist", name="Pull request", exact=True)).to_have_count(0)
+        finally:
+            events[:] = previous_events
+            page.unroute(pr_api)
+        # A response started against one required run cannot navigate using a later green run.
+        source_run = project["tasks"][0]["run"]
+        prior_pr = source_run["pr"]
+        rule = {"name": "Orders head", "app_id": 123, "run_id": 456, "state": "passed"}
+        source_run["pr"] = {**prior_pr, "ci_required": True, "ci": "passed", "ci_checks": [rule]}
+        page.goto(path)
+        expect(phase).to_have_text(verified)
+        pending.clear()
+        page.route(pr_api, hold_review)
+        try:
+            with page.expect_request(lambda request: "/resources/github?" in request.url):
+                activity.get_by_role("button", name="Open review", exact=True).click()
+            page.wait_for_function("window.factoryPendingReview === true")
+            source_run["pr"]["ci_checks"] = [{**rule, "run_id": 457}]
+            native_cache("refetch-source")
+            for route in pending:
+                response = route.fetch()
+                assert response.ok and response.json()["pr"]["head_sha"] == head
+                route.fulfill(response=response)
+            expect(activity.get_by_text("Factory verification changed.", exact=True)).to_be_visible()
+            expect(page.get_by_role("tablist", name="Pull request", exact=True)).to_have_count(0)
+        finally:
+            source_run["pr"] = prior_pr
+            page.unroute(pr_api)
+        # A standalone project can learn the same fact from the controller's GitHub Sync.
+        listing["source_session"] = None
+        run["pr"]["is_draft"] = False
+        try:
+            for extension in ("jomak.factory", "jomak.factory-board"):
+                page.goto(f'/extensions/{extension}/home?project={project["id"]}&run={run["id"]}')
+                selected = page.get_by_role("heading", name=run["title"], exact=True).last.locator("..")
+                expect(selected.get_by_text("PR marked ready", exact=True)).to_be_visible()
+                expect(link).to_contain_text("PR marked ready")
+                expect(link.locator("..").get_by_text("Verified commit " + head)).to_have_count(0)
+        finally:
+            listing["source_session"] = source
+            run["pr"]["is_draft"] = True
         # A merged run is history. A later read of the same PR may legitimately see a new base.
         source_run = project["tasks"][0]["run"]
         original_pr = source_run["pr"]
@@ -109,7 +306,7 @@ def check_pr_observations(page, source, project, url, head, base):
             # A terminal PR receipt can arrive before the controller updates the run state.
             source_run["pr"] = {**original_pr, "state": "merged"}
             page.goto(path)
-            expect(phase).to_have_text(verified)
+            expect(phase).to_have_text("PR merged")
             expect(activity.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
             expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
             for entry in (source_run, run):

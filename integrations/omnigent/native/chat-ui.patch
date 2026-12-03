@@ -56,7 +56,7 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..1acb9de
+index 0000000..6cbb1e3
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
 @@ -0,0 +1,1005 @@
@@ -215,7 +215,7 @@ index 0000000..1acb9de
 +              <button
 +                key={r?.id ?? p.id}
 +                id={`factory-work-${chatId}-${p.id}-${r?.id ?? "plan"}`}
-+                className="block min-h-10 w-full border-t py-1 text-left hover:bg-muted"
++                className="block min-h-10 w-full border-t py-1 text-left wrap-anywhere hover:bg-muted"
 +                onClick={(event) => activity.select(p.id, r?.id, event.currentTarget.id)}
 +              >
 +                {p.title}
@@ -355,7 +355,7 @@ index 0000000..1acb9de
 +    };
 +  }, [focus, scope]);
 +  return (
-+    <div ref={body} className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4">
++    <div ref={body} className="min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4 wrap-anywhere">
 +      {children}
 +    </div>
 +  );
@@ -700,7 +700,7 @@ index 0000000..1acb9de
 +          />
 +        </div>
 +      ) : state.isError ? (
-+        <div className="space-y-2 p-4">
++        <div className="min-w-0 space-y-2 p-4 wrap-anywhere">
 +          {project && <p>{project.title}</p>}
 +          {run && <h3 className="font-medium">{run.title}</h3>}
 +          <p role="alert">Factory status unconfirmed. {state.error.message}</p>
@@ -716,7 +716,7 @@ index 0000000..1acb9de
 +                <SelectTrigger aria-label="Project in this chat" className="w-full">
 +                  <SelectValue />
 +                </SelectTrigger>
-+                <SelectContent position="popper">
++                <SelectContent position="popper" className="max-w-(--radix-select-content-available-width) wrap-anywhere">
 +                  {projects.map((entry) => (
 +                    <SelectItem key={entry.id} value={entry.id}>
 +                      {entry.title}
@@ -3335,10 +3335,10 @@ index 0000000..834bd6c
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..574cf3f
+index 0000000..16539f5
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,731 @@
+@@ -0,0 +1,735 @@
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
 +import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
@@ -3831,11 +3831,15 @@ index 0000000..574cf3f
 +                <SelectTrigger className="w-full min-w-0 min-h-10" id="factory-source-chat">
 +                  <SelectValue placeholder="Choose a source chat" />
 +                </SelectTrigger>
-+                <SelectContent>
++                <SelectContent
++                  position="popper"
++                  align="start"
++                  className="w-(--radix-select-trigger-width) max-w-(--radix-select-content-available-width)"
++                >
 +                  {sources.map((id) => {
 +                    const title = projects.find((p) => p.source_session === id)?.title;
 +                    return (
-+                      <SelectItem key={id} value={id}>
++                      <SelectItem key={id} value={id} className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">
 +                        {title ? `${title} · ${id}` : id}
 +                      </SelectItem>
 +                    );

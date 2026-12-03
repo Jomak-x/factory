@@ -14,6 +14,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from factory.engine import Controller
 from factory.gitops import git
+from smoke_board_source_picker import check_source_picker
 from smoke_standalone_controls import check_standalone_controls
 from smoke_run_poll import check_run_poll
 from smoke_chat_factory import chat, receipt, screenshot, settled_mobile_drawer
@@ -1144,6 +1145,7 @@ def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task
                 check_board_write_navigation(context, origin, pinned)
                 check_queue_dependencies(context, root / "queue-cases", output)
                 check_standalone_controls(context, root / "standalone-cases")
+                check_source_picker(context, origin)
             source = chat(request, origin, "Order totals collaboration")
             page = context.new_page()
             page.goto(f"/c/{source}")

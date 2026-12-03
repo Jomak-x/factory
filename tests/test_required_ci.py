@@ -954,10 +954,13 @@ class RequiredCILifecycleTests(TestCase):
         self.advance("awaiting_ci")
         self.sync()
         self.assertEqual(self.run_row()["state"], "draft")
+        self.assertEqual(self.run_row()["round"], 0)
         self.assertEqual(len(self.build_prompts), 1)
         self.assertEqual(self.thread()["task"]["state"], "completed")
 
     def test_pending_check_replaces_the_failed_receipt_before_repair_dispatch(self):
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_rounds=1 WHERE id=?", (self.project_id,))
         self.approve()
         self.fail_ci()
         self.sync()
@@ -972,6 +975,146 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(current["pr"]["ci_checks"], [{**RULE, "run_id": 43, "state": "pending"}])
         self.assertEqual(len(self.build_prompts), 1)
         self.assertEqual(self.forge.writes, ["POST"])
+
+        self.controller = Controller(self.root / "runtime", self.live)
+        self.forge.report = lambda commit: [check_run(commit, id=43, conclusion="failure")]
+        self.sync()
+        self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("build", 1))
+        self.advance("awaiting_ci")
+        self.assertEqual(self.forge.writes, ["POST", "PATCH"])
+        self.assertEqual(len(self.build_prompts), 2)
+        events = self.controller.detail(failed["id"])["events"]
+        with self.controller.connect() as db:
+            first, second = [row["idx"] for row in db.execute(
+                "SELECT idx FROM events WHERE run_id=? AND kind='ci_repair' ORDER BY idx", (failed["id"],),
+            )]
+        released = next(event for event in events if event["kind"] == "ci_wait")
+        dispatched = next(event for event in events if event["kind"] == "ci_repair_dispatched")
+        self.assertEqual(released["data"]["retired_reservation_id"], first)
+        self.assertEqual(dispatched["data"]["reservation_id"], second)
+
+    def test_interrupted_dispatched_repair_keeps_its_allowance_after_restart(self):
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_rounds=2 WHERE id=?", (self.project_id,))
+        self.approve()
+        self.fail_ci()
+        self.sync()
+        repair = self.run_row()
+
+        with patch.object(self.live, "build", side_effect=Interrupted()) as build:
+            self.assertTrue(self.controller.step())
+        build.assert_called_once()
+        detail = self.controller.detail(repair["id"])
+        dispatch = [event["data"] for event in detail["events"] if event["kind"] == "ci_repair_dispatched"]
+        self.assertEqual(len(dispatch), 1)
+        self.assertEqual((dispatch[0]["attempt"], dispatch[0]["round"], dispatch[0]["candidate_sha"]),
+                         (repair["attempt"], repair["round"], repair["candidate_sha"]))
+        self.controller = Controller(self.root / "runtime", self.live)
+        self.forge.report = lambda commit: [check_run(commit, id=43, status="in_progress", conclusion=None)]
+        self.advance("awaiting_ci")
+        self.assertEqual(self.run_row()["round"], 1)
+        self.forge.report = lambda commit: [check_run(commit, id=43, conclusion="failure")]
+        self.sync()
+        self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("needs_you", 1))
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_restart_does_not_repeat_a_dispatched_repair_with_no_outcome(self):
+        self.approve()
+        self.fail_ci()
+        self.sync()
+        with patch.object(self.live, "build", side_effect=SystemExit()) as build:
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+            self.assertEqual(self.run_row()["state"], "build")
+            self.controller = Controller(self.root / "runtime", self.live)
+            self.assertTrue(self.controller.step())
+        build.assert_called_once()
+        run = self.run_row()
+        self.assertEqual((run["state"], run["round"]), ("needs_you", 1))
+        self.assertIn("without a confirmed outcome", run["error"])
+        with self.assertRaisesRegex(Conflict, "Approve a follow-up plan"):
+            self.controller.run_action(run["id"], "retry")
+
+    def test_cancelled_stronger_model_reservation_does_not_spend_the_round(self):
+        self.enable_model_routing()
+        chat = ChatFactory(self.controller, "conv_unused_escalation")
+        chat.stage({"title": "Fix orders", "goal": "Preserve totals", "mode": "pr", "max_rounds": 1,
+                    "tasks": demo.TASKS[:1]})
+        project, = chat.state()["projects"]
+        chat.action("send", project["id"], project["revision"])
+        self.advance("awaiting_ci")
+        self.fail_ci()
+        self.sync()
+        self.forge.report = lambda commit: [check_run(commit, id=43, conclusion="failure")]
+        self.assertTrue(self.controller.step())
+        escalated = self.run_row()
+        self.assertEqual((escalated["state"], escalated["round"], escalated["repair_round"]), ("build", 1, 1))
+        self.forge.report = lambda commit: [check_run(commit, id=44, status="queued", conclusion=None)]
+        self.advance("awaiting_ci")
+        current = self.run_row()
+        self.assertEqual((current["round"], current["repair_round"], current["repair_attempt"]), (0, None, None))
+        self.forge.report = lambda commit: [check_run(commit, id=44, conclusion="failure")]
+        self.sync()
+        self.advance("awaiting_ci")
+        events = self.controller.detail(escalated["id"])["events"]
+        self.assertEqual([event["data"]["model"] for event in events if event["kind"] == "account_route"],
+                         ["test-builder", "test-reviewer", "test-builder", "test-reviewer"])
+        self.assertEqual(sum(event["kind"] == "ci_model_repair" for event in events), 1)
+
+    def test_explicit_quota_resume_and_answer_continue_the_same_dispatched_round(self):
+        self.enable_model_routing()
+        chat = ChatFactory(self.controller, "conv_repair_continuation")
+        chat.stage({"title": "Fix orders", "goal": "Preserve totals", "mode": "pr", "max_rounds": 1,
+                    "tasks": demo.TASKS[:1]})
+        project, = chat.state()["projects"]
+        chat.action("send", project["id"], project["revision"])
+        self.advance("awaiting_ci")
+        self.fail_ci()
+        self.sync()
+        repair = self.run_row()
+        usual_build = self.live.build
+        outcome = iter(("quota", "question", "complete"))
+
+        def build(work, task, prompt, interrupted, *, account, **options):
+            result = next(outcome)
+            if result == "quota":
+                raise AccountPause("quota", {**account.snapshot, "limit_status": "low"})
+            if result == "question":
+                return {"reply": {"question": "May I normalize the totals?"}}
+            self.assertIn("Normalize them.", prompt)
+            return usual_build(work, task, prompt, interrupted, **options)
+
+        with patch.object(self.live, "build", side_effect=build) as mocked:
+            self.advance("needs_you")
+            chat.action("account_resume", project["id"], run_id=repair["id"], route_id=None, approved_cap_cents=None)
+            self.advance("needs_you")
+            question = next(event["data"]["question_id"] for event in self.controller.detail(repair["id"])["events"]
+                            if event["kind"] == "question")
+            chat.action("answer", project["id"], run_id=repair["id"], question_id=question, answer="Normalize them.")
+            self.advance("awaiting_ci")
+        self.assertEqual(mocked.call_count, 3)
+        self.assertEqual(self.run_row()["round"], 1)
+        dispatches = [event["data"] for event in self.controller.detail(repair["id"])["events"]
+                      if event["kind"] == "ci_repair_dispatched"]
+        self.assertEqual(len(dispatches), 3)
+        self.assertEqual(len({dispatch["reservation_id"] for dispatch in dispatches}), 1)
+        self.assertEqual({dispatch["round"] for dispatch in dispatches}, {1})
+
+    def test_pending_receipt_preserves_an_ambiguous_legacy_repair_reservation(self):
+        self.approve()
+        self.fail_ci()
+        self.sync()
+        repair = self.run_row()
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_remove(data, '$.reservation_only')
+                WHERE run_id=? AND kind='ci_repair'""", (repair["id"],))
+        self.forge.report = lambda commit: [check_run(commit, id=43, status="in_progress", conclusion=None)]
+        self.advance("awaiting_ci")
+        self.assertEqual(self.run_row()["round"], 1)
+        self.forge.report = lambda commit: [check_run(commit, id=43, conclusion="failure")]
+        self.sync()
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        self.assertEqual(len(self.build_prompts), 1)
 
     def test_failed_ci_exhausts_approved_rounds(self):
         with self.controller.connect(True) as db:

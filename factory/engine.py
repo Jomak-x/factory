@@ -764,7 +764,8 @@ class Controller:
             self.event(db, run_id, "account_resume", "Operator resumed the same work and selected its route",
                        route_id=account.route.id, snapshot=account.snapshot, attempt=run["attempt"],
                        stage=pause["stage"], approved_cap_cents=approved_cap_cents,
-                       workspace_sha=pause["workspace_sha"])
+                       workspace_sha=pause["workspace_sha"], round=run["round"],
+                       base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
         self.wakeup.set()
         return {"id": run_id, "route_id": account.route.id}
 
@@ -789,6 +790,12 @@ class Controller:
                 project = self.row(db, "projects", run["project_id"])
                 if project["status"] == "complete":
                     raise Conflict("Create a new plan to restart a completed project")
+                if run["pr"] and project["required_ci"] and run["candidate_sha"] == run["pr"]["commit"]:
+                    reservation = self.ci_repair_reservation(db, run, project)
+                    if reservation and reservation["reservation_only"]:
+                        dispatch_id = self.last_ci_repair_dispatch(db, run, reservation["idx"])
+                        if not self.can_continue_ci_repair(db, run, dispatch_id):
+                            raise Conflict("The CI repair outcome is unknown. Approve a follow-up plan to retry.")
                 task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
                 if (run["error"] in {STALE_BASE_ERROR, DraftBaseMoved.message}
                         and project["chat_snapshot"] and not task["depends"]):
@@ -1212,43 +1219,58 @@ class Controller:
                             profile=project["profile"], profile_signature=project["profile_signature"],
                             checks_sha256=project["approved_checks_sha256"] or (snapshot or {}).get("checks_sha256"))
         elif stage == "build":
+            reservation_id = last_dispatch = None
+            may_dispatch = True
             if project["required_ci"] and run["pr"] and run["pr"].get("ci") == "failed" and (
                 run["candidate_sha"] == run["pr"]["commit"]
             ):
                 with self.publish_guard:
                     if self.interrupted(run):
                         raise Interrupted()
-                    if project["routing"]:
-                        with self.connect() as db:
-                            authorized = db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='ci_repair'
-                                AND json_extract(data,'$.round')=? AND json_extract(data,'$.attempt')=?
-                                AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha')=?
-                                LIMIT 1""", (run["id"], run["round"], run["attempt"], run["base_sha"],
-                                             run["candidate_sha"])).fetchone()
-                        if not authorized:
-                            message = "Missing the required CI repair receipt for this attempt and commit"
-                            self.update(run, "ci_blocked", message, fields={"state": "needs_you", "error": message})
-                            return
+                    with self.connect() as db:
+                        reservation = self.ci_repair_reservation(db, run, project)
+                        if reservation and reservation["reservation_only"]:
+                            reservation_id = reservation["idx"]
+                            last_dispatch = self.last_ci_repair_dispatch(db, run, reservation_id)
+                            may_dispatch = self.can_continue_ci_repair(db, run, last_dispatch)
+                    if reservation is None:
+                        message = "Missing the required CI repair receipt for this attempt and commit"
+                        self.update(run, "ci_blocked", message, fields={"state": "needs_you", "error": message},
+                                    stage_project=project)
+                        return
                     receipt = self.observe_ci(run, project)
                     if self.interrupted(run):
                         raise Interrupted()
-                    if project["routing"] and run["repair_round"] is None:
+                    if (project["routing"] and run["repair_round"] is None
+                            and (reservation_id is None or may_dispatch)):
                         repeated = repeated_failed_check(run["pr"], receipt)
                         if repeated:
                             self.update(run, "ci_model_repair", "Two required check runs failed on the same candidate",
                                         fields={"pr": json_dump(receipt), "repair_round": run["round"],
                                                 "repair_attempt": run["attempt"]},
                                         candidate_sha=run["candidate_sha"], round=run["round"],
-                                        attempt=run["attempt"], check_runs=repeated)
+                                        attempt=run["attempt"], check_runs=repeated, stage_project=project)
                             return
                     if receipt != run["pr"] or receipt["ci"] != "failed":
                         fields = {"state": "awaiting_ci"}
                         if receipt["ci"] in ("pending", "missing", "blocked", "infra"):
                             fields["pr"] = json_dump(receipt)
+                        retired = {}
+                        if reservation_id is not None and last_dispatch is None:
+                            fields["round"] = run["round"] - 1
+                            if run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"]:
+                                fields.update(repair_round=None, repair_attempt=None)
+                            retired["retired_reservation_id"] = reservation_id
                         recorded = self.update(run, "ci_wait", "Required CI changed before repair dispatch",
-                                               fields=fields, ci_required=True, candidate_sha=run["candidate_sha"])
+                                               fields=fields, ci_required=True, candidate_sha=run["candidate_sha"],
+                                               stage_project=project, **retired)
                         if recorded:
                             self.github_wakeup.set()
+                        return
+                    if reservation_id is not None and not may_dispatch:
+                        message = "A required CI repair already started without a confirmed outcome"
+                        self.update(run, "ci_blocked", message, fields={"state": "needs_you", "error": message},
+                                    stage_project=project, ci_required=True, candidate_sha=run["candidate_sha"])
                         return
             route = self.parallel_builder_route(run, project)
             if route is not None and self.interrupted(run, stage_project=project):
@@ -1256,7 +1278,7 @@ class Controller:
             account = self.account_binding(run)
             if route is not None and (account is None or account.route != route):
                 raise Conflict("The model route no longer matches this project's approved builder")
-            self.build(run, project, task, account)
+            self.build(run, project, task, account, ci_repair_reservation=reservation_id)
         elif stage == "verify":
             self.verify(run, project, task)
         elif stage == "review":
@@ -1310,7 +1332,8 @@ class Controller:
             db.execute("UPDATE runs SET state='build', error=NULL WHERE id=?", (run_id,))
             self.event(db, run_id, "answer", "Operator answered. Work can continue.",
                        question_id=question_id, answer=answer,
-                       round=run["round"], attempt=run["attempt"])
+                       round=run["round"], attempt=run["attempt"],
+                       base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
         self.wakeup.set()
 
     def save_checkpoint(self, work, run, name):
@@ -1342,10 +1365,11 @@ class Controller:
                     self.event(db, run["id"], "takeover_saved", "Retained the fenced worker workspace",
                                workspace_sha=checkpoint, attempt=run["attempt"])
 
-    def build(self, run, project, task, account=None):
+    def build(self, run, project, task, account=None, *, ci_repair_reservation=None):
         managed = getattr(self.live, "omnigent", None)
         stage_project = project if self.parallel_builder_route(run, project) else None
         cancel = partial(self.interrupted, run, stage_project=stage_project)
+        ci_repair_dispatch = None
         with TemporaryDirectory(dir=self.root) as scratch:
             work = Path(scratch) / "builder"
             previous = run["candidate_sha"] if self.live else None
@@ -1401,6 +1425,8 @@ class Controller:
                     options = {"account": account} if account else {}
                     if managed:
                         options["capture_interrupted"] = lambda: self.takeover_requested(run)
+                    if ci_repair_reservation is not None:
+                        ci_repair_dispatch = self.record_ci_repair_dispatch(run, project, ci_repair_reservation)
                     result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
                     if stage_project is not None and cancel():
@@ -1412,6 +1438,8 @@ class Controller:
                         self.capture_takeover(work, run, checkpoint=error.workspace_sha)
                     raise
                 except Interrupted:
+                    if ci_repair_dispatch is not None:
+                        self.record_ci_repair_interruption(run, ci_repair_dispatch)
                     if managed:
                         self.capture_takeover(work, run)
                     raise
@@ -1434,6 +1462,8 @@ class Controller:
                 demo.apply_patch(work, task["key"], run["round"])
                 result = {}
             if cancel():
+                if ci_repair_dispatch is not None:
+                    self.record_ci_repair_interruption(run, ci_repair_dispatch)
                 if managed:
                     self.capture_takeover(work, run)
                 raise Interrupted()
@@ -1693,6 +1723,64 @@ class Controller:
             # An incomplete observation cannot authorize work or preserve a previous green result.
             return {**run["pr"], "ci": "infra", "ci_checks": [], "ci_required": True}
 
+    def ci_repair_reservation(self, db, run, project):
+        row = db.execute("""SELECT reserved.idx, reserved.data FROM events AS reserved
+            WHERE reserved.run_id=? AND reserved.kind='ci_repair'
+              AND json_extract(reserved.data,'$.round')=? AND json_extract(reserved.data,'$.attempt')=?
+              AND json_extract(reserved.data,'$.base_sha')=? AND json_extract(reserved.data,'$.candidate_sha')=?
+              AND NOT EXISTS (SELECT 1 FROM events AS retired WHERE retired.run_id=reserved.run_id
+                  AND retired.kind='ci_wait' AND json_extract(retired.data,'$.retired_reservation_id')=reserved.idx)
+            ORDER BY reserved.idx DESC LIMIT 1""", (
+            run["id"], run["round"], run["attempt"], run["base_sha"], run["candidate_sha"],
+        )).fetchone()
+        if row is None:
+            return None
+        data = json.loads(row["data"])
+        tracked = data.get("reservation_only") is True
+        if tracked and (data.get("required_rules") != project["required_ci"] or any(
+            data.get(key) != run["pr"].get(key) for key in ("number", "base", "head", "commit", "base_sha")
+        )):
+            return None
+        return {"idx": row["idx"], "reservation_only": tracked}
+
+    def last_ci_repair_dispatch(self, db, run, reservation_id):
+        return db.execute("""SELECT MAX(idx) FROM events WHERE run_id=? AND kind='ci_repair_dispatched'
+            AND json_extract(data,'$.reservation_id')=?""", (run["id"], reservation_id)).fetchone()[0]
+
+    def can_continue_ci_repair(self, db, run, dispatch_id):
+        if dispatch_id is None:
+            return True
+        return db.execute("""SELECT 1 FROM events WHERE run_id=? AND idx>?
+            AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
+            AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha')=?
+            AND (kind='answer' OR (kind='account_resume' AND json_extract(data,'$.stage')='build')
+                OR (kind='ci_repair_interrupted' AND json_extract(data,'$.dispatch_id')=?))
+            LIMIT 1""", (
+            run["id"], dispatch_id, run["attempt"], run["round"], run["base_sha"], run["candidate_sha"], dispatch_id,
+        )).fetchone() is not None
+
+    def record_ci_repair_dispatch(self, run, project, reservation_id):
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            if current["pr"] != run["pr"] or self.stage_obsolete(db, run, current, project):
+                raise Interrupted()
+            reservation = self.ci_repair_reservation(db, current, project)
+            dispatch_id = self.last_ci_repair_dispatch(db, run, reservation_id)
+            if (reservation is None or reservation["idx"] != reservation_id
+                    or not self.can_continue_ci_repair(db, run, dispatch_id)):
+                raise Conflict("A required CI repair already started without a confirmed outcome")
+            self.event(db, run["id"], "ci_repair_dispatched", "Admitted the required CI repair to the builder",
+                       reservation_id=reservation_id, attempt=run["attempt"], round=run["round"],
+                       base_sha=run["base_sha"], candidate_sha=run["candidate_sha"],
+                       ci_checks=run["pr"]["ci_checks"])
+            return db.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    def record_ci_repair_interruption(self, run, dispatch_id):
+        with self.connect(True) as db:
+            self.event(db, run["id"], "ci_repair_interrupted", "The CI repair builder was interrupted and stopped",
+                       dispatch_id=dispatch_id, attempt=run["attempt"], round=run["round"],
+                       base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
+
     def sync_required_ci(self, run, project, receipt, *, active_only=False):
         if receipt["ci"] == "passed":
             receipt = self.native_review(receipt, run["pr"])
@@ -1722,8 +1810,12 @@ class Controller:
                 state, kind, message, error = "needs_you", "budget", BUDGET_ERROR, BUDGET_ERROR
                 changes["budget_stage"] = "awaiting_ci"
             elif receipt["ci"] == "failed" and project["status"] == "active":
-                attempted = db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='ci_repair'
-                    AND json_extract(data,'$.candidate_sha')=? LIMIT 1""",
+                attempted = db.execute("""SELECT 1 FROM events AS reserved WHERE reserved.run_id=?
+                    AND reserved.kind='ci_repair' AND json_extract(reserved.data,'$.candidate_sha')=?
+                    AND NOT EXISTS (SELECT 1 FROM events AS retired WHERE retired.run_id=reserved.run_id
+                        AND retired.kind='ci_wait'
+                        AND json_extract(retired.data,'$.retired_reservation_id')=reserved.idx)
+                    LIMIT 1""",
                     (run["id"], run["candidate_sha"])).fetchone()
                 operator = db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='candidate'
                     AND json_extract(data,'$.candidate_sha')=? AND json_extract(data,'$.resume')='operator'""",
@@ -1743,8 +1835,10 @@ class Controller:
             changes.update(state=state, error=error, pr=json_dump(receipt))
             db.execute("UPDATE runs SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=?",
                        (*changes.values(), run["id"]))
+            reservation = ({"reservation_only": True, "required_rules": project["required_ci"]}
+                           if kind == "ci_repair" else {})
             self.event(db, run["id"], kind, message, **receipt, candidate_sha=run["candidate_sha"],
-                       round=changes.get("round", run["round"]), attempt=run["attempt"])
+                       round=changes.get("round", run["round"]), attempt=run["attempt"], **reservation)
         self.wakeup.set()
 
     def draft_status(self, run, project):

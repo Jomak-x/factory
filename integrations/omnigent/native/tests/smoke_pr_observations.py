@@ -192,6 +192,9 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
         expect(panel.get_by_role("heading", name=source_run["title"], exact=True)).to_be_visible()
         failed = False
         panel.get_by_role("button", name="Retry refresh", exact=True).click()
+        expect(phase).to_have_text("PR changed after verification")
+        # The last native PR read still identifies the old head. Refresh it independently.
+        seed([read(1, state="OPEN", is_draft=True, head_sha=moved_head, base_sha=base)])
         expect(phase).to_have_text("Draft ready")
         expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
         last = saved["events"][-1]

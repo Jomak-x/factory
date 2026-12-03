@@ -7,7 +7,7 @@ from unittest import TestCase
 from unittest.mock import Mock
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from factory.accounts import AccountRoutes
+from factory.accounts import AccountPause, AccountRoutes
 from factory.board_workflow import BoardWorkflow
 from factory.chat import ChatFactory
 from factory.collaboration import Collaboration
@@ -197,6 +197,169 @@ class RequiredCILifecycleTests(TestCase):
 
     def fail_ci(self):
         self.forge.report = lambda commit: [check_run(commit, conclusion="failure")]
+
+    def configure_independent_subscriptions(self, *, pin_roles=False):
+        used = {"codex-primary": 20, "codex-backup": 20}
+        routes = [
+            {"id": route, "kind": "subscription", "label": route, "agent_id": "test",
+             "workspace_id": f"workspace-{route}", "user_id": f"user-{route}",
+             "codex_broker": {"credential_directory": f"/fixture/{route}", "image": "sha256:" + "a" * 64,
+                              "egress_proxy": "http://10.1.1.2:3128", "network": "test", "overage_disabled": True}}
+            for route in used
+        ]
+        config = {"default": "codex-primary", "routes": routes}
+        if pin_roles:
+            config["send_off_routing"] = {
+                role: {"route": "codex-primary" if role == "reviewer" else "codex-backup",
+                       "model": f"test-{role}"}
+                for role in ("planner", "reviewer", "builder", "repair")
+            }
+        accounts = AccountRoutes(config, broker_probe=lambda route, _: {
+            "status": "connected", "observed_at": int(time.time()), "ordinary_usage_allowed": True,
+            "limits": [{"name": "primary", "used_percent": used[route.id]}], "limit_status": "reported",
+        })
+        self.controller.accounts = accounts
+        self.controller.chat_fixture_model = False
+        self.addCleanup(accounts.close)
+        return used
+
+    def send_chat_stack(self, source):
+        chat = ChatFactory(self.controller, source)
+        chat.stage({"title": source, "goal": "Preserve totals and normalize tags", "mode": "pr",
+                    "stack": True, "tasks": [demo.TASKS[0], demo.TASKS[2]]})
+        project, = chat.state()["projects"]
+        self.assertEqual((project["chat_snapshot"]["label"], project["chat_snapshot"]["base_sha"]),
+                         (self.forge.repository, self.base))
+        self.assertTrue(all(task["run"] is None for task in project["tasks"]))
+        chat.action("send", project["id"], project["revision"])
+        return chat, project["id"]
+
+    def test_other_chat_can_approve_backup_and_stack_only_on_its_own_verified_parent(self):
+        used = self.configure_independent_subscriptions()
+        usual_build = self.live.build
+        attempted_routes = []
+
+        def build(work, task, prompt, interrupted, *, account, on_session, **options):
+            route = account.route.id
+            attempted_routes.append(route)
+            if route == "codex-primary":
+                on_session("https://fixture.example/c/conv_worker_alpha")
+                path = work / "orders.py"
+                path.write_text(path.read_text() + "\n# Partial edit in project alpha\n")
+                used[route] = 95
+                raise AccountPause("quota", {**account.snapshot, "limit_status": "low"})
+            session_url = "https://fixture.example/c/conv_worker_beta"
+            on_session(session_url)
+            return {**usual_build(work, task, prompt, interrupted, **options), "session_url": session_url}
+
+        self.live.build = build
+        alpha, alpha_id = self.send_chat_stack("conv_alpha")
+        beta, beta_id = self.send_chat_stack("conv_beta")
+        alpha_parent, alpha_child = [task["run"] for task in alpha.state()["projects"][0]["tasks"]]
+        beta_parent, beta_child = [task["run"] for task in beta.state()["projects"][0]["tasks"]]
+        self.assertEqual({run["state"] for run in (alpha_parent, alpha_child, beta_parent, beta_child)}, {"queued"})
+
+        for _ in range(2):
+            self.assertTrue(self.controller.step())
+        paused, = alpha.state()["projects"]
+        self.assertEqual(paused["status"], "paused")
+        parent, child = [task["run"] for task in paused["tasks"]]
+        self.assertEqual((parent["state"], child["state"]), ("needs_you", "queued"))
+        self.assertEqual(parent["session_url"], "https://fixture.example/c/conv_worker_alpha")
+        checkpoint = next(e["data"] for e in parent["events"] if e["kind"] == "account_pause")
+        self.assertEqual((checkpoint["reason"], checkpoint["route_id"]), ("quota", "codex-primary"))
+        self.assertIn("Partial edit in project alpha", git(
+            self.controller.repo, "show", f"{checkpoint['workspace_sha']}:orders.py",
+        ))
+
+        # Beta gets its own eligibility decision and no automatic subscription switch.
+        for _ in range(2):
+            self.assertTrue(self.controller.step())
+        beta_paused, = beta.state()["projects"]
+        self.assertEqual(beta_paused["tasks"][0]["run"]["state"], "needs_you")
+        self.assertEqual(attempted_routes, ["codex-primary"])
+        with self.assertRaises(KeyError):
+            alpha.action("account_resume", beta_id, run_id=beta_parent["id"],
+                         route_id="codex-backup", approved_cap_cents=None)
+        with self.assertRaises(KeyError):
+            beta.action("account_resume", beta_id, run_id=alpha_parent["id"],
+                        route_id="codex-backup", approved_cap_cents=None)
+        beta.action("account_resume", beta_id, run_id=beta_parent["id"],
+                    route_id="codex-backup", approved_cap_cents=None)
+
+        for _ in range(4):
+            self.assertTrue(self.controller.step())
+        self.assertFalse(self.controller.step(), "a dependent task must wait for its parent's required CI")
+        beta_project, = beta.state()["projects"]
+        beta_run, queued_child = [task["run"] for task in beta_project["tasks"]]
+        self.assertEqual((beta_run["state"], queued_child["state"]), ("awaiting_ci", "queued"))
+        with self.assertRaises(KeyError):
+            alpha.action("sync", beta_id, run_id=beta_run["id"])
+        self.forge.report = Mock(wraps=self.forge.report)
+        beta.action("sync", beta_id, run_id=beta_run["id"])
+
+        beta_project, = beta.state()["projects"]
+        beta_run = beta_project["tasks"][0]["run"]
+        self.assertEqual(beta_project["source_session"], "conv_beta")
+        self.assertEqual((beta_run["id"], beta_run["state"], beta_run["pr"]["ci"]),
+                         (beta_parent["id"], "draft", "passed"))
+        self.assertEqual(beta_run["session_url"], "https://fixture.example/c/conv_worker_beta")
+        verified = next(e["data"] for e in beta_run["events"] if e["kind"] == "verification")
+        head = f"factory/{beta_id}/totals"
+        self.assertEqual((beta_run["pr"]["head"], beta_run["pr"]["base"], beta_run["pr"]["base_sha"]),
+                         (head, "main", self.base))
+        self.assertEqual(beta_run["pr"]["commit"], verified["candidate_sha"])
+        self.assertEqual(git(self.forge.bare, "rev-parse", f"refs/heads/{head}"), verified["candidate_sha"])
+        self.forge.report.assert_called_once_with(verified["candidate_sha"])
+        self.assertNotIn("Partial edit in project alpha", git(self.forge.bare, "show", f"{head}:orders.py"))
+        self.assertEqual(beta.state()["accounts"]["selected_route"], "codex-backup")
+        self.assertEqual(attempted_routes, ["codex-primary", "codex-backup"])
+
+        self.assertTrue(self.controller.step())
+        child = self.controller.detail(beta_child["id"])["run"]
+        self.assertEqual((child["state"], child["base_sha"], child["base_branch"]),
+                         ("build", verified["candidate_sha"], head))
+        unchanged, = alpha.state()["projects"]
+        self.assertEqual((unchanged["id"], unchanged["source_session"], unchanged["status"]),
+                         (alpha_id, "conv_alpha", "paused"))
+        self.assertEqual([task["run"]["state"] for task in unchanged["tasks"]], ["needs_you", "queued"])
+        self.assertEqual(alpha.state()["accounts"]["selected_route"], "codex-primary")
+        self.assertEqual(len(self.forge.writes), 1)
+
+    def test_eligible_pinned_builder_runs_after_another_projects_reviewer_quota_pause(self):
+        used = self.configure_independent_subscriptions(pin_roles=True)
+        alpha, alpha_id = self.send_chat_stack("conv_review_quota")
+        beta, _ = self.send_chat_stack("conv_eligible_builder")
+        used["codex-primary"] = 95
+
+        for _ in range(4):
+            self.assertTrue(self.controller.step())
+        alpha_project, = alpha.state()["projects"]
+        alpha_run = alpha_project["tasks"][0]["run"]
+        pause = next(e["data"] for e in alpha_run["events"] if e["kind"] == "account_pause")
+        self.assertEqual((alpha_run["state"], pause["stage"], pause["route_id"], pause["route_pinned"]),
+                         ("needs_you", "review", "codex-primary", True))
+        with self.assertRaisesRegex(Conflict, "pins"):
+            alpha.action("account_resume", alpha_id, run_id=alpha_run["id"],
+                         route_id="codex-backup", approved_cap_cents=None)
+
+        for _ in range(2):
+            self.assertTrue(self.controller.step())
+        beta_project, = beta.state()["projects"]
+        beta_run = beta_project["tasks"][0]["run"]
+        self.assertEqual(beta_run["state"], "verify")
+        routes = [e["data"] for e in self.controller.detail(beta_run["id"])["events"]
+                  if e["kind"] == "account_route"]
+        self.assertEqual([(r["role"], r["route_id"], r["model"]) for r in routes],
+                         [("builder", "codex-backup", "test-builder")])
+        self.assertEqual(alpha.state()["projects"][0]["status"], "paused")
+        for _ in range(2):
+            self.assertTrue(self.controller.step())
+        beta_run = beta.state()["projects"][0]["tasks"][0]["run"]
+        pause = next(e["data"] for e in beta_run["events"] if e["kind"] == "account_pause")
+        self.assertEqual((beta_run["state"], pause["stage"], pause["route_id"]),
+                         ("needs_you", "review", "codex-primary"))
+        self.assertEqual(len(self.forge.writes), 0)
 
     def test_failed_ci_repairs_same_draft_reverifies_and_hands_back_exact_head(self):
         self.approve()

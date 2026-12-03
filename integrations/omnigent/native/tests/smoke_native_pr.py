@@ -199,7 +199,19 @@ def check_source_targets(page, source, projects, fallback_id):
                 "Draft ready · Verified " + run["candidate_sha"][:12])
             expect(cockpit.get_by_role("button", name="Open review", exact=True)).to_be_visible()
             expect(cockpit.get_by_role("button", name="Discuss in chat", exact=True)).to_be_visible()
+        # An older blocked run outranks a later verified draft in the compact default.
+        first["state"] = "stale"
+        page.goto(f"/c/{source}")
+        expect(cockpit.get_by_test_id("factory-chat-phase")).to_have_text("Base changed")
+        expect(cockpit.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+        expect(cockpit.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
+        page.goto(f"/c/{source}?project={project['id']}&run={sibling['run']['id']}")
+        panel.get_by_role("button", name="Close Factory plan").click()
+        expect(cockpit.get_by_test_id("factory-chat-phase")).to_have_text(
+            "Draft ready · Verified " + sibling["run"]["candidate_sha"][:12])
+        expect(cockpit.get_by_role("button", name="Open review", exact=True)).to_be_visible()
     finally:
+        first["state"] = "draft"
         project["tasks"].remove(sibling)
         projects[source].remove(other)
 

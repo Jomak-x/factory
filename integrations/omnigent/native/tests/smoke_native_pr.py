@@ -142,7 +142,7 @@ def source_receipt(fallback_id, candidate=HEAD_SHA):
                 "pr": {"number": 42, "url": PR_URL, "review_session_id": fallback_id,
                        "commit": candidate, "ci": "passed"},
                 "events": [{"kind": "verification", "message": "Independent checks recorded",
-                            "data": {"candidate_sha": candidate, "passed": True,
+                            "data": {"base_sha": BASE_SHA, "candidate_sha": candidate, "passed": True,
                                      "candidate": [{"name": "Fixture orders check", "code": 0}]}}],
             },
         }],
@@ -282,6 +282,30 @@ def smoke(checkout, output):
                     expect(page.get_by_text("orders.py", exact=True).first).to_be_visible(timeout=20_000)
                     expect(page.get_by_text("return 0", exact=True)).to_be_visible()
                     page.screenshot(path=output / "omnigent-native-pr-changes.png")
+
+                    # The latest observation governs, including when an older green record
+                    # already exists for the current pair and only the base has changed.
+                    run = projects[source_id][0]["tasks"][0]["run"]
+                    exact = run["events"][0]
+                    old_base = {**exact, "data": {**exact["data"], "base_sha": "9" * 40}}
+                    run["events"] = [exact, old_base]
+                    page.goto(f"/c/{source_id}")
+                    activity = page.locator('[aria-label="Factory activity"]')
+                    expect(activity.get_by_test_id("factory-chat-phase")).to_have_text("Draft ready")
+                    expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
+                    expect(activity.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+                    expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+                    activity.get_by_role("button", name="Run details", exact=True).click()
+                    details = page.get_by_test_id("factory-chat-side-panel")
+                    expect(details.get_by_text("Independent checks passed", exact=False)).to_have_count(0)
+                    expect(details.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+                    run["events"].append({**exact, "data": {**exact["data"], "passed": False}})
+                    page.reload()
+                    expect(activity.get_by_test_id("factory-chat-phase")).to_have_text("Draft ready")
+                    expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
+                    run["events"].append(exact)
+                    page.reload()
+                    expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_be_visible()
 
                     # The preconfigured review chat must not preempt the source
                     # chat's owner-authenticated native review.

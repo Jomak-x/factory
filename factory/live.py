@@ -14,6 +14,7 @@ branches to run with read-only credentials and no privileged secrets.
 import base64
 from copy import deepcopy
 import hashlib
+from http.client import HTTPException
 import json
 from math import ceil
 import os
@@ -189,8 +190,18 @@ class GitHubApp:
         headers = error.headers or {}
         retry_after = headers.get("Retry-After")
         exhausted = headers.get("X-RateLimit-Remaining") == "0"
-        if error.code != 429 and (error.code != 403 or (retry_after is None and not exhausted)):
+        if error.code not in (403, 429):
             return None
+        if error.code == 403 and retry_after is None and not exhausted:
+            if error.fp is None:
+                return None
+            try:
+                response = json.loads(error.read(4096))
+            except (HTTPException, OSError, ValueError):
+                return None
+            message = response.get("message") if isinstance(response, dict) else None
+            if not isinstance(message, str) or "secondary rate limit" not in message.casefold():
+                return None
         delays = []
         if re.fullmatch(r"[0-9]{1,12}", retry_after or ""):
             delays.append(int(retry_after))

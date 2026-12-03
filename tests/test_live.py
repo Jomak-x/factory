@@ -389,15 +389,17 @@ class LivePublishTest(TestCase):
 
     def test_confirmed_rate_limit_pauses_other_github_requests_until_the_deadline(self):
         path = "/repos/test-org/sample/pulls/1"
-        for status, headers, delay in (
-            (429, {"Retry-After": "120"}, 120),
-            (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1095"}, 95),
-            (429, {}, 60),
+        for status, headers, body, delay in (
+            (429, {"Retry-After": "120"}, None, 120),
+            (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1095"}, None, 95),
+            (403, {}, b'{"message":"You have exceeded a secondary rate limit."}', 60),
+            (429, {}, None, 60),
         ):
             with self.subTest(status=status, headers=headers):
                 client = GitHubApp(self.live.repository, self.live.config)
                 now = 100
-                error = HTTPError(f"https://api.github.com{path}", status, "Fixture limit", headers, None)
+                response = BytesIO(body) if body else None
+                error = HTTPError(f"https://api.github.com{path}", status, "Fixture limit", headers, response)
                 with (
                     patch("factory.live.time.monotonic", side_effect=lambda: now),
                     patch("factory.live.time.time", return_value=1000),
@@ -417,7 +419,8 @@ class LivePublishTest(TestCase):
     def test_github_permission_failure_preserves_other_requests(self):
         client = GitHubApp(self.live.repository, self.live.config)
         path = "/repos/test-org/sample/pulls/1"
-        error = HTTPError(f"https://api.github.com{path}", 403, "Fixture denied", {}, None)
+        error = HTTPError(f"https://api.github.com{path}", 403, "Fixture denied", {},
+                          BytesIO(b'{"message":"Resource not accessible by integration"}'))
         with patch.object(client.http, "open", side_effect=[error, BytesIO(b'{"allowed": true}')]):
             with self.assertRaises(GitHubError) as denied:
                 client.request("GET", path, "unprivileged")

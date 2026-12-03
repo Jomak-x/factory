@@ -1584,10 +1584,10 @@ index 0000000..e401084
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..17efade
+index 0000000..1fcc0c7
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,1068 @@
+@@ -0,0 +1,1071 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent, type Ref } from "react";
@@ -2015,10 +2015,13 @@ index 0000000..17efade
 +                type="button"
 +                variant="ghost"
 +                size="xs"
++                className="h-auto min-h-6 max-w-full min-w-0 justify-start py-px text-left whitespace-normal"
 +                onClick={() => openTask(dependency)}
 +              >
-+                {task.blocked_by.includes(dependency) && "Waiting for "}
-+                {tasks.find((entry) => entry.id === dependency)?.title ?? dependency}
++                <span className="wrap-anywhere">
++                  {task.blocked_by.includes(dependency) && "Waiting for "}
++                  {tasks.find((entry) => entry.id === dependency)?.title ?? dependency}
++                </span>
 +              </Button>
 +            ))}
 +          </div>

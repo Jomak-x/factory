@@ -358,6 +358,84 @@ def check_task_detail_retry(context, origin, width):
         page.close()
 
 
+def check_task_detail_wrapping(context, origin, width):
+    source = chat(context.request, origin, "Board task wrapping fixture")
+    board_path = f"/v1/extensions/factory-chat/{source}/board"
+    headers = {"Origin": origin, "X-Omnigent-Factory-Chat": "1"}
+
+    def act(action, **fields):
+        response = context.request.post(board_path, headers=headers, data={"action": action, **fields})
+        assert response.ok, (response.status, response.text())
+        return response.json()["task"]
+
+    parent_title = "Collab" + "W" * 94
+    child_title = "Audit the dependency before publishing the shipment reconciliation run"
+    evidence = "artifacts/shipment-reconciliation/" + "f" * 185 + "/integration-replay.json"
+    parent = act("create", title=parent_title, description="Record the reproduction.")
+    act("create", title=child_title, description="Follow the investigation.", depends=[parent["id"]])
+    claim = act("claim", task_id=parent["id"], role="investigator")["claim"]
+    act("handoff", task_id=parent["id"], fence=claim["fence"], outcome="ready",
+        summary="Recorded a reproducible run.", evidence=[{"kind": "reproduction", "reference": evidence}])
+
+    def check_bounds(locator, *, wraps=False):
+        metrics = locator.evaluate("""(element) => {
+            const scroller = element.closest(".overflow-y-auto");
+            const boundary = scroller.getBoundingClientRect();
+            const box = element.getBoundingClientRect();
+            const text = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+            const lines = [];
+            for (let node = text.nextNode(); node; node = text.nextNode()) {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                lines.push(...Array.from(range.getClientRects()).filter(rect => rect.width > 0));
+            }
+            return {
+                viewport: document.documentElement.clientWidth,
+                scroller: [boundary.left, boundary.right, scroller.clientWidth, scroller.scrollWidth],
+                box: [box.left, box.right, box.top, box.bottom],
+                text: [Math.min(...lines.map(rect => rect.left)), Math.max(...lines.map(rect => rect.right)),
+                       Math.min(...lines.map(rect => rect.top)), Math.max(...lines.map(rect => rect.bottom))],
+                lineCount: new Set(lines.map(rect => Math.round(rect.top))).size,
+            };
+        }""")
+        left, right, client, scroll = metrics["scroller"]
+        box_left, box_right, box_top, box_bottom = metrics["box"]
+        text_left, text_right, text_top, text_bottom = metrics["text"]
+        assert scroll <= client + 1 and left >= -1 and right <= metrics["viewport"] + 1, (width, metrics)
+        assert left - 1 <= box_left <= text_left + 1 and text_right <= box_right + 1 <= right + 2, (width, metrics)
+        assert text_top >= box_top - 1 and text_bottom <= box_bottom + 1, (width, metrics)
+        if wraps:
+            assert metrics["lineCount"] > 1, (width, metrics)
+
+    page = context.new_page()
+    page.set_viewport_size({"width": width, "height": 844})
+    try:
+        page.goto(f"/extensions/jomak.factory-board/home?chat={source}")
+        surface = page.get_by_test_id("factory-board-surface")
+        child = surface.get_by_role("button", name=re.compile(re.escape(child_title)))
+        child.press("Enter")
+        dialog = page.get_by_role("dialog", name="Task detail")
+        dependency = dialog.get_by_role("button", name=f"Waiting for {parent_title}", exact=True)
+        expect(dependency).to_be_enabled()
+        check_bounds(dependency, wraps=True)
+        check_bounds(dialog.get_by_role("heading", name=child_title, exact=True))
+
+        for _ in range(6):
+            if dependency.evaluate("(node) => node === document.activeElement"):
+                break
+            page.keyboard.press("Tab")
+        expect(dependency).to_be_focused()
+        page.keyboard.press("Enter")
+        heading = dialog.get_by_role("heading", name=parent_title, exact=True)
+        expect(heading).to_be_visible()
+        check_bounds(heading, wraps=True)
+        check_bounds(dialog.get_by_text(evidence), wraps=True)
+        page.keyboard.press("Escape")
+        expect(child).to_be_focused()
+    finally:
+        page.close()
+
+
 def check_moving_task_focus(page, request, origin, source, title, output, viewport):
     row = page.locator("li button").filter(has_text=title)
     dialog = page.get_by_role("dialog", name="Task detail")
@@ -1053,11 +1131,13 @@ def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task
             sign_in = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert sign_in.ok, sign_in.status
             if task_detail_only or not (poll_draft_only or form_draft_only):
+                for width in (390, 1540):
+                    check_task_detail_wrapping(context, origin, width)
                 for width in (1540, 390):
                     check_task_detail_retry(context, origin, width)
             if task_detail_only:
                 browser.close()
-                print("Verified task detail loading, errors, draft protection and keyboard Retry at desktop and phone widths.")
+                print("Verified task detail wrapping, loading, draft protection and keyboard Retry at desktop and phone widths.")
                 return
             if not (poll_draft_only or form_draft_only):
                 check_pending_replies(context, origin)

@@ -82,7 +82,7 @@ Use a provider account with a verified hard spending limit or prepaid credits wi
 
 Put trusted verification scripts and all dependencies inside a pinned verifier image. Use operator-defined argv in `checks`. For regressions, set an exact `base_failure_contains` marker and scope it with `task_keys` when appropriate. Leave the evidence script outside candidate-controlled paths. Candidate programs and tests run without provider keys or access to GitHub, so bake dependencies into trusted images. [Verifier example](images/verify_orders.py) · [Goose release and checksums](https://github.com/aaif-goose/goose/releases/tag/v1.61.1)
 
-Trusted checks that spawn Chromium or many subprocesses can set `live.verifier_pids_limit` from 1 to 4096. The default is 128. The native Factory verifier fixture passed with a cap of 256. The verifier retains its existing network and filesystem isolation.
+Trusted checks that spawn Chromium or many subprocesses can set `live.verifier_pids_limit` from 1 to 4096. The default is 128. For the native Factory Chromium acceptance workload, opt in to 512. The same candidate hit the 256-process limit ten times without an OOM. Two trials with the same image, check and timeouts passed at 512, peaking at 261 and 262 processes without hitting the limit. The verifier retains its existing network and filesystem isolation.
 
 ## Back up and restore
 

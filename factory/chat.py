@@ -123,7 +123,7 @@ class ChatFactory:
         now = time.time()
         with self.svc.connect() as db:
             rows = db.execute("""SELECT * FROM projects WHERE source_session=?
-                ORDER BY rowid DESC LIMIT 8""", (self.chat_id,))
+                ORDER BY rowid DESC""", (self.chat_id,))
             for row in rows:
                 project = decode(row, "tasks", "chat_snapshot", "routing")
                 expires = deadline(project)

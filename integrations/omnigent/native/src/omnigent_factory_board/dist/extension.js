@@ -114,6 +114,7 @@
       ${!t&&r.data.required_ci?.length?`<fieldset><legend>Required GitHub checks</legend>
         <ul>${r.data.required_ci.map(s=>`<li>${i(s.name)} \xB7 App ${i(s.app_id)}</li>`).join("")}</ul>
         <p>Failed checks may use the approved repair rounds.</p></fieldset>`:""}
+      ${e.routing?`<fieldset><legend>Codex subscription models</legend>${Object.entries(e.routing.roles).map(([s,a])=>`<p>${i(s==="repair"?"One repair round":s)} \xB7 ${i(a.model)} (${i(a.route)})</p>`).join("")}</fieldset>`:""}
       ${n&&!t?`<fieldset><legend>Execution profile</legend><p>${i(n.title||n.id)}</p>${Te(n)}</fieldset>`:""}
       <p class="form-error" role="alert"></p>
       <div class="form-actions">${h("Cancel","close-dialog")}<button class="button button-primary" type="submit">${t?"Approve revision":"Approve and start"}</button></div>

@@ -1,136 +1,3 @@
-diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index 9265c08..607f48e 100644
---- a/web/src/pages/ChatPage.tsx
-+++ b/web/src/pages/ChatPage.tsx
-@@ -2,6 +2,7 @@ import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/l
- import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
- import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
- import { SelectionPopup } from "@/components/chat/SelectionPopup";
-+import { FactoryChatActivity, FactoryChatFrame } from "@/components/factory/FactoryChatFrame";
- import {
-   EditSentMessageContext,
-   useEditSentMessage,
-@@ -1293,7 +1294,14 @@ export function ChatPage() {
- 
-   return (
-     <SessionSharedContext.Provider value={isSessionShared}>
--      <SessionLayout mainAgent={mainAgent} />
-+      <SessionLayout
-+        mainAgent={mainAgent}
-+        factoryChatId={
-+          !isTempConvId(effectiveConvId) && !permissionPending && isOwnerLevel(permissionLevel)
-+            ? effectiveConvId
-+            : undefined
-+        }
-+      />
-       <ReconnectSessionDialog
-         open={dialogOpen}
-         onOpenChange={setDialogOpen}
-@@ -1337,6 +1345,7 @@ export function ChatPage() {
- 
- interface SessionLayoutProps {
-   mainAgent: React.ReactNode;
-+  factoryChatId?: string;
- }
- 
- /**
-@@ -1348,15 +1357,18 @@ interface SessionLayoutProps {
-  * tab inside the right Workspace rail (WorkspacePanel), so it never floats as a
-  * mid-page column.
-  */
--function SessionLayout({ mainAgent }: SessionLayoutProps) {
-+function SessionLayout({ mainAgent, factoryChatId }: SessionLayoutProps) {
-+  const chat = (
-+    <div data-chat-surface className="relative flex min-w-0 flex-1 flex-col">
-+      {mainAgent}
-+    </div>
-+  );
-   return (
-     <div className="flex min-h-0 flex-1 overflow-hidden">
-       {/* `relative`: positions MainAgentSurface's persistent terminal overlay
-           and the composer's file-drop overlay (both absolute inset-0) against
-           the main column. */}
--      <div data-chat-surface className="relative flex min-w-0 flex-1 flex-col">
--        {mainAgent}
--      </div>
-+      <FactoryChatFrame chatId={factoryChatId}>{chat}</FactoryChatFrame>
-     </div>
-   );
- }
-@@ -1942,6 +1954,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
-             />
-           )}
- 
-+          <FactoryChatActivity
-+            onDiscuss={(receipt) => composerRef.current?.insertDraftText(receipt) ?? false}
-+          />
-           <Composer
-             key={sessionUiKey}
-             ref={composerRef}
-@@ -2090,6 +2105,8 @@ export function takeGadgetComposerQuote(
- interface ComposerHandle {
-   /** Whether the quote went in; a blocked composer refuses it. */
-   appendReplyQuote: (text: string) => boolean;
-+  /** Insert editable context into the draft without sending it. */
-+  insertDraftText: (text: string) => boolean;
-   /** Whether a quote added now stays: this session's saved draft has been restored. */
-   canTakeQuote: () => boolean;
-   /** Load a sent message into the composer, confirming before replacing a draft. */
-@@ -4041,7 +4058,7 @@ function ComposerImpl(
-     focusComposer: () => textareaRef.current?.focus(),
-   });
- 
--  const replyQuoteInsertedRef = useRef(false);
-+  const moveDraftCaretToEndRef = useRef(false);
-   // A quote a gadget queued while this composer couldn't take one (its draft still
-   // restoring, a Quick Answer open, the host unreachable) is tried again once it can.
-   const canTakeQuoteNow = settledConversationId === conversationId && !inputDisabled;
-@@ -4063,13 +4080,33 @@ function ComposerImpl(
-       appendQuote(text);
-       textareaRef.current = tailTextareaRef.current;
-       dirtyRef.current = true;
--      replyQuoteInsertedRef.current = true;
-+      moveDraftCaretToEndRef.current = true;
-       setCommandError(null);
-       dismissMention();
-       resetCursor();
-       recallingRef.current = false;
-       return true;
-     },
-+    insertDraftText(text) {
-+      if (
-+        isReadOnly ||
-+        composerLockedByBtw ||
-+        settledConversationId !== conversationId ||
-+        !text.trim()
-+      ) {
-+        return false;
-+      }
-+      editText(null, (current) => {
-+        const divider =
-+          !current || current.endsWith("\n\n") ? "" : current.endsWith("\n") ? "\n" : "\n\n";
-+        return current + divider + text.trim() + "\n\n";
-+      });
-+      focusText(null);
-+      textareaRef.current = tailTextareaRef.current;
-+      dirtyRef.current = true;
-+      moveDraftCaretToEndRef.current = true;
-+      return true;
-+    },
-     editSentMessage(message) {
-       editSentMessage(message);
-     },
-@@ -4096,8 +4133,8 @@ function ComposerImpl(
- 
-   // Apply the caret after the updated draft has rendered and auto-grown.
-   useLayoutEffect(() => {
--    if (!replyQuoteInsertedRef.current) return;
--    replyQuoteInsertedRef.current = false;
-+    if (!moveDraftCaretToEndRef.current) return;
-+    moveDraftCaretToEndRef.current = false;
-     const textarea = tailTextareaRef.current;
-     if (!textarea) return;
-     // Under the new card, set before focus, or the editor would take focus at its start.
 diff --git a/web/src/components/factory/FactoryAccountInfo.tsx b/web/src/components/factory/FactoryAccountInfo.tsx
 new file mode 100644
 index 0000000..7f1002d
@@ -189,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..ab21371
+index 0000000..0708425
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,654 @@
+@@ -0,0 +1,776 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -206,6 +73,7 @@ index 0000000..ab21371
 +  createContext,
 +  useCallback,
 +  useContext,
++  useRef,
 +  useMemo,
 +  useState,
 +  type FormEvent,
@@ -223,9 +91,9 @@ index 0000000..ab21371
 +  SelectValue,
 +} from "@/components/ui/select";
 +import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-+import { Link } from "@/lib/routing";
++import { Link, useSearchParams } from "@/lib/routing";
 +import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
-+import { MobilePanelDrawer } from "@/shell/MobilePanelDrawer";
++import { FactoryMobileDrawer } from "./FactoryMobileDrawer";
 +
 +import { FactoryAccountInfo } from "./FactoryAccountInfo";
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
@@ -260,6 +128,9 @@ index 0000000..ab21371
 +  open: boolean;
 +  show: () => void;
 +  project?: ChatProject;
++  projects: ChatProject[];
++  select: (project: string, run?: string) => void;
++  runId?: string;
 +}
 +
 +interface PlanEdit {
@@ -285,7 +156,9 @@ index 0000000..ab21371
 +/** A compact, live receipt inside the source chat, above its native composer. */
 +export function FactoryChatActivity({ onDiscuss }: { onDiscuss: (receipt: string) => boolean }) {
 +  const activity = useContext(ChatActivityContext);
-+  const run = latestRun(activity?.project);
++  const run =
++    activity?.project?.tasks.find((t) => t.run && t.run.id === activity.runId)?.run ??
++    latestRun(activity?.project);
 +  const draftChanged = useFactoryDraftChanged(activity?.demo ? undefined : activity?.chatId, run);
 +  if (!activity) return null;
 +  const { project, show, chatId, demo, open } = activity;
@@ -300,7 +173,56 @@ index 0000000..ab21371
 +      ? "Plan approved"
 +      : "Ready for review";
 +  return (
-+    <div className={`relative mx-auto w-full shrink-0 px-4 md:px-7 ${CHAT_COLUMN_WIDTH}`}>
++    <div
++      data-testid="factory-chat-cockpit"
++      className={`relative mx-auto w-full shrink-0 px-4 md:px-7 ${CHAT_COLUMN_WIDTH}`}
++    >
++      {activity.projects.length > 0 && (
++        <details className="max-h-40 overflow-y-auto text-sm">
++          <summary className="cursor-pointer py-2">
++            Factory work · {activity.projects.length}{" "}
++            {activity.projects.length === 1 ? "project" : "projects"}
++          </summary>
++          {activity.projects
++            .flatMap((p) => {
++              const runs = p.tasks.flatMap((task) => (task.run ? [task.run] : []));
++              return (runs.length ? runs : [undefined]).map((r) => ({
++                p,
++                r,
++                priority:
++                  r && ["needs_you", "stale", "quota_paused"].includes(r.state)
++                    ? 0
++                    : p.approved_revision === null
++                      ? 1
++                      : r?.state === "draft"
++                        ? 2
++                        : 3,
++              }));
++            })
++            .sort((a, b) => a.priority - b.priority)
++            .map(({ p, r }) => (
++              <button
++                key={r?.id ?? p.id}
++                className="block min-h-10 w-full border-t py-1 text-left hover:bg-muted"
++                onClick={() => activity.select(p.id, r?.id)}
++              >
++                {p.title}
++                {r && " · " + r.title} ·{" "}
++                {r
++                  ? factoryRunLabel(r)
++                  : p.approved_revision === null
++                    ? "Awaiting approval"
++                    : "Approved"}
++              </button>
++            ))}
++          <Link
++            className="inline-block py-2 underline"
++            to={"/extensions/jomak.factory-board/home?chat=" + encodeURIComponent(chatId)}
++          >
++            Open chat board
++          </Link>
++        </details>
++      )}
 +      {!project ? (
 +        <Button
 +          type="button"
@@ -317,11 +239,14 @@ index 0000000..ab21371
 +          className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border bg-card px-2.5 py-1.5"
 +          aria-label="Factory activity"
 +        >
-+          <div className="min-w-0 flex-1" role="status">
-+            <p className="truncate font-medium text-ui" title={project.title}>
++          <div className="min-w-0 basis-full md:flex-1" role="status">
++            <p className="break-words font-medium text-ui md:truncate" title={project.title}>
 +              {project.title}
 +            </p>
-+            <p className="truncate text-sm text-muted-foreground" data-testid="factory-chat-phase">
++            <p
++              className="break-words text-sm text-muted-foreground md:truncate"
++              data-testid="factory-chat-phase"
++            >
 +              {phase}
 +              {!draftChanged &&
 +                evidence?.data?.passed &&
@@ -379,15 +304,30 @@ index 0000000..ab21371
 +  const mobile = useIsMobileViewport();
 +  const queryClient = useQueryClient();
 +  const queryKey = ["factory-chat", chatId];
-+  const [draftChatId, setDraftChatId] = useState(chatId);
-+  const [open, setOpen] = useState(false);
-+  const [selected, setSelected] = useState<string>();
++  const [params] = useSearchParams();
++  const target = params.get("project")?.match(/^[0-9a-f]{12}$/)?.[0];
++  const targetRun = target ? params.get("run")?.match(/^[0-9a-f]{12}$/)?.[0] : undefined;
++  const route = [chatId, target, targetRun].join("/");
++  const [previousRoute, setPreviousRoute] = useState(route);
++  const [open, setOpen] = useState(!!target);
++  const [selected, setSelected] = useState<string | undefined>(target);
++  const [runId, setRunId] = useState<string | undefined>(targetRun);
++  const trigger = useRef<HTMLElement | null>(null);
++  const rememberFocus = () => {
++    if (document.activeElement instanceof HTMLElement) trigger.current = document.activeElement;
++  };
++  const close = () => {
++    setOpen(false);
++    requestAnimationFrame(() => trigger.current?.focus());
++  };
 +  const [section, setSection] = useState<"plan" | "board">("plan");
 +  const [editing, setEditing] = useState<PlanEdit | null>(null);
-+  if (draftChatId !== chatId) {
-+    setDraftChatId(chatId);
-+    setOpen(false);
-+    setSelected(undefined);
++  if (previousRoute !== route) {
++    setPreviousRoute(route);
++    trigger.current = null;
++    setOpen(!!target);
++    setSelected(target);
++    setRunId(targetRun);
 +    setEditing(null);
 +    setSection("plan");
 +  }
@@ -420,8 +360,11 @@ index 0000000..ab21371
 +  });
 +  const supported = state.data;
 +  const projects = supported?.projects ?? [];
-+  const latest = projects[0];
-+  const project = projects.find((entry) => entry.id === selected) ?? latest;
++  const latest =
++    projects.find((p) => p.tasks.some((t) => t.run && ["needs_you", "stale", "quota_paused"].includes(t.run.state))) ??
++    projects.find((p) => p.approved_revision === null) ??
++    projects[0];
++  const project = selected ? projects.find((entry) => entry.id === selected) : latest;
 +  const runs = project?.tasks.flatMap((task) => (task.run ? [task.run] : [])) ?? [];
 +  const draft = project?.approved_revision === null;
 +  const demo = supported?.backend === "demo";
@@ -433,13 +376,15 @@ index 0000000..ab21371
 +  }, []);
 +
 +  const show = useCallback(() => {
++    rememberFocus();
 +    setOpen(true);
 +    setSection("plan");
 +    if (!latest && !editing) newPlan();
-+    else if (latest && !editing) setSelected(latest.id);
-+  }, [editing, latest, newPlan]);
++    if (project) setSelected(project.id);
++  }, [editing, latest, project, newPlan]);
 +
-+  function chooseProject(id: string) {
++  function chooseProject(id: string, nextRun?: string) {
++    setRunId(nextRun);
 +    setSelected(id);
 +    setEditing(null);
 +    command.reset();
@@ -485,9 +430,19 @@ index 0000000..ab21371
 +    }
 +    const action: FactoryAction =
 +      followUp && projectId
-+        ? { action: "follow_up", plan: normalized, project_id: projectId, request_id: requestId }
++        ? {
++            action: "follow_up",
++            plan: normalized,
++            project_id: projectId,
++            request_id: requestId,
++          }
 +        : projectId
-+          ? { action: "stage", plan: normalized, project_id: projectId, revision }
++          ? {
++              action: "stage",
++              plan: normalized,
++              project_id: projectId,
++              revision,
++            }
 +          : { action: "stage", plan: normalized, request_id: requestId };
 +    command.mutate(action, {
 +      onSuccess: (next) => {
@@ -496,6 +451,7 @@ index 0000000..ab21371
 +            ? next?.projects.find(({ id }) => id === projectId)
 +            : next?.projects[0];
 +        setSelected(nextProject?.id);
++        setRunId(undefined);
 +        setEditing(null);
 +      },
 +    });
@@ -604,7 +560,11 @@ index 0000000..ab21371
 +                  chatId={chatId}
 +                  plan={editing.plan}
 +                  setPlan={(plan) =>
-+                    setEditing({ ...editing, plan, requestId: crypto.randomUUID() })
++                    setEditing({
++                      ...editing,
++                      plan,
++                      requestId: crypto.randomUUID(),
++                    })
 +                  }
 +                  demo={demo}
 +                  disabled={command.isPending}
@@ -661,46 +621,60 @@ index 0000000..ab21371
 +                      <GitPullRequestIcon className="size-4" /> Background runs
 +                    </h2>
 +                    <ul>
-+                      {runs.map((run) => (
-+                        <FactoryChatRun
-+                          key={run.id}
-+                          run={run}
-+                          chatId={chatId}
-+                          demo={demo}
-+                          busy={command.isPending}
-+                          accounts={supported.accounts}
-+                          onAnswer={(questionId, answer) =>
-+                            act({
-+                              action: "answer",
-+                              project_id: project.id,
-+                              run_id: run.id,
-+                              question_id: questionId,
-+                              answer,
-+                            })
-+                          }
-+                          onAccountResume={(routeId, cap) =>
-+                            act({
-+                              action: "account_resume",
-+                              project_id: project.id,
-+                              run_id: run.id,
-+                              ...(routeId ? { route_id: routeId } : {}),
-+                              ...(cap ? { approved_cap_cents: cap } : {}),
-+                            })
-+                          }
-+                          onSync={() =>
-+                            act({ action: "sync", project_id: project.id, run_id: run.id })
-+                          }
-+                          onReverify={() =>
-+                            act({ action: "reverify", project_id: project.id, run_id: run.id })
-+                          }
-+                          onReview={() => {
-+                            if (mobile) setOpen(false);
-+                          }}
-+                          onTakeover={() =>
-+                            act({ action: "takeover", project_id: project.id, run_id: run.id })
-+                          }
-+                        />
-+                      ))}
++                      {runs
++                        .filter((run) => !runId || run.id === runId)
++                        .map((run) => (
++                          <FactoryChatRun
++                            key={run.id}
++                            run={run}
++                            chatId={chatId}
++                            demo={demo}
++                            busy={command.isPending}
++                            accounts={supported.accounts}
++                            onAnswer={(questionId, answer) =>
++                              act({
++                                action: "answer",
++                                project_id: project.id,
++                                run_id: run.id,
++                                question_id: questionId,
++                                answer,
++                              })
++                            }
++                            onAccountResume={(routeId, cap) =>
++                              act({
++                                action: "account_resume",
++                                project_id: project.id,
++                                run_id: run.id,
++                                ...(routeId ? { route_id: routeId } : {}),
++                                ...(cap ? { approved_cap_cents: cap } : {}),
++                              })
++                            }
++                            onSync={() =>
++                              act({
++                                action: "sync",
++                                project_id: project.id,
++                                run_id: run.id,
++                              })
++                            }
++                            onReverify={() =>
++                              act({
++                                action: "reverify",
++                                project_id: project.id,
++                                run_id: run.id,
++                              })
++                            }
++                            onReview={() => {
++                              if (mobile) setOpen(false);
++                            }}
++                            onTakeover={() =>
++                              act({
++                                action: "takeover",
++                                project_id: project.id,
++                                run_id: run.id,
++                              })
++                            }
++                          />
++                        ))}
 +                    </ul>
 +                  </section>
 +                )}
@@ -806,21 +780,36 @@ index 0000000..ab21371
 +  );
 +
 +  const activity = useMemo(
-+    () => (supported && chatId ? { chatId, demo, open, show, project: latest } : null),
-+    [supported, chatId, demo, open, show, latest],
++    () =>
++      supported && chatId
++        ? {
++            chatId,
++            demo,
++            open,
++            show,
++            project,
++            projects: supported.projects,
++            runId,
++            select: (id: string, nextRun?: string) => {
++              show();
++              chooseProject(id, nextRun);
++            },
++          }
++        : null,
++    [supported, chatId, demo, open, show, project, runId],
 +  );
 +  return (
 +    <ChatActivityContext.Provider value={activity}>
 +      {children}
 +      {supported && mobile && (
-+        <MobilePanelDrawer
++        <FactoryMobileDrawer
 +          open={open}
 +          title="Factory plan"
-+          onClose={() => setOpen(false)}
++          onClose={close}
 +          testId="factory-chat-drawer"
 +        >
 +          {panelBody}
-+        </MobilePanelDrawer>
++        </FactoryMobileDrawer>
 +      )}
 +      {supported && open && !mobile && (
 +        <aside
@@ -836,7 +825,7 @@ index 0000000..ab21371
 +              size="icon-sm"
 +              variant="ghost"
 +              aria-label="Close Factory plan"
-+              onClick={() => setOpen(false)}
++              onClick={close}
 +            >
 +              <PanelRightCloseIcon className="size-4" />
 +            </Button>
@@ -849,7 +838,7 @@ index 0000000..ab21371
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..cff3747
+index 0000000..e7e44c7
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
 @@ -0,0 +1,424 @@
@@ -1279,18 +1268,21 @@ index 0000000..cff3747
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..c9d3778
+index 0000000..7b34c8b
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,735 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useId, useRef, useState, type FormEvent } from "react";
 +
++import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 +import { Button } from "@/components/ui/button";
 +import { Checkbox } from "@/components/ui/checkbox";
 +import { Input } from "@/components/ui/input";
 +import { Textarea } from "@/components/ui/textarea";
++import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { FactoryMobileDrawer } from "./FactoryMobileDrawer";
 +import { authenticatedFetch } from "@/lib/identity";
 +
 +const roleLabel = {
@@ -1371,10 +1363,22 @@ index 0000000..c9d3778
 +
 +type BoardAction =
 +  | { action: "state"; task_id?: string }
-+  | { action: "create"; title: string; description: string; depends: string[]; request_id: string }
++  | {
++      action: "create";
++      title: string;
++      description: string;
++      depends: string[];
++      request_id: string;
++    }
++  | { action: "claim"; task_id: string; role: keyof typeof roleLabel }
 +  | { action: "stage_task"; task_id: string }
 +  | { action: "reply"; task_id: string; message: string; request_id: string }
-+  | { action: "start_swarm"; commit: string; scopes: string[]; request_id: string }
++  | {
++      action: "start_swarm";
++      commit: string;
++      scopes: string[];
++      request_id: string;
++    }
 +  | { action: "approve_finding"; swarm_id: string; finding_id: string };
 +
 +async function boardRequest(
@@ -1393,7 +1397,10 @@ index 0000000..c9d3778
 +    {
 +      method: "POST",
 +      signal,
-+      headers: { "Content-Type": "application/json", "X-Omnigent-Factory-Chat": "1" },
++      headers: {
++        "Content-Type": "application/json",
++        "X-Omnigent-Factory-Chat": "1",
++      },
 +      body: JSON.stringify(body),
 +    },
 +  );
@@ -1433,7 +1440,11 @@ index 0000000..c9d3778
 +  const [depends, setDepends] = useState<string[]>([]);
 +  function create(event: FormEvent<HTMLFormElement>) {
 +    event.preventDefault();
-+    const body = { title: title.trim(), description: description.trim(), depends };
++    const body = {
++      title: title.trim(),
++      description: description.trim(),
++      depends,
++    };
 +    if (body.title && body.description)
 +      submit({ action: "create", ...body, request_id: requestKey(body) });
 +  }
@@ -1619,6 +1630,7 @@ index 0000000..c9d3778
 +                size="xs"
 +                onClick={() => openTask(dependency)}
 +              >
++                {task.blocked_by.includes(dependency) && "Waiting for "}
 +                {tasks.find((entry) => entry.id === dependency)?.title ?? dependency}
 +              </Button>
 +            ))}
@@ -1685,16 +1697,20 @@ index 0000000..c9d3778
 +export function FactoryCollaborationPanel({
 +  chatId,
 +  baseCommit,
++  drawer = false,
 +  onOpenPlan,
 +}: {
 +  chatId: string;
 +  baseCommit?: string;
++  drawer?: boolean;
 +  onOpenPlan?: (projectId: string) => void;
 +}) {
 +  const queryClient = useQueryClient();
 +  const [form, setForm] = useState<"task" | "investigation" | null>(null);
 +  const [selected, setSelected] = useState<string>();
 +  const [error, setError] = useState<string>();
++  const mobile = useIsMobileViewport();
++  const opener = useRef<HTMLButtonElement | null>(null);
 +  const boardKey = ["factory-collaboration", chatId];
 +  const board = useQuery({
 +    queryKey: boardKey,
@@ -1738,6 +1754,38 @@ index 0000000..c9d3778
 +    );
 +  }
 +
++  const detail = (
++    <>
++      {selectedTask?.state === "ready" && selectedTask.role && !selectedTask.linked && (
++        <Button
++          variant="outline"
++          disabled={mutation.isPending}
++          onClick={() => {
++            if (selectedTask.role)
++              mutation.mutate({
++                action: "claim",
++                task_id: selectedTask.id,
++                role: selectedTask.role,
++              });
++          }}
++        >
++          Claim task
++        </Button>
++      )}
++      {selected && thread.data?.thread && (
++        <BoardThread
++          key={selected}
++          thread={thread.data.thread}
++          tasks={tasks}
++          openTask={setSelected}
++          openPlan={canPlan && onOpenPlan ? openSelectedPlan : undefined}
++          staging={mutation.isPending && mutation.variables?.action === "stage_task"}
++          replying={mutation.isPending}
++          reply={(action, onSuccess) => mutation.mutate(action, { onSuccess })}
++        />
++      )}
++    </>
++  );
 +  return (
 +    <section className="min-w-0 space-y-3" aria-label="Collaboration board">
 +      <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1812,42 +1860,79 @@ index 0000000..c9d3778
 +      {board.data && !tasks.length && form !== "task" && (
 +        <p className="text-ui text-muted-foreground">Create the first task for this chat.</p>
 +      )}
-+      {tasks.length > 0 && (
-+        <ul className="divide-y overflow-hidden rounded-xl border">
-+          {tasks.map((task) => (
-+            <li key={task.id}>
-+              <button
-+                type="button"
-+                aria-expanded={selected === task.id}
-+                className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2.5 text-left text-ui hover:bg-muted/60 focus-visible:outline-ring aria-expanded:bg-muted"
-+                onClick={() =>
-+                  setSelected((current) => (current === task.id ? undefined : task.id))
-+                }
-+              >
-+                <span className="min-w-0 break-words">
-+                  {task.title}
-+                  <span className="block text-sm text-muted-foreground">
-+                    {task.role ? `${roleLabel[task.role]} · ` : ""}
-+                    {taskState[task.state]}
-+                  </span>
-+                </span>
-+                <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-+              </button>
-+            </li>
-+          ))}
-+        </ul>
-+      )}
-+      {selected && thread.data?.thread && (
-+        <BoardThread
-+          key={selected}
-+          thread={thread.data.thread}
-+          tasks={tasks}
-+          openTask={setSelected}
-+          openPlan={canPlan && onOpenPlan ? openSelectedPlan : undefined}
-+          staging={mutation.isPending && mutation.variables?.action === "stage_task"}
-+          replying={mutation.isPending}
-+          reply={(action, onSuccess) => mutation.mutate(action, { onSuccess })}
-+        />
++      {Object.entries(taskState).map(([state, label]) => {
++        const group = tasks.filter((task) => task.state === state);
++        return (
++          group.length > 0 && (
++            <section key={state}>
++              <h3 className="mb-1 text-sm font-medium">
++                {label} · {group.length}
++              </h3>
++              <ul className="divide-y overflow-hidden rounded-xl border">
++                {group.map((task) => (
++                  <li key={task.id}>
++                    <button
++                      type="button"
++                      aria-expanded={selected === task.id}
++                      className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2.5 text-left text-ui hover:bg-muted/60 focus-visible:outline-ring aria-expanded:bg-muted"
++                      onClick={(event) => {
++                        opener.current = event.currentTarget;
++                        setSelected((current) => (current === task.id ? undefined : task.id));
++                      }}
++                    >
++                      <span className="min-w-0 break-words">
++                        {task.title}
++                        <span className="block text-sm text-muted-foreground">
++                          {task.role ? `${roleLabel[task.role]} · ` : ""}
++                          {taskState[task.state]}
++                        </span>
++                      </span>
++                      <ChevronRightIcon
++                        className="size-4 shrink-0 text-muted-foreground"
++                        aria-hidden
++                      />
++                    </button>
++                  </li>
++                ))}
++              </ul>
++            </section>
++          )
++        );
++      })}
++      {mobile && drawer ? (
++        <FactoryMobileDrawer
++          title="Task detail"
++          open={!!selected}
++          onClose={() => {
++            setSelected(undefined);
++            requestAnimationFrame(() => opener.current?.focus());
++          }}
++        >
++          <div className="min-h-0 overflow-y-auto p-4">
++            {detail}
++          </div>
++        </FactoryMobileDrawer>
++      ) : drawer ? (
++        <Dialog
++          open={!!selected}
++          onOpenChange={(open) => {
++            if (!open) setSelected(undefined);
++          }}
++        >
++          <DialogContent
++            aria-describedby={undefined}
++            className="max-h-[85vh] overflow-y-auto sm:max-w-xl"
++            onCloseAutoFocus={(event) => {
++              event.preventDefault();
++              opener.current?.focus();
++            }}
++          >
++            <DialogTitle>Task detail</DialogTitle>
++            {detail}
++          </DialogContent>
++        </Dialog>
++      ) : (
++        detail
 +      )}
 +      {swarms.length > 0 && (
 +        <section aria-label="Investigations" className="space-y-2">
@@ -1899,8 +1984,14 @@ index 0000000..c9d3778
 +                      disabled={mutation.isPending}
 +                      onClick={() =>
 +                        mutation.mutate(
-+                          { action: "approve_finding", swarm_id: swarm.id, finding_id: finding.id },
-+                          { onSuccess: (result) => setSelected(result.task?.id) },
++                          {
++                            action: "approve_finding",
++                            swarm_id: swarm.id,
++                            finding_id: finding.id,
++                          },
++                          {
++                            onSuccess: (result) => setSelected(result.task?.id),
++                          },
 +                        )
 +                      }
 +                    >
@@ -1914,6 +2005,41 @@ index 0000000..c9d3778
 +        </section>
 +      )}
 +    </section>
++  );
++}
+diff --git a/web/src/components/factory/FactoryMobileDrawer.tsx b/web/src/components/factory/FactoryMobileDrawer.tsx
+new file mode 100644
+index 0000000..694bd81
+--- /dev/null
++++ b/web/src/components/factory/FactoryMobileDrawer.tsx
+@@ -0,0 +1,29 @@
++import type { ComponentProps } from "react";
++import * as Dialog from "radix-ui/dialog";
++
++import { DialogPortal } from "@/components/ui/dialog";
++import { MobilePanelDrawer } from "@/shell/MobilePanelDrawer";
++
++export function FactoryMobileDrawer(props: ComponentProps<typeof MobilePanelDrawer>) {
++  const panel = <MobilePanelDrawer {...props} />;
++  if (!props.open) return panel;
++
++  return (
++    <Dialog.Root
++      open
++      onOpenChange={(open) => {
++        if (!open) props.onClose();
++      }}
++    >
++      <DialogPortal>
++        <Dialog.Content
++          aria-describedby={undefined}
++          onCloseAutoFocus={(event) => event.preventDefault()}
++        >
++          <Dialog.Title className="sr-only">{props.title}</Dialog.Title>
++          {panel}
++        </Dialog.Content>
++      </DialogPortal>
++    </Dialog.Root>
 +  );
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
@@ -2357,7 +2483,7 @@ index 0000000..06d0ebe
 +}
 diff --git a/web/src/components/factory/FactoryRunAttention.tsx b/web/src/components/factory/FactoryRunAttention.tsx
 new file mode 100644
-index 0000000..d4a3fb7
+index 0000000..10647d9
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
 @@ -0,0 +1,180 @@
@@ -2541,9 +2667,423 @@ index 0000000..d4a3fb7
 +    </form>
 +  );
 +}
+diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
+new file mode 100644
+index 0000000..b1d07f0
+--- /dev/null
++++ b/web/src/components/factory/FactorySurface.tsx
+@@ -0,0 +1,408 @@
++import { useMutation, useQuery } from "@tanstack/react-query";
++import { factoryBoard } from "@/extensions/services/factoryBoard";
++import {
++  Select,
++  SelectContent,
++  SelectItem,
++  SelectTrigger,
++  SelectValue,
++} from "@/components/ui/select";
++import { Button } from "@/components/ui/button";
++import { Link, useNavigate, useSearchParams } from "@/lib/routing";
++import type { ExtensionSessionPage } from "@/extensions/types";
++import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
++import { PlanSummary } from "./FactoryPlanEditor";
++import { factoryRunLabel, isActiveRun } from "./FactoryChatRuns";
++import {
++  factoryChatRequest,
++  nativeSessionPath,
++  verificationForCandidate,
++  type FactoryRun,
++  type ChatProject,
++  type RunEvent,
++} from "./factoryChatApi";
++
++type Method = (params: unknown, signal: AbortSignal) => unknown | Promise<unknown>;
++type Project = ChatProject & { source_session?: string };
++interface BoardData {
++  backend: "demo" | "live";
++  projects: Project[];
++  replays: {
++    id: string;
++    case_name: string;
++    created_at: string;
++    baseline: { passed?: number; total?: number };
++    proposed: { passed?: number; total?: number };
++  }[];
++}
++
++function chatTarget(chat: string, project: string, run?: string) {
++  const query = new URLSearchParams({ project });
++  if (run) query.set("run", run);
++  return `/c/${encodeURIComponent(chat)}?${query}`;
++}
++
++function group(run: FactoryRun) {
++  if (["needs_you", "quota_paused", "stale"].includes(run.state)) return "Blocked decisions";
++  if (run.state === "queued") return "Queued";
++  if (isActiveRun(run)) return "Active";
++  if (run.state === "draft") return "Draft receipts";
++  return "History";
++}
++
++function DraftReceipt({ project, run }: { project: Project; run: FactoryRun }) {
++  const source = project.source_session;
++  const receipt = useQuery({
++    queryKey: ["factory-chat", source],
++    queryFn: ({ signal }) =>
++      source ? factoryChatRequest(source, { action: "state" }, signal) : null,
++    enabled: !!source,
++    refetchInterval: 5000,
++  });
++  const current = receipt.data?.projects
++    .find((p) => p.id === project.id)
++    ?.tasks.find((t) => t.run?.id === run.id)?.run;
++  if (
++    !current ||
++    current.state !== "draft" ||
++    !current.candidate_sha ||
++    current.pr?.commit !== current.candidate_sha ||
++    current.pr.ci === "stale" ||
++    !verificationForCandidate(current)?.data?.passed
++  )
++    return null;
++  return (
++    <p className="w-full text-sm text-muted-foreground">
++      Verified commit <code className="select-all break-all">{current.candidate_sha}</code>
++    </p>
++  );
++}
++
++export function FactorySurface({
++  board,
++  methods,
++}: {
++  board: boolean;
++  methods: Readonly<Record<string, Method>>;
++}) {
++  const [params, setParams] = useSearchParams();
++  const navigate = useNavigate();
++  const view = params.get("view") ?? (board && params.has("project") ? "projects" : "overview");
++  const sessions = useQuery({
++    queryKey: ["factory-recent-sessions"],
++    queryFn: async ({ signal }) =>
++      (await methods["sessions.listPage"]({ limit: 12 }, signal)) as ExtensionSessionPage,
++    enabled: !board,
++    refetchInterval: 30000,
++  });
++  const recent = board ? [] : (sessions.data?.sessions ?? []);
++  const snapshot = useQuery({
++    queryKey: ["factory-board-state"],
++    queryFn: async ({ signal }) => {
++      const input = { operation: "state" };
++      // This built-in monitor reads the same owner-checked snapshot as the board.
++      // No Factory capability is exposed to the monitor's extension bundle.
++      return (
++        board
++          ? await methods["factory.board"](input, signal)
++          : await factoryBoard(input, signal, new Set())
++      ) as BoardData;
++    },
++    refetchInterval: 5000,
++  });
++  const replay = useMutation({
++    mutationFn: async () =>
++      methods["factory.board"]({ operation: "replay", body: {} }, new AbortController().signal),
++    onSuccess: () => snapshot.refetch(),
++  });
++  const projects = snapshot.data?.projects ?? [];
++  const projectId = params.get("project");
++  const runId = params.get("run");
++  const selected = projectId
++    ? projects.find((p) => p.id === projectId)
++    : projects.find((p) => runId && p.tasks.some((task) => task.run?.id === runId));
++  const chat =
++    params.get("chat") ??
++    selected?.source_session ??
++    projects.find((p) => nativeSessionPath(p.source_session))?.source_session;
++  const sources = Array.from(
++    new Set(
++      [chat, ...projects.map((p) => p.source_session)].filter(
++        (id): id is string => !!id && nativeSessionPath(id) === "/c/" + id,
++      ),
++    ),
++  );
++  const pickedRun = selected?.tasks.find((t) => t.run?.id === params.get("run"))?.run;
++  const detail = useQuery({
++    queryKey: ["factory-board-run", selected?.id, pickedRun?.id],
++    queryFn: async ({ signal }) =>
++      (await methods["factory.board"]({ operation: "getRun", id: pickedRun?.id }, signal)) as {
++        run: FactoryRun;
++        events: RunEvent[];
++      },
++    enabled: board && !!pickedRun,
++    refetchInterval: 5000,
++  });
++  const health = useQuery({
++    queryKey: ["factory-board-metrics"],
++    queryFn: async ({ signal }) =>
++      (await methods["factory.board"]({ operation: "metrics" }, signal)) as {
++        worker: { active: boolean; last_error?: string };
++        checks: { receipts: number };
++      },
++    enabled: board && view === "health",
++    refetchInterval: 5000,
++  });
++  const runs = projects.flatMap((project) =>
++    project.tasks.flatMap((task) => (task.run ? [{ project, task, run: task.run }] : [])),
++  );
++  const error = replay.error ?? snapshot.error ?? sessions.error ?? detail.error ?? health.error;
++  function projectPath(p: Project, run?: FactoryRun) {
++    const query = new URLSearchParams({ view: "projects", project: p.id });
++    if (run) query.set("run", run.id);
++    return "/extensions/jomak.factory-board/home?" + query;
++  }
++  function sourceLink(p: Project, run?: FactoryRun) {
++    return (
++      p.source_session &&
++      nativeSessionPath(p.source_session) && (
++        <Link
++          className="inline-flex min-h-9 items-center text-sm underline"
++          to={chatTarget(p.source_session, p.id, run?.id)}
++        >
++          Source chat
++        </Link>
++      )
++    );
++  }
++  const run =
++    board && pickedRun && detail.data?.run.id === pickedRun.id
++      ? { ...detail.data.run, events: detail.data.events }
++      : pickedRun;
++  const evidence =
++    run &&
++    run.pr?.ci !== "stale" &&
++    (!run.pr || run.pr.commit === run.candidate_sha) &&
++    verificationForCandidate(run);
++  return (
++    <main
++      data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
++      className="h-full min-h-0 w-full min-w-0 overflow-y-auto bg-background pt-16 text-foreground md:pt-14"
++    >
++      <div className="mx-auto max-w-4xl space-y-5 px-4 pb-12 [overflow-wrap:anywhere] md:px-8">
++        <header className="flex flex-wrap items-center justify-between gap-3">
++          <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
++          {!board && (
++            <Button
++              onClick={() =>
++                void methods["navigation.openNewSession"](undefined, new AbortController().signal)
++              }
++            >
++              New planning session
++            </Button>
++          )}
++        </header>
++        {board && (
++          <nav aria-label="Factory views" className="flex flex-wrap gap-1">
++            {["overview", "projects", "runs", "queue", "replay", "health"].map((name) => (
++              <Button
++                key={name}
++                size="sm"
++                className="min-h-10 capitalize"
++                variant={view === name ? "secondary" : "ghost"}
++                onClick={() => {
++                  const next = new URLSearchParams(params);
++                  next.set("view", name);
++                  setParams(next);
++                }}
++              >
++                {name}
++              </Button>
++            ))}
++          </nav>
++        )}
++        {snapshot.isPending && <p role="status">Loading Factory…</p>}
++        {error && <p role="alert">{error.message}</p>}
++        {board && view === "overview" && (
++          <section className="space-y-3">
++            <div className="space-y-1">
++              <label htmlFor="factory-source-chat" className="text-sm">
++                Source chat
++              </label>
++              <Select value={chat ?? ""} onValueChange={(id) => setParams({ view, chat: id })}>
++                <SelectTrigger className="w-full min-w-0 min-h-10" id="factory-source-chat">
++                  <SelectValue placeholder="Choose a source chat" />
++                </SelectTrigger>
++                <SelectContent>
++                  {sources.map((id) => (
++                    <SelectItem key={id} value={id}>
++                      {projects.find((p) => p.source_session === id)?.title ?? id} · {id}
++                    </SelectItem>
++                  ))}
++                </SelectContent>
++              </Select>
++            </div>
++            {chat && sources.includes(chat) && (
++              <FactoryCollaborationPanel
++                drawer
++                key={chat}
++                chatId={chat}
++                onOpenPlan={(id) => navigate(chatTarget(chat, id))}
++              />
++            )}
++          </section>
++        )}
++        {(view === "projects" || !!pickedRun) && selected && (
++          <section className="space-y-2 rounded-lg border p-4">
++            <PlanSummary project={selected} />
++            <p className="text-sm">Project · {selected.status}</p>
++            {sourceLink(selected, run ?? undefined)}
++            {run && (
++              <div>
++                <h3 className="font-medium">{run.title}</h3>
++                <p>{factoryRunLabel(run)}</p>
++                {run.error && <p>{run.error}</p>}
++                {evidence && (
++                  <p>
++                    {evidence.data?.passed ? "Independent checks passed" : "Checks failed"} ·{" "}
++                    <code>{run.candidate_sha}</code>
++                    {evidence.data?.candidate?.map((c, i) => (
++                      <span key={i} className="block">
++                        {c.name} · {c.code === 0 ? "Passed" : "Failed"}
++                      </span>
++                    ))}
++                  </p>
++                )}
++                {run.events?.slice(-6).map((event, i) => (
++                  <p className="text-sm text-muted-foreground" key={i}>
++                    {event.message}
++                  </p>
++                ))}
++              </div>
++            )}
++          </section>
++        )}
++        {view === "health" && health.data && (
++          <section>
++            <h2 className="font-medium">Worker health</h2>
++            <p>{health.data.worker.active ? "Executing a stage" : "Idle"}</p>
++            <p>{health.data.checks.receipts} verification receipts</p>
++            {health.data.worker.last_error}
++          </section>
++        )}
++        {view === "replay" && (
++          <section>
++            <h2 className="font-medium">Replay history</h2>
++            {snapshot.data?.backend === "demo" && (
++              <Button disabled={replay.isPending} onClick={() => replay.mutate()}>
++                Run demo replay
++              </Button>
++            )}
++            {snapshot.data?.replays.length ? (
++              snapshot.data.replays.map((r) => (
++                <p key={r.id}>
++                  {r.case_name} · {r.created_at}
++                  <span className="block text-sm">
++                    Baseline {r.baseline.passed}/{r.baseline.total} · Proposed {r.proposed.passed}/
++                    {r.proposed.total}
++                  </span>
++                </p>
++              ))
++            ) : (
++              <p>No recorded replays.</p>
++            )}
++          </section>
++        )}
++        {["overview", "projects", "runs", "queue"].includes(view) && (
++          <>
++            {["overview", "projects"].includes(view) && (
++              <section>
++                <h2 className="font-semibold">
++                  {view === "projects" ? "Projects" : "Awaiting approval"}
++                </h2>
++                {projects
++                  .filter((p) => view === "projects" || p.approved_revision === null)
++                  .map((p) => (
++                    <div
++                      key={p.id}
++                      className="flex flex-wrap items-center justify-between gap-2 border-b py-2"
++                    >
++                      <Link to={projectPath(p)}>{p.title}</Link>
++                      {sourceLink(p)}
++                    </div>
++                  ))}
++                {view === "overview" && !projects.some((p) => p.approved_revision === null) && (
++                  <p className="text-sm text-muted-foreground">No plans awaiting approval.</p>
++                )}
++              </section>
++            )}
++            {["Blocked decisions", "Active", "Queued", "Draft receipts", "History"].map((label) => {
++              const rows = runs.filter(
++                (r) =>
++                  group(r.run) === label &&
++                  (view !== "queue" || label === "Queued") &&
++                  (view !== "projects" || !selected || selected.id === r.project.id),
++              );
++              return (
++                rows.length > 0 && (
++                  <section key={label}>
++                    <h2 className="font-semibold">{label}</h2>
++                    {rows.map(({ project, task, run }) => {
++                      const parents = task.depends
++                        .map((key) => project.tasks.find((t) => t.key === key))
++                        .filter((t) => t && t.run?.state !== "merged");
++                      const waiting = parents.filter(
++                        (t) => !project.stack || parents.length > 1 || t?.run?.state !== "draft",
++                      );
++                      return (
++                        <div
++                          key={run.id}
++                          className="flex flex-wrap items-center justify-between gap-2 border-b py-2"
++                        >
++                          <Link className="min-w-0" to={projectPath(project, run)}>
++                            {run.title}
++                            <span className="block text-sm text-muted-foreground">
++                              <span>{project.title}</span> · {factoryRunLabel(run)}
++                              {project.status === "paused" && " · Project paused"}
++                              {run.state === "queued" &&
++                                waiting.length > 0 &&
++                                " · Waiting for " + waiting.map((t) => t?.title).join(", ")}
++                            </span>
++                          </Link>
++                          {sourceLink(project, run)}
++                          {run.state === "draft" && <DraftReceipt project={project} run={run} />}
++                        </div>
++                      );
++                    })}
++                  </section>
++                )
++              );
++            })}
++          </>
++        )}
++        {!board && (
++          <section>
++            <h2 className="font-semibold">Recent sessions</h2>
++            {recent.map((s) => (
++              <div
++                key={s.id}
++                className="flex flex-wrap items-center justify-between gap-2 border-b"
++              >
++                <Link className="min-w-0 py-2" to={"/c/" + encodeURIComponent(s.id)}>
++                  {s.title || "Untitled session"}
++                </Link>
++                <Link
++                  className="py-2 text-sm underline"
++                  aria-label={`Task board for ${s.title || s.id}`}
++                  to={"/extensions/jomak.factory-board/home?chat=" + encodeURIComponent(s.id)}
++                >
++                  Task board
++                </Link>
++              </div>
++            ))}
++          </section>
++        )}
++      </div>
++    </main>
++  );
++}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..866d5b5
+index 0000000..edd9488
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
 @@ -0,0 +1,217 @@
@@ -2764,3 +3304,309 @@ index 0000000..866d5b5
 +    url ? `Draft PR: ${url}` : fixture ? "Fixture draft." : "Draft receipt in Factory.",
 +  ].join("\n");
 +}
+diff --git a/web/src/extensions/ExtensionViewHost.tsx b/web/src/extensions/ExtensionViewHost.tsx
+index 97581af..a0a93a9 100644
+--- a/web/src/extensions/ExtensionViewHost.tsx
++++ b/web/src/extensions/ExtensionViewHost.tsx
+@@ -1,4 +1,4 @@
+-import { useCallback, useEffect, useRef, useState } from "react";
++import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+ import { Spinner } from "@/components/ui/spinner";
+ import type { ExtensionCatalogItem, ExtensionPage } from "./types";
+ import { buildExtensionDocument, createExtensionNonce, loadExtensionBundle } from "./rpc/host";
+@@ -34,19 +34,54 @@ interface DocumentState {
+   identity: ExtensionIdentity;
+ }
+ 
+-export function ExtensionViewHost({
+-  extension,
+-  page,
+-  refresh,
+-  methods = NO_HOST_METHODS,
+-  events = NO_HOST_EVENTS,
+-}: {
++const FactorySurface = lazy(async () => {
++  const module = await import("@/components/factory/FactorySurface");
++  return { default: module.FactorySurface };
++});
++
++interface HostProps {
+   extension: ExtensionCatalogItem;
+   page: ExtensionPage;
+   refresh: () => Promise<ExtensionCatalogItem[]>;
+   methods?: Readonly<Record<string, HostMethod>>;
+   events?: Readonly<Record<string, unknown>>;
+-}) {
++}
++
++export function ExtensionViewHost(props: HostProps) {
++  const { extension, page, methods = NO_HOST_METHODS } = props;
++  const board =
++    extension.id === "jomak.factory-board" &&
++    extension.distribution === "omnigent-factory-board" &&
++    !!methods["factory.board"];
++  const monitor =
++    extension.id === "jomak.factory" &&
++    extension.distribution === "omnigent-factory-extension" &&
++    !!methods["sessions.listPage"];
++  if (
++    (board || monitor) &&
++    !!methods["navigation.openNewSession"] &&
++    extension.status === "enabled" &&
++    extension.version === "0.1.0" &&
++    page.id === extension.id + ".home" &&
++    page.route === "home" &&
++    page.view === "home"
++  ) {
++    return (
++      <Suspense fallback={<Spinner aria-label="Loading Factory" />}>
++        <FactorySurface key={extension.id} board={board} methods={methods} />
++      </Suspense>
++    );
++  }
++  return <FramedExtension {...props} />;
++}
++
++function FramedExtension({
++  extension,
++  page,
++  refresh,
++  methods = NO_HOST_METHODS,
++  events = NO_HOST_EVENTS,
++}: HostProps) {
+   const iframeRef = useRef<HTMLIFrameElement>(null);
+   const portRef = useRef<MessagePort | null>(null);
+   const identityRef = useRef<ExtensionIdentity | null>(null);
+@@ -198,28 +225,40 @@ export function ExtensionViewHost({
+         ? currentMethods[message.method]
+         : undefined;
+       if (!method) {
+-        response.error = { code: "MethodNotFound", message: "Host method is not available" };
++        response.error = {
++          code: "MethodNotFound",
++          message: "Host method is not available",
++        };
+         channel.port1.postMessage(response);
+         return;
+       }
+       if (pendingRef.current.has(message.requestId)) {
+-        response.error = { code: "DuplicateRequest", message: "Request ID is already active" };
++        response.error = {
++          code: "DuplicateRequest",
++          message: "Request ID is already active",
++        };
+         channel.port1.postMessage(response);
+         return;
+       }
+       if (pendingRef.current.size >= MAX_PENDING_HOST_REQUESTS) {
+-        response.error = { code: "Busy", message: "Too many extension host requests" };
++        response.error = {
++          code: "Busy",
++          message: "Too many extension host requests",
++        };
+         channel.port1.postMessage(response);
+         return;
+       }
+       const controller = new AbortController();
+-      const operation = message.method === "factory.board" && message.params &&
+-          typeof message.params === "object"
+-        ? (message.params as { operation?: string }).operation
+-        : undefined;
+-      const timeoutMs = operation === "suggest" || operation === "replay"
+-        ? 310_000
+-        : message.method === "factory.board" ? 18_000 : REQUEST_TIMEOUT_MS;
++      const operation =
++        message.method === "factory.board" && message.params && typeof message.params === "object"
++          ? (message.params as { operation?: string }).operation
++          : undefined;
++      const timeoutMs =
++        operation === "suggest" || operation === "replay"
++          ? 310_000
++          : message.method === "factory.board"
++            ? 18_000
++            : REQUEST_TIMEOUT_MS;
+       const requestTimeout = setTimeout(() => {
+         if (!pendingRef.current.delete(message.requestId)) return;
+         controller.abort();
+@@ -228,7 +267,10 @@ export function ExtensionViewHost({
+           error: { code: "RequestTimeout", message: "Host request timed out" },
+         });
+       }, timeoutMs);
+-      pendingRef.current.set(message.requestId, { controller, timeout: requestTimeout });
++      pendingRef.current.set(message.requestId, {
++        controller,
++        timeout: requestTimeout,
++      });
+       void Promise.resolve()
+         .then(() => method(message.params, controller.signal))
+         .then(
+@@ -237,14 +279,18 @@ export function ExtensionViewHost({
+             if (!pending || !pendingRef.current.delete(message.requestId)) return;
+             clearTimeout(pending.timeout);
+             const withinBudget =
+-              message.method === "sessions.listPage" || message.method === "sessions.getCached" ||
+-                message.method === "factory.board"
++              message.method === "sessions.listPage" ||
++              message.method === "sessions.getCached" ||
++              message.method === "factory.board"
+                 ? isExtensionSessionPageWithinBudget(result)
+                 : isExtensionPayloadWithinBudget(result);
+             if (!withinBudget) {
+               channel.port1.postMessage({
+                 ...response,
+-                error: { code: "ResponseTooLarge", message: "Host response exceeds the limit" },
++                error: {
++                  code: "ResponseTooLarge",
++                  message: "Host response exceeds the limit",
++                },
+               });
+               return;
+             }
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 9265c08..607f48e 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -2,6 +2,7 @@ import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/l
+ import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
+ import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
+ import { SelectionPopup } from "@/components/chat/SelectionPopup";
++import { FactoryChatActivity, FactoryChatFrame } from "@/components/factory/FactoryChatFrame";
+ import {
+   EditSentMessageContext,
+   useEditSentMessage,
+@@ -1293,7 +1294,14 @@ export function ChatPage() {
+ 
+   return (
+     <SessionSharedContext.Provider value={isSessionShared}>
+-      <SessionLayout mainAgent={mainAgent} />
++      <SessionLayout
++        mainAgent={mainAgent}
++        factoryChatId={
++          !isTempConvId(effectiveConvId) && !permissionPending && isOwnerLevel(permissionLevel)
++            ? effectiveConvId
++            : undefined
++        }
++      />
+       <ReconnectSessionDialog
+         open={dialogOpen}
+         onOpenChange={setDialogOpen}
+@@ -1337,6 +1345,7 @@ export function ChatPage() {
+ 
+ interface SessionLayoutProps {
+   mainAgent: React.ReactNode;
++  factoryChatId?: string;
+ }
+ 
+ /**
+@@ -1348,15 +1357,18 @@ interface SessionLayoutProps {
+  * tab inside the right Workspace rail (WorkspacePanel), so it never floats as a
+  * mid-page column.
+  */
+-function SessionLayout({ mainAgent }: SessionLayoutProps) {
++function SessionLayout({ mainAgent, factoryChatId }: SessionLayoutProps) {
++  const chat = (
++    <div data-chat-surface className="relative flex min-w-0 flex-1 flex-col">
++      {mainAgent}
++    </div>
++  );
+   return (
+     <div className="flex min-h-0 flex-1 overflow-hidden">
+       {/* `relative`: positions MainAgentSurface's persistent terminal overlay
+           and the composer's file-drop overlay (both absolute inset-0) against
+           the main column. */}
+-      <div data-chat-surface className="relative flex min-w-0 flex-1 flex-col">
+-        {mainAgent}
+-      </div>
++      <FactoryChatFrame chatId={factoryChatId}>{chat}</FactoryChatFrame>
+     </div>
+   );
+ }
+@@ -1942,6 +1954,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
+             />
+           )}
+ 
++          <FactoryChatActivity
++            onDiscuss={(receipt) => composerRef.current?.insertDraftText(receipt) ?? false}
++          />
+           <Composer
+             key={sessionUiKey}
+             ref={composerRef}
+@@ -2090,6 +2105,8 @@ export function takeGadgetComposerQuote(
+ interface ComposerHandle {
+   /** Whether the quote went in; a blocked composer refuses it. */
+   appendReplyQuote: (text: string) => boolean;
++  /** Insert editable context into the draft without sending it. */
++  insertDraftText: (text: string) => boolean;
+   /** Whether a quote added now stays: this session's saved draft has been restored. */
+   canTakeQuote: () => boolean;
+   /** Load a sent message into the composer, confirming before replacing a draft. */
+@@ -4041,7 +4058,7 @@ function ComposerImpl(
+     focusComposer: () => textareaRef.current?.focus(),
+   });
+ 
+-  const replyQuoteInsertedRef = useRef(false);
++  const moveDraftCaretToEndRef = useRef(false);
+   // A quote a gadget queued while this composer couldn't take one (its draft still
+   // restoring, a Quick Answer open, the host unreachable) is tried again once it can.
+   const canTakeQuoteNow = settledConversationId === conversationId && !inputDisabled;
+@@ -4063,13 +4080,33 @@ function ComposerImpl(
+       appendQuote(text);
+       textareaRef.current = tailTextareaRef.current;
+       dirtyRef.current = true;
+-      replyQuoteInsertedRef.current = true;
++      moveDraftCaretToEndRef.current = true;
+       setCommandError(null);
+       dismissMention();
+       resetCursor();
+       recallingRef.current = false;
+       return true;
+     },
++    insertDraftText(text) {
++      if (
++        isReadOnly ||
++        composerLockedByBtw ||
++        settledConversationId !== conversationId ||
++        !text.trim()
++      ) {
++        return false;
++      }
++      editText(null, (current) => {
++        const divider =
++          !current || current.endsWith("\n\n") ? "" : current.endsWith("\n") ? "\n" : "\n\n";
++        return current + divider + text.trim() + "\n\n";
++      });
++      focusText(null);
++      textareaRef.current = tailTextareaRef.current;
++      dirtyRef.current = true;
++      moveDraftCaretToEndRef.current = true;
++      return true;
++    },
+     editSentMessage(message) {
+       editSentMessage(message);
+     },
+@@ -4096,8 +4133,8 @@ function ComposerImpl(
+ 
+   // Apply the caret after the updated draft has rendered and auto-grown.
+   useLayoutEffect(() => {
+-    if (!replyQuoteInsertedRef.current) return;
+-    replyQuoteInsertedRef.current = false;
++    if (!moveDraftCaretToEndRef.current) return;
++    moveDraftCaretToEndRef.current = false;
+     const textarea = tailTextareaRef.current;
+     if (!textarea) return;
+     // Under the new card, set before focus, or the editor would take focus at its start.
+diff --git a/web/src/extensions/catalog.ts b/web/src/extensions/catalog.ts
+--- a/web/src/extensions/catalog.ts
++++ b/web/src/extensions/catalog.ts
+@@ -14,7 +14,10 @@
+ }
+ 
+ export async function fetchExtensionCatalog(signal?: AbortSignal): Promise<ExtensionCatalogItem[]> {
+-  const response = await authenticatedFetch("/v1/extensions", { signal });
++  const response = await authenticatedFetch("/v1/extensions", {
++    signal,
++    priority: extensionPathParts(window.location.pathname) ? "high" : "auto",
++  });
+   if (!response.ok) throw new Error(`Failed to load extensions (${response.status})`);
+   const payload: unknown = await response.json();
+   if (!isCatalogResponse(payload)) throw new Error("Invalid extension catalog response");

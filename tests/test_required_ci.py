@@ -286,7 +286,70 @@ class RequiredCILifecycleTests(TestCase):
                     release_read.set()
                     release_build.set()
 
-    def test_stop_discards_an_inflight_background_observation(self):
+    def test_spare_observer_lane_services_a_new_draft_while_the_first_read_is_blocked(self):
+        self.live.parallel_ci_observations = True
+        self.controller.telemetry.close()
+        self.controller = Controller(self.controller.root, self.live)
+        self.controller.chat_fixture_model = True
+        self.controller.prepare_verification_storage()
+        self.approve()
+        first = self.run_row()
+
+        def create_draft(title, stage):
+            project = self.controller.create({
+                "title": title, "goal": "Inspect a separate draft", "mode": "pr",
+                "tasks": [{**demo.TASKS[0], "title": title}],
+            })
+            self.controller.project_action(project["id"], "approve", 1)
+            self.advance(stage)
+            return self.run_row()
+
+        second = create_draft("Follow-up", "awaiting_ci")
+        third = create_draft("Newly published", "publish")
+        started = {run["candidate_sha"]: threading.Event() for run in (first, second, third)}
+        releases = {run["candidate_sha"]: threading.Event() for run in (first, second)}
+        third_ready = threading.Event()
+        sync = self.controller.merge_or_sync
+
+        def report(commit):
+            started[commit].set()
+            if commit in releases:
+                releases[commit].wait(10)
+            return [check_run(commit)]
+
+        def record_sync(run_id, action, **kwargs):
+            result = sync(run_id, action, **kwargs)
+            if run_id == third["id"] and self.controller.detail(run_id)["run"]["state"] == "draft":
+                third_ready.set()
+            return result
+
+        self.forge.report = report
+        with patch.object(self.controller, "merge_or_sync", side_effect=record_sync):
+            dispatcher = threading.Thread(target=self.controller.github_loop)
+            dispatcher.start()
+            try:
+                self.assertTrue(started[first["candidate_sha"]].wait(5))
+                self.assertTrue(started[second["candidate_sha"]].wait(3), "The slow first read held the second draft")
+                self.assertTrue(self.controller.step())  # Publish while both read lanes are occupied.
+                self.assertFalse(started[third["candidate_sha"]].wait(0.2))
+                releases[second["candidate_sha"]].set()
+                self.assertTrue(third_ready.wait(5), "The newly published draft did not claim the free lane")
+                self.assertEqual(self.controller.detail(second["id"])["run"]["state"], "draft")
+                self.controller.halt.set()
+                self.controller.github_wakeup.set()
+                dispatcher.join(0.2)
+                self.assertTrue(dispatcher.is_alive(), "Shutdown skipped the still-running read")
+            finally:
+                self.controller.halt.set()
+                self.controller.github_wakeup.set()
+                for release in releases.values():
+                    release.set()
+                dispatcher.join(5)
+        self.assertFalse(dispatcher.is_alive())
+        self.assertEqual(self.controller.detail(first["id"])["run"]["state"], "awaiting_ci")
+        self.assertEqual(self.forge.writes, ["POST", "POST", "POST"])
+
+    def assert_stop_discards_observation(self, *, active_only):
         self.approve()
         run_id = self.run_row()["id"]
         read_started, release_read = threading.Event(), threading.Event()
@@ -297,20 +360,40 @@ class RequiredCILifecycleTests(TestCase):
 
         self.forge.after_read = finish_read
         with ThreadPoolExecutor(max_workers=2) as threads:
-            observe = threads.submit(self.controller.merge_or_sync, run_id, "sync", active_only=True)
+            observe = threads.submit(self.controller.merge_or_sync, run_id, "sync", active_only=active_only)
             try:
                 self.assertTrue(read_started.wait(3), "The CI observer never started reading")
                 stop = threads.submit(self.controller.project_action, self.project_id, "stop")
                 self.assertEqual(stop.result(timeout=2), {"id": self.project_id})
             finally:
                 release_read.set()
-            observe.result(timeout=3)
+            if active_only:
+                observe.result(timeout=3)
+            else:
+                with self.assertRaisesRegex(Conflict, "Draft state changed"):
+                    observe.result(timeout=3)
 
         detail = self.controller.detail(run_id)
         self.assertEqual(detail["run"]["state"], "awaiting_ci")
         self.assertEqual(detail["run"]["pr"]["ci"], "pending")
         self.assertNotIn("ci_ready", [event["kind"] for event in detail["events"]])
         self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_stop_discards_an_inflight_background_observation(self):
+        self.assert_stop_discards_observation(active_only=True)
+
+    def test_stop_discards_an_inflight_manual_observation(self):
+        self.assert_stop_discards_observation(active_only=False)
+
+    def test_manual_sync_records_a_failed_check_after_pause_without_admitting_repair(self):
+        self.approve()
+        self.fail_ci()
+        self.forge.after_read = lambda: self.controller.project_action(self.project_id, "pause")
+        self.sync()
+        run = self.run_row()
+        self.assertEqual((run["state"], run["pr"]["ci"], run["round"]), ("awaiting_ci", "failed", 0))
+        self.assertEqual(self.controller.state()["projects"][0]["status"], "paused")
+        self.assertFalse(self.controller.step())
 
     def test_manual_sync_cannot_overtake_an_inflight_background_observation(self):
         self.approve()

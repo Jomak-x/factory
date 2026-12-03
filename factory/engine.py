@@ -15,6 +15,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from . import demo
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
@@ -104,8 +105,13 @@ class Controller:
         self.git_guard = threading.RLock()
         self.execution_guard = threading.Lock()
         self.publish_guard = threading.Lock()
-        self.sync_guard = threading.Lock()
+        self.sync_locks_guard = threading.Lock()
+        self.sync_locks = WeakValueDictionary()
+        self.github_requests_guard = threading.Lock()
+        self.github_requests = set()
         self.fence_recording = threading.Lock()
+        self.github_lanes = 2 if getattr(live, "parallel_ci_observations", False) is True else 1
+        self.github_read_slots = threading.BoundedSemaphore(self.github_lanes)
         self.parallel_verification = getattr(live, "parallel_verification", False) is True
         self.parallel_builds = getattr(live, "parallel_builds", False) is True
         self.side_executor = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="factory-side-stage")
@@ -117,7 +123,7 @@ class Controller:
             or (3, 44, 6) <= sqlite_version < (3, 45, 0)
             or (3, 50, 7) <= sqlite_version < (3, 51, 0)
         )
-        self.side_uses_rollback = self.side_executor is not None and not fixed_wal_reset
+        self.side_uses_rollback = (self.side_executor is not None or self.github_lanes > 1) and not fixed_wal_reset
         self.demo_delay = 0.35
         self.next_intake = time.monotonic() + 10
         self.halt = threading.Event()
@@ -454,8 +460,8 @@ class Controller:
                 db.execute("UPDATE projects SET status=? WHERE id=?",
                            ("paused" if action == "pause" else "active", project_id))
         self.wakeup.set()
-        if project["required_ci"] and action in {"resume", "renew"}:
-            self.github_wakeup.set()
+        if self.live and action in {"resume", "renew"}:
+            self.request_github_sync(project_id=project_id)
         return {"id": project_id}
 
     def stop_project(self, project_id):
@@ -1640,8 +1646,8 @@ class Controller:
             message = "Recovered the existing draft after the work window expired"
         recorded = self.update(run, "draft", message, fields={"state": state, "pr": json_dump(receipt)},
                                **receipt, **({"recovered_after_budget": True} if recovered else {}))
-        if recorded and project["required_ci"]:
-            self.github_wakeup.set()
+        if recorded and self.live:
+            self.request_github_sync(run_id=run["id"])
         return recorded
 
     def recover_expired_publication(self, run, project, task):
@@ -1763,7 +1769,7 @@ class Controller:
             if self.update(run, "ci_wait", "Required CI changed before repair dispatch",
                            fields=fields, ci_required=True, candidate_sha=run["candidate_sha"],
                            stage_project=project, **retired):
-                self.github_wakeup.set()
+                self.request_github_sync(run_id=run["id"])
             return None
         if not may_dispatch:
             message = ("A required CI repair already started without a confirmed outcome. Approve a follow-up plan."
@@ -1799,13 +1805,9 @@ class Controller:
         if receipt["ci"] == "passed":
             receipt = self.native_review(receipt, run["pr"])
         with self.connect(True) as db:
-            current = self.row(db, "runs", run["id"])
-            current_project = self.row(db, "projects", run["project_id"])
-            if active_only and (self.halt.is_set() or current_project != project):
+            project = self.observed_draft_project(db, run, project, active_only=active_only)
+            if project is None:
                 return
-            project = current_project
-            if any(current[key] != run[key] for key in ("state", "attempt", "candidate_sha", "base_sha", "pr")):
-                raise Conflict("Draft changed during CI observation")
             previous = run["pr"]
             state, error = "awaiting_ci", None
             kind, message = "ci", "Refreshed required GitHub checks"
@@ -1842,7 +1844,7 @@ class Controller:
                     state, kind = "build", "ci_repair"
                     message = "Required GitHub check failed. Repair the published candidate."
                     changes["round"] = run["round"] + 1
-            if receipt == previous and state == run["state"] and error == current["error"]:
+            if receipt == previous and state == run["state"] and error == run["error"]:
                 return
             if (state != "draft" and run["state"] == "draft") or kind == "stale":
                 self.invalidate_children(db, project, run["task_key"])
@@ -1862,51 +1864,74 @@ class Controller:
 
     def sync_stale_draft(self, run, project, receipt, message, error, *, active_only=False):
         with self.connect(True) as db:
-            current = self.row(db, "runs", run["id"])
-            if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
-                return
-            if active_only and (self.halt.is_set() or current != run
-                                or self.row(db, "projects", run["project_id"]) != project):
+            project = self.observed_draft_project(db, run, project, active_only=active_only)
+            if project is None:
                 return
             db.execute("""UPDATE runs SET state='needs_you',error=?,pr=?,infra_retries=0,retry_after=NULL
                 WHERE id=?""", (error, json_dump({**receipt, "ci": "stale"}), run["id"]))
             self.event(db, run["id"], "stale", message)
             self.invalidate_children(db, project, run["task_key"])
 
-    def merge_or_sync(self, run_id, action, *, active_only=False):
-        # Order observations before either global guard so a slow background read
-        # cannot hold up publication or let a manual sync apply out of order.
-        with self.sync_guard:
-            if not active_only:
-                return self.reconcile_draft(run_id, action)
-            with self.connect() as db:
-                run = self.row(db, "runs", run_id)
-                project = self.row(db, "projects", run["project_id"])
-            if (self.halt.is_set() or project["status"] != "active"
-                    or run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]):
-                return {"id": run_id}
-            receipt = self.draft_status(run, project)
-            if self.halt.is_set():
-                return {"id": run_id}
-            return self.reconcile_draft(run_id, action, observation=(run, project, receipt))
+    def observed_draft_project(self, db, run, project, *, active_only):
+        current = self.row(db, "runs", run["id"])
+        current_project = self.row(db, "projects", run["project_id"])
+        # Manual sync may still record the observed receipt after a Pause.
+        # Its transaction uses the current pause so it cannot schedule repair.
+        paused = (not active_only and project["status"] == "active"
+                  and current_project == {**project, "status": "paused"})
+        if not self.halt.is_set() and current == run and (current_project == project or paused):
+            return current_project
+        if active_only:
+            return None
+        raise Conflict("Draft state changed. Refresh and try again.")
 
-    def reconcile_draft(self, run_id, action, *, observation=None):
+    def merge_or_sync(self, run_id, action, *, active_only=False):
+        if not self.live:
+            return self.reconcile_draft(run_id, action)
+        if action != "sync":
+            raise Conflict("Merge in GitHub, then sync the draft here")
+        with self.sync_locks_guard:
+            guard = self.sync_locks.get(run_id)
+            if guard is None:
+                guard = self.sync_locks[run_id] = threading.Lock()
+        if not guard.acquire(blocking=not active_only):
+            return {"id": run_id}
+        try:
+            with self.github_read_slots:
+                if self.halt.is_set():
+                    if active_only:
+                        return {"id": run_id}
+                    raise Conflict("Factory is stopping")
+                with self.connect() as db:
+                    run = self.row(db, "runs", run_id)
+                    project = self.row(db, "projects", run["project_id"])
+                if active_only and project["status"] != "active":
+                    return {"id": run_id}
+                if run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]:
+                    if active_only:
+                        return {"id": run_id}
+                    raise Conflict("This task has no draft to review")
+                receipt = self.draft_status(run, project)
+            if active_only and self.halt.is_set():
+                return {"id": run_id}
+            return self.reconcile_draft(run_id, action, observation=(run, project, receipt),
+                                        active_only=active_only)
+        finally:
+            guard.release()
+
+    def reconcile_draft(self, run_id, action, *, observation=None, active_only=False):
         with self.publish_guard, self.git_guard:
             with self.connect() as db:
-                run = self.row(db, "runs", run_id)
-                project = self.row(db, "projects", run["project_id"])
-            active_only = observation is not None
-            if active_only:
-                observed_run, observed_project, receipt = observation
-                if self.halt.is_set() or run != observed_run or project != observed_project:
-                    return {"id": run_id}
+                if observation is None:
+                    run = self.row(db, "runs", run_id)
+                    project = self.row(db, "projects", run["project_id"])
+                else:
+                    run, project, receipt = observation
+                    if self.observed_draft_project(db, run, project, active_only=active_only) is None:
+                        return {"id": run_id}
             if run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]:
                 raise Conflict("This task has no draft to review")
-            if self.live:
-                if action != "sync":
-                    raise Conflict("Merge in GitHub, then sync the draft here")
-                if not active_only:
-                    receipt = self.draft_status(run, project)
+            if observation is not None:
                 if project["required_ci"]:
                     if receipt["state"] != "merged" or receipt["ci"] == "stale" or receipt.get("commit") != run["candidate_sha"]:
                         self.sync_required_ci(run, project, receipt, active_only=active_only)
@@ -1961,12 +1986,14 @@ class Controller:
                 receipt = {**run["pr"], "state": "merged", "merge_commit_sha": run["candidate_sha"]}
                 merged = True
             with self.connect(True) as db:
-                current = self.row(db, "runs", run_id)
-                if active_only and (self.halt.is_set() or current != run
-                                    or self.row(db, "projects", run["project_id"]) != project):
-                    return {"id": run_id}
-                if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
-                    raise Conflict("Draft state changed. Refresh and try again.")
+                if observation is not None:
+                    project = self.observed_draft_project(db, run, project, active_only=active_only)
+                    if project is None:
+                        return {"id": run_id}
+                else:
+                    current = self.row(db, "runs", run_id)
+                    if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
+                        raise Conflict("Draft state changed. Refresh and try again.")
                 db.execute("UPDATE runs SET state=?,pr=? WHERE id=?",
                            ("merged" if merged else "draft", json_dump(receipt), run_id))
                 self.event(db, run_id, "merged" if merged else "ci", "Draft merged" if merged else "GitHub status refreshed",
@@ -2186,29 +2213,60 @@ class Controller:
             self.wakeup.wait(self.demo_delay if advanced else 0.8)
             self.wakeup.clear()
 
+    def request_github_sync(self, *, run_id=None, project_id=None):
+        with self.github_requests_guard:
+            self.github_requests.add((run_id, project_id))
+        self.github_wakeup.set()
+
     def github_loop(self):
-        while not self.halt.is_set():
-            self.github_wakeup.clear()
-            try:
-                with self.connect() as db:
-                    drafts = [row["id"] for row in db.execute("""SELECT runs.id FROM runs
-                        JOIN projects ON projects.id=runs.project_id
-                        WHERE runs.state IN ('draft','awaiting_ci') AND projects.status='active'
-                        ORDER BY (runs.state='awaiting_ci') DESC, runs.rowid""")]
-                for run_id in drafts:
-                    if self.halt.is_set():
-                        return
+        pending = {}
+        next_poll = {}
+        with ThreadPoolExecutor(max_workers=self.github_lanes, thread_name_prefix="factory-draft-sync") as lanes:
+            while not self.halt.is_set():
+                self.github_wakeup.clear()
+                for run_id, future in tuple(pending.items()):
+                    if not future.done():
+                        continue
+                    del pending[run_id]
                     try:
-                        self.merge_or_sync(run_id, "sync", active_only=True)
+                        future.result()
                     except Conflict:
                         continue
                     except Exception:
                         LOGGER.warning("Unable to refresh GitHub status for run %s", run_id)
-            except Exception:
-                LOGGER.exception("Unable to list Factory drafts for GitHub status refresh")
-            if self.halt.is_set():
-                return
-            self.github_wakeup.wait(GITHUB_SYNC_INTERVAL)
+                delay = GITHUB_SYNC_INTERVAL
+                if len(pending) < self.github_lanes and not self.halt.is_set():
+                    try:
+                        with self.connect() as db:
+                            drafts = db.execute("""SELECT runs.id,runs.project_id FROM runs
+                                JOIN projects ON projects.id=runs.project_id
+                                WHERE runs.state IN ('draft','awaiting_ci') AND projects.status='active'
+                                ORDER BY (runs.state='awaiting_ci') DESC, runs.rowid""").fetchall()
+                        with self.github_requests_guard:
+                            requests, self.github_requests = self.github_requests, set()
+                        now = time.monotonic()
+                        next_poll = {
+                            run_id: next_poll[run_id] for run_id, project_id in drafts
+                            if run_id in next_poll and (run_id, None) not in requests
+                            and (None, project_id) not in requests
+                        }
+                        for run_id, _ in drafts:
+                            if len(pending) >= self.github_lanes or self.halt.is_set():
+                                break
+                            if run_id in pending:
+                                continue
+                            due = next_poll.get(run_id, now)
+                            if due > now:
+                                delay = min(delay, due - now)
+                                continue
+                            next_poll[run_id] = now + GITHUB_SYNC_INTERVAL
+                            future = lanes.submit(self.merge_or_sync, run_id, "sync", active_only=True)
+                            pending[run_id] = future
+                            future.add_done_callback(lambda _: self.github_wakeup.set())
+                    except Exception:
+                        LOGGER.exception("Unable to schedule Factory drafts for GitHub status refresh")
+                if not self.halt.is_set():
+                    self.github_wakeup.wait(delay)
 
     def recover_fences(self, scopes):
         with self.connect(True) as db:

@@ -186,7 +186,7 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(self.engine.step())
         self.assertEqual(self.tasks(pid)["tags"]["run"]["state"], "queued")
 
-    def test_parent_sync_waits_for_child_publication_receipt(self):
+    def test_parent_sync_reads_during_child_publication_but_applies_after_its_receipt(self):
         pid = self.create("pr", stack=True)
         self.engine.project_action(pid, "approve", 1)
         for _ in range(50):
@@ -225,7 +225,10 @@ class EngineTests(unittest.TestCase):
                 self.assertTrue(publication_entered.wait(5))
                 syncing = executor.submit(sync_parent)
                 self.assertTrue(sync_started.wait(5))
-                self.assertFalse(forge_status_started.wait(0.25))
+                self.assertTrue(forge_status_started.wait(3))
+                self.assertFalse(syncing.done())
+                self.assertEqual(self.engine.detail(parent["id"])["run"]["state"], "draft")
+                self.assertEqual(self.engine.detail(child["id"])["run"]["state"], "publish")
             finally:
                 release_publication.set()
             self.assertTrue(publishing.result(timeout=5))

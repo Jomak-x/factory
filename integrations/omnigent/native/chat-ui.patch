@@ -56,7 +56,7 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..ac06d69
+index 0000000..c6eb097
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
 @@ -0,0 +1,1020 @@
@@ -942,7 +942,7 @@ index 0000000..ac06d69
 +            {supported.accounts && <FactoryAccountInfo catalog={supported.accounts} />}
 +          </FactoryChatEditorBody>
 +          {error && (
-+            <p role="alert" className="border-border border-t px-4 py-2 text-sm text-destructive">
++            <p role="alert" className="border-border border-t px-4 py-2 text-sm text-destructive wrap-anywhere">
 +              {error.message}
 +            </p>
 +          )}
@@ -1082,7 +1082,7 @@ index 0000000..ac06d69
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..a87e391
+index 0000000..6757eef
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
 @@ -0,0 +1,516 @@
@@ -1344,7 +1344,7 @@ index 0000000..a87e391
 +        </a>
 +      </Button>
 +      {review.isError && (
-+        <p role="alert" className="w-full text-sm text-destructive">
++        <p role="alert" className="w-full text-sm text-destructive wrap-anywhere">
 +          {review.error.message.slice(0, 300)}
 +        </p>
 +      )}
@@ -1604,7 +1604,7 @@ index 0000000..a87e391
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..1fcc0c7
+index 0000000..6f05f5c
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
 @@ -0,0 +1,1071 @@
@@ -2377,7 +2377,7 @@ index 0000000..1fcc0c7
 +        </div>
 +      )}
 +      {denial ? (
-+        <p role="alert" className="text-sm text-destructive">{denial}</p>
++        <p role="alert" className="text-sm text-destructive wrap-anywhere">{denial}</p>
 +      ) : thread.isError ? (
 +        <div className="space-y-2">
 +          <p role="alert" className="break-words text-sm text-destructive">
@@ -3355,7 +3355,7 @@ index 0000000..28f4724
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..96b8954
+index 0000000..2746f0f
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
 @@ -0,0 +1,743 @@
@@ -3794,7 +3794,7 @@ index 0000000..96b8954
 +  if (unavailable || (snapshotFailed && !suspension)) {
 +    return (
 +      <main data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
-+        className="mx-auto max-w-4xl space-y-3 px-4 pt-16">
++        className="mx-auto h-full min-h-0 w-full min-w-0 max-w-4xl space-y-3 overflow-y-auto px-4 pt-16 [overflow-wrap:anywhere]">
 +        <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
 +        {snapshotFailed ? (
 +          <>

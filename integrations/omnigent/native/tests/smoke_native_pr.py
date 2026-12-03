@@ -19,6 +19,7 @@ from unittest.mock import patch
 import httpx
 from playwright.sync_api import expect, sync_playwright
 
+from smoke_mobile_errors import check_source_errors
 from smoke_pr_observations import check_pr_observations
 from smoke_real_omnigent import free_port, readiness, service
 
@@ -421,6 +422,7 @@ def smoke(checkout, output):
                     expect(page.get_by_text("return 0", exact=True)).to_be_visible()
                     page.screenshot(path=output / "omnigent-native-pr-changes.png")
 
+                    check_source_errors(context, observed_source)
                     check_pr_observations(page, observed_source, projects[observed_source][0], PR_URL, HEAD_SHA, BASE_SHA, source_id)
                     check_pinned_run_on_poll(page, source_id, projects)
                     check_source_targets(page, source_id, projects, session_id)

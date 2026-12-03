@@ -4425,3 +4425,220 @@ index 0000000..3855a52
 +    </section>
 +  );
 +}
+diff --git a/web/src/hooks/usePullRequests.preferences.test.tsx b/web/src/hooks/usePullRequests.preferences.test.tsx
+index 9cfe9a7..a371783 100644
+--- a/web/src/hooks/usePullRequests.preferences.test.tsx
++++ b/web/src/hooks/usePullRequests.preferences.test.tsx
+@@ -4,7 +4,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
+ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+ import type { ReactNode } from "react";
+ import { afterEach, expect, it, vi } from "vitest";
+-import { useSetPullRequestPreference, type PullRequestInfo } from "./usePullRequests";
++import { useSetPullRequestPreference, useUpdatePullRequestLabels, type PullRequestInfo } from "./usePullRequests";
+
+ const PR_A = "https://github.com/acme/app/pull/1";
+ const PR_B = "https://github.com/acme/app/pull/2";
+@@ -66,3 +66,28 @@ it("forgets only that PR's account when a switch's reply fails", async () => {
+   expect(read(cached.prB[0])).toEqual(cached.prB[1]);
+   expect(read(cached.otherConversation[0])).toEqual(cached.otherConversation[1]);
+ });
++
++it("updates labels without making old PR revisions newer than another read", async () => {
++  const labels = [{ name: "docs", color: "dddddd", description: null }];
++  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ labels }))));
++  const client = new QueryClient();
++  const key = ["github-info", "conv_1", PR_A];
++  const session = ["github-info", "conv_1"];
++  const pageKey = ["pr-page-github-info", "conv_1", PR_A];
++  const previous = { selected_pr_url: PR_A, pr: { url: PR_A, head_sha: "old", labels: [] } };
++  client.setQueryData(key, previous, { updatedAt: 100 });
++  client.setQueryData(session, previous, { updatedAt: 110 });
++  client.setQueryData(pageKey, { ...previous, pr: { ...previous.pr, head_sha: "new" } }, { updatedAt: 200 });
++  const wrapper = ({ children }: { children: ReactNode }) => (
++    <QueryClientProvider client={client}>{children}</QueryClientProvider>
++  );
++  const { result } = renderHook(() => useUpdatePullRequestLabels("conv_1"), { wrapper });
++  await act(async () => {
++    await result.current.mutateAsync({ prUrl: PR_A, add: labels, remove: [] });
++  });
++  expect(client.getQueryData(key)).toMatchObject({ pr: { labels, head_sha: "old" } });
++  expect(client.getQueryData(session)).toMatchObject({ pr: { labels } });
++  expect(client.getQueryState(key)?.dataUpdatedAt).toBe(100);
++  expect(client.getQueryState(session)?.dataUpdatedAt).toBe(110);
++  expect(client.getQueryState(pageKey)?.dataUpdatedAt).toBe(200);
++});
+diff --git a/web/src/hooks/usePullRequests.ts b/web/src/hooks/usePullRequests.ts
+index a17d35b..f99dae3 100644
+--- a/web/src/hooks/usePullRequests.ts
++++ b/web/src/hooks/usePullRequests.ts
+@@ -1,3 +1,4 @@
++import { updatePullRequestMetadata } from "@/lib/pullRequestRecord";
+ import { createComment, type Comment } from "./useComments";
+ import { requestLocalReviewContext } from "@/lib/localReviewContext";
+ import { createStoredChoicePreference } from "@/lib/storedChoicePreference";
+@@ -864,7 +865,7 @@ export function useSetPullRequestPreference(conversationId: string | undefined)
+     // one is no longer known to be right; nothing shows it until the refetch does.
+     onError: (_error, body) => {
+       if (body.account === undefined) return;
+-      queryClient.setQueriesData<PullRequestInfo>(
++      updatePullRequestMetadata<PullRequestInfo>(queryClient,
+         { queryKey: ["github-info", conversationId] },
+         (info) =>
+           info && (!body.pr_url || info.selected_pr_url === body.pr_url)
+@@ -1358,7 +1359,7 @@ export function useUpdatePullRequestLabels(conversationId: string) {
+     onSuccess: async ({ labels }, change) => {
+       // A poll that started before the edit landed would bring the old labels back.
+       await queryClient.cancelQueries({ queryKey: infoKey });
+-      queryClient.setQueriesData<NormalizedPullRequestInfo>({ queryKey: infoKey }, (info) =>
++      updatePullRequestMetadata<NormalizedPullRequestInfo>(queryClient, { queryKey: infoKey }, (info) =>
+         info?.pr && info.selected_pr_url === change.prUrl
+           ? { ...info, pr: { ...info.pr, labels } }
+           : info,
+@@ -1570,7 +1571,7 @@ export function useUpdatePullRequestReviewers(conversationId: string) {
+     onSuccess: async ({ reviewers }, change) => {
+       // A poll that started before the edit landed would bring the old reviewers back.
+       await queryClient.cancelQueries({ queryKey: infoKey });
+-      queryClient.setQueriesData<NormalizedPullRequestInfo>({ queryKey: infoKey }, (info) =>
++      updatePullRequestMetadata<NormalizedPullRequestInfo>(queryClient, { queryKey: infoKey }, (info) =>
+         info?.pr && info.selected_pr_url === change.prUrl
+           ? { ...info, pr: { ...info.pr, reviewers } }
+           : info,
+@@ -1610,7 +1611,7 @@ export function useUpdatePullRequestDetails(conversationId: string) {
+     onSuccess: async ({ title, body }, change) => {
+       // A poll that started before the edit landed would bring the old text back.
+       await queryClient.cancelQueries({ queryKey: infoKey });
+-      queryClient.setQueriesData<NormalizedPullRequestInfo>({ queryKey: infoKey }, (info) =>
++      updatePullRequestMetadata<NormalizedPullRequestInfo>(queryClient, { queryKey: infoKey }, (info) =>
+         info?.pr && info.selected_pr_url === change.prUrl
+           ? { ...info, pr: { ...info.pr, title, body } }
+           : info,
+@@ -1753,7 +1754,7 @@ export function usePullRequestCommentComposer(
+         );
+         void queryClient.invalidateQueries({ queryKey });
+       } else {
+-        queryClient.setQueriesData<PullRequestInfo>({ queryKey }, (info) =>
++        updatePullRequestMetadata<PullRequestInfo>(queryClient, { queryKey }, (info) =>
+           info?.pr && info.selected_pr_url === targetPrUrl
+             ? {
+                 ...info,
+diff --git a/web/src/hooks/useSessionPullRequests.ts b/web/src/hooks/useSessionPullRequests.ts
+index ee9611e..8707039 100644
+--- a/web/src/hooks/useSessionPullRequests.ts
++++ b/web/src/hooks/useSessionPullRequests.ts
+@@ -1,5 +1,6 @@
+ // A session's linked PRs as the server stores them, which answer while the host is offline.
+
++import { updatePullRequestMetadata } from "@/lib/pullRequestRecord";
+ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+ import { useEffect } from "react";
+ import type { ServerInfo } from "@/lib/capabilities";
+@@ -194,7 +195,7 @@ export function useUnlinkSessionPr(conversationId: string) {
+           synced: page.synced === true,
+         });
+       }
+-      queryClient.setQueriesData<PullRequestInfo>({ queryKey: infoKey }, (info) =>
++      updatePullRequestMetadata<PullRequestInfo>(queryClient, { queryKey: infoKey }, (info) =>
+         info?.prs
+           ? {
+               ...info,
+diff --git a/web/src/lib/pullRequestRecord.ts b/web/src/lib/pullRequestRecord.ts
+index 6d2285d..938c5f0 100644
+--- a/web/src/lib/pullRequestRecord.ts
++++ b/web/src/lib/pullRequestRecord.ts
+@@ -5,6 +5,20 @@
+
+ import type { Query, QueryClient, QueryFilters, QueryKey } from "@tanstack/react-query";
+
++/** Apply a metadata-only reply without giving retained PR revisions a new read time. */
++export function updatePullRequestMetadata<T>(
++  client: QueryClient,
++  filters: QueryFilters,
++  update: (current: T | undefined) => T | undefined,
++) {
++  for (const query of client.getQueryCache().findAll(filters)) {
++    client.setQueryData<T>(query.queryKey, (current) => {
++      const next = update(current);
++      return current === next ? undefined : next;
++    }, { updatedAt: query.state.dataUpdatedAt });
++  }
++}
++
+ /** The read families a PR's record holds. */
+ export type PullRequestReadFamily =
+   | "pr-page-github-info"
+diff --git a/web/src/newPullRequestPage/hooks/usePullRequests.ts b/web/src/newPullRequestPage/hooks/usePullRequests.ts
+index 5c0c041..53ce234 100644
+--- a/web/src/newPullRequestPage/hooks/usePullRequests.ts
++++ b/web/src/newPullRequestPage/hooks/usePullRequests.ts
+@@ -74,6 +74,7 @@ import {
+ } from "@tanstack/react-query";
+ import type { ReviewThread, ReviewThreadAnchor } from "@/lib/pullRequestReviewThreads";
+ import {
++  updatePullRequestMetadata,
+   pullRequestRecordKey,
+   pullRequestRecordRead,
+   invalidateSessionPullRequest,
+@@ -1392,7 +1393,7 @@ export function useSetPullRequestPreference(conversationId: string | undefined)
+     // one is no longer known to be right; nothing shows it until the refetch does.
+     onError: (_error, body) => {
+       if (body.account === undefined) return;
+-      queryClient.setQueriesData<PullRequestInfo>(
++      updatePullRequestMetadata<PullRequestInfo>(queryClient,
+         { queryKey: ["pr-page-github-info", conversationId] },
+         (info) =>
+           info && (!body.pr_url || info.selected_pr_url === body.pr_url)
+@@ -2306,6 +2307,7 @@ export function usePullRequestLifecycleChange(
+       await patchPullRequestField(queryClient, {
+         conversationId,
+         prUrl: change.prUrl,
++        observedState: true,
+         patch: (pr) => (pr.state === "MERGED" ? pr : { ...pr, state: result.state }),
+       });
+       await refreshAfterMergeChange(queryClient, conversationId, change.prUrl);
+@@ -2393,11 +2395,13 @@ function useLifecycleWrite<Change extends { prUrl: string }, Answer extends { pr
+         for (const query of queryClient.getQueryCache().findAll({ queryKey: infoKey })) {
+           if (query.state.dataUpdatedAt > change.sentAt) continue;
+           queryClient.setQueryData<NormalizedPullRequestInfo>(query.queryKey, (info) => {
+-            if (!info?.pr || info.selected_pr_url !== change.prUrl) return info;
+-            if (info.pr.state !== "OPEN") return info;
++            if (!info?.pr || info.selected_pr_url !== change.prUrl) return undefined;
++            if (info.pr.state !== "OPEN") return undefined;
+             const next = patch(info.pr, answer, change);
+-            return next ? { ...info, pr: next } : info;
+-          });
++            return next ? { ...info, pr: next } : undefined;
++          }, operation === "pull_request_auto_merge_enable" || operation === "pull_request_auto_merge_disable"
++            ? { updatedAt: query.state.dataUpdatedAt }
++            : undefined);
+         }
+       }
+       // The answer is never the last word: the PR is read again either way.
+@@ -3281,9 +3285,11 @@ async function patchPullRequestField(
+     conversationId,
+     prUrl,
+     patch,
++    observedState,
+   }: {
+     conversationId: string;
+     prUrl: string;
++    observedState?: boolean;
+     patch:
+       | ((pr: NonNullable<NormalizedPullRequestInfo["pr"]>) => NormalizedPullRequestInfo["pr"])
+       | null;
+@@ -3296,9 +3302,13 @@ async function patchPullRequestField(
+     void queryClient.invalidateQueries({ queryKey: infoKey });
+     return;
+   }
+-  queryClient.setQueriesData<NormalizedPullRequestInfo>({ queryKey: infoKey }, (info) =>
+-    info?.pr && info.selected_pr_url === prUrl ? { ...info, pr: patch(info.pr) } : info,
+-  );
++  const update = (info: NormalizedPullRequestInfo | undefined) =>
++    info?.pr && info.selected_pr_url === prUrl ? { ...info, pr: patch(info.pr) } : info;
++  if (observedState) {
++    queryClient.setQueriesData<NormalizedPullRequestInfo>({ queryKey: infoKey }, update);
++  } else {
++    updatePullRequestMetadata(queryClient, { queryKey: infoKey }, update);
++  }
+ }
+
+ /** Clear a draft after its write, unless the user changed it since sending. */

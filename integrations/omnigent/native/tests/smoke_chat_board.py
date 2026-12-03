@@ -466,7 +466,9 @@ def check_pending_replies(context, origin):
 
         held_send("Retry once")
         release(fail=True)
-        expect(surface.get_by_text("Reply confirmation unavailable", exact=True)).to_be_visible()
+        expect(page.get_by_role("dialog", name="Task detail").get_by_role("alert")).to_have_text(
+            "Reply confirmation unavailable"
+        )
         expect(editor).to_have_value("Retry once")
         send.click()
         expect(editor).to_have_value("")

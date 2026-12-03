@@ -253,6 +253,39 @@ class ParallelVerificationTests(TestCase):
         self.assertEqual(self.proofs(run_id), [])
         self.assertEqual(self.live.published, [])
 
+    def test_check_error_after_pause_keeps_verification_resumable(self):
+        self.start()
+        run_id, = self.send(demo.TASKS[1])
+        before = self.advance(run_id, "verify")
+        gate, _ = self.dispatch("names", error=RuntimeError("Fixture check error"))
+        self.controller.project_action(before["project_id"], "pause")
+        self.assertTrue(gate.interrupted())
+        self.retire(gate)
+        self.assertFalse(self.controller.step())
+        self.assertEqual(self.row(run_id)["state"], "verify")
+        self.assertEqual(self.proofs(run_id), [])
+        self.controller.project_action(before["project_id"], "resume")
+        self.advance(run_id, "draft")
+        proof, = self.proofs(run_id)
+        self.assertEqual(proof["candidate_sha"], before["candidate_sha"])
+
+    def test_timing_write_failure_does_not_reserve_the_verifier_forever(self):
+        self.start()
+        run_id, = self.send(demo.TASKS[1])
+        self.advance(run_id, "verify")
+        with self.controller.connect(True) as db:
+            db.execute("""CREATE TRIGGER fixture_drop_verify_timing BEFORE INSERT ON stage_samples
+                WHEN new.stage='verify' BEGIN SELECT RAISE(ABORT, 'Fixture timing write failed'); END""")
+        gate, _ = self.dispatch("names")
+        self.retire(gate)
+        self.assertEqual(self.row(run_id)["state"], "review")
+        with self.controller.connect(True) as db:
+            db.execute("DROP TRIGGER fixture_drop_verify_timing")
+        with self.assertLogs("factory.engine", level="ERROR") as logs:
+            self.advance(run_id, "draft")
+        self.assertIn("Fixture timing write failed", "\n".join(logs.output))
+        self.assertEqual(self.live.published, [run_id])
+
     def test_failed_teardown_preserves_pending_takeover_and_blocks_publication(self):
         self.start()
         ready, = self.send(demo.TASKS[1])
@@ -265,8 +298,10 @@ class ParallelVerificationTests(TestCase):
         self.controller.run_action(verifying, "takeover")
         self.assertFalse(self.controller.step())
         self.assertEqual(self.live.published, [])
-        self.retire(gate)
-        self.assertFalse(self.controller.step())
+        # A slow manual forge lookup can still hold the publication lock.
+        with self.controller.publish_guard:
+            self.retire(gate)
+            self.assertFalse(self.controller.step())
         self.assertEqual(self.live.published, [])
         self.assertEqual(self.proofs(verifying), [])
         self.assertEqual(self.row(ready)["state"], "publish")

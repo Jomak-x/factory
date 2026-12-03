@@ -1,0 +1,189 @@
+"""Exercise the bridge boundary and the actual Factory controller."""
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import httpx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from factory.app import make_app
+from omnigent_factory_board.routes import Settings, create_board_router
+
+
+ORIGIN = "https://operator.example"
+PASSWORD = "test-only-long-factory-password"
+OWNER = "board-owner"
+
+
+class AuthFixture:
+    def get_user_id(self, request):
+        return request.cookies.get("actor")
+
+
+class RouterTests(unittest.TestCase):
+    def setUp(self):
+        self.data = tempfile.TemporaryDirectory()
+        self.addCleanup(self.data.cleanup)
+        self.settings = Settings(OWNER, ORIGIN, "http://127.0.0.1:3700", "factory", PASSWORD)
+        with patch.dict("os.environ", {"FACTORY_PASSWORD": PASSWORD}):
+            self.factory = make_app(root=self.data.name, config={}, worker=False)
+        controller = TestClient(self.factory)
+        self.enterContext(controller)
+        self.client = self.bridge_client(httpx.ASGITransport(app=self.factory))
+        self.headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Board": "1"}
+        self.client.cookies.set("actor", OWNER)
+
+    def bridge_client(self, transport):
+        bridge = FastAPI()
+        bridge.include_router(create_board_router(
+            self.settings, AuthFixture(), transport=transport,
+            owns_chat=lambda actor, chat: actor == OWNER and chat in {"conv_first", "d" * 32}
+        ), prefix="/v1")
+        return self.enterContext(TestClient(bridge))
+
+    def call(self, operation, **fields):
+        return self.client.post(
+            "/v1/extensions/factory-board", headers=self.headers, json={"operation": operation, **fields}
+        )
+
+    def test_authority_and_origin_gates(self):
+        self.client.cookies.clear()
+        self.assertEqual(self.call("state").status_code, 401)
+        self.client.cookies.set("actor", "second-user")
+        self.assertEqual(self.call("state").status_code, 403)
+        self.client.cookies.set("actor", OWNER)
+        self.headers["Origin"] = "https://untrusted.example"
+        self.assertEqual(self.call("state").status_code, 403)
+        self.headers = {"Origin": ORIGIN}
+        self.assertEqual(self.call("state").status_code, 403)
+
+    def test_only_fixed_operations(self):
+        self.assertEqual(self.call("state", path="/api/stage").status_code, 422)
+        self.assertEqual(self.call("stage").status_code, 422)
+        self.assertEqual(self.call("getRun", id="0123456789ab/../../stage").status_code, 422)
+        self.assertEqual(self.call("state", body={"url": "http://example.com"}).status_code, 422)
+        self.assertEqual(self.call("state", id="0123456789ab").status_code, 422)
+        reply = self.client.post(
+            "/v1/extensions/factory-board",
+            headers={**self.headers, "Content-Type": "application/json"},
+            content=b"x" * (64 * 1024 + 1),
+        )
+        self.assertEqual(reply.status_code, 413)
+
+    def test_no_redirect_or_error_secret(self):
+        seen = []
+
+        def response(request):
+            seen.append(str(request.url))
+            return httpx.Response(307, headers={"Location": "http://example.com/private"})
+
+        self.client = self.bridge_client(httpx.MockTransport(response))
+        self.client.cookies.set("actor", OWNER)
+        reply = self.call("state")
+        self.assertEqual(reply.status_code, 502)
+        self.assertEqual(seen, ["http://127.0.0.1:3700/api/state"])
+        self.assertNotIn(PASSWORD, reply.text)
+
+    def test_real_controller_plan_approval_and_review(self):
+        reply = self.call("createProject", body={
+            "title": "Publish through native board", "goal": "Fix orders", "mode": "pr"
+        })
+        self.assertEqual(reply.status_code, 201, reply.text)
+        project = reply.json()
+        state = self.call("state").json()
+        self.assertEqual(state["projects"][0]["status"], "planning")
+        approval = self.call("projectAction", id=project["id"], body={"action": "approve", "revision": 1})
+        self.assertEqual(approval.status_code, 200, approval.text)
+
+        for _ in range(100):
+            if not self.factory.state.service.step():
+                break
+        run = self.call("state").json()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(run["state"], "draft")
+        detail = self.call("getRun", id=run["id"]).json()
+        self.assertEqual(sum(event["kind"] == "challenge" for event in detail["events"]), 2)
+        self.assertEqual(self.call("getDraft", id=run["id"]).json()["commit"], run["candidate_sha"])
+        self.assertTrue(self.call("metrics").json()["checks"]["receipts"])
+
+    def test_native_chat_pins_revision_and_returns_exact_commit(self):
+        headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        first = "/v1/extensions/factory-chat/conv_first"
+        second = "/v1/extensions/factory-chat/" + "d" * 32
+
+        def submit(path, **fields):
+            response = self.client.post(path, headers=headers, json=fields)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        self.assertEqual(self.client.post(first, headers=self.headers, json={"action": "state"}).status_code, 403)
+        self.assertEqual(self.client.post(
+            "/v1/extensions/factory-chat/conv_nonowner", headers=headers, json={"action": "state"}
+        ).status_code, 404)
+        plan = {"title": "Fix order totals", "goal": "Preserve non-empty totals", "mode": "pr"}
+        request_id = "412bc98df02a424cadcf9a7549786ff6"
+        staged = submit(first, action="stage", plan=plan, request_id=request_id)["projects"][0]
+        self.assertEqual(submit(first, action="stage", plan=plan, request_id=request_id)["projects"], [staged])
+        conflicting_request = self.client.post(first, headers=headers, json={
+            "action": "stage", "plan": {**plan, "goal": "Different scope"}, "request_id": request_id,
+        })
+        self.assertEqual(conflicting_request.status_code, 409, conflicting_request.text)
+        self.assertEqual(submit(second, action="state")["projects"], [])
+        foreign = self.client.post(second, headers=headers, json={
+            "action": "send", "project_id": staged["id"], "revision": staged["revision"],
+        })
+        self.assertEqual(foreign.status_code, 404, foreign.text)
+        self.assertFalse(self.factory.state.service.step())
+        edited = submit(first, action="stage", plan={**plan, "goal": "Treat a missing list as zero"},
+                        project_id=staged["id"], revision=staged["revision"])["projects"][0]
+        self.assertEqual(edited["revision"], 2)
+        frozen = edited["chat_snapshot"]["base_sha"]
+        self.assertEqual(len(frozen), 40)
+        stale = self.client.post(first, headers=headers, json={
+            "action": "send", "project_id": staged["id"], "revision": staged["revision"],
+        })
+        self.assertEqual(stale.status_code, 409, stale.text)
+        submit(first, action="send", project_id=staged["id"], revision=edited["revision"])
+        submit(first, action="send", project_id=staged["id"], revision=edited["revision"])
+        self.assertTrue(self.factory.state.service.step())
+        submit(first, action="pause", project_id=staged["id"])
+        self.assertFalse(self.factory.state.service.step())
+        submit(first, action="resume", project_id=staged["id"])
+        for _ in range(24):
+            if not self.factory.state.service.step():
+                break
+        run = submit(first, action="state")["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(run["state"], "draft")
+        self.assertEqual(run["base_sha"], frozen)
+        final = [event["data"] for event in run["events"] if event["kind"] == "verification"][-1]
+        self.assertTrue(final["passed"])
+        self.assertEqual(final["candidate_sha"], run["pr"]["commit"])
+        self.assertTrue(any(event["kind"] == "challenge" for event in run["events"]))
+        self.assertNotIn("output", final["candidate"][0])
+        follow_up = submit(first, action="follow_up", project_id=staged["id"],
+                           plan={**plan, "mode": "plan"})["projects"][0]
+        self.assertEqual(follow_up["parent_project_id"], staged["id"])
+        self.assertIsNone(follow_up["approved_revision"])
+
+    def test_native_board_uses_server_actor_and_chat_scope(self):
+        headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1", "X-Factory-Actor": "spoofed"}
+        first = "/v1/extensions/factory-chat/conv_first/board"
+        second = "/v1/extensions/factory-chat/" + "d" * 32 + "/board"
+        created = self.client.post(first, headers=headers, json={
+            "action": "create", "title": "Prove the finding", "description": "Reproduce first",
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        task = created.json()["task"]
+        thread = self.client.post(first, headers=headers, json={"action": "state", "task_id": task["id"]})
+        self.assertEqual(thread.json()["thread"]["notes"][0]["actor"], OWNER)
+        isolated = self.client.post(second, headers=headers, json={"action": "state"})
+        self.assertEqual(isolated.json()["tasks"], [])
+
+    def test_external_factory_origins_are_rejected(self):
+        for uri in ("http://example.com:3700", "http://127.0.0.1:3700/path", "https://name@127.0.0.1:3700"):
+            with self.subTest(uri=uri), self.assertRaises(ValueError):
+                Settings(OWNER, ORIGIN, uri, "factory", PASSWORD).validate()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,19 @@
+[Unit]
+Description=Private Factory MLflow tracking
+
+[Service]
+Type=exec
+StateDirectory=factory-mlflow
+StateDirectoryMode=0700
+WorkingDirectory=%S/factory-mlflow
+Environment=MLFLOW_DISABLE_TELEMETRY=true
+Environment=MLFLOW_DISABLE_AGENT_HINT=1
+UnsetEnvironment=OTEL_EXPORTER_OTLP_ENDPOINT OTEL_EXPORTER_OTLP_TRACES_ENDPOINT OTEL_EXPORTER_OTLP_HEADERS OTEL_EXPORTER_OTLP_TRACES_HEADERS
+ExecStart=%h/.local/share/factory/mlflow-venv/bin/mlflow server --host 127.0.0.1 --port 3101 --workers 1 --backend-store-uri sqlite:///%S/factory-mlflow/mlflow.sqlite3 --default-artifact-root file://%S/factory-mlflow/artifacts --no-serve-artifacts --allowed-hosts 127.0.0.1:3101,localhost:3101
+Restart=on-failure
+RestartSec=4
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

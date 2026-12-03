@@ -1,0 +1,13 @@
+# Merge this tools entry into a trusted Omnigent planning agent spec.
+# Install factory-stage-mcp in the runner's environment.
+tools:
+  factory:
+    type: mcp
+    command: factory-stage-mcp
+    env:
+      FACTORY_URL: "${FACTORY_URL}"
+      FACTORY_STAGE_TOKEN: "${FACTORY_STAGE_TOKEN}"
+      # Enable with the operator-installed native Factory board.
+      # FACTORY_APPROVAL_PAGE: "${FACTORY_APPROVAL_PAGE}"
+    tools:
+      - stage_factory_plan

@@ -1,0 +1,274 @@
+import hashlib
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from factory.chat import ChatFactory
+from factory.engine import Conflict, Controller
+from factory.gitops import Interrupted, TransientFailure, WorkerFenceError, git
+from factory.profiles import Profiles
+
+
+class OperationsTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.controller = Controller(self.root / "runtime")
+
+    def start(self, mode="pr", **extra):
+        request = {"title": "Reliability", "goal": "Preserve non-empty orders", "mode": mode, **extra}
+        plan = self.controller.create(request)
+        self.controller.project_action(plan["id"], "approve", plan["revision"])
+        return plan["id"]
+
+    def current(self):
+        return self.controller.state()["projects"][0]["tasks"][0]["run"]
+
+    def advance_to_verification(self):
+        self.assertTrue(self.controller.step())
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "verify")
+
+    def test_chat_question_retains_partial_edits_and_requires_the_current_question(self):
+        project = self.controller.create({
+            "title": "Handle missing order items", "goal": "Preserve non-empty orders", "mode": "pr",
+        }, "conv_orders")
+        self.controller.project_action(project["id"], "approve", project["revision"])
+        base = git(self.controller.repo, "rev-parse", "HEAD")
+        calls = []
+
+        def build(work, task, prompt, interrupted, **options):
+            source = work / "orders.py"
+            calls.append(prompt)
+            if len(calls) == 1:
+                source.write_text(source.read_text().replace("sum(items)", "sum(items or [])"))
+                return {"reply": {"question": "Should missing items count as zero?"}}
+            self.assertIn("sum(items or [])", source.read_text())
+            self.assertIn("Yes, preserve normal totals.", prompt)
+            return {}
+
+        self.controller.live = SimpleNamespace(base_branch="main", prepare=lambda: base, build=build, config={})
+        self.assertTrue(self.controller.step())
+        self.assertTrue(self.controller.step())
+        run = self.current()
+        self.assertEqual(run["state"], "needs_you")
+        self.assertIsNone(run["candidate_sha"])
+        detail = self.controller.detail(run["id"])
+        question = next(item["data"] for item in detail["events"] if item["kind"] == "question")
+        self.assertIsNotNone(question["workspace_sha"])
+        self.assertFalse(self.controller.step())
+        with self.assertRaises(Conflict):
+            self.controller.answer_question(run["id"], "e" * 12, "Ignore stale question.")
+        self.controller.answer_question(run["id"], question["question_id"], "Yes, preserve normal totals.")
+        with self.assertRaises(Conflict):
+            self.controller.answer_question(run["id"], question["question_id"], "Duplicate")
+        self.assertTrue(self.controller.step())
+        final = self.current()
+        self.assertEqual(final["id"], run["id"])
+        self.assertEqual(final["state"], "verify")
+        self.assertEqual(git(self.controller.repo, "rev-parse", f"{final['candidate_sha']}^"), base)
+
+    def test_managed_takeover_hands_back_the_current_fenced_edit(self):
+        self.start()
+        run_id = self.current()["id"]
+        base = git(self.controller.repo, "rev-parse", "HEAD")
+
+        def build(work, task, prompt, interrupted, on_session=None, capture_interrupted=None):
+            (work / "orders.py").write_text("def total(items):\n    return sum(items or [])\n")
+            self.controller.run_action(run_id, "takeover")
+            self.assertTrue(interrupted())
+            self.assertTrue(capture_interrupted())
+            raise Interrupted()
+
+        self.controller.live = SimpleNamespace(
+            base_branch="main", config={}, prepare=lambda: base, build=build, omnigent=object(),
+        )
+        self.assertTrue(self.controller.step())
+        self.assertTrue(self.controller.step())
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "taken_over")
+        workspace = self.controller.takeover_path(run_id)
+        self.assertIn("sum(items or [])", (workspace / "orders.py").read_text())
+        self.assertNotEqual(git(workspace, "rev-parse", "HEAD"), base)
+
+    def test_takeover_preserves_late_edits_in_a_separate_workspace_per_attempt(self):
+        self.start()
+        run_id = self.current()["id"]
+        base = git(self.controller.repo, "rev-parse", "HEAD")
+        with self.assertRaisesRegex(Conflict, "pin a base"):
+            self.controller.run_action(run_id, "takeover")
+
+        def build(work, task, prompt, interrupted, **options):
+            attempt = self.current()["attempt"]
+            (work / "orders.py").write_text(f"# Managed attempt {attempt}\ndef total(items):\n    return sum(items or [])\n")
+            if attempt == 0:
+                self.controller.run_action(run_id, "takeover")
+            return {}
+
+        self.controller.live = SimpleNamespace(
+            base_branch="main", config={}, prepare=lambda: base, build=build, omnigent=object(),
+        )
+        for _ in range(3):
+            self.assertTrue(self.controller.step())
+        first = self.controller.takeover_path(run_id)
+        self.assertEqual(self.current()["state"], "taken_over")
+        self.assertIn("Managed attempt 0", (first / "orders.py").read_text())
+        (first / "operator-notes.txt").write_text("Keep the first handback intact.\n")
+
+        self.controller.run_action(run_id, "retry")
+        update = self.controller.update
+
+        def stop_before_receipt(run, kind, message, **fields):
+            if kind == "candidate":
+                self.controller.run_action(run_id, "takeover")
+            return update(run, kind, message, **fields)
+
+        with patch.object(self.controller, "update", side_effect=stop_before_receipt):
+            for _ in range(3):
+                self.assertTrue(self.controller.step())
+        second = self.controller.takeover_path(run_id, 1)
+        self.assertEqual(self.current()["state"], "taken_over")
+        self.assertIn("Managed attempt 1", (second / "orders.py").read_text())
+        self.assertIn("Managed attempt 0", (first / "orders.py").read_text())
+        self.assertTrue((first / "operator-notes.txt").is_file())
+        (second / "orders.py").write_text((second / "orders.py").read_text() + "# Operator review\n")
+        self.controller.reverify_takeover(run_id)
+        final = self.current()
+        self.assertEqual(final["state"], "verify")
+        reviewed = git(self.controller.repo, "show", f"{final['candidate_sha']}:orders.py")
+        self.assertIn("Managed attempt 1", reviewed)
+        self.assertIn("Operator review", reviewed)
+
+    def test_changed_remote_base_withholds_the_chat_verification(self):
+        project = self.controller.create({
+            "title": "Fix totals", "goal": "Keep the approved base", "mode": "pr",
+        }, "conv_orders")
+        self.controller.project_action(project["id"], "approve", project["revision"])
+        for _ in range(22):
+            if not self.controller.step():
+                break
+        run = self.current()
+        self.assertEqual(run["state"], "draft")
+        self.controller.live = SimpleNamespace(
+            base_branch=run["base_branch"], repository="fixture/orders", config={},
+            verify_checks=[], verifier_image="fixture",
+            status=lambda pr: {**pr, "base_sha": "a" * 40, "ci": "passed"},
+        )
+        self.controller.run_action(run["id"], "sync")
+        displayed = ChatFactory(self.controller, "conv_orders").state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(displayed["state"], "needs_you")
+        self.assertEqual(displayed["pr"]["ci"], "stale")
+        self.assertIsNone(displayed["candidate_sha"])
+        self.assertEqual(self.current()["candidate_sha"], run["candidate_sha"])
+
+    def test_renew_keeps_the_pinned_candidate_and_approved_revision(self):
+        project_id = self.start()
+        self.advance_to_verification()
+        original = self.current()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET approved_at=0 WHERE id=?", (project_id,))
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["budget_stage"], "verify")
+        self.controller.project_action(project_id, "renew", minutes=15)
+        self.assertEqual(self.current()["state"], "verify")
+        self.assertEqual(self.current()["candidate_sha"], original["candidate_sha"])
+        project = self.controller.state()["projects"][0]
+        self.assertEqual(project["approved_revision"], 1)
+        self.assertEqual(project["approved_at"], 0)
+        self.assertGreater(project["budget_renewed_at"], project["approved_at"])
+
+    def test_stop_blocks_unstarted_jobs_and_fences_active_job(self):
+        project_id = self.start("auto")
+        self.advance_to_verification()
+        self.controller.project_action(project_id, "stop")
+        project = self.controller.state()["projects"][0]
+        self.assertEqual(project["status"], "complete")
+        self.assertEqual([task["run"]["state"] for task in project["tasks"]],
+                         ["stopping", "cancelled", "cancelled"])
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "cancelled")
+        with self.assertRaises(Conflict):
+            self.controller.run_action(self.current()["id"], "retry")
+
+    def test_worker_fence_failure_blocks_retries_until_verified_recovery(self):
+        self.start()
+        self.advance_to_verification()
+        run_id = self.current()["id"]
+
+        def cannot_stop(*args):
+            self.controller.run_action(run_id, "takeover")
+            raise WorkerFenceError("stop fence failed")
+
+        with patch.object(self.controller, "verify", cannot_stop):
+            self.assertTrue(self.controller.step())
+        detail = self.controller.detail(run_id)
+        self.assertEqual((detail["run"]["state"], detail["run"]["worker_fence"]), ("needs_you", "docker"))
+        self.assertIn("quarantined", self.controller.metrics()["worker"]["last_error"])
+        self.assertFalse(self.controller.step())
+        with self.assertRaises(Conflict):
+            self.controller.run_action(run_id, "retry")
+        self.controller.recover_fences(("docker",))
+        self.assertIsNone(self.controller.detail(run_id)["run"]["worker_fence"])
+
+    def test_transient_retry_is_durable_and_keeps_the_same_candidate(self):
+        self.start()
+        self.advance_to_verification()
+        run_id = self.current()["id"]
+        old_sha = self.current()["candidate_sha"]
+        with patch.object(self.controller, "verify", side_effect=TransientFailure("Temporary gateway failure")):
+            self.assertTrue(self.controller.step())
+        self.controller = Controller(self.root / "runtime")
+        self.assertFalse(self.controller.step())
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET retry_after=0 WHERE id=?", (run_id,))
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["candidate_sha"], old_sha)
+        metrics = self.controller.metrics()
+        self.assertEqual(metrics["event_counts"]["infra_retry"], 1)
+        self.assertEqual(metrics["checks"]["receipts"], 1)
+        self.assertEqual(next(stage["count"] for stage in metrics["stages"] if stage["stage"] == "verify"), 2)
+
+    def test_verified_profile_change_blocks_work_until_new_approval(self):
+        skills = self.root / "skills"
+        skill = skills / "evidence" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: evidence\ndescription: Check the proof.\n---\nReview tests.\n")
+        skill_entry = {"file": "evidence/SKILL.md", "sha256": hashlib.sha256(skill.read_bytes()).hexdigest(),
+                       "roles": ["reviewer"]}
+        config = {"skills_dir": str(skills), "profiles": {"quality": {"skills": [skill_entry]}}}
+        registry = Profiles(config)
+        self.assertEqual(registry.instructions("quality", "builder"), "")
+        self.assertIn("Review tests", registry.instructions("quality", "reviewer"))
+        self.controller = Controller(self.root / "runtime", profiles=registry)
+        self.start(profile="quality")
+        skill.write_text(skill.read_text().replace("Review tests", "Add reproduction steps"))
+        with self.assertRaisesRegex(ValueError, "Skill changed after approval"):
+            Profiles(config)
+        skill_entry["sha256"] = hashlib.sha256(skill.read_bytes()).hexdigest()
+        self.controller = Controller(self.root / "runtime", profiles=Profiles(config))
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "needs_you")
+        self.assertIn("skill profile", self.current()["error"])
+
+    def test_native_review_attachment_can_recover_without_reopening_the_draft(self):
+        linked = {"review_session_id": "review", "review_session_url": "https://fixture.invalid/c/review"}
+        attach = Mock(side_effect=[RuntimeError("internal fixture failure"), linked])
+        self.controller.live = SimpleNamespace(
+            omnigent=SimpleNamespace(review_session_id="review", attach_pr=attach)
+        )
+        draft = {"url": "https://github.com/example/demo/pull/1", "state": "open", "number": 1, "commit": "a" * 40}
+        failed = self.controller.native_review(draft, None)
+        self.assertEqual(failed["commit"], draft["commit"])
+        self.assertIn("review_error", failed)
+        self.assertNotIn("internal fixture failure", failed["review_error"])
+        recovered = self.controller.native_review(draft, failed)
+        self.assertEqual(recovered, {**draft, **linked})
+        self.assertEqual(self.controller.native_review(draft, recovered), recovered)
+        self.assertEqual(attach.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

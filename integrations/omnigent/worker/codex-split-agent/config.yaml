@@ -1,0 +1,17 @@
+spec_version: 1
+name: factory-codex-split
+description: Run approved Factory work through the split Codex execution transport.
+executor:
+  type: omnigent
+  config:
+    harness: acp:factory-codex-split
+os_env:
+  type: caller_process
+  cwd: .
+  sandbox:
+    type: none
+prompt: |
+  Follow the incoming approved Factory task and its role. Report exact commit
+  evidence for review and preserve the checks named in the plan. Return the
+  requested result in the final response. Factory owns publication and merge
+  approval.

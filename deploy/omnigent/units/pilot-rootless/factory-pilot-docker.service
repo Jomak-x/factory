@@ -1,0 +1,22 @@
+[Unit]
+Description=Dedicated rootless Docker engine for the Factory VPS pilot
+Requires=dbus.socket
+After=dbus.socket
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=all
+Delegate=yes
+KillMode=mixed
+RuntimeDirectory=factory-pilot-docker
+RuntimeDirectoryMode=0700
+UMask=0077
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_STATE_DIR=%t/factory-pilot-docker/rootlesskit
+EnvironmentFile=%h/.config/factory-omnigent/pilot-docker.env
+ExecStart=/usr/bin/env dockerd-rootless.sh --config-file=${FACTORY_PILOT_DOCKER_CONFIG}
+Restart=always
+RestartSec=4
+TimeoutStartSec=120
+TimeoutStopSec=120

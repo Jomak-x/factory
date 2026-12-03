@@ -1,0 +1,8 @@
+[Unit]
+Description=One-VPS Factory and Omnigent stack
+Wants=factory.service
+After=factory.service
+Upholds=factory.service
+
+[Install]
+WantedBy=default.target

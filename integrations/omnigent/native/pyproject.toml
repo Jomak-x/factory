@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omnigent-factory-board"
+version = "0.1.0"
+description = "Native Factory board for an operator-controlled Omnigent deployment"
+requires-python = ">=3.12"
+dependencies = ["httpx>=0.28,<1"]
+license-files = ["LICENSE-omnigent", "NOTICE-omnigent"]
+
+[project.entry-points."omnigent.extensions"]
+factory_board = "omnigent_factory_board.plugin:get_manifest"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+omnigent_factory_board = ["dist/extension.js", "dist/extension.css"]

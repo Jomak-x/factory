@@ -1,0 +1,659 @@
+"""Trusted-side Codex AppServer stdio client for one isolated Factory job.
+
+The launcher owns account configuration, the isolated job, and the worker
+fence. This client owns only its already-open AppServer attachment.
+"""
+
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass
+from io import TextIOBase
+import json
+import math
+import os
+import re
+from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE
+from subprocess import Popen, TimeoutExpired
+import time
+from typing import Literal
+
+WORKSPACE = "/workspace"
+MAX_LINE = 1024 * 1024
+MAX_PROMPT = 128 * 1024
+MAX_ASSISTANT_TEXT = 128 * 1024
+MAX_TURN_EVENTS = 256
+POLL_SECONDS = 0.1
+TERMINATE_SECONDS = 2.0
+WORKSPACE_POLICY = {"type": "externalSandbox", "networkAccess": "restricted"}
+IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
+ENVIRONMENT_ID = re.compile(r"[A-Za-z0-9_-]{1,96}")
+USAGE_FIELDS = {
+    "inputTokens": "input_tokens",
+    "outputTokens": "output_tokens",
+    "totalTokens": "total_tokens",
+}
+TURN_EVENTS = {
+    "thread/settings/updated", "thread/environment/disconnected", "thread/tokenUsage/updated",
+    "item/started", "item/completed", "turn/completed",
+}
+TOOL_KINDS = {
+    "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",
+    "imageView", "imageGeneration", "collabAgentToolCall",
+}
+TOOL_STATUS = {"inProgress", "completed", "failed", "declined", "interrupted"}
+ROLLING_RATE_LIMIT = "account/rateLimits/updated"
+REACHED_RATE_LIMITS = {
+    "rate_limit_reached", "workspace_owner_credits_depleted", "workspace_member_credits_depleted",
+    "workspace_owner_usage_limit_reached", "workspace_member_usage_limit_reached",
+}
+ERROR_CODES = {
+    "usageLimitExceeded", "rateLimitExceeded", "unauthorized", "apiKeySpendLimitExceeded",
+    "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "contextWindowExceeded",
+    "policyCapacityUnavailable", "inferenceHookDenied", "sandboxError", "modelNotFound",
+}
+ACCOUNT_PLANS = {
+    "free", "go", "plus", "pro", "prolite", "promax", "team", "business", "ent26",
+    "self_serve_business_prolite", "self_serve_business_usage_based", "enterprise",
+    "enterprise_cbp_automation", "enterprise_cbp_usage_based", "edu", "edu_plus", "edu_pro", "sci", "sci_plus",
+}
+
+
+class CodexProtocolError(RuntimeError):
+    """The selected AppServer did not confirm this job's expected protocol."""
+
+
+class CodexCancelled(RuntimeError):
+    """The caller cancelled the job and its AppServer attachment was closed."""
+
+
+class CodexAccountPreflightFailed(CodexProtocolError):
+    """Subscription authorization or quota requires an operator decision."""
+
+    def __init__(self, code: Literal["authorization", "quota", "quota_unknown"]):
+        self.code = code
+        messages = {
+            "authorization": "Codex could not confirm the approved ChatGPT account",
+            "quota": "Codex included usage is at its pause threshold or unavailable",
+            "quota_unknown": "Codex could not confirm included usage and its limit",
+        }
+        super().__init__(messages[code])
+
+
+class CodexTurnFailed(CodexProtocolError):
+    def __init__(self, status, error):
+        self.status = status if isinstance(status, str) and status in {"failed", "interrupted"} else "unknown"
+        reported = error.get("codexErrorInfo") if isinstance(error, dict) else None
+        self.code = reported if isinstance(reported, str) and reported in ERROR_CODES else None
+        super().__init__(f"Codex turn did not complete ({self.status})")
+
+
+@dataclass(frozen=True, repr=False)
+class CodexAccountExpectation:
+    workspace_id: str
+    user_id: str
+    pause_at_used_percent: int
+
+    def __post_init__(self):
+        if not _identifier(self.workspace_id) or not _identifier(self.user_id):
+            raise ValueError("Specify the approved ChatGPT workspace and user IDs")
+        if type(self.pause_at_used_percent) is not int or not 1 <= self.pause_at_used_percent <= 100:
+            raise ValueError("Specify a Codex usage threshold between 1 and 100 percent")
+
+
+@dataclass(frozen=True)
+class CodexToolEvent:
+    event: str
+    kind: str
+    item_id: str
+    status: str | None = None
+    exit_code: int | None = None
+    file_count: int | None = None
+
+
+@dataclass(frozen=True)
+class CodexTurnResult:
+    thread_id: str
+    turn_id: str
+    text: str
+    usage: dict[str, int]
+    tool_events: tuple[CodexToolEvent, ...]
+
+
+def _identifier(value):
+    return isinstance(value, str) and IDENTIFIER.fullmatch(value) is not None
+
+
+def _object(value, description):
+    if not isinstance(value, dict):
+        raise CodexProtocolError(f"Invalid Codex {description}")
+    return value
+
+
+def _tool_event(method, item):
+    kind, identity, status = item.get("type"), item.get("id"), item.get("status")
+    if not isinstance(kind, str) or kind not in TOOL_KINDS or not _identifier(identity):
+        return None
+    exit_code = item.get("exitCode")
+    changes = item.get("changes")
+    return CodexToolEvent(
+        method.removeprefix("item/"),
+        kind,
+        identity,
+        status if isinstance(status, str) and status in TOOL_STATUS else None,
+        exit_code if kind == "commandExecution" and type(exit_code) is int and -1 <= exit_code <= 255 else None,
+        len(changes) if kind == "fileChange" and isinstance(changes, list) else None,
+    )
+
+
+def _usage_totals(params):
+    envelope = params.get("tokenUsage")
+    total = envelope.get("total") if isinstance(envelope, dict) else None
+    if not isinstance(total, dict):
+        return {}
+    return {
+        name: total[key] for key, name in USAGE_FIELDS.items()
+        if type(total.get(key)) is int and 0 <= total[key] < 2**63
+    }
+
+
+def _reported_window_usage(bucket):
+    windows = (bucket.get(period) for period in ("primary", "secondary"))
+    return [
+        window.get("usedPercent") if isinstance(window, dict) else None
+        for window in windows if window is not None
+    ]
+
+
+def _reached_rate_limit(bucket):
+    reached = bucket.get("rateLimitReachedType")
+    return (
+        isinstance(reached, str) and reached in REACHED_RATE_LIMITS
+    ) or bucket.get("spendControlReached") is True
+
+
+def _pause_on_rolling_limit(params, expectation):
+    # This event belongs to the token stream of the job's dedicated thread.
+    # It carries neither account identity nor proof that ordinary usage recovered.
+    bucket = params.get("rateLimits") if isinstance(params, dict) else None
+    if not isinstance(bucket, dict):
+        return
+    if _reached_rate_limit(bucket) or any(
+        type(used) is int and used >= expectation.pause_at_used_percent
+        for used in _reported_window_usage(bucket)
+    ):
+        raise CodexAccountPreflightFailed("quota")
+
+
+def _codex_limit_bucket(report):
+    buckets = report.get("rateLimitsByLimitId")
+    bucket = report.get("rateLimits") if buckets is None else (
+        buckets.get("codex") if isinstance(buckets, dict) else None
+    )
+    return bucket if isinstance(bucket, dict) and bucket.get("limitId") in (None, "codex") else None
+
+
+def _check_included_usage(report, expectation):
+    account_id = report.get("accountId")
+    if not _identifier(account_id):
+        raise CodexAccountPreflightFailed("quota_unknown")
+    if account_id != expectation.workspace_id:
+        raise CodexAccountPreflightFailed("authorization")
+    ordinary = report.get("ordinaryUsageAllowed")
+    if ordinary is False:
+        raise CodexAccountPreflightFailed("quota")
+
+    bucket = _codex_limit_bucket(report)
+    if bucket is None:
+        raise CodexAccountPreflightFailed("quota_unknown")
+    reached = bucket.get("rateLimitReachedType")
+    spend_control = bucket.get("spendControlReached")
+    if _reached_rate_limit(bucket):
+        raise CodexAccountPreflightFailed("quota")
+    if reached is not None or (spend_control is not None and spend_control is not False):
+        raise CodexAccountPreflightFailed("quota_unknown")
+
+    used = _reported_window_usage(bucket)
+    if ordinary is not True or not used or any(type(value) is not int or value < 0 for value in used):
+        raise CodexAccountPreflightFailed("quota_unknown")
+    if max(used) >= expectation.pause_at_used_percent:
+        raise CodexAccountPreflightFailed("quota")
+
+
+def _chatgpt_account_ids(account):
+    identity = account.get("account")
+    if not isinstance(identity, dict) or identity.get("type") != "chatgpt":
+        return None
+    route = account.get("workspaceRouting")
+    workspace_id = route.get("chatgptAccountId") if isinstance(route, dict) else None
+    user_id = account.get("userId")
+    return (workspace_id, user_id) if _identifier(workspace_id) and _identifier(user_id) else None
+
+
+def _account_status(account, expectation):
+    identity = account.get("account")
+    if "account" in account and identity is None:
+        return "signed_out"
+    if not isinstance(identity, dict) or not isinstance(identity.get("type"), str):
+        return "unknown"
+    if identity["type"] != "chatgpt":
+        return "unexpected_account"
+    identities = _chatgpt_account_ids(account)
+    if identities is None:
+        return "unknown"
+    if identities != (expectation.workspace_id, expectation.user_id):
+        return "unexpected_account"
+    return "connected"
+
+
+def account_probe_status(status, *, plan=None, limit_status="unknown", limits=(),
+                         ordinary_usage_allowed=None, observed_at=None):
+    """Create a status envelope containing only the public account fields."""
+    return {
+        "status": status, "limit_status": limit_status, "limits": list(limits),
+        "ordinary_usage_allowed": ordinary_usage_allowed, "plan": plan, "observed_at": observed_at,
+    }
+
+
+def _bounded_integer(value, minimum, maximum):
+    return value if type(value) is int and minimum <= value <= maximum else None
+
+
+def _public_limits(bucket):
+    if bucket is None:
+        return []
+    limits = []
+    for name in ("primary", "secondary"):
+        window = bucket.get(name)
+        if not isinstance(window, dict):
+            continue
+        used = _bounded_integer(window.get("usedPercent"), 0, 2**31 - 1)
+        if used is None:
+            continue
+        limits.append({
+            "name": name, "used_percent": used,
+            "resets_at": _bounded_integer(window.get("resetsAt"), 1, 2**53 - 1),
+            "window_minutes": _bounded_integer(window.get("windowDurationMins"), 1, 2**31 - 1),
+        })
+    return limits
+
+
+class CodexSplitAppServer:
+    """Run sequential turns on an owned, piped AppServer subprocess.
+
+    Use binary stdin/stdout and redirect stderr away from a pipe. A cancellation
+    predicate can be checked from a thread. Closing the attachment never serves
+    as proof that its launcher has fenced the job's separate executor.
+    """
+
+    def __init__(self, process: Popen[bytes], environment_id: str, *,
+                 cancelled: Callable[[], bool] = lambda: False, timeout: float = 180,
+                 account_expectation: CodexAccountExpectation | None = None):
+        if (
+            not isinstance(environment_id, str) or not ENVIRONMENT_ID.fullmatch(environment_id)
+            or environment_id.casefold() == "local"
+        ):
+            raise ValueError("Choose one non-local Codex execution environment")
+        if (
+            isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or not 0 < timeout <= 3600
+        ):
+            raise ValueError("Codex timeout must be greater than zero and at most one hour")
+        if (
+            process.stdin is None or process.stdout is None or process.stderr is not None
+            or isinstance(process.stdin, TextIOBase) or isinstance(process.stdout, TextIOBase)
+        ):
+            raise ValueError("AppServer requires binary stdin/stdout and independently redirected stderr")
+        if account_expectation is not None and not isinstance(account_expectation, CodexAccountExpectation):
+            raise ValueError("Specify an immutable Codex account expectation")
+        self.process = process
+        self.environment_id = environment_id
+        self.cancelled = cancelled
+        self.timeout = timeout
+        self._account_expectation = account_expectation
+        self._input = process.stdin.fileno()
+        self._output = process.stdout.fileno()
+        self._response = bytearray()
+        self._request_id = 0
+        self._closed = False
+        self._thread_id = None
+        self._turn_policy_confirmed = False
+        self._previous_usage = dict.fromkeys(USAGE_FIELDS.values(), 0)
+        for descriptor in (self._input, self._output):
+            os.set_blocking(descriptor, False)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=TERMINATE_SECONDS)
+                except TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=TERMINATE_SECONDS)
+        except (OSError, TimeoutExpired) as error:
+            raise CodexProtocolError("The Codex process did not terminate cleanly") from error
+        finally:
+            self.process.stdin.close()
+            self.process.stdout.close()
+
+    @contextmanager
+    def _operation(self):
+        if self._closed:
+            raise CodexProtocolError("The Codex attachment is closed")
+        try:
+            yield
+        except BaseException as error:
+            try:
+                self.close()
+            except CodexProtocolError as close_error:
+                error.add_note(str(close_error))
+            raise
+
+    def _remaining(self, deadline):
+        if self.cancelled():
+            raise CodexCancelled("Codex job cancelled")
+        elapsed = deadline - time.monotonic()
+        if elapsed <= 0:
+            raise TimeoutError("Codex AppServer deadline elapsed")
+        return elapsed
+
+    def _wait(self, selector, deadline):
+        while not selector.select(min(self._remaining(deadline), POLL_SECONDS)):
+            pass
+        self._remaining(deadline)
+
+    def _read(self, deadline):
+        with DefaultSelector() as selector:
+            selector.register(self._output, EVENT_READ)
+            while True:
+                self._remaining(deadline)
+                newline = self._response.find(b"\n")
+                if newline >= 0:
+                    if newline > MAX_LINE:
+                        raise CodexProtocolError("Codex AppServer response exceeded its size limit")
+                    line = self._response[:newline]
+                    del self._response[:newline + 1]
+                    break
+                if len(self._response) > MAX_LINE:
+                    raise CodexProtocolError("Codex AppServer response exceeded its size limit")
+                self._wait(selector, deadline)
+                try:
+                    chunk = os.read(self._output, 32 * 1024)
+                except BlockingIOError:
+                    continue
+                except OSError as error:
+                    raise CodexProtocolError("Could not read the Codex AppServer") from error
+                if not chunk:
+                    raise CodexProtocolError("Codex AppServer exited before finishing")
+                self._response.extend(chunk)
+        try:
+            message = json.loads(line)
+        except (ValueError, RecursionError) as error:
+            raise CodexProtocolError("Codex AppServer sent invalid JSON") from error
+        message = _object(message, "AppServer message")
+        if "method" in message and "id" in message:
+            raise CodexProtocolError("A Codex server request requires operator attention")
+        if (
+            self._thread_id is not None and self._account_expectation is not None
+            and message.get("method") == ROLLING_RATE_LIMIT
+        ):
+            _pause_on_rolling_limit(message.get("params"), self._account_expectation)
+        return message
+
+    def _write(self, message, deadline):
+        data = memoryview(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+        if len(data) - 1 > MAX_LINE:
+            raise CodexProtocolError("Codex AppServer request exceeded its size limit")
+        with DefaultSelector() as selector:
+            selector.register(self._input, EVENT_WRITE)
+            while data:
+                self._wait(selector, deadline)
+                try:
+                    data = data[os.write(self._input, data):]
+                except BlockingIOError:
+                    continue
+                except OSError as error:
+                    raise CodexProtocolError("Could not write to the Codex AppServer") from error
+
+    def _request(self, method, params, deadline, pending=None):
+        self._request_id += 1
+        self._write({"id": self._request_id, "method": method, "params": params}, deadline)
+        while True:
+            message = self._read(deadline)
+            if "id" not in message:
+                method_name = message.get("method")
+                if pending is not None and isinstance(method_name, str) and method_name in TURN_EVENTS:
+                    if len(pending) >= 16:
+                        raise CodexProtocolError("Too many Codex notifications before the turn started")
+                    pending.append(message)
+                continue
+            if type(message["id"]) is not int or message["id"] != self._request_id:
+                raise CodexProtocolError("Unexpected Codex AppServer response ID")
+            if "error" in message:
+                raise CodexProtocolError(f"Codex AppServer rejected {method}")
+            return _object(message.get("result"), "AppServer result")
+
+    def _environment(self):
+        return {"environmentId": self.environment_id, "cwd": WORKSPACE,
+                "runtimeWorkspaceRoots": [WORKSPACE]}
+
+    def _scope(self):
+        return {
+            "cwd": WORKSPACE, "runtimeWorkspaceRoots": [WORKSPACE],
+            "environments": [self._environment()], "approvalPolicy": "never",
+        }
+
+    def _confirm_scope(self, settings, policy):
+        if (
+            settings.get("cwd") != WORKSPACE
+            or settings.get("environments") != [self._environment()]
+            or policy != WORKSPACE_POLICY
+            or settings.get("approvalPolicy") != "never"
+        ):
+            raise CodexProtocolError("Codex did not confirm the restricted execution environment")
+
+    def _initialize(self, deadline):
+        self._request("initialize", {
+            "clientInfo": {"name": "factory", "version": "1"},
+            "capabilities": {"experimentalApi": True},
+        }, deadline)
+        self._write({"method": "initialized"}, deadline)
+
+    def _read_account(self, deadline):
+        return self._request("account/read", {"refreshToken": False}, deadline)
+
+    def _read_account_limits(self, deadline):
+        return self._request("account/rateLimits/read", {
+            "excludeResetCreditDetails": True, "supportsLunaReserve": False,
+        }, deadline)
+
+    def _verify_account(self, expectation, deadline):
+        try:
+            account = self._read_account(deadline)
+        except (CodexProtocolError, TimeoutError):
+            raise CodexAccountPreflightFailed("authorization") from None
+        if _account_status(account, expectation) != "connected":
+            raise CodexAccountPreflightFailed("authorization")
+        try:
+            report = self._read_account_limits(deadline)
+        except (CodexProtocolError, TimeoutError):
+            raise CodexAccountPreflightFailed("quota_unknown") from None
+        _check_included_usage(report, expectation)
+
+    def probe_account(self):
+        """Observe the pinned account and included quota without creating a thread."""
+        expectation = self._account_expectation
+        if expectation is None or self._thread_id is not None:
+            raise CodexProtocolError("Use a dedicated attachment with an approved Codex account")
+        with self._operation():
+            deadline = time.monotonic() + self.timeout
+            self._initialize(deadline)
+            account = self._read_account(deadline)
+            status = _account_status(account, expectation)
+            observed_at = int(time.time()) if status != "unknown" else None
+            if status != "connected":
+                return account_probe_status(status, observed_at=observed_at)
+            raw_plan = account["account"].get("planType")
+            plan = raw_plan if isinstance(raw_plan, str) and raw_plan in ACCOUNT_PLANS else None
+            try:
+                report = self._read_account_limits(deadline)
+            except (CodexProtocolError, TimeoutError):
+                return account_probe_status(status, plan=plan, observed_at=observed_at)
+            account_id = report.get("accountId")
+            if not _identifier(account_id):
+                return account_probe_status(status, plan=plan, observed_at=observed_at)
+            if account_id != expectation.workspace_id:
+                return account_probe_status("unexpected_account", observed_at=observed_at)
+            try:
+                _check_included_usage(report, expectation)
+            except CodexAccountPreflightFailed as error:
+                limit_status = "low" if error.code == "quota" else "unknown"
+            else:
+                limit_status = "reported"
+            ordinary = report.get("ordinaryUsageAllowed")
+            return account_probe_status(
+                status, plan=plan, limit_status=limit_status, limits=_public_limits(_codex_limit_bucket(report)),
+                ordinary_usage_allowed=ordinary if type(ordinary) is bool else None, observed_at=observed_at,
+            )
+
+    def identify_account(self):
+        """Return only stable IDs for an explicit owner setup invocation."""
+        if self._thread_id is not None:
+            raise CodexProtocolError("Use a separate attachment to identify the setup account")
+        with self._operation():
+            deadline = time.monotonic() + self.timeout
+            self._initialize(deadline)
+            identities = _chatgpt_account_ids(self._read_account(deadline))
+            if identities is None:
+                return {"status": "unknown"}
+            workspace_id, user_id = identities
+            return {"workspace_id": workspace_id, "user_id": user_id}
+
+    def start(self) -> str:
+        """Initialize a fresh ephemeral thread, pinned to the job's environment."""
+        if self._thread_id is not None:
+            raise CodexProtocolError("This Codex attachment already owns a thread")
+        with self._operation():
+            deadline = time.monotonic() + self.timeout
+            self._initialize(deadline)
+            if self._account_expectation is not None:
+                self._verify_account(self._account_expectation, deadline)
+            result = self._request("thread/start", {
+                **self._scope(), "sandbox": "read-only", "ephemeral": True,
+                "allowProviderModelFallback": False,
+            }, deadline)
+            thread = _object(result.get("thread"), "thread")
+            if (
+                result.get("cwd") != WORKSPACE or result.get("approvalPolicy") != "never"
+                or result.get("sandbox") != {"type": "readOnly", "networkAccess": False}
+                or thread.get("cwd") != WORKSPACE or thread.get("environments") != [self._environment()]
+                or not _identifier(thread.get("id"))
+            ):
+                raise CodexProtocolError("Codex returned an unexpected thread configuration")
+            self._thread_id = thread["id"]
+        return self._thread_id
+
+    def _turn_event(self, raw):
+        if "id" in raw:
+            raise CodexProtocolError("Unexpected Codex AppServer response outside a request")
+        method = raw.get("method")
+        if not isinstance(method, str) or method not in TURN_EVENTS:
+            return None, None
+        params = _object(raw.get("params"), "event payload")
+        if params.get("threadId") != self._thread_id:
+            return None, None
+        if method == "thread/environment/disconnected":
+            raise CodexProtocolError("The Codex execution environment disconnected")
+        if method == "thread/settings/updated":
+            settings = _object(params.get("threadSettings"), "thread settings")
+            self._confirm_scope(settings, settings.get("sandboxPolicy"))
+            self._turn_policy_confirmed = True
+            return None, None
+        return method, params
+
+    def turn(self, prompt: str, *,
+             on_event: Callable[[CodexToolEvent], None] | None = None) -> CodexTurnResult:
+        if self._thread_id is None:
+            raise CodexProtocolError("Start the isolated Codex thread before prompting")
+        if (
+            not isinstance(prompt, str) or not prompt.strip()
+            or len(prompt.encode("utf-8", errors="replace")) > MAX_PROMPT
+        ):
+            raise ValueError("Codex requires one nonempty bounded text prompt")
+        with self._operation():
+            deadline = time.monotonic() + self.timeout
+            pending = []
+            result = self._request("turn/start", {
+                **self._scope(), "threadId": self._thread_id,
+                "input": [{"type": "text", "text": prompt, "text_elements": []}],
+                "sandboxPolicy": WORKSPACE_POLICY,
+            }, deadline, pending)
+            turn = _object(result.get("turn"), "turn")
+            turn_id = turn.get("id")
+            if not _identifier(turn_id):
+                raise CodexProtocolError("Codex returned an invalid turn ID")
+            return self._finish_turn(turn_id, iter(pending), deadline, on_event)
+
+    def _finish_turn(self, turn_id, pending, deadline, on_event):
+        text, final_text, totals = "", None, {}
+        tool_events = []
+        while True:
+            self._remaining(deadline)
+            raw = next(pending, None)
+            if raw is None:
+                raw = self._read(deadline)
+            method, params = self._turn_event(raw)
+            if method is None:
+                continue
+            if method == "turn/completed":
+                turn = _object(params.get("turn"), "completed turn")
+                if turn.get("id") == turn_id:
+                    break
+                continue
+            if params.get("turnId") != turn_id:
+                continue
+            if method == "thread/tokenUsage/updated":
+                totals = _usage_totals(params)
+            elif method in {"item/started", "item/completed"}:
+                item = _object(params.get("item"), "turn item")
+                if method == "item/completed" and item.get("type") == "agentMessage":
+                    if item.get("phase") != "commentary":
+                        candidate = item.get("text")
+                        if not isinstance(candidate, str) or len(candidate.encode(
+                            "utf-8", errors="replace"
+                        )) > MAX_ASSISTANT_TEXT:
+                            raise CodexProtocolError("Codex assistant text exceeded its size limit")
+                        text = candidate
+                        if item.get("phase") == "final_answer":
+                            final_text = candidate
+                else:
+                    event = _tool_event(method, item)
+                    if event:
+                        if len(tool_events) >= MAX_TURN_EVENTS:
+                            raise CodexProtocolError("Codex reported too many tool events")
+                        tool_events.append(event)
+                        if on_event is not None:
+                            on_event(event)
+
+        if turn.get("status") != "completed":
+            raise CodexTurnFailed(turn.get("status"), turn.get("error"))
+        if not self._turn_policy_confirmed:
+            raise CodexProtocolError("Codex did not confirm the turn's execution policy")
+        self._remaining(deadline)
+        usage = {
+            name: amount - self._previous_usage[name] for name, amount in totals.items()
+            if name in self._previous_usage and amount >= self._previous_usage[name]
+        }
+        self._previous_usage = totals
+        return CodexTurnResult(
+            self._thread_id, turn_id, text if final_text is None else final_text, usage, tuple(tool_events),
+        )

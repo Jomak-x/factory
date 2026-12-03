@@ -1,0 +1,97 @@
+# Private one-VPS deployment
+
+Run Factory as a dedicated unprivileged VPS user. Its Python controller stays on the host and uses that user's Docker engine. Only the controller can use the Docker socket or read the GitHub App key. Goose and the independent verifier receive disposable source snapshots. They get no Docker socket, host home directory, or publishing key.
+
+Use CPython 3.12, Git, OpenSSL, a dedicated Docker engine, and private HTTPS access. The build script supports Linux x86-64 and ARM64. Its release asset, checksum, and parent image are pinned. Place the checkout at `~/factory` for the provided unit or adjust the unit's working directory to match. Keep the live data and secrets outside the checkout.
+
+## Test with no provider account
+
+From the checkout, run this before allowing live work. It uses real Goose and a fake model in a private Docker network. The Docker engine has to see the scratch directory used for bind mounts. On Cloud, use a private directory under `/workspace/scratch`.
+
+```sh
+scratch="$(mktemp -d)"
+deploy/install-controller.sh "$scratch/venv"
+deploy/build-images.sh > "$scratch/images.json"
+"$scratch/venv/bin/python" -m deploy.smoke --images "$scratch/images.json" --scratch "$scratch"
+"$scratch/venv/bin/python" -m deploy.smoke_live_controller --images "$scratch/images.json" --scratch "$scratch"
+```
+
+The smoke tests the authenticated loopback app, stopped backup and restore, a real Goose file edit through a mock model tool call, expected failure on the fixture base, passing checks in an offline verifier, and a structured reviewer response. It makes no GitHub requests or paid model calls. Set `FACTORY_DOCKER_HOST` to your dedicated Unix Docker socket if the default endpoint points elsewhere.
+
+The live-controller smoke uses the same Goose and verifier images with a local bare Git remote and a GitHub API double. It exercises plan generation and approval, reproduces a reviewer challenge, verifies the repaired candidate, and kills the controller immediately after the local forge saves a draft. A fresh controller must recover that draft and its verified commit from disk without creating a duplicate.
+
+## Exercise the full native path
+
+First prepare the [native board checkout](../integrations/omnigent/native/README.md) and the [pinned Omnigent worker image](../integrations/omnigent/worker/README.md). From the Factory checkout, run the combined smoke with the same image receipt and a writable scratch directory visible to Docker.
+
+```sh
+PYTHONPATH="$PWD/integrations/omnigent/src:$PWD/integrations/omnigent/native/src" \
+  "$OMNI_CHECKOUT/.venv/bin/python" -m deploy.smoke_native_controller "$OMNI_CHECKOUT" \
+  --images "$scratch/images.json" \
+  --worker-image factory-omnigent-worker:b4d8705-goose-1.61.1 \
+  --scratch "$scratch"
+```
+
+The smoke sends approval through the authenticated Omnigent board API. It verifies two native worker chats, the reproduced reviewer challenge, the repaired candidate and draft head SHA, and the CI result from the local forge. It uses a disposable accounts server and model gateway. The [native PR browser check](../integrations/omnigent/native/tests/smoke_native_pr.py) exercises draft attachment, Omnigent's PR panel, and the Changes tab through a disposable review host.
+
+## Provision the VPS
+
+For the native board and managed workers, use the [Omnigent one-VPS service guide](omnigent/README.md). It provides the ordered service units and an isolated worker-to-Omnigent relay.
+
+1. Prepare the dedicated service account, preferably with rootless Docker. Use the account's Docker socket for the build and controller. On a typical rootless install that is `unix:///run/user/<uid>/docker.sock`. Confirm the Docker user can read and write a controller-owned scratch mount before arming jobs. Keep the data directory private and on storage with a quota or separate bounded filesystem.
+2. Install the controller and the sample images. On the VPS, run `deploy/install-controller.sh` with no arguments. Run `deploy/build-images.sh`, then copy the two printed immutable image IDs to an operator-owned copy of the [live config](../live.example.json). The example verifier is for the orders fixture. Build a separate pinned image for your repository's checks.
+3. Install a GitHub App only on the chosen repository. Allow Contents write, Pull requests write, and Checks read. Allow Issues read only for labeled intake. Keep the private key as a controller-owned `0600` file. Grant the App no branch protection bypass. Keep workflows triggered by Factory branches read-only and free of privileged secrets, since test code can access any credentials granted to a workflow.
+4. Configure the model gateway and verify access before approval. Review the gateway requirements below. Set `docker_host` to the dedicated Unix socket and `goose_network` to its internal model network. The controller rejects a non-internal network.
+5. Save the environment file and install the user service. Fill the password before permitting tailnet access. Use private inputs for the account password, optional staging token, and provider credentials.
+
+```sh
+umask 077
+mkdir -p "$HOME/.config/factory" "$HOME/.config/systemd/user" "$HOME/.local/share/factory/data"
+cp -n deploy/controller.env.example "$HOME/.config/factory/controller.env"
+install -m 0644 deploy/factory.service "$HOME/.config/systemd/user/factory.service"
+```
+
+Edit `~/.config/factory/controller.env` and set a strong random password and the absolute `FACTORY_CONFIG` path. Use a separate random staging token if enabling Omnigent plan staging. If both tools run on one VPS, configure staging through the private operator-approved Omnigent origin.
+
+```sh
+"$HOME/.local/share/factory/venv/bin/python" -m deploy.manage preflight \
+  --config "$HOME/.config/factory/live.json" \
+  --data "$HOME/.local/share/factory/data" --check-github
+systemctl --user daemon-reload
+systemctl --user enable --now factory
+curl --fail --silent --show-error http://127.0.0.1:3000/healthz
+```
+
+The preflight checks the local images, network type, key permissions, and, if requested, read-only access to the configured GitHub base branch. The [managed Omnigent service chain](omnigent/README.md) also supports a split Codex subscription. Its optional `--check-account` flag verifies the default subscription’s identity and included quota without inference. An administrator can enable lingering for the dedicated user if its services must survive logout. Check `journalctl --user -u factory` for startup failures.
+
+For private phone access, set up HTTPS and access policy on your tailnet and run `tailscale serve --bg 3000` on the VPS. Keep the controller bound to loopback. Open the private address printed by `tailscale serve status` on a device already signed into the authorized tailnet. Use the app credentials configured above. Give the intended operator access through the tailnet policy. [Docker rootless mode](https://docs.docker.com/engine/security/rootless/) · [Tailscale Serve](https://tailscale.com/kb/1312/serve) · [Omnigent integration](../integrations/omnigent/README.md)
+
+## Model gateway and verifier boundary
+
+Provision an internal Docker bridge for the model route, for example:
+
+```sh
+docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated factory-model
+```
+
+Attach the model gateway to that network. Its separate egress connection may reach only the approved provider destination with verified TLS. The gateway has no published port. The Goose container joins only the internal network and receives a dummy API key. The verifier starts with no network interface other than loopback.
+
+For `goose_gateway`, supply the credential-free origin of the gateway on that network. Allow only model discovery and the configured OpenAI-compatible chat-completions route, including tool calls and streaming. Use `goose_base_path` if the chat route uses a different path. The gateway must validate the model name, cap request size and completion tokens, and inject the provider credential itself. Keep source, prompts, request auth, and tool arguments out of unsanitized gateway logs. Reject arbitrary proxy destinations and redirects. Verify these behaviors with an operator-owned fixture before using a real repository. [Goose provider settings](https://goose-docs.ai/docs/getting-started/providers) · [Docker bridge gateway modes](https://docs.docker.com/engine/network/port-publishing/)
+
+Use a provider account with a verified hard spending limit or prepaid credits with auto-recharge disabled. Also configure gateway quotas and confirm requests are rejected when exhausted. Treat alerts and estimated budgets as monitoring. Keep paid routes disabled until these limits are verified for your account. One active controller job and Factory's time and round limits further bound model use, while Goose can make several requests in one round.
+
+Put trusted verification scripts and all dependencies inside a pinned verifier image. Use operator-defined argv in `checks`. For regressions, set an exact `base_failure_contains` marker and scope it with `task_keys` when appropriate. Leave the evidence script outside candidate-controlled paths. Candidate programs and tests run without provider keys or access to GitHub, so bake dependencies into trusted images. [Verifier example](images/verify_orders.py) · [Goose release and checksums](https://github.com/aaif-goose/goose/releases/tag/v1.61.1)
+
+## Back up and restore
+
+Back up the complete data directory when the controller is stopped. The helper holds the controller lock and checks SQLite and Git integrity before archiving. Store the private archive separately. Back up the operator config and secrets using the account's secure secret backup mechanism. Keep private keys out of the Factory data directory.
+
+```sh
+systemctl --user stop factory
+"$HOME/.local/share/factory/venv/bin/python" -m deploy.manage backup \
+  --data "$HOME/.local/share/factory/data" \
+  --archive "$HOME/factory-data-backup.tar.gz"
+systemctl --user start factory
+```
+
+Restore to a new path with `python -m deploy.manage restore --data /new/path --archive /path/to/backup.tar.gz`. The helper validates the archive and checks the restored Git and SQLite data before putting it in place. Point the stopped service's `FACTORY_DATA` at that path and start it. Keep the old directory until the restored dashboard and target project evidence are verified.

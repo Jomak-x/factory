@@ -1,0 +1,2738 @@
+diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
+index 9265c08..607f48e 100644
+--- a/web/src/pages/ChatPage.tsx
++++ b/web/src/pages/ChatPage.tsx
+@@ -2,6 +2,7 @@ import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/l
+ import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
+ import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
+ import { SelectionPopup } from "@/components/chat/SelectionPopup";
++import { FactoryChatActivity, FactoryChatFrame } from "@/components/factory/FactoryChatFrame";
+ import {
+   EditSentMessageContext,
+   useEditSentMessage,
+@@ -1293,7 +1294,14 @@ export function ChatPage() {
+ 
+   return (
+     <SessionSharedContext.Provider value={isSessionShared}>
+-      <SessionLayout mainAgent={mainAgent} />
++      <SessionLayout
++        mainAgent={mainAgent}
++        factoryChatId={
++          !isTempConvId(effectiveConvId) && !permissionPending && isOwnerLevel(permissionLevel)
++            ? effectiveConvId
++            : undefined
++        }
++      />
+       <ReconnectSessionDialog
+         open={dialogOpen}
+         onOpenChange={setDialogOpen}
+@@ -1337,6 +1345,7 @@ export function ChatPage() {
+ 
+ interface SessionLayoutProps {
+   mainAgent: React.ReactNode;
++  factoryChatId?: string;
+ }
+ 
+ /**
+@@ -1348,15 +1357,18 @@ interface SessionLayoutProps {
+  * tab inside the right Workspace rail (WorkspacePanel), so it never floats as a
+  * mid-page column.
+  */
+-function SessionLayout({ mainAgent }: SessionLayoutProps) {
++function SessionLayout({ mainAgent, factoryChatId }: SessionLayoutProps) {
++  const chat = (
++    <div data-chat-surface className="relative flex min-w-0 flex-1 flex-col">
++      {mainAgent}
++    </div>
++  );
+   return (
+     <div className="flex min-h-0 flex-1 overflow-hidden">
+       {/* `relative`: positions MainAgentSurface's persistent terminal overlay
+           and the composer's file-drop overlay (both absolute inset-0) against
+           the main column. */}
+-      <div data-chat-surface className="relative flex min-w-0 flex-1 flex-col">
+-        {mainAgent}
+-      </div>
++      <FactoryChatFrame chatId={factoryChatId}>{chat}</FactoryChatFrame>
+     </div>
+   );
+ }
+@@ -1942,6 +1954,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
+             />
+           )}
+ 
++          <FactoryChatActivity
++            onDiscuss={(receipt) => composerRef.current?.insertDraftText(receipt) ?? false}
++          />
+           <Composer
+             key={sessionUiKey}
+             ref={composerRef}
+@@ -2090,6 +2105,8 @@ export function takeGadgetComposerQuote(
+ interface ComposerHandle {
+   /** Whether the quote went in; a blocked composer refuses it. */
+   appendReplyQuote: (text: string) => boolean;
++  /** Insert editable context into the draft without sending it. */
++  insertDraftText: (text: string) => boolean;
+   /** Whether a quote added now stays: this session's saved draft has been restored. */
+   canTakeQuote: () => boolean;
+   /** Load a sent message into the composer, confirming before replacing a draft. */
+@@ -4041,7 +4058,7 @@ function ComposerImpl(
+     focusComposer: () => textareaRef.current?.focus(),
+   });
+ 
+-  const replyQuoteInsertedRef = useRef(false);
++  const moveDraftCaretToEndRef = useRef(false);
+   // A quote a gadget queued while this composer couldn't take one (its draft still
+   // restoring, a Quick Answer open, the host unreachable) is tried again once it can.
+   const canTakeQuoteNow = settledConversationId === conversationId && !inputDisabled;
+@@ -4063,13 +4080,33 @@ function ComposerImpl(
+       appendQuote(text);
+       textareaRef.current = tailTextareaRef.current;
+       dirtyRef.current = true;
+-      replyQuoteInsertedRef.current = true;
++      moveDraftCaretToEndRef.current = true;
+       setCommandError(null);
+       dismissMention();
+       resetCursor();
+       recallingRef.current = false;
+       return true;
+     },
++    insertDraftText(text) {
++      if (
++        isReadOnly ||
++        composerLockedByBtw ||
++        settledConversationId !== conversationId ||
++        !text.trim()
++      ) {
++        return false;
++      }
++      editText(null, (current) => {
++        const divider =
++          !current || current.endsWith("\n\n") ? "" : current.endsWith("\n") ? "\n" : "\n\n";
++        return current + divider + text.trim() + "\n\n";
++      });
++      focusText(null);
++      textareaRef.current = tailTextareaRef.current;
++      dirtyRef.current = true;
++      moveDraftCaretToEndRef.current = true;
++      return true;
++    },
+     editSentMessage(message) {
+       editSentMessage(message);
+     },
+@@ -4096,8 +4133,8 @@ function ComposerImpl(
+ 
+   // Apply the caret after the updated draft has rendered and auto-grown.
+   useLayoutEffect(() => {
+-    if (!replyQuoteInsertedRef.current) return;
+-    replyQuoteInsertedRef.current = false;
++    if (!moveDraftCaretToEndRef.current) return;
++    moveDraftCaretToEndRef.current = false;
+     const textarea = tailTextareaRef.current;
+     if (!textarea) return;
+     // Under the new card, set before focus, or the editor would take focus at its start.
+diff --git a/web/src/components/factory/FactoryAccountInfo.tsx b/web/src/components/factory/FactoryAccountInfo.tsx
+new file mode 100644
+index 0000000..7f1002d
+--- /dev/null
++++ b/web/src/components/factory/FactoryAccountInfo.tsx
+@@ -0,0 +1,50 @@
++import type { FactoryAccounts } from "./factoryChatApi";
++
++export function accountResetTime(timestamp: number) {
++  return new Date(timestamp * 1_000).toLocaleString(undefined, {
++    month: "short",
++    day: "numeric",
++    hour: "numeric",
++    minute: "numeric",
++  });
++}
++
++export function FactoryAccountInfo({ catalog }: { catalog: FactoryAccounts }) {
++  const selected = catalog.accounts.find((route) => route.id === catalog.selected_route);
++  return (
++    <details className="border-border border-t pt-3 text-sm">
++      <summary className="cursor-pointer font-medium text-ui">
++        Model account{selected ? ` · ${selected.label}` : ""}
++      </summary>
++      <div className="space-y-3 pt-2 text-muted-foreground">
++        {catalog.accounts.length === 0 && <p>Account status unavailable.</p>}
++        {catalog.accounts.map((route) => (
++          <div key={route.id} className="space-y-1">
++            <p className="font-medium text-foreground">{route.label}</p>
++            <p>
++              {route.status.replaceAll("_", " ")}
++              {route.plan && ` · ${route.plan}`}
++              {route.limit_status === "unknown" && " · Limit unknown"}
++            </p>
++            {route.observed_at && (
++              <p>Last reported {accountResetTime(route.observed_at)}</p>
++            )}
++            {route.limits.map((window) => (
++              <p key={`${window.window_minutes}:${window.resets_at}:${window.used_percent}`}>
++                {window.used_percent}% used
++                {window.window_minutes && ` · ${window.window_minutes} min window`}
++                {window.resets_at && ` · Resets ${accountResetTime(window.resets_at)}`}
++              </p>
++            ))}
++          </div>
++        ))}
++        {catalog.neon && (
++          <p>
++            Neon credits ·{" "}
++            {catalog.neon.reported_credits ?? catalog.neon.status.replaceAll("_", " ")}
++          </p>
++        )}
++      </div>
++    </details>
++  );
++}
+diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
+new file mode 100644
+index 0000000..ab21371
+--- /dev/null
++++ b/web/src/components/factory/FactoryChatFrame.tsx
+@@ -0,0 +1,641 @@
++import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import {
++  ArrowUpRightIcon,
++  FileTextIcon,
++  GitPullRequestIcon,
++  MessageSquareIcon,
++  PanelRightCloseIcon,
++  SendIcon,
++} from "lucide-react";
++import {
++  createContext,
++  useCallback,
++  useContext,
++  useMemo,
++  useState,
++  type FormEvent,
++  type ReactNode,
++} from "react";
++
++import { toast } from "sonner";
++
++import { Button } from "@/components/ui/button";
++import {
++  Select,
++  SelectContent,
++  SelectItem,
++  SelectTrigger,
++  SelectValue,
++} from "@/components/ui/select";
++import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { Link } from "@/lib/routing";
++import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
++import { MobilePanelDrawer } from "@/shell/MobilePanelDrawer";
++
++import { FactoryAccountInfo } from "./FactoryAccountInfo";
++import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
++import { runAttention } from "./FactoryRunAttention";
++import {
++  FactoryChatRun,
++  FactoryReviewLink,
++  factoryRunLabel,
++  isActiveRun,
++  useFactoryDraftChanged,
++} from "./FactoryChatRuns";
++import {
++  editablePlan,
++  EMPTY_PLAN,
++  FactoryPlanEditor,
++  PlanSummary,
++  type EditorPlan,
++} from "./FactoryPlanEditor";
++import {
++  factoryChatRequest,
++  factoryDiscussionReceipt,
++  nativeSessionPath,
++  verificationForCandidate,
++  type ChatProject,
++  type FactoryAction,
++  type PlanDraft,
++} from "./factoryChatApi";
++
++interface ChatActivity {
++  chatId: string;
++  demo: boolean;
++  open: boolean;
++  show: () => void;
++  project?: ChatProject;
++}
++
++interface PlanEdit {
++  plan: EditorPlan;
++  projectId?: string;
++  revision?: number;
++  followUp?: boolean;
++  requestId: string;
++}
++
++const ChatActivityContext = createContext<ChatActivity | null>(null);
++
++function latestRun(project: ChatProject | undefined) {
++  const runs = project?.tasks.flatMap((task) => (task.run ? [task.run] : [])) ?? [];
++  return (
++    runs.find((run) => ["needs_you", "quota_paused"].includes(run.state)) ??
++    runs.find((run) => run.state !== "queued" && isActiveRun(run)) ??
++    runs.find(isActiveRun) ??
++    runs.at(-1)
++  );
++}
++
++/** A compact, live receipt inside the source chat, above its native composer. */
++export function FactoryChatActivity({ onDiscuss }: { onDiscuss: (receipt: string) => boolean }) {
++  const activity = useContext(ChatActivityContext);
++  const run = latestRun(activity?.project);
++  const draftChanged = useFactoryDraftChanged(activity?.demo ? undefined : activity?.chatId, run);
++  if (!activity) return null;
++  const { project, show, chatId, demo, open } = activity;
++  const evidence = run && verificationForCandidate(run);
++  const attention = run && runAttention(run);
++  const discussion =
++    !draftChanged && project && run && factoryDiscussionReceipt(project, run, demo);
++  const worker = run && nativeSessionPath(run.session_url);
++  const phase = run
++    ? factoryRunLabel(run, draftChanged)
++    : project?.approved_revision
++      ? "Plan approved"
++      : "Ready for review";
++  return (
++    <div className={`relative mx-auto w-full shrink-0 px-4 md:px-7 ${CHAT_COLUMN_WIDTH}`}>
++      {!project ? (
++        <Button
++          type="button"
++          size="sm"
++          variant="ghost"
++          aria-expanded={open}
++          onClick={show}
++          className="mb-1 min-h-9 text-muted-foreground md:min-h-0"
++        >
++          <FileTextIcon className="size-3.5" /> Plan work
++        </Button>
++      ) : (
++        <div
++          className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border bg-card px-2.5 py-1.5"
++          aria-label="Factory activity"
++        >
++          <div className="min-w-0 flex-1" role="status">
++            <p className="truncate font-medium text-ui" title={project.title}>
++              {project.title}
++            </p>
++            <p className="truncate text-sm text-muted-foreground" data-testid="factory-chat-phase">
++              {phase}
++              {!draftChanged &&
++                evidence?.data?.passed &&
++                ` · Verified ${run?.candidate_sha?.slice(0, 12)}`}
++            </p>
++            {attention && (
++              <p
++                className="truncate text-sm text-muted-foreground"
++                title={attention.data?.question ?? attention.message}
++              >
++                {attention.data?.question ?? attention.message}
++              </p>
++            )}
++          </div>
++          {run && (
++            <FactoryReviewLink run={run} chatId={chatId} demo={demo} draftChanged={draftChanged} />
++          )}
++          {discussion && (
++            <Button
++              type="button"
++              size="sm"
++              variant="ghost"
++              onClick={() => {
++                if (!onDiscuss(discussion)) toast.error("The chat draft is unavailable.");
++              }}
++              className="min-h-9 md:min-h-0"
++            >
++              <MessageSquareIcon className="size-3.5" /> Discuss in chat
++            </Button>
++          )}
++          {worker && run && isActiveRun(run) && (
++            <Button asChild variant="ghost" size="sm">
++              <Link to={worker}>
++                Worker <ArrowUpRightIcon className="size-3.5" />
++              </Link>
++            </Button>
++          )}
++          <Button
++            type="button"
++            size="sm"
++            variant="ghost"
++            aria-expanded={open}
++            onClick={show}
++            className="min-h-9 md:min-h-0"
++          >
++            {run ? "Run details" : "Open plan"}
++          </Button>
++        </div>
++      )}
++    </div>
++  );
++}
++
++export function FactoryChatFrame({ chatId, children }: { chatId?: string; children: ReactNode }) {
++  const mobile = useIsMobileViewport();
++  const queryClient = useQueryClient();
++  const queryKey = ["factory-chat", chatId];
++  const [draftChatId, setDraftChatId] = useState(chatId);
++  const [open, setOpen] = useState(false);
++  const [selected, setSelected] = useState<string>();
++  const [section, setSection] = useState<"plan" | "board">("plan");
++  const [editing, setEditing] = useState<PlanEdit | null>(null);
++  if (draftChatId !== chatId) {
++    setDraftChatId(chatId);
++    setOpen(false);
++    setSelected(undefined);
++    setEditing(null);
++    setSection("plan");
++  }
++
++  const state = useQuery({
++    queryKey,
++    queryFn: ({ signal }) =>
++      chatId ? factoryChatRequest(chatId, { action: "state" }, signal) : null,
++    enabled: !!chatId,
++    retry: false,
++    refetchInterval: (query) => {
++      const value = query.state.data;
++      if (value === null) return false;
++      const hasWork = value?.projects.some((project) =>
++        project.tasks.some(({ run }) => run && isActiveRun(run)),
++      );
++      return hasWork ? 2_500 : 12_000;
++    },
++  });
++  const command = useMutation({
++    mutationKey: queryKey,
++    mutationFn: (action: FactoryAction) => {
++      if (!chatId) throw new Error("Open a chat to use Factory");
++      return factoryChatRequest(chatId, action);
++    },
++    onSuccess: async (next) => {
++      await queryClient.cancelQueries({ queryKey, exact: true });
++      queryClient.setQueryData(queryKey, next);
++    },
++  });
++  const supported = state.data;
++  const projects = supported?.projects ?? [];
++  const latest = projects[0];
++  const project = projects.find((entry) => entry.id === selected) ?? latest;
++  const runs = project?.tasks.flatMap((task) => (task.run ? [task.run] : [])) ?? [];
++  const draft = project?.approved_revision === null;
++  const demo = supported?.backend === "demo";
++  const repository = project?.chat_snapshot ?? supported?.repository;
++  const error = command.error ?? state.error;
++
++  const newPlan = useCallback(() => {
++    setEditing({ plan: { ...EMPTY_PLAN }, requestId: crypto.randomUUID() });
++  }, []);
++
++  const show = useCallback(() => {
++    setOpen(true);
++    setSection("plan");
++    if (!latest && !editing) newPlan();
++    else if (latest && !editing) setSelected(latest.id);
++  }, [editing, latest, newPlan]);
++
++  function chooseProject(id: string) {
++    setSelected(id);
++    setEditing(null);
++    command.reset();
++  }
++
++  function editProject(current: ChatProject, followUp = false) {
++    setEditing({
++      plan: editablePlan(current),
++      projectId: current.id,
++      revision: current.revision,
++      followUp,
++      requestId: crypto.randomUUID(),
++    });
++    command.reset();
++  }
++
++  function act(action: FactoryAction) {
++    command.mutate(action);
++  }
++
++  function savePlan(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    if (!editing) return;
++    const { plan, projectId, revision, followUp, requestId } = editing;
++    const tasks = plan.tasks?.length
++      ? plan.tasks.map(({ key, title, description, depends }) => ({
++          key,
++          title,
++          description,
++          depends,
++        }))
++      : undefined;
++    const normalized: PlanDraft = { ...plan, tasks };
++    if (!demo && !normalized.tasks && !plan.stack) {
++      normalized.tasks = [
++        {
++          key: "implementation",
++          title: plan.title,
++          description: plan.goal,
++          depends: [],
++        },
++      ];
++    }
++    const action: FactoryAction =
++      followUp && projectId
++        ? { action: "follow_up", plan: normalized, project_id: projectId, request_id: requestId }
++        : projectId
++          ? { action: "stage", plan: normalized, project_id: projectId, revision }
++          : { action: "stage", plan: normalized, request_id: requestId };
++    command.mutate(action, {
++      onSuccess: (next) => {
++        const nextProject =
++          !followUp && projectId
++            ? next?.projects.find(({ id }) => id === projectId)
++            : next?.projects[0];
++        setSelected(nextProject?.id);
++        setEditing(null);
++      },
++    });
++  }
++
++  function sendPlan(current: ChatProject) {
++    command.mutate(
++      { action: "send", project_id: current.id, revision: current.revision },
++      {
++        onSuccess: () => {
++          if (mobile) setOpen(false);
++        },
++      },
++    );
++  }
++
++  const panelBody = supported && chatId && (
++    <div className="flex min-h-0 flex-1 flex-col">
++      <nav
++        aria-label="Factory views"
++        className="flex shrink-0 items-center gap-2 border-border border-b px-4 py-2"
++      >
++        <Button
++          type="button"
++          variant={section === "plan" ? "secondary" : "ghost"}
++          size="sm"
++          aria-pressed={section === "plan"}
++          onClick={() => setSection("plan")}
++        >
++          Plan and runs
++        </Button>
++        <Button
++          type="button"
++          variant={section === "board" ? "secondary" : "ghost"}
++          size="sm"
++          aria-pressed={section === "board"}
++          onClick={() => setSection("board")}
++        >
++          Board
++        </Button>
++      </nav>
++      {section === "board" ? (
++        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4">
++          <FactoryCollaborationPanel
++            key={chatId}
++            chatId={chatId}
++            {...(repository?.base_sha ? { baseCommit: repository.base_sha } : {})}
++            onOpenPlan={(projectId) => {
++              chooseProject(projectId);
++              setSection("plan");
++              void queryClient.invalidateQueries({ queryKey, exact: true });
++            }}
++          />
++        </div>
++      ) : (
++        <>
++          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4">
++            {!editing && projects.length > 1 && (
++              <Select value={project?.id} onValueChange={chooseProject}>
++                <SelectTrigger aria-label="Project in this chat" className="w-full">
++                  <SelectValue />
++                </SelectTrigger>
++                <SelectContent position="popper">
++                  {projects.map((entry) => (
++                    <SelectItem key={entry.id} value={entry.id}>
++                      {entry.title}
++                    </SelectItem>
++                  ))}
++                </SelectContent>
++              </Select>
++            )}
++            {repository && (
++              <div className="space-y-1 break-words text-sm text-muted-foreground">
++                <p className="font-medium text-foreground">{repository.label}</p>
++                {repository.base_branch && (
++                  <p>
++                    Base {repository.base_branch}
++                    {repository.base_sha && (
++                      <>
++                        {" "}
++                        ·{" "}
++                        <code title={repository.base_sha}>{repository.base_sha.slice(0, 12)}</code>
++                      </>
++                    )}
++                  </p>
++                )}
++                {!!repository.checks?.length && <p>Checks · {repository.checks.join(", ")}</p>}
++              </div>
++            )}
++            {demo && (
++              <p className="text-sm text-muted-foreground">
++                Fixture run · local repository and simulated PRs
++              </p>
++            )}
++            {editing ? (
++              <form id="factory-chat-plan-form" onSubmit={savePlan}>
++                {editing.followUp && (
++                  <p className="mb-3 text-sm text-muted-foreground">
++                    Follow up on {project?.title}
++                  </p>
++                )}
++                <FactoryPlanEditor
++                  chatId={chatId}
++                  plan={editing.plan}
++                  setPlan={(plan) =>
++                    setEditing({ ...editing, plan, requestId: crypto.randomUUID() })
++                  }
++                  demo={demo}
++                  disabled={command.isPending}
++                  profiles={supported.profiles ?? []}
++                />
++              </form>
++            ) : project ? (
++              <>
++                <PlanSummary project={project} />
++                {project.time_window_expired &&
++                  (project.status === "active" || project.status === "paused") && (
++                    <section
++                      aria-label="Project time window"
++                      className="space-y-2 rounded-lg border border-border p-2"
++                    >
++                      <p className="text-sm">Time window expired</p>
++                      <p className="text-sm text-muted-foreground">
++                        Renew for {project.max_minutes}{" "}
++                        {project.max_minutes === 1 ? "minute" : "minutes"}.
++                      </p>
++                      <Button
++                        type="button"
++                        size="sm"
++                        variant="outline"
++                        loading={command.isPending}
++                        onClick={() =>
++                          act({
++                            action: "renew",
++                            project_id: project.id,
++                            minutes: project.max_minutes,
++                          })
++                        }
++                      >
++                        Renew time window
++                      </Button>
++                    </section>
++                  )}
++                {runs.length > 0 && (
++                  <section
++                    aria-label="Background runs"
++                    className="space-y-2 border-border border-t pt-3"
++                  >
++                    <h2 className="flex items-center gap-1.5 font-medium text-ui">
++                      <GitPullRequestIcon className="size-4" /> Background runs
++                    </h2>
++                    <ul>
++                      {runs.map((run) => (
++                        <FactoryChatRun
++                          key={run.id}
++                          run={run}
++                          chatId={chatId}
++                          demo={demo}
++                          busy={command.isPending}
++                          accounts={supported.accounts}
++                          onAnswer={(questionId, answer) =>
++                            act({
++                              action: "answer",
++                              project_id: project.id,
++                              run_id: run.id,
++                              question_id: questionId,
++                              answer,
++                            })
++                          }
++                          onAccountResume={(routeId, cap) =>
++                            act({
++                              action: "account_resume",
++                              project_id: project.id,
++                              run_id: run.id,
++                              ...(routeId ? { route_id: routeId } : {}),
++                              ...(cap ? { approved_cap_cents: cap } : {}),
++                            })
++                          }
++                          onSync={() =>
++                            act({ action: "sync", project_id: project.id, run_id: run.id })
++                          }
++                          onReverify={() =>
++                            act({ action: "reverify", project_id: project.id, run_id: run.id })
++                          }
++                          onReview={() => {
++                            if (mobile) setOpen(false);
++                          }}
++                          onTakeover={() =>
++                            act({ action: "takeover", project_id: project.id, run_id: run.id })
++                          }
++                        />
++                      ))}
++                    </ul>
++                  </section>
++                )}
++              </>
++            ) : (
++              <Button type="button" variant="outline" onClick={newPlan}>
++                New plan
++              </Button>
++            )}
++            {supported.accounts && <FactoryAccountInfo catalog={supported.accounts} />}
++          </div>
++          {error && (
++            <p role="alert" className="border-border border-t px-4 py-2 text-sm text-destructive">
++              {error.message}
++            </p>
++          )}
++          {(editing || project) && (
++            <footer className="flex shrink-0 flex-wrap items-center gap-2 border-border border-t bg-card px-4 py-3">
++              {editing ? (
++                <>
++                  <Button
++                    type="submit"
++                    form="factory-chat-plan-form"
++                    size="lg"
++                    loading={command.isPending}
++                  >
++                    Save plan
++                  </Button>
++                  <Button
++                    type="button"
++                    variant="ghost"
++                    size="lg"
++                    disabled={command.isPending}
++                    onClick={() => {
++                      setEditing(null);
++                      command.reset();
++                    }}
++                  >
++                    Cancel
++                  </Button>
++                </>
++              ) : project && draft ? (
++                <>
++                  <Button
++                    type="button"
++                    size="lg"
++                    loading={command.isPending}
++                    onClick={() => sendPlan(project)}
++                  >
++                    <SendIcon className="size-4" />{" "}
++                    {project.mode === "plan" ? "Approve plan" : "Send off"}
++                  </Button>
++                  <Button
++                    type="button"
++                    variant="outline"
++                    size="lg"
++                    disabled={command.isPending}
++                    onClick={() => editProject(project)}
++                  >
++                    {project.chat_snapshot ? "Edit plan" : "Review and pin plan"}
++                  </Button>
++                  <span className="ml-auto text-sm text-muted-foreground">
++                    Revision {project.revision}
++                  </span>
++                </>
++              ) : (
++                project && (
++                  <>
++                    {((project.status === "active" && runs.some(isActiveRun)) ||
++                      project.status === "paused") && (
++                      <Button
++                        type="button"
++                        size="lg"
++                        variant="outline"
++                        loading={command.isPending}
++                        onClick={() =>
++                          act({
++                            action: project.status === "active" ? "pause" : "resume",
++                            project_id: project.id,
++                          })
++                        }
++                      >
++                        {project.status === "active" ? "Pause queue" : "Resume queue"}
++                      </Button>
++                    )}
++                    <Button
++                      type="button"
++                      size="lg"
++                      variant="ghost"
++                      disabled={command.isPending}
++                      onClick={() => editProject(project, true)}
++                    >
++                      Plan follow-up
++                    </Button>
++                  </>
++                )
++              )}
++            </footer>
++          )}
++        </>
++      )}
++    </div>
++  );
++
++  const activity = useMemo(
++    () => (supported && chatId ? { chatId, demo, open, show, project: latest } : null),
++    [supported, chatId, demo, open, show, latest],
++  );
++  return (
++    <ChatActivityContext.Provider value={activity}>
++      {children}
++      {supported && mobile && (
++        <MobilePanelDrawer
++          open={open}
++          title="Factory plan"
++          onClose={() => setOpen(false)}
++          testId="factory-chat-drawer"
++        >
++          {panelBody}
++        </MobilePanelDrawer>
++      )}
++      {supported && open && !mobile && (
++        <aside
++          aria-label="Factory plan"
++          data-testid="factory-chat-side-panel"
++          className="mt-[var(--omnigent-header-height)] flex min-h-0 w-[min(26rem,42%)] min-w-72 shrink-0 flex-col border-border border-l bg-card"
++        >
++          <header className="flex shrink-0 items-center gap-2 border-border border-b px-4 py-2">
++            <FileTextIcon className="size-4 text-muted-foreground" />
++            <h2 className="flex-1 font-medium text-ui">Factory plan</h2>
++            <Button
++              type="button"
++              size="icon-sm"
++              variant="ghost"
++              aria-label="Close Factory plan"
++              onClick={() => setOpen(false)}
++            >
++              <PanelRightCloseIcon className="size-4" />
++            </Button>
++          </header>
++          {panelBody}
++        </aside>
++      )}
++    </ChatActivityContext.Provider>
++  );
++}
+diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
+new file mode 100644
+index 0000000..cff3747
+--- /dev/null
++++ b/web/src/components/factory/FactoryChatRuns.tsx
+@@ -0,0 +1,421 @@
++import { useMutation, useQueries } from "@tanstack/react-query";
++import { useState } from "react";
++import {
++  ArrowUpRightIcon,
++  BadgeCheckIcon,
++  CircleAlertIcon,
++  GitPullRequestIcon,
++} from "lucide-react";
++
++import { Button } from "@/components/ui/button";
++import { useAttachSessionPullRequest } from "@/hooks/useAttachSessionPullRequest";
++import {
++  fetchPullRequestInfo,
++  pullRequestInfoQueryKey,
++  type PullRequestInfo,
++} from "@/hooks/usePullRequests";
++import { keyedAttachments } from "@/lib/blocks";
++import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecord";
++import { Link } from "@/lib/routing";
++import { useOpenGithubTab } from "@/shell/FileViewerContext";
++import { useChatStore } from "@/store/chatStore";
++
++import { FactoryRunAccount, FactoryRunQuestion, runAttention } from "./FactoryRunAttention";
++import {
++  type FactoryAccounts,
++  type FactoryRun,
++  githubDraftUrl,
++  nativeSessionPath,
++  verificationForCandidate,
++} from "./factoryChatApi";
++
++const RUN_LABELS: Record<string, string> = {
++  queued: "Queued",
++  build: "Building",
++  verify: "Verifying",
++  review: "In review",
++  publish: "Preparing draft",
++  draft: "Draft ready",
++  merged: "Merged",
++  needs_you: "Needs your input",
++  quota_paused: "Waiting for quota",
++  stopping: "Stopping worker",
++  taken_over: "Handed back",
++  cancelled: "Cancelled",
++  stale: "Base changed",
++};
++
++export function factoryRunLabel(run: FactoryRun, draftChanged = false) {
++  return draftChanged
++    ? "PR changed after verification"
++    : (RUN_LABELS[run.state] ?? run.state.replaceAll("_", " "));
++}
++
++/** Observe the current chat's native PR reads without making a request of our own. */
++export function useFactoryDraftChanged(chatId: string | undefined, run: FactoryRun | undefined) {
++  const url = run ? githubDraftUrl(run) : undefined;
++  const queryKeys =
++    chatId && url
++      ? [
++          pullRequestInfoQueryKey(chatId),
++          pullRequestInfoQueryKey(chatId, url),
++          ["pr-page-github-info", chatId],
++          pullRequestRecordKey("pr-page-github-info", url, sessionRecordOwner(chatId)),
++        ]
++      : [];
++  const observations = useQueries({
++    queries: queryKeys.map((queryKey) => ({ queryKey, enabled: false })),
++  });
++  if (!run || !url) return false;
++  if (run.pr?.ci === "stale") return true;
++  const known = observations
++    .map(({ data, dataUpdatedAt }) => ({
++      pr: (data as PullRequestInfo | undefined)?.pr,
++      dataUpdatedAt,
++    }))
++    .filter(
++      ({ pr }) => pr && pr.url?.toLowerCase() === url.toLowerCase() && (pr.head_sha || pr.base_sha),
++    )
++    .sort((left, right) => right.dataUpdatedAt - left.dataUpdatedAt)[0]?.pr;
++  return !!(
++    (known?.head_sha && run.candidate_sha && known.head_sha !== run.candidate_sha) ||
++    (known?.base_sha && run.base_sha && known.base_sha !== run.base_sha)
++  );
++}
++
++export function isActiveRun(run: FactoryRun) {
++  return ["queued", "build", "verify", "review", "publish", "stopping"].includes(run.state);
++}
++
++function canTakeOver(run: FactoryRun) {
++  return (
++    !!run.base_sha &&
++    !run.worker_fence &&
++    ["build", "verify", "review", "needs_you"].includes(run.state)
++  );
++}
++
++class FactoryReviewRevisionError extends Error {}
++
++export function FactoryReviewLink({
++  run,
++  chatId,
++  demo,
++  draftChanged,
++  onReview,
++}: {
++  run: FactoryRun;
++  chatId: string;
++  demo: boolean;
++  draftChanged: boolean;
++  onReview?: () => void;
++}) {
++  const openGithub = useOpenGithubTab();
++  const attach = useAttachSessionPullRequest(chatId);
++  const reviewPath = nativeSessionPath(run.review_session_id ?? run.pr?.review_session_id);
++  const prUrl = githubDraftUrl(run);
++  const reviewable =
++    !draftChanged &&
++    !!run.candidate_sha &&
++    (run.state === "draft" || run.state === "merged") &&
++    run.pr?.commit === run.candidate_sha &&
++    run.pr.ci !== "stale" &&
++    verificationForCandidate(run)?.data?.passed === true;
++  const review = useMutation({
++    mutationKey: ["factory-native-review", chatId, run.id, run.candidate_sha, run.base_sha],
++    mutationFn: async () => {
++      if (!prUrl || !reviewable) throw new Error("This draft has no current Factory evidence.");
++      // Both requests use the signed-in chat owner's native session permissions.
++      const linked = (await attach.mutateAsync(prUrl)) ?? prUrl;
++      if (linked.toLowerCase() !== prUrl.toLowerCase()) {
++        throw new Error("Omnigent selected a different pull request.");
++      }
++      const { pr } = await fetchPullRequestInfo(chatId, linked);
++      if (!pr?.head_sha || (run.base_sha && !pr.base_sha)) {
++        throw new Error("The connected GitHub host could not confirm the draft commit.");
++      }
++      if (pr.url.toLowerCase() !== prUrl.toLowerCase()) {
++        throw new Error("Omnigent returned a different pull request.");
++      }
++      if (pr.head_sha !== run.candidate_sha || (run.base_sha && pr.base_sha !== run.base_sha)) {
++        throw new FactoryReviewRevisionError(
++          "The pull request changed. Refresh CI to review current evidence.",
++        );
++      }
++      return linked;
++    },
++  });
++  if (demo || !prUrl) return null;
++  const otherReview =
++    reviewable &&
++    reviewPath &&
++    reviewPath !== nativeSessionPath(chatId) &&
++    (!openGithub || (review.isError && !(review.error instanceof FactoryReviewRevisionError)))
++      ? reviewPath
++      : null;
++  return (
++    <div className="flex min-w-0 flex-wrap items-center gap-2">
++      {openGithub && reviewable && (
++        <Button
++          type="button"
++          size="sm"
++          variant="outline"
++          loading={review.isPending}
++          onClick={() =>
++            review.mutate(undefined, {
++              onSuccess: (url) => {
++                if (useChatStore.getState().conversationId !== chatId) return;
++                openGithub(url);
++                onReview?.();
++              },
++            })
++          }
++        >
++          <GitPullRequestIcon className="size-3.5" />
++          Open review
++        </Button>
++      )}
++      {otherReview && (
++        <Button asChild size="sm" variant="outline">
++          <Link to={otherReview} onClick={onReview}>
++            Open separate review chat
++          </Link>
++        </Button>
++      )}
++      <Button asChild size="sm" variant="ghost">
++        <a href={prUrl} target="_blank" rel="noreferrer">
++          GitHub <ArrowUpRightIcon className="size-3.5" />
++        </a>
++      </Button>
++      {review.isError && (
++        <p role="alert" className="w-full text-sm text-destructive">
++          {review.error.message.slice(0, 300)}
++        </p>
++      )}
++    </div>
++  );
++}
++
++export function FactoryChatRun({
++  run,
++  chatId,
++  demo,
++  busy,
++  accounts,
++  onTakeover,
++  onReview,
++  onAnswer,
++  onAccountResume,
++  onSync,
++  onReverify,
++}: {
++  run: FactoryRun;
++  chatId: string;
++  demo: boolean;
++  busy: boolean;
++  accounts?: FactoryAccounts | undefined;
++  onTakeover: () => void;
++  onAnswer: (questionId: string, answer: string) => void;
++  onAccountResume: (routeId?: string, cap?: number) => void;
++  onSync: () => void;
++  onReverify: () => void;
++  onReview: () => void;
++}) {
++  const [confirmTakeover, setConfirmTakeover] = useState(false);
++  const draftChanged = useFactoryDraftChanged(demo ? undefined : chatId, run);
++  const candidate = verificationForCandidate(run);
++  const attention = runAttention(run);
++  const workspace =
++    run.state === "taken_over"
++      ? run.events?.findLast(({ kind }) => kind === "taken_over")?.data?.workspace
++      : undefined;
++  const routeId = run.events?.findLast(({ kind }) =>
++    ["account_route", "account_resume", "account_pause"].includes(kind),
++  )?.data?.route_id;
++  const route = accounts?.accounts.find(({ id }) => id === routeId);
++  const reportedTokens = (
++    [
++      ["input", run.model_usage?.input_tokens],
++      ["output", run.model_usage?.output_tokens],
++      ["total", run.model_usage?.total_tokens],
++    ] as const
++  ).flatMap(([label, count]) =>
++    count === undefined ? [] : [`${count.toLocaleString()} ${label}`],
++  );
++  const verified = candidate?.data?.passed;
++  const worker = nativeSessionPath(run.session_url);
++  const reviewEvents =
++    run.events?.filter(({ kind }) => ["challenge", "review", "rebuttal"].includes(kind)) ?? [];
++  const latestReview = reviewEvents.at(-1);
++  const checks = candidate?.data?.candidate ?? [];
++  const merged = run.state === "merged";
++  const ci = run.pr?.ci;
++  const ciLabel =
++    run.pr?.commit === run.candidate_sha && !demo && !draftChanged
++      ? typeof ci === "string"
++        ? ci
++        : (ci?.conclusion ?? ci?.status)
++      : null;
++
++  return (
++    <li className="space-y-2 border-border/70 border-t py-3 first:border-t-0 first:pt-0">
++      <div className="flex items-start justify-between gap-3">
++        <h3 className="min-w-0 break-words font-medium text-ui">{run.title}</h3>
++        <span className="shrink-0 text-sm text-muted-foreground">
++          {factoryRunLabel(run, draftChanged)}
++        </span>
++      </div>
++      {attention?.kind === "question" && (
++        <FactoryRunQuestion
++          key={attention.data?.question_id}
++          event={attention}
++          busy={busy}
++          onAnswer={onAnswer}
++        />
++      )}
++      {attention?.kind === "account_pause" && (
++        <FactoryRunAccount
++          key={attention.created_at}
++          runId={run.id}
++          event={attention}
++          catalog={accounts}
++          busy={busy}
++          onResume={onAccountResume}
++        />
++      )}
++      {attention && !["account_pause", "question"].includes(attention.kind) && (
++        <p className="break-words text-sm text-destructive">{attention.message}</p>
++      )}
++      {run.error && <p className="break-words text-sm text-destructive">{run.error}</p>}
++      {route && <p className="text-sm text-muted-foreground">Model route · {route.label}</p>}
++      {reportedTokens.length > 0 && (
++        <p className="break-words text-sm text-muted-foreground">
++          Reported tokens · {reportedTokens.join(" · ")}
++        </p>
++      )}
++      {workspace && (
++        <div className="space-y-1 rounded-lg border border-border p-2 text-sm">
++          <p>Workspace on the Factory host</p>
++          <code className="block select-all break-all text-muted-foreground">{workspace}</code>
++          <p className="text-muted-foreground">
++            Use private SSH as the Factory host user to edit this checkout, then return here and
++            select Reverify workspace.
++          </p>
++          <Button type="button" variant="outline" size="sm" loading={busy} onClick={onReverify}>
++            Reverify workspace
++          </Button>
++        </div>
++      )}
++      {!run.error && latestReview && (
++        <div className="break-words text-sm text-muted-foreground">
++          <p>{latestReview.message}</p>
++          {latestReview.data?.finding && <p>{latestReview.data.finding}</p>}
++          {latestReview.data?.reproduction && (
++            <p>Reproduced with {latestReview.data.reproduction.name}</p>
++          )}
++        </div>
++      )}
++      {reviewEvents.length > 1 && (
++        <details className="text-sm text-muted-foreground">
++          <summary className="w-fit cursor-pointer">Review history</summary>
++          <ol className="mt-2 space-y-2 border-border border-l pl-3">
++            {keyedAttachments(reviewEvents, (event) => `${event.kind}:${event.created_at}`).map(
++              ({ item: event, key }) => (
++                <li key={key} className="break-words">
++                  <p className="font-medium text-foreground">{event.message}</p>
++                  {event.data?.finding && <p>{event.data.finding}</p>}
++                  {event.data?.rebuttal && <p>{event.data.rebuttal}</p>}
++                  {event.data?.reproduction && (
++                    <p>Reproduced with {event.data.reproduction.name}</p>
++                  )}
++                </li>
++              ),
++            )}
++          </ol>
++        </details>
++      )}
++      {candidate && (
++        <div className="space-y-1 text-sm text-muted-foreground">
++          <div className="flex flex-wrap items-center gap-1.5">
++            {verified ? (
++              <BadgeCheckIcon className="size-3.5 text-success" />
++            ) : (
++              <CircleAlertIcon className="size-3.5 text-warning" />
++            )}
++            {verified
++              ? draftChanged
++                ? "Previous candidate passed independent checks"
++                : "Independent checks passed"
++              : "Independent checks need attention"}
++            <code title={run.candidate_sha ?? undefined} className="font-mono text-xs">
++              {run.candidate_sha?.slice(0, 12)}
++            </code>
++          </div>
++          {checks.length > 0 && (
++            <details>
++              <summary className="w-fit cursor-pointer py-1">Checks and commit</summary>
++              <ul className="space-y-1 pl-4">
++                {keyedAttachments(checks, (check) => check.name).map(({ item: check, key }) => (
++                  <li key={key}>
++                    {check.name} · {check.code === 0 ? "Passed" : "Failed"}
++                  </li>
++                ))}
++              </ul>
++              <code className="break-all font-mono text-xs">{run.candidate_sha}</code>
++              {run.base_sha && (
++                <p className="break-all">
++                  Base <code className="font-mono text-xs">{run.base_sha}</code>
++                </p>
++              )}
++            </details>
++          )}
++        </div>
++      )}
++      {run.pr && (
++        <p className="text-sm text-muted-foreground">
++          {demo && !merged
++            ? "Fixture draft"
++            : `${merged ? "PR" : "Draft PR"}${run.pr.number ? ` #${run.pr.number}` : ""}`}
++          {ciLabel ? ` · CI ${ciLabel.replaceAll("_", " ")}` : ""}
++        </p>
++      )}
++      <div className="flex flex-wrap items-center gap-1.5">
++        <FactoryReviewLink
++          run={run}
++          chatId={chatId}
++          demo={demo}
++          draftChanged={draftChanged}
++          onReview={onReview}
++        />
++        {run.state === "draft" && !demo && (
++          <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onSync}>
++            Refresh CI
++          </Button>
++        )}
++        {worker && (
++          <Button type="button" asChild size="sm" variant="ghost">
++            <Link to={worker}>
++              Open worker <ArrowUpRightIcon className="size-3.5" />
++            </Link>
++          </Button>
++        )}
++        {canTakeOver(run) && !confirmTakeover && (
++          <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmTakeover(true)}>
++            Take over
++          </Button>
++        )}
++      </div>
++      {canTakeOver(run) && confirmTakeover && (
++        <div className="space-y-2 rounded-lg border border-border p-2 text-sm">
++          <p>Stop the background worker and hand back the current candidate.</p>
++          <Button type="button" size="sm" variant="destructive" loading={busy} onClick={onTakeover}>
++            Stop worker and take over
++          </Button>
++          <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmTakeover(false)}>
++            Keep running
++          </Button>
++        </div>
++      )}
++    </li>
++  );
++}
+diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
+new file mode 100644
+index 0000000..c9d3778
+--- /dev/null
++++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
+@@ -0,0 +1,633 @@
++import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
++import { useId, useRef, useState, type FormEvent } from "react";
++
++import { Button } from "@/components/ui/button";
++import { Checkbox } from "@/components/ui/checkbox";
++import { Input } from "@/components/ui/input";
++import { Textarea } from "@/components/ui/textarea";
++import { authenticatedFetch } from "@/lib/identity";
++
++const roleLabel = {
++  investigator: "Investigation",
++  builder: "Build",
++  reviewer: "Review",
++};
++
++const taskState = {
++  waiting: "Waiting for dependencies",
++  ready: "Ready",
++  claimed: "Claimed",
++  completed: "Complete",
++};
++
++const reportState = {
++  queued: "Queued",
++  running: "Investigating",
++  complete: "Complete",
++  partial: "Partial",
++  failed: "Failed",
++};
++
++interface BoardTask {
++  id: string;
++  title: string;
++  description: string;
++  role: keyof typeof roleLabel | null;
++  state: keyof typeof taskState;
++  depends: string[];
++  blocked_by: string[];
++  candidate: string | null;
++  claim: { actor: string; expires_at: number } | null;
++  project_id: string | null;
++  linked: boolean;
++}
++
++interface BoardNote {
++  id: number;
++  actor: string;
++  kind: string;
++  message: string;
++  data: {
++    outcome?: string;
++    evidence?: { kind: string; reference: string }[];
++  };
++}
++
++interface Finding {
++  id: string;
++  title: string;
++  path: string;
++  line: number;
++  line_sha256: string;
++  scopes: string[];
++  approved_task_id: string | null;
++}
++
++interface Investigation {
++  id: string;
++  commit: string;
++  state: keyof typeof reportState;
++  reports: {
++    path: string;
++    state: keyof typeof reportState;
++    files_checked: number;
++    note: string | null;
++  }[];
++  findings: Finding[];
++  note: string | null;
++}
++
++interface BoardState {
++  tasks: BoardTask[];
++  thread: { task: BoardTask; notes: BoardNote[] } | null;
++  swarms: Investigation[];
++}
++
++type BoardAction =
++  | { action: "state"; task_id?: string }
++  | { action: "create"; title: string; description: string; depends: string[]; request_id: string }
++  | { action: "stage_task"; task_id: string }
++  | { action: "reply"; task_id: string; message: string; request_id: string }
++  | { action: "start_swarm"; commit: string; scopes: string[]; request_id: string }
++  | { action: "approve_finding"; swarm_id: string; finding_id: string };
++
++async function boardRequest(
++  chatId: string,
++  body: { action: "state"; task_id?: string },
++  signal?: AbortSignal,
++): Promise<BoardState>;
++async function boardRequest(
++  chatId: string,
++  body: Exclude<BoardAction, { action: "state" }>,
++  signal?: AbortSignal,
++): Promise<{ task?: BoardTask; swarm?: Investigation; project_id?: string }>;
++async function boardRequest(chatId: string, body: BoardAction, signal?: AbortSignal) {
++  const response = await authenticatedFetch(
++    `/v1/extensions/factory-chat/${encodeURIComponent(chatId)}/board`,
++    {
++      method: "POST",
++      signal,
++      headers: { "Content-Type": "application/json", "X-Omnigent-Factory-Chat": "1" },
++      body: JSON.stringify(body),
++    },
++  );
++  const result = await response.json().catch(() => null);
++  if (!response.ok || !result) {
++    const detail = typeof result?.detail === "string" ? result.detail.slice(0, 512) : null;
++    throw new Error(detail ?? `Board request failed (${response.status})`);
++  }
++  return result;
++}
++
++/** Retry the same form contents with the same request identity after a network error. */
++function useBoardRequestKey() {
++  const previous = useRef<{ body: string; id: string } | null>(null);
++  return (body: unknown) => {
++    const serialized = JSON.stringify(body);
++    if (previous.current?.body !== serialized) {
++      previous.current = { body: serialized, id: crypto.randomUUID() };
++    }
++    return previous.current.id;
++  };
++}
++
++function BoardTaskForm({
++  tasks,
++  submit,
++  pending,
++}: {
++  tasks: BoardTask[];
++  submit: (body: Extract<BoardAction, { action: "create" }>) => void;
++  pending: boolean;
++}) {
++  const id = useId();
++  const requestKey = useBoardRequestKey();
++  const [title, setTitle] = useState("");
++  const [description, setDescription] = useState("");
++  const [depends, setDepends] = useState<string[]>([]);
++  function create(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    const body = { title: title.trim(), description: description.trim(), depends };
++    if (body.title && body.description)
++      submit({ action: "create", ...body, request_id: requestKey(body) });
++  }
++
++  return (
++    <form onSubmit={create} className="space-y-3 rounded-xl border p-3">
++      <div className="space-y-1.5">
++        <label className="text-ui font-medium" htmlFor={`${id}-title`}>
++          Task title
++        </label>
++        <Input
++          id={`${id}-title`}
++          required
++          maxLength={100}
++          value={title}
++          onChange={(event) => setTitle(event.target.value)}
++        />
++      </div>
++      <div className="space-y-1.5">
++        <label className="text-ui font-medium" htmlFor={`${id}-description`}>
++          What should be investigated?
++        </label>
++        <Textarea
++          id={`${id}-description`}
++          required
++          maxLength={4000}
++          value={description}
++          onChange={(event) => setDescription(event.target.value)}
++        />
++      </div>
++      {tasks.length > 0 && (
++        <details className="text-ui">
++          <summary className="cursor-pointer text-muted-foreground">Dependencies</summary>
++          <div className="mt-2 max-h-28 space-y-1 overflow-auto">
++            {tasks.map((task) => (
++              <label key={task.id} className="flex min-w-0 items-center gap-2 py-1">
++                <Checkbox
++                  disabled={depends.length >= 12 && !depends.includes(task.id)}
++                  checked={depends.includes(task.id)}
++                  onCheckedChange={(checked) =>
++                    setDepends((current) =>
++                      checked === true
++                        ? [...current, task.id]
++                        : current.filter((item) => item !== task.id),
++                    )
++                  }
++                />
++                <span className="min-w-0 break-words">{task.title}</span>
++              </label>
++            ))}
++          </div>
++        </details>
++      )}
++      <Button type="submit" loading={pending} disabled={!title.trim() || !description.trim()}>
++        Create task
++      </Button>
++    </form>
++  );
++}
++
++function InvestigationForm({
++  baseCommit,
++  submit,
++  pending,
++}: {
++  baseCommit?: string;
++  submit: (body: Extract<BoardAction, { action: "start_swarm" }>) => void;
++  pending: boolean;
++}) {
++  const id = useId();
++  const requestKey = useBoardRequestKey();
++  const [commit, setCommit] = useState(baseCommit ?? "");
++  const [scopes, setScopes] = useState(".");
++  const selectedScopes = scopes
++    .split(",")
++    .map((scope) => scope.trim())
++    .filter(Boolean);
++  const valid =
++    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit.trim()) &&
++    selectedScopes.length > 0 &&
++    selectedScopes.length <= 6;
++  function start(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    if (!valid) return;
++    const body = { commit: commit.trim(), scopes: selectedScopes };
++    submit({ action: "start_swarm", ...body, request_id: requestKey(body) });
++  }
++  return (
++    <form onSubmit={start} className="space-y-3 rounded-xl border p-3">
++      <p className="text-ui text-muted-foreground">
++        Read-only checks look for TODOs, FIXMEs, and merge conflict markers. You choose which
++        findings become tasks.
++      </p>
++      <div className="space-y-1.5">
++        <label className="text-ui font-medium" htmlFor={`${id}-commit`}>
++          Pinned commit
++        </label>
++        <Input
++          id={`${id}-commit`}
++          required
++          autoComplete="off"
++          spellCheck={false}
++          maxLength={64}
++          value={commit}
++          onChange={(event) => setCommit(event.target.value)}
++          className="font-mono"
++        />
++      </div>
++      <div className="space-y-1.5">
++        <label className="text-ui font-medium" htmlFor={`${id}-scopes`}>
++          Repository paths
++        </label>
++        <Input
++          id={`${id}-scopes`}
++          required
++          aria-describedby={`${id}-scope-help`}
++          autoComplete="off"
++          spellCheck={false}
++          maxLength={1325}
++          value={scopes}
++          onChange={(event) => setScopes(event.target.value)}
++        />
++        <p id={`${id}-scope-help`} className="text-sm text-muted-foreground">
++          Up to six paths, separated by commas. Use . for the whole tree.
++        </p>
++      </div>
++      <Button type="submit" loading={pending} disabled={!valid}>
++        Start investigation
++      </Button>
++    </form>
++  );
++}
++
++function BoardThread({
++  thread,
++  tasks,
++  reply,
++  replying,
++  openTask,
++  openPlan,
++  staging,
++}: {
++  thread: NonNullable<BoardState["thread"]>;
++  tasks: BoardTask[];
++  reply: (body: Extract<BoardAction, { action: "reply" }>, onSuccess: () => void) => void;
++  replying: boolean;
++  openTask: (id: string) => void;
++  openPlan?: () => void;
++  staging: boolean;
++}) {
++  const [message, setMessage] = useState("");
++  const id = useId();
++  const requestKey = useBoardRequestKey();
++  const { task } = thread;
++  function submit(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    const body = { task_id: task.id, message: message.trim() };
++    if (body.message)
++      reply({ action: "reply", ...body, request_id: requestKey(body) }, () => setMessage(""));
++  }
++
++  return (
++    <section className="min-w-0 space-y-3 rounded-xl border" aria-label="Task thread">
++      <div className="space-y-1.5 border-b px-3 py-2.5">
++        <h3 className="break-words text-ui font-medium">{task.title}</h3>
++        <p className="whitespace-pre-wrap break-words text-ui text-muted-foreground">
++          {task.description}
++        </p>
++        {task.claim && (
++          <p className="break-words text-sm text-muted-foreground">
++            {task.claim.actor} holds this task until{" "}
++            {new Date(task.claim.expires_at * 1_000).toLocaleTimeString()}
++          </p>
++        )}
++        {task.depends.length > 0 && (
++          <div className="flex flex-wrap items-center gap-1 text-sm text-muted-foreground">
++            <GitBranchIcon className="size-3.5" aria-hidden />
++            {task.depends.map((dependency) => (
++              <Button
++                key={dependency}
++                type="button"
++                variant="ghost"
++                size="xs"
++                onClick={() => openTask(dependency)}
++              >
++                {tasks.find((entry) => entry.id === dependency)?.title ?? dependency}
++              </Button>
++            ))}
++          </div>
++        )}
++        {openPlan && (
++          <Button type="button" variant="outline" size="sm" loading={staging} onClick={openPlan}>
++            {task.project_id ? "Open plan" : "Plan in this chat"}
++          </Button>
++        )}
++      </div>
++      <ol className="space-y-2 px-3">
++        {thread.notes
++          .filter((note) => note.kind !== "created")
++          .map((note) => (
++            <li key={note.id} className="rounded-lg bg-muted/50 px-2.5 py-2 text-ui">
++              <div className="break-words text-sm font-medium">
++                {note.actor}
++                {note.data.outcome === "changes_requested" && (
++                  <span className="ml-2 text-muted-foreground">Changes requested</span>
++                )}
++              </div>
++              <p className="whitespace-pre-wrap break-words text-muted-foreground">
++                {note.message}
++              </p>
++              {note.data.evidence && (
++                <ul className="mt-1 space-y-1 text-sm">
++                  {note.data.evidence.map((item) => (
++                    <li key={`${item.kind}:${item.reference}`} className="break-all">
++                      <span className="mr-2 capitalize text-muted-foreground">{item.kind}</span>
++                      {item.reference}
++                    </li>
++                  ))}
++                </ul>
++              )}
++            </li>
++          ))}
++      </ol>
++      <form onSubmit={submit} className="space-y-2 px-3 pb-3">
++        <label className="sr-only" htmlFor={id}>
++          Reply to task
++        </label>
++        <Textarea
++          id={id}
++          value={message}
++          placeholder="Reply to task…"
++          maxLength={4000}
++          onChange={(event) => setMessage(event.target.value)}
++        />
++        <Button
++          type="submit"
++          size="sm"
++          variant="outline"
++          loading={replying}
++          disabled={!message.trim()}
++        >
++          Reply
++        </Button>
++      </form>
++    </section>
++  );
++}
++
++export function FactoryCollaborationPanel({
++  chatId,
++  baseCommit,
++  onOpenPlan,
++}: {
++  chatId: string;
++  baseCommit?: string;
++  onOpenPlan?: (projectId: string) => void;
++}) {
++  const queryClient = useQueryClient();
++  const [form, setForm] = useState<"task" | "investigation" | null>(null);
++  const [selected, setSelected] = useState<string>();
++  const [error, setError] = useState<string>();
++  const boardKey = ["factory-collaboration", chatId];
++  const board = useQuery({
++    queryKey: boardKey,
++    queryFn: ({ signal }) => boardRequest(chatId, { action: "state" }, signal),
++    refetchInterval: 3000,
++    retry: false,
++  });
++  const thread = useQuery({
++    queryKey: [...boardKey, selected],
++    queryFn: ({ signal }) => boardRequest(chatId, { action: "state", task_id: selected }, signal),
++    refetchInterval: 3000,
++    enabled: Boolean(selected),
++    retry: false,
++  });
++  const mutation = useMutation({
++    mutationFn: (action: Exclude<BoardAction, { action: "state" }>) => boardRequest(chatId, action),
++    onMutate: () => setError(undefined),
++    onSuccess: () => void queryClient.invalidateQueries({ queryKey: boardKey }),
++    onError: (failure) => setError(failure.message),
++  });
++  const tasks = board.data?.tasks ?? [];
++  const swarms = board.data?.swarms ?? [];
++  const selectedTask = thread.data?.thread?.task;
++  const canPlan =
++    selectedTask &&
++    (selectedTask.linked ||
++      (selectedTask.role === "investigator" && selectedTask.state === "ready"));
++  function openSelectedPlan() {
++    if (!selectedTask) return;
++    if (selectedTask.project_id) {
++      onOpenPlan?.(selectedTask.project_id);
++      return;
++    }
++    mutation.mutate(
++      { action: "stage_task", task_id: selectedTask.id },
++      {
++        onSuccess: (result) => {
++          if (result.project_id) onOpenPlan?.(result.project_id);
++        },
++      },
++    );
++  }
++
++  return (
++    <section className="min-w-0 space-y-3" aria-label="Collaboration board">
++      <div className="flex flex-wrap items-center justify-between gap-2">
++        <h2 className="text-ui font-medium">Board</h2>
++        <div className="flex flex-wrap gap-1">
++          <Button
++            type="button"
++            variant="ghost"
++            size="sm"
++            aria-expanded={form === "task"}
++            onClick={() => setForm((current) => (current === "task" ? null : "task"))}
++          >
++            <ListTodoIcon className="size-3.5" aria-hidden /> New task
++          </Button>
++          <Button
++            type="button"
++            variant="ghost"
++            size="sm"
++            aria-expanded={form === "investigation"}
++            onClick={() =>
++              setForm((current) => (current === "investigation" ? null : "investigation"))
++            }
++          >
++            <SearchIcon className="size-3.5" aria-hidden /> Investigate
++          </Button>
++        </div>
++      </div>
++      {error && (
++        <p role="alert" className="break-words text-ui text-destructive">
++          {error}
++        </p>
++      )}
++      {(board.error || thread.error) && (
++        <p role="alert" className="break-words text-ui text-destructive">
++          {board.error?.message ?? thread.error?.message}
++          <Button
++            type="button"
++            variant="ghost"
++            size="sm"
++            onClick={() => void queryClient.invalidateQueries({ queryKey: boardKey })}
++          >
++            Retry
++          </Button>
++        </p>
++      )}
++      {form === "task" && (
++        <BoardTaskForm
++          tasks={tasks}
++          pending={mutation.isPending}
++          submit={(action) =>
++            mutation.mutate(action, {
++              onSuccess: (result) => {
++                setSelected(result.task?.id);
++                setForm(null);
++              },
++            })
++          }
++        />
++      )}
++      {form === "investigation" && (
++        <InvestigationForm
++          baseCommit={baseCommit}
++          pending={mutation.isPending}
++          submit={(action) => mutation.mutate(action, { onSuccess: () => setForm(null) })}
++        />
++      )}
++      {board.isPending && (
++        <p role="status" className="text-ui text-muted-foreground">
++          Loading board…
++        </p>
++      )}
++      {board.data && !tasks.length && form !== "task" && (
++        <p className="text-ui text-muted-foreground">Create the first task for this chat.</p>
++      )}
++      {tasks.length > 0 && (
++        <ul className="divide-y overflow-hidden rounded-xl border">
++          {tasks.map((task) => (
++            <li key={task.id}>
++              <button
++                type="button"
++                aria-expanded={selected === task.id}
++                className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2.5 text-left text-ui hover:bg-muted/60 focus-visible:outline-ring aria-expanded:bg-muted"
++                onClick={() =>
++                  setSelected((current) => (current === task.id ? undefined : task.id))
++                }
++              >
++                <span className="min-w-0 break-words">
++                  {task.title}
++                  <span className="block text-sm text-muted-foreground">
++                    {task.role ? `${roleLabel[task.role]} · ` : ""}
++                    {taskState[task.state]}
++                  </span>
++                </span>
++                <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
++              </button>
++            </li>
++          ))}
++        </ul>
++      )}
++      {selected && thread.data?.thread && (
++        <BoardThread
++          key={selected}
++          thread={thread.data.thread}
++          tasks={tasks}
++          openTask={setSelected}
++          openPlan={canPlan && onOpenPlan ? openSelectedPlan : undefined}
++          staging={mutation.isPending && mutation.variables?.action === "stage_task"}
++          replying={mutation.isPending}
++          reply={(action, onSuccess) => mutation.mutate(action, { onSuccess })}
++        />
++      )}
++      {swarms.length > 0 && (
++        <section aria-label="Investigations" className="space-y-2">
++          <h3 className="text-ui font-medium">Investigations</h3>
++          {swarms.map((swarm) => (
++            <details key={swarm.id} className="space-y-2 rounded-xl border p-3 text-ui">
++              <summary className="cursor-pointer">
++                <span>{reportState[swarm.state]}</span>{" "}
++                <code className="ml-1 text-sm text-muted-foreground" title={swarm.commit}>
++                  {swarm.commit.slice(0, 12)}
++                </code>
++                {swarm.findings.length > 0 && (
++                  <span className="ml-2 text-sm text-muted-foreground">
++                    {swarm.findings.length} findings
++                  </span>
++                )}
++              </summary>
++              {swarm.note && <p className="text-muted-foreground">{swarm.note}</p>}
++              {swarm.reports.map((report) => (
++                <p key={report.path} className="break-words text-sm text-muted-foreground">
++                  {report.path} · {report.files_checked} files · {reportState[report.state]}
++                  {report.note ? ` · ${report.note}` : ""}
++                </p>
++              ))}
++              {swarm.findings.map((finding) => (
++                <article key={finding.id} className="space-y-1 rounded-lg bg-muted/50 p-2.5">
++                  <p className="font-medium">{finding.title}</p>
++                  <p className="break-all font-mono text-sm text-muted-foreground">
++                    {finding.path}:{finding.line}
++                  </p>
++                  <p className="break-all font-mono text-sm text-muted-foreground">
++                    <span className="font-sans">Line SHA-256 </span>
++                    {finding.line_sha256}
++                  </p>
++                  {finding.approved_task_id ? (
++                    <Button
++                      type="button"
++                      variant="ghost"
++                      size="sm"
++                      onClick={() => setSelected(finding.approved_task_id ?? undefined)}
++                    >
++                      Open task <ChevronRightIcon className="size-3.5" aria-hidden />
++                    </Button>
++                  ) : (
++                    <Button
++                      type="button"
++                      variant="outline"
++                      size="sm"
++                      disabled={mutation.isPending}
++                      onClick={() =>
++                        mutation.mutate(
++                          { action: "approve_finding", swarm_id: swarm.id, finding_id: finding.id },
++                          { onSuccess: (result) => setSelected(result.task?.id) },
++                        )
++                      }
++                    >
++                      Approve as task
++                    </Button>
++                  )}
++                </article>
++              ))}
++            </details>
++          ))}
++        </section>
++      )}
++    </section>
++  );
++}
+diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
+new file mode 100644
+index 0000000..06d0ebe
+--- /dev/null
++++ b/web/src/components/factory/FactoryPlanEditor.tsx
+@@ -0,0 +1,433 @@
++import { useId, useState } from "react";
++import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
++
++import { Button } from "@/components/ui/button";
++import { Checkbox } from "@/components/ui/checkbox";
++import { Input } from "@/components/ui/input";
++import {
++  Select,
++  SelectContent,
++  SelectItem,
++  SelectTrigger,
++  SelectValue,
++} from "@/components/ui/select";
++import { Textarea } from "@/components/ui/textarea";
++import { useChatStore } from "@/store/chatStore";
++
++import type { ChatProject, PlanDraft, PlanTask } from "./factoryChatApi";
++
++export type PlanMode = "plan" | "pr" | "stack" | "auto";
++
++type EditorTask = PlanTask & { editorId: string };
++export type EditorPlan = Omit<PlanDraft, "tasks"> & { tasks?: EditorTask[] };
++
++export const EMPTY_PLAN: EditorPlan = {
++  title: "",
++  goal: "",
++  mode: "pr",
++  stack: false,
++  max_tasks: 6,
++  max_rounds: 3,
++  max_minutes: 30,
++  profile: "default",
++};
++
++export function editablePlan(project: ChatProject): EditorPlan {
++  return {
++    title: project.title,
++    goal: project.goal,
++    mode: project.mode,
++    stack: project.stack,
++    max_tasks: project.max_tasks,
++    max_rounds: project.max_rounds,
++    max_minutes: project.max_minutes,
++    profile: project.profile,
++    tasks: project.tasks.map(({ key, title, description, depends }) => ({
++      key,
++      title,
++      description,
++      depends,
++      editorId: key,
++    })),
++  };
++}
++
++export function planMode(plan: PlanDraft): PlanMode {
++  return plan.mode === "pr" && plan.stack ? "stack" : plan.mode;
++}
++
++const MODE_LABEL: Record<PlanMode, string> = {
++  plan: "Plan only",
++  pr: "Single draft PR",
++  stack: "Stacked draft PRs",
++  auto: "Bounded Auto",
++};
++
++function taskKey(title: string) {
++  const slug = title
++    .toLowerCase()
++    .trim()
++    .replaceAll(/[^a-z0-9]+/g, "-")
++    .replace(/^[^a-z]+|-+$/g, "")
++    .slice(0, 32);
++  return slug || "implementation";
++}
++
++function importChatPlan(): { title?: string; goal: string } | null {
++  const { blocks } = useChatStore.getState();
++  const latest = blocks.findLast(
++    (block) =>
++      (block.type === "text_done" &&
++        !block.interrupted &&
++        !block.previewInterrupted &&
++        (!block.phase || block.phase === "final_answer")) ||
++      (block.type === "elicitation" && typeof block.exitPlanMode?.plan === "string"),
++  );
++  const raw =
++    latest?.type === "text_done"
++      ? latest.fullText
++      : latest?.type === "elicitation"
++        ? latest.exitPlanMode?.plan
++        : null;
++  if (typeof raw !== "string" || !raw.trim()) return null;
++  const goal = (raw.match(/<proposed_plan>([\s\S]*?)<\/proposed_plan>/)?.[1] ?? raw).trim();
++  const title = goal.match(/^#{1,6}[ \t]+([^\n]+)/)?.[1]?.slice(0, 100);
++  return goal.length <= 4000 ? { title, goal } : null;
++}
++
++export function FactoryPlanEditor({
++  plan,
++  setPlan,
++  profiles,
++  demo,
++  disabled,
++  chatId,
++}: {
++  plan: EditorPlan;
++  setPlan: (next: EditorPlan) => void;
++  profiles: { id: string; title: string }[];
++  demo: boolean;
++  disabled: boolean;
++  chatId: string;
++}) {
++  const formId = useId();
++  const [importMessage, setImportMessage] = useState<string | null>(null);
++  const update = <Key extends keyof EditorPlan>(key: Key, value: EditorPlan[Key]) =>
++    setPlan({ ...plan, [key]: value });
++  const tasks = plan.tasks ?? [];
++  const mode = planMode(plan);
++  const updateTask = (editorId: string, patch: Partial<PlanTask>) => {
++    const currentKey = tasks.find((task) => task.editorId === editorId)?.key;
++    const nextKey = patch.key;
++    update(
++      "tasks",
++      tasks.map((task) => {
++        if (task.editorId === editorId) return { ...task, ...patch };
++        if (nextKey === undefined || currentKey === undefined || nextKey === currentKey)
++          return task;
++        return {
++          ...task,
++          depends: task.depends.map((dependency) =>
++            dependency === currentKey ? nextKey : dependency,
++          ),
++        };
++      }),
++    );
++  };
++
++  function importLatest() {
++    if (useChatStore.getState().conversationId !== chatId) return;
++    const next = importChatPlan();
++    if (!next) {
++      setImportMessage("No completed chat response under 4,000 characters is available.");
++      return;
++    }
++    setPlan({ ...plan, title: plan.title || next.title || "", goal: next.goal });
++    setImportMessage(null);
++  }
++
++  function updateMode(next: PlanMode) {
++    setPlan({ ...plan, mode: next === "stack" ? "pr" : next, stack: next === "stack" });
++  }
++
++  function addTask() {
++    let index = tasks.length + 1;
++    while (tasks.some((task) => task.key === `task-${index}`)) index += 1;
++    const key = tasks.length === 0 && plan.title ? taskKey(plan.title) : `task-${index}`;
++    update("tasks", [
++      ...tasks,
++      {
++        key,
++        editorId: crypto.randomUUID(),
++        title: tasks.length === 0 ? plan.title : "",
++        description: tasks.length === 0 ? plan.goal : "",
++        depends: plan.stack && tasks.length > 0 ? [tasks.at(-1)!.key] : [],
++      },
++    ]);
++  }
++
++  return (
++    <div className="space-y-4">
++      <label className="block space-y-1.5">
++        <span className="font-medium text-ui">Title</span>
++        <Input
++          required
++          value={plan.title}
++          maxLength={100}
++          disabled={disabled}
++          className="max-md:h-10"
++          placeholder="Name the work"
++          onChange={(event) => update("title", event.target.value)}
++        />
++      </label>
++      <div className="space-y-1.5">
++        <div className="flex flex-wrap items-center justify-between gap-1.5">
++          <label htmlFor={`${formId}-plan`} className="font-medium text-ui">
++            Plan
++          </label>
++          <Button
++            type="button"
++            variant="ghost"
++            size="sm"
++            disabled={disabled || !!plan.goal}
++            onClick={importLatest}
++          >
++            Use chat response <ArrowUpRightIcon className="size-3.5" />
++          </Button>
++        </div>
++        <Textarea
++          required
++          id={`${formId}-plan`}
++          rows={6}
++          className="field-sizing-fixed max-h-[45dvh] min-h-36 resize-y"
++          value={plan.goal}
++          maxLength={4000}
++          disabled={disabled}
++          placeholder="What should change, and how will you know it works?"
++          onChange={(event) => {
++            setImportMessage(null);
++            update("goal", event.target.value);
++          }}
++        />
++        {importMessage && (
++          <p role="status" className="text-sm text-muted-foreground">
++            {importMessage}
++          </p>
++        )}
++      </div>
++
++      <div className="space-y-1.5">
++        <label htmlFor={`${formId}-mode`} className="font-medium text-ui">
++          Mode
++        </label>
++        <Select
++          value={mode}
++          onValueChange={(next: PlanMode) => updateMode(next)}
++          disabled={disabled}
++        >
++          <SelectTrigger id={`${formId}-mode`} className="w-full max-md:h-10">
++            <SelectValue />
++          </SelectTrigger>
++          <SelectContent position="popper">
++            {Object.entries(MODE_LABEL).map(([key, label]) => (
++              <SelectItem key={key} value={key}>
++                {label}
++              </SelectItem>
++            ))}
++          </SelectContent>
++        </Select>
++        {mode === "auto" && (
++          <label className="flex min-h-8 items-center gap-2 text-sm">
++            <Checkbox
++              checked={plan.stack}
++              disabled={disabled}
++              onCheckedChange={(checked) => update("stack", checked === true)}
++            />
++            Stack dependent drafts
++          </label>
++        )}
++      </div>
++
++      <details
++        className="border-border border-t pt-3"
++        open={(!demo && plan.mode !== "plan") || undefined}
++      >
++        <summary className="cursor-pointer font-medium text-ui">
++          Tasks {tasks.length > 0 ? `(${tasks.length})` : ""}
++        </summary>
++        <div className="mt-3 space-y-3">
++          {tasks.length === 0 && demo && (
++            <p className="text-sm text-muted-foreground">Factory will use its fixture tasks.</p>
++          )}
++          {tasks.map((task, index) => (
++            <fieldset key={task.editorId} className="space-y-2 rounded-lg border border-border p-3">
++              <legend className="px-1.5 text-sm text-muted-foreground">Task {index + 1}</legend>
++              <label className="block space-y-1">
++                <span className="text-sm">Task name</span>
++                <Input
++                  required
++                  value={task.title}
++                  maxLength={100}
++                  disabled={disabled}
++                  onChange={(event) => updateTask(task.editorId, { title: event.target.value })}
++                />
++              </label>
++              <label className="block space-y-1">
++                <span className="text-sm">Task instructions</span>
++                <Textarea
++                  required
++                  value={task.description}
++                  maxLength={4000}
++                  disabled={disabled}
++                  onChange={(event) =>
++                    updateTask(task.editorId, { description: event.target.value })
++                  }
++                />
++              </label>
++              <label className="block space-y-1">
++                <span className="text-sm">Task key</span>
++                <Input
++                  required
++                  value={task.key}
++                  pattern={"[a-z][a-z0-9\\-]{0,31}"}
++                  maxLength={32}
++                  disabled={disabled}
++                  onChange={(event) => updateTask(task.editorId, { key: event.target.value })}
++                />
++              </label>
++              {demo && (
++                <p className="text-sm text-muted-foreground">
++                  Fixture keys are totals, names, and tags.
++                </p>
++              )}
++              {tasks.length > 1 && (
++                <fieldset className="space-y-1">
++                  <legend className="text-sm">Depends on</legend>
++                  {tasks.map((other, otherIndex) =>
++                    index === otherIndex || !other.key ? null : (
++                      <label key={other.editorId} className="flex items-center gap-2 text-sm">
++                        <input
++                          type="checkbox"
++                          checked={task.depends.includes(other.key)}
++                          disabled={disabled}
++                          onChange={(event) =>
++                            updateTask(task.editorId, {
++                              depends: event.target.checked
++                                ? [...task.depends, other.key]
++                                : task.depends.filter((key) => key !== other.key),
++                            })
++                          }
++                        />
++                        <span>{other.title || other.key}</span>
++                      </label>
++                    ),
++                  )}
++                </fieldset>
++              )}
++              <Button
++                type="button"
++                size="sm"
++                variant="ghost"
++                disabled={disabled}
++                onClick={() =>
++                  update(
++                    "tasks",
++                    tasks
++                      .filter((_, position) => position !== index)
++                      .map((taskToKeep) => ({
++                        ...taskToKeep,
++                        depends: taskToKeep.depends.filter((key) => key !== task.key),
++                      })),
++                  )
++                }
++              >
++                <XIcon className="size-3.5" /> Remove task
++              </Button>
++            </fieldset>
++          ))}
++          <Button
++            type="button"
++            variant="outline"
++            size="sm"
++            disabled={disabled || tasks.length >= plan.max_tasks}
++            onClick={addTask}
++          >
++            <PlusIcon className="size-3.5" /> Add task
++          </Button>
++        </div>
++      </details>
++
++      <details className="border-border border-t pt-3">
++        <summary className="cursor-pointer font-medium text-ui">Budget and profile</summary>
++        <div className="mt-3 grid grid-cols-3 gap-2">
++          {(
++            [
++              ["max_minutes", "Minutes", 1, 1440],
++              ["max_rounds", "Review rounds", 0, 8],
++              ["max_tasks", "Task limit", 1, 30],
++            ] as const
++          ).map(([key, label, min, max]) => (
++            <label key={key} className="space-y-1">
++              <span className="block text-sm">{label}</span>
++              <Input
++                type="number"
++                required
++                value={Number.isNaN(plan[key]) ? "" : plan[key]}
++                min={min}
++                max={max}
++                disabled={disabled}
++                onChange={(event) => update(key, event.target.valueAsNumber)}
++              />
++            </label>
++          ))}
++          {profiles.length > 1 && (
++            <div className="col-span-full space-y-1">
++              <label htmlFor={`${formId}-profile`} className="text-sm">
++                Role skills
++              </label>
++              <Select
++                value={plan.profile}
++                onValueChange={(profile) => update("profile", profile)}
++                disabled={disabled}
++              >
++                <SelectTrigger id={`${formId}-profile`} className="w-full">
++                  <SelectValue />
++                </SelectTrigger>
++                <SelectContent position="popper">
++                  {profiles.map((profile) => (
++                    <SelectItem key={profile.id} value={profile.id}>
++                      {profile.title}
++                    </SelectItem>
++                  ))}
++                </SelectContent>
++              </Select>
++            </div>
++          )}
++        </div>
++      </details>
++    </div>
++  );
++}
++
++export function PlanSummary({ project }: { project: ChatProject }) {
++  return (
++    <>
++      <div className="space-y-1">
++        <h3 className="break-words font-medium text-ui">{project.title}</h3>
++        <p className="break-words whitespace-pre-wrap text-ui">{project.goal}</p>
++      </div>
++      <p className="text-sm text-muted-foreground">
++        {MODE_LABEL[planMode(project)]}
++        {project.mode === "auto" && project.stack && " · stacks enabled"} · {project.max_minutes}{" "}
++        min · {project.max_rounds} review {project.max_rounds === 1 ? "round" : "rounds"}
++      </p>
++      {project.tasks.length > 0 && (
++        <ol className="list-decimal space-y-1 pl-4 text-sm text-muted-foreground">
++          {project.tasks.map((task) => (
++            <li key={task.key}>{task.title}</li>
++          ))}
++        </ol>
++      )}
++    </>
++  );
++}
+diff --git a/web/src/components/factory/FactoryRunAttention.tsx b/web/src/components/factory/FactoryRunAttention.tsx
+new file mode 100644
+index 0000000..d4a3fb7
+--- /dev/null
++++ b/web/src/components/factory/FactoryRunAttention.tsx
+@@ -0,0 +1,180 @@
++import { useId, useState, type FormEvent } from "react";
++
++import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
++import {
++  Select,
++  SelectContent,
++  SelectItem,
++  SelectTrigger,
++  SelectValue,
++} from "@/components/ui/select";
++import { Textarea } from "@/components/ui/textarea";
++
++import { accountResetTime } from "./FactoryAccountInfo";
++import type { FactoryAccounts, FactoryRun, RunEvent } from "./factoryChatApi";
++
++export function runAttention(run: FactoryRun) {
++  if (run.state !== "needs_you") return undefined;
++  const latest = run.events?.findLast(({ kind }) =>
++    [
++      "question",
++      "answer",
++      "account_pause",
++      "account_resume",
++      "budget",
++      "error",
++      "worker_fence",
++      "checks_changed",
++      "profile_changed",
++    ].includes(kind),
++  );
++  return latest && !["answer", "account_resume"].includes(latest.kind) ? latest : undefined;
++}
++
++function Checkpoint({ event }: { event: RunEvent }) {
++  const checkpoint = event.data?.workspace_sha;
++  const stage = event.data?.stage;
++  const checks = event.data?.checks_passed;
++  if (!checkpoint && !stage) return null;
++  return (
++    <p className="break-words text-sm text-muted-foreground">
++      {stage && `Paused during ${stage}`}
++      {checkpoint && (
++        <>
++          {" "}
++          · Checkpoint <code title={checkpoint}>{checkpoint.slice(0, 12)}</code>
++        </>
++      )}
++      {typeof checks === "boolean" && ` · Last checks ${checks ? "passed" : "failed"}`}
++    </p>
++  );
++}
++
++export function FactoryRunQuestion({
++  event,
++  busy,
++  onAnswer,
++}: {
++  event: RunEvent;
++  busy: boolean;
++  onAnswer: (questionId: string, answer: string) => void;
++}) {
++  const id = useId();
++  const [answer, setAnswer] = useState("");
++  const questionId = event.data?.question_id;
++  if (!questionId) return null;
++  return (
++    <form
++      className="space-y-2 rounded-lg border border-border p-2"
++      onSubmit={(submit) => {
++        submit.preventDefault();
++        if (answer.trim()) onAnswer(questionId, answer.trim());
++      }}
++    >
++      <label htmlFor={id} className="block break-words font-medium text-ui">
++        {event.data?.question ?? event.message}
++      </label>
++      <Checkpoint event={event} />
++      <Textarea
++        id={id}
++        value={answer}
++        required
++        maxLength={4000}
++        onChange={(change) => setAnswer(change.target.value)}
++        placeholder="Reply to the background worker"
++      />
++      <Button size="sm" type="submit" loading={busy} disabled={!answer.trim()}>
++        Send answer
++      </Button>
++    </form>
++  );
++}
++
++export function FactoryRunAccount({
++  runId,
++  event,
++  catalog,
++  busy,
++  onResume,
++}: {
++  runId: string;
++  event: RunEvent;
++  catalog?: FactoryAccounts | undefined;
++  busy: boolean;
++  onResume: (routeId?: string, cap?: number) => void;
++}) {
++  const id = useId();
++  const previous = event.data?.route_id;
++  const [selected, setSelected] = useState(previous);
++  const [cap, setCap] = useState<number>();
++  const accounts = catalog?.accounts ?? [];
++  const route = accounts.find(({ id: routeId }) => routeId === selected);
++  const reset = accounts.find(({ id: routeId }) => routeId === previous)?.resets_at;
++
++  function resume(submit: FormEvent<HTMLFormElement>) {
++    submit.preventDefault();
++    onResume(selected, route?.kind === "paid" ? cap : undefined);
++  }
++
++  return (
++    <form className="space-y-2 rounded-lg border border-border p-2" onSubmit={resume}>
++      <p className="break-words text-sm">{event.message}</p>
++      <Checkpoint event={event} />
++      <details className="space-y-1 text-sm text-muted-foreground">
++        <summary className="cursor-pointer">Checkpoint details</summary>
++        <p>
++          Run ID <code className="break-all">{runId}</code>
++        </p>
++        {event.data?.workspace_sha && (
++          <p>
++            Workspace commit <code className="break-all">{event.data.workspace_sha}</code>
++          </p>
++        )}
++        {typeof event.data?.checks_passed !== "boolean" && <p>No recorded check result.</p>}
++      </details>
++      {reset && (
++        <p className="text-sm text-muted-foreground">Expected reset {accountResetTime(reset)}</p>
++      )}
++      {accounts.length > 0 && (
++        <div className="space-y-1">
++          <label htmlFor={id} className="text-sm">
++            Resume using
++          </label>
++          <Select value={selected} onValueChange={setSelected}>
++            <SelectTrigger id={id} className="w-full">
++              <SelectValue />
++            </SelectTrigger>
++            <SelectContent position="popper">
++              {accounts.map((account) => (
++                <SelectItem
++                  key={account.id}
++                  value={account.id}
++                  disabled={account.kind === "subscription" && account.status !== "connected"}
++                >
++                  {account.label} ·{" "}
++                  {account.kind === "paid" ? "Billed" : account.status.replaceAll("_", " ")}
++                </SelectItem>
++              ))}
++            </SelectContent>
++          </Select>
++        </div>
++      )}
++      {route?.kind === "paid" && (
++        <label className="block space-y-1 text-sm">
++          <span>Approved spend cap (USD cents)</span>
++          <Input
++            required
++            type="number"
++            min={1}
++            value={cap ?? ""}
++            onChange={(change) => setCap(change.target.valueAsNumber)}
++          />
++        </label>
++      )}
++      <Button size="sm" type="submit" variant="outline" loading={busy}>
++        {route?.kind === "paid" ? "Approve cap and resume" : "Resume checkpoint"}
++      </Button>
++    </form>
++  );
++}
+diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
+new file mode 100644
+index 0000000..866d5b5
+--- /dev/null
++++ b/web/src/components/factory/factoryChatApi.ts
+@@ -0,0 +1,205 @@
++// The Omnigent host owns authentication and forwards only finite Factory operations.
++import { authenticatedFetch } from "@/lib/identity";
++
++export interface PlanTask {
++  key: string;
++  title: string;
++  description: string;
++  depends: string[];
++}
++
++export interface PlanDraft {
++  title: string;
++  goal: string;
++  mode: "plan" | "pr" | "auto";
++  stack: boolean;
++  max_tasks: number;
++  max_rounds: number;
++  max_minutes: number;
++  profile: string;
++  tasks?: PlanTask[];
++}
++
++export interface RunEvent {
++  kind: string;
++  message: string;
++  created_at?: string;
++  data?: {
++    candidate_sha?: string;
++    passed?: boolean;
++    url?: string;
++    finding?: string;
++    rebuttal?: string;
++    reason?: string;
++    route_id?: string;
++    workspace_sha?: string | null;
++    workspace?: string;
++    question?: string;
++    question_id?: string;
++    checks_passed?: boolean | null;
++    stage?: string;
++    reproduction?: { name: string; code: number } | null;
++    candidate?: { name: string; code: number }[];
++    base?: { name: string; code: number }[];
++  };
++}
++
++export interface FactoryRun {
++  id: string;
++  title: string;
++  state: string;
++  round: number;
++  base_sha?: string | null;
++  candidate_sha?: string | null;
++  error?: string | null;
++  worker_fence?: string | null;
++  session_url?: string | null;
++  review_session_id?: string | null;
++  model_usage?: {
++    input_tokens?: number;
++    output_tokens?: number;
++    total_tokens?: number;
++  };
++  pr?: {
++    number?: number;
++    url?: string;
++    commit?: string;
++    review_session_id?: string;
++    ci?: string | { status?: string; conclusion?: string | null };
++  } | null;
++  events?: RunEvent[];
++}
++
++export interface ChatProject extends Omit<PlanDraft, "tasks"> {
++  id: string;
++  revision: number;
++  approved_revision: number | null;
++  status: string;
++  time_window_expired?: boolean;
++  tasks: (PlanTask & { run?: FactoryRun | null })[];
++  chat_snapshot?: {
++    label: string;
++    base_branch?: string;
++    base_sha?: string | null;
++    checks?: string[];
++    checks_sha256?: string;
++  } | null;
++}
++
++export interface FactoryAccount {
++  id: string;
++  label: string;
++  kind: "fixture" | "subscription" | "paid";
++  status: string;
++  limit_status: string;
++  limits: { used_percent: number; resets_at: number | null; window_minutes: number | null }[];
++  plan?: string | null;
++  resets_at?: number | null;
++  observed_at?: number | null;
++  ordinary_usage_allowed?: boolean | null;
++}
++
++export interface FactoryAccounts {
++  selected_route?: string | null;
++  accounts: FactoryAccount[];
++  neon?: { status: string; reported_credits?: number | null };
++}
++
++export interface FactoryChatState {
++  backend: "demo" | "live";
++  projects: ChatProject[];
++  repository?: ChatProject["chat_snapshot"];
++  profiles?: { id: string; title: string }[];
++  accounts?: FactoryAccounts;
++}
++
++export type FactoryAction =
++  | { action: "state" }
++  | {
++      action: "stage";
++      plan: PlanDraft;
++      project_id?: string;
++      revision?: number;
++      request_id?: string;
++    }
++  | { action: "send"; project_id: string; revision: number }
++  | { action: "follow_up"; project_id: string; plan: PlanDraft; request_id?: string }
++  | { action: "pause" | "resume"; project_id: string }
++  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
++  | { action: "renew"; project_id: string; minutes: number }
++  | {
++      action: "account_resume";
++      project_id: string;
++      run_id: string;
++      route_id?: string;
++      approved_cap_cents?: number;
++    }
++  | { action: "answer"; project_id: string; run_id: string; question_id: string; answer: string };
++
++export async function factoryChatRequest(
++  chatId: string,
++  action: FactoryAction,
++  signal?: AbortSignal,
++): Promise<FactoryChatState | null> {
++  const response = await authenticatedFetch(
++    `/v1/extensions/factory-chat/${encodeURIComponent(chatId)}`,
++    {
++      method: "POST",
++      signal,
++      headers: { "Content-Type": "application/json", "X-Omnigent-Factory-Chat": "1" },
++      body: JSON.stringify(action),
++    },
++  );
++  // This add-on is optional and only visible to the owner of a supported chat.
++  if (action.action === "state" && [401, 403, 404].includes(response.status)) return null;
++
++  const data = await response.json().catch(() => null);
++  if (!response.ok || !data || !Array.isArray(data.projects)) {
++    const detail = typeof data?.detail === "string" ? data.detail.slice(0, 512) : null;
++    throw new Error(detail ?? `Factory request failed (${response.status})`);
++  }
++  return data;
++}
++
++export function nativeSessionPath(idOrUrl: string | null | undefined): string | null {
++  if (!idOrUrl) return null;
++  const id = /^[a-zA-Z0-9_-]+$/.test(idOrUrl)
++    ? idOrUrl
++    : idOrUrl.match(/\/c\/([a-zA-Z0-9_-]+)(?:[?#]|$)/)?.[1];
++  return id ? `/c/${id}` : null;
++}
++
++export function verificationForCandidate(run: FactoryRun): RunEvent | undefined {
++  if (!run.candidate_sha) return undefined;
++  return run.events?.findLast(
++    (event) => event.kind === "verification" && event.data?.candidate_sha === run.candidate_sha,
++  );
++}
++
++export function githubDraftUrl(run: FactoryRun): string | undefined {
++  const url = run.pr?.url;
++  return url && /^https:\/\/github\.com\/[a-z\d_.-]+\/[a-z\d_.-]+\/pull\/[1-9]\d*$/i.test(url)
++    ? url
++    : undefined;
++}
++
++export function factoryDiscussionReceipt(project: ChatProject, run: FactoryRun, fixture: boolean) {
++  const evidence = verificationForCandidate(run);
++  if (
++    !["draft", "merged"].includes(run.state) ||
++    !evidence?.data?.passed ||
++    run.pr?.commit !== run.candidate_sha
++  )
++    return null;
++
++  const goal = project.goal.length > 600 ? `${project.goal.slice(0, 599)}…` : project.goal;
++  const checks = evidence.data.candidate?.map((check) => check.name).join(", ");
++  const url = fixture ? undefined : githubDraftUrl(run);
++  return [
++    `Factory receipt · ${project.title} · approved revision ${project.approved_revision}`,
++    goal,
++    `Verified commit ${run.candidate_sha}`,
++    checks ? `Independent checks passed: ${checks}` : "Independent checks passed.",
++    url ? `Draft PR: ${url}` : fixture ? "Fixture draft." : "Draft receipt in Factory.",
++  ].join("\n");
++}

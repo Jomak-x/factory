@@ -1,0 +1,11 @@
+sandbox:
+  provider: factorydocker
+  server_url: https://factory-example.tailnet.example
+  factorydocker:
+    spool: /home/factory/.local/share/factory-omnigent/spool
+    docker_socket: unix:///run/user/1000/docker.sock
+    worker_image: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    worker_network: factory-omnigent-private
+    worker_user: "1000:1000"
+    owner: factory-operator
+    worker_server_url: http://omnigent:6767

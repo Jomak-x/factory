@@ -1,0 +1,374 @@
+"""Factory web application and single-worker service."""
+import asyncio
+import fcntl
+import hmac
+import json
+import logging
+import os
+import re
+import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+from .accounts import AccountRoutes
+from .board_workflow import BoardWorkflow
+from .chat import ChatFactory
+from .collaboration import Collaboration
+from .engine import Conflict, Controller, plan_tasks
+from .profiles import Profiles
+
+WEB = Path(__file__).parent / "web"
+MODE = Literal["plan", "pr", "auto"]
+LOGGER = logging.getLogger(__name__)
+Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+Goal = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+Key = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,31}$")]
+NATIVE_CHAT_PATTERN = r"(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})"
+ChatId = Annotated[str, StringConstraints(pattern=rf"^{NATIVE_CHAT_PATTERN}$")]
+RecordId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{12}$")]
+
+
+class Task(BaseModel):
+    key: Key
+    title: Title
+    description: Goal
+    depends: list[Key] = Field(default_factory=list, max_length=12)
+
+
+class Plan(BaseModel):
+    title: Title
+    goal: Goal
+
+
+class Edit(Plan):
+    tasks: list[Task] = Field(min_length=1, max_length=30)
+
+
+class Project(Plan):
+    mode: MODE
+    stack: bool = False
+    issue_intake: bool = False
+    profile: Key = "default"
+    max_tasks: int = Field(6, ge=1, le=30)
+    max_rounds: int = Field(3, ge=0, le=8)
+    max_minutes: int = Field(30, ge=1, le=1440)
+    tasks: list[Task] | None = Field(None, min_length=1, max_length=30)
+
+
+class StagedProject(Project):
+    source_session: str | None = Field(None, max_length=200)
+
+
+class ProjectAction(BaseModel):
+    action: Literal["approve", "pause", "resume", "renew", "stop"]
+    revision: int | None = Field(None, ge=1)
+    minutes: int | None = Field(None, ge=1, le=1440)
+
+
+class RunAction(BaseModel):
+    action: Literal["takeover", "cancel", "retry", "merge", "sync", "reverify"]
+
+
+class Intake(BaseModel):
+    source: Title
+    task: Task
+
+
+class Replay(BaseModel):
+    run_id: Annotated[str | None, Field(pattern=r"^[0-9a-f]{12}$")] = None
+
+
+class ChatAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["state", "stage", "send", "follow_up", "pause", "resume", "takeover",
+                    "sync", "reverify", "stop", "renew", "account_resume", "answer"]
+    plan: Project | None = None
+    project_id: RecordId | None = None
+    run_id: RecordId | None = None
+    revision: int | None = Field(None, ge=1)
+    request_id: str | None = Field(None, pattern=r"^[0-9a-f-]{16,48}$")
+    route_id: Key | None = None
+    approved_cap_cents: int | None = Field(None, gt=0)
+    minutes: int | None = Field(None, ge=1, le=1440)
+    question_id: RecordId | None = None
+    answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2500)] | None = None
+
+    @model_validator(mode="after")
+    def shape(self):
+        required = {
+            "state": set(),
+            "stage": {"plan", "project_id", "revision"} if self.project_id else {"plan"},
+            "follow_up": {"plan", "project_id"},
+            "send": {"project_id", "revision"},
+            "renew": {"project_id", "minutes"},
+            "pause": {"project_id"},
+            "resume": {"project_id"},
+            "stop": {"project_id"},
+            "takeover": {"project_id", "run_id"},
+            "sync": {"project_id", "run_id"},
+            "reverify": {"project_id", "run_id"},
+            "account_resume": {"project_id", "run_id"},
+            "answer": {"project_id", "run_id", "question_id", "answer"},
+        }[self.action]
+        optional = {
+            "stage": {"request_id"} if not self.project_id else set(),
+            "follow_up": {"request_id"},
+            "account_resume": {"route_id", "approved_cap_cents"},
+        }.get(self.action, set())
+        supplied = self.model_fields_set - {"action"}
+        if not required <= supplied <= required | optional or any(
+            getattr(self, name) is None for name in required
+        ):
+            raise ValueError("Invalid fields for this chat action")
+        return self
+
+
+def match_secret(a, b):
+    return hmac.compare_digest(a.encode(), b.encode())
+
+
+def make_app(root=None, config=None, worker=True, *, fixture_model=False):
+    root = Path(root or os.getenv("FACTORY_DATA", ".factory-data")).resolve()
+    config_path = os.getenv("FACTORY_CONFIG")
+    config = config if config is not None else (json.loads(Path(config_path).read_text()) if config_path else {})
+    live_config = config.get("live")
+    profiles = Profiles(config)
+    password = os.getenv("FACTORY_PASSWORD", "")
+    stage_token = os.getenv("FACTORY_STAGE_TOKEN", "")
+    username = os.getenv("FACTORY_USER", "factory")
+    if live_config and len(password) < 20:
+        raise RuntimeError("Live mode requires a strong FACTORY_PASSWORD and private HTTPS")
+    if password and stage_token and match_secret(password, stage_token):
+        raise RuntimeError("Use a separate credential for the staging API")
+    basic = HTTPBasic(auto_error=False)
+
+    def authenticated(credentials: Annotated[HTTPBasicCredentials | None, Depends(basic)]):
+        if password and (
+            credentials is None or not match_secret(credentials.username, username)
+            or not match_secret(credentials.password, password)
+        ):
+            raise HTTPException(status_code=401, detail="Sign in to Factory",
+                                headers={"WWW-Authenticate": 'Basic realm="Factory"'})
+
+    @asynccontextmanager
+    async def lifespan(app):
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (root / "controller.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("A Factory controller already owns this data directory") from exc
+            live = None
+            if live_config:
+                from .live import FactoryLive
+                live = FactoryLive(live_config, root / "repository")
+            service = Controller(root, live, profiles=profiles)
+            worker_runtime = live.worker_runtime_fingerprint() if live else None
+            service.check_worker_runtime(worker_runtime)
+            service.chat_fixture_model = fixture_model
+            broker_probe = None
+            if live and live.omnigent and live.omnigent.subscription_split:
+                from .codex_broker_probe import BrokerAccountProbe
+
+                if "accounts" not in config:
+                    raise ValueError("Split Codex requires named broker subscription routes")
+                broker_probe = BrokerAccountProbe(
+                    live.omnigent.control, live.container_user, root, cleanup_label=live.container_label,
+                )
+            if "accounts" in config:
+                if not live or not live.omnigent:
+                    raise ValueError("Named account routes require a managed Omnigent deployment")
+                service.accounts = AccountRoutes(config["accounts"], broker_probe=broker_probe)
+            if live:
+                live.clean_orphan_containers()
+                service.recover_fences(("docker", "omnigent") if live.omnigent else ("docker",))
+                service.record_worker_runtime(worker_runtime, clean=False)
+            app.state.service = service
+            app.state.collaboration = collaboration = Collaboration(service)
+            app.state.board_workflow = board_workflow = BoardWorkflow(collaboration)
+
+            def investigations():
+                while not service.halt.is_set():
+                    try:
+                        swept = collaboration.step_swarm()
+                        reconciled = board_workflow.reconcile()
+                        if swept or reconciled:
+                            continue
+                    except Exception:
+                        LOGGER.exception("Factory investigation worker could not advance")
+                    service.halt.wait(1)
+
+            thread = threading.Thread(target=service.loop, daemon=True, name="factory-worker")
+            scout = threading.Thread(target=investigations, daemon=True, name="factory-investigations")
+            if worker:
+                thread.start()
+                scout.start()
+            try:
+                yield
+            finally:
+                service.halt.set()
+                service.wakeup.set()
+                if worker:
+                    await asyncio.to_thread(thread.join)
+                    await asyncio.to_thread(scout.join)
+                await asyncio.to_thread(service.accounts.close)
+                await asyncio.to_thread(service.telemetry.close)
+                if live:
+                    if await asyncio.to_thread(live.worker_runtime_fingerprint) != worker_runtime:
+                        raise RuntimeError("Cannot confirm cleanup on the original Factory worker runtime")
+                    await asyncio.to_thread(live.clean_orphan_containers)
+                    service.record_worker_runtime(worker_runtime, clean=True)
+
+    app = FastAPI(title="Factory", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def constraints(request, call_next):
+        if request.method in {"POST", "PATCH"}:
+            if request.headers.get("content-type", "").split(";")[0] != "application/json":
+                return JSONResponse({"detail": "Send a JSON request"}, status_code=415)
+            length = request.headers.get("content-length", "")
+            if not length.isascii() or not length.isdecimal() or len(length) > 8 or int(length) > 96_000:
+                return JSONResponse({"detail": "Request size unavailable or too large"}, status_code=413)
+        response = await call_next(request)
+        response.headers.update({
+            "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin",
+            "Content-Security-Policy": "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'",
+            "Cache-Control": "no-store",
+        })
+        return response
+
+    @app.exception_handler(Conflict)
+    async def conflict(_, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(KeyError)
+    async def not_found(_, exc):
+        return JSONResponse({"detail": str(exc).strip("'")}, status_code=404)
+
+    @app.exception_handler(ValueError)
+    async def bad_request(_, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    def service(request: Request):
+        return request.app.state.service
+
+    Auth = [Depends(authenticated)]
+    Service = Depends(service)
+
+    @app.get("/", dependencies=Auth)
+    def index():
+        return FileResponse(WEB / "index.html")
+
+    @app.get("/healthz")
+    def health():
+        return {"ok": True}
+
+    @app.get("/api/state", dependencies=Auth)
+    def state(svc: Controller = Service):
+        return svc.state()
+
+    @app.get("/api/metrics", dependencies=Auth)
+    def metrics(svc: Controller = Service):
+        return svc.metrics()
+
+    @app.post("/api/plan/suggest", dependencies=Auth)
+    def suggest(body: Project, svc: Controller = Service):
+        result = svc.suggest(body.model_dump(exclude={"tasks"}))
+        try:
+            validated = Edit(title=body.title, goal=body.goal, tasks=result).model_dump()["tasks"]
+            plan_tasks(validated, body.max_tasks)
+            svc.validate_mode(body.mode, body.stack, validated)
+        except ValueError as exc:
+            raise HTTPException(422, "The planner returned tasks outside the requested plan shape") from exc
+        return {"tasks": validated}
+
+    @app.post("/api/projects", status_code=201, dependencies=Auth)
+    def create(body: Project, svc: Controller = Service):
+        return svc.create(body.model_dump())
+
+    @app.post("/api/stage", status_code=201)
+    def stage(body: StagedProject, authorization: Annotated[str | None, Header()] = None,
+              svc: Controller = Service):
+        if len(stage_token) < 20 or not match_secret(authorization or "", f"Bearer {stage_token}"):
+            raise HTTPException(401, "A valid stage token is required")
+        plan = body.model_dump(exclude={"source_session"})
+        snapshot = None
+        if body.source_session and re.fullmatch(NATIVE_CHAT_PATTERN, body.source_session):
+            plan = svc.prepare_plan(plan)
+            snapshot = svc.repository_receipt(refresh=True, task_keys=[task["key"] for task in plan["tasks"]])
+        return svc.create(plan, body.source_session, snapshot=snapshot)
+
+    @app.post("/api/factory-chat/{chat_id}", dependencies=Auth)
+    def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service):
+        chat = ChatFactory(svc, chat_id)
+        if body.action in {"stage", "follow_up"}:
+            chat.stage(body.plan.model_dump(), body.project_id, body.revision, body.request_id,
+                       follow_up=body.action == "follow_up")
+        elif body.action != "state":
+            chat.action(body.action, body.project_id, body.revision, body.run_id,
+                        route_id=body.route_id, approved_cap_cents=body.approved_cap_cents,
+                        minutes=body.minutes, question_id=body.question_id, answer=body.answer)
+        return chat.state()
+
+    @app.post("/api/factory-chat/{chat_id}/board", dependencies=Auth)
+    def factory_chat_board(chat_id: ChatId, body: dict, request: Request,
+                           actor: Annotated[str, Header(alias="X-Factory-Actor")]):
+        board = request.app.state.collaboration
+        if body.get("action") == "state":
+            if not set(body) <= {"action", "task_id"}:
+                raise ValueError("Invalid board view fields")
+            return board.state(actor, chat_id, body.get("task_id"))
+        if body.get("action") == "stage_task":
+            if set(body) != {"action", "task_id"}:
+                raise ValueError("Choose one task to plan in this chat")
+            return request.app.state.board_workflow.stage_task(actor, chat_id, actor, body["task_id"])
+        return board.act(actor, chat_id, actor, body, operator=True)
+
+    @app.patch("/api/projects/{project_id}/plan", dependencies=Auth)
+    def edit(project_id: str, body: Edit, svc: Controller = Service):
+        return svc.edit(project_id, body.model_dump())
+
+    @app.post("/api/projects/{project_id}/action", dependencies=Auth)
+    def project_action(project_id: str, body: ProjectAction, svc: Controller = Service):
+        return svc.project_action(project_id, body.action, body.revision, body.minutes)
+
+    @app.post("/api/projects/{project_id}/intake", dependencies=Auth)
+    def intake(project_id: str, body: Intake, svc: Controller = Service):
+        return svc.receive(project_id, body.source, body.task.model_dump())
+
+    @app.get("/api/runs/{run_id}", dependencies=Auth)
+    def run(run_id: str, svc: Controller = Service):
+        return svc.detail(run_id)
+
+    @app.post("/api/runs/{run_id}/action", dependencies=Auth)
+    def run_action(run_id: str, body: RunAction, svc: Controller = Service):
+        return svc.run_action(run_id, body.action)
+
+    @app.get("/api/drafts/{run_id}", dependencies=Auth)
+    def draft(run_id: str, svc: Controller = Service):
+        receipt = svc.detail(run_id)["run"]["pr"]
+        if not receipt:
+            raise HTTPException(404, "No draft published")
+        return receipt
+
+    @app.post("/api/replay", dependencies=Auth)
+    def replay(body: Replay, svc: Controller = Service):
+        return svc.replay(body.run_id)
+
+    @app.post("/api/replays/{replay_id}/proposal", status_code=201, dependencies=Auth)
+    def replay_proposal(replay_id: str, svc: Controller = Service):
+        return svc.propose_improvement(replay_id)
+
+    app.mount("/assets", StaticFiles(directory=WEB), name="assets")
+    return app
+
+
+app = make_app()

@@ -1,0 +1,147 @@
+"""Chat-scoped plan editing and structured run updates."""
+import time
+
+from .accounts import reported_usage
+from .engine import Conflict, deadline, decode
+
+RUN_FIELDS = (
+    "id", "task_key", "title", "state", "round", "base_sha", "candidate_sha", "base_branch",
+    "session_url", "attempt", "created_at", "worker_fence",
+)
+PR_FIELDS = (
+    "url", "number", "title", "state", "base", "base_sha", "head", "commit", "ci",
+    "review_session_id", "review_session_url", "review_error",
+)
+EVENT_FIELDS = (
+    "candidate_sha", "base_sha", "base_branch", "plan_revision", "round", "passed", "url",
+    "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "resume",
+    "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage",
+)
+PROJECT_FIELDS = (
+    "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
+    "max_rounds", "max_minutes", "issue_intake", "profile", "source_session", "created_at",
+    "parent_project_id", "chat_snapshot",
+)
+
+
+def pick(mapping, fields):
+    return {field: mapping[field] for field in fields if field in mapping}
+
+
+def check_receipt(value):
+    return pick(value, ("name", "code")) if isinstance(value, dict) else None
+
+
+def event_receipt(event):
+    event = decode(event, "data")
+    data = event["data"]
+    public = pick(data, EVENT_FIELDS)
+    if event["kind"] == "infra_retry":
+        public.pop("reason", None)
+    if event["kind"] == "verification":
+        public["candidate"] = [check_receipt(item) for item in data.get("candidate", [])]
+        public["base"] = [check_receipt(item) for item in data.get("base", [])]
+    if "reproduction" in data:
+        public["reproduction"] = check_receipt(data["reproduction"])
+    event["data"] = {key: value[:500] if isinstance(value, str) else value for key, value in public.items()}
+    return event
+
+
+class ChatFactory:
+    def __init__(self, controller, chat_id):
+        self.svc = controller
+        self.chat_id = chat_id
+
+    def project(self, project_id, run_id=None):
+        with self.svc.connect() as db:
+            project = self.svc.row(db, "projects", project_id)
+            if project["source_session"] != self.chat_id:
+                raise KeyError("Plan is not in this chat")
+            if run_id and self.svc.row(db, "runs", run_id)["project_id"] != project_id:
+                raise KeyError("Run is not in this plan")
+        return project
+
+    def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False):
+        if project_id:
+            project = self.project(project_id)
+            if follow_up and project["approved_revision"] is None:
+                raise Conflict("Send the current plan before starting a follow-up")
+            if not follow_up and project["approved_revision"] is not None:
+                raise Conflict("This plan was sent. Start a follow-up to revise it.")
+        plan = self.svc.prepare_plan(plan)
+        snapshot = self.svc.repository_receipt(refresh=True, task_keys=[task["key"] for task in plan["tasks"]])
+        if project_id and not follow_up:
+            self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot)
+        else:
+            self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
+                            request_id=request_id)
+
+    def action(self, action, project_id, revision=None, run_id=None, **options):
+        project = self.project(project_id, run_id)
+        if action == "send":
+            if not project["chat_snapshot"]:
+                raise Conflict("Save the plan in this chat to review the exact base and checks before sending")
+            self.svc.project_action(project_id, "approve", revision, repeat=True)
+        elif action in {"pause", "resume", "stop"}:
+            self.svc.project_action(project_id, action)
+        elif action == "renew":
+            self.svc.project_action(project_id, action, minutes=options["minutes"])
+        elif action == "account_resume":
+            self.svc.resume_account(run_id, options["route_id"], options["approved_cap_cents"])
+        elif action == "answer":
+            self.svc.answer_question(run_id, options["question_id"], options["answer"])
+        elif action in {"takeover", "sync", "reverify"}:
+            self.svc.run_action(run_id, action)
+
+    def run_receipt(self, db, row):
+        run = decode(row, "pr")
+        output = pick(run, RUN_FIELDS)
+        output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
+        if run["pr"]:
+            output["review_session_id"] = run["pr"].get("review_session_id")
+            if run["pr"].get("ci") == "stale":
+                output["candidate_sha"] = None
+        rows = db.execute("""SELECT kind,created_at,message,data FROM events WHERE idx IN (
+            SELECT idx FROM events WHERE run_id=? AND kind!='queued' ORDER BY idx DESC LIMIT 8
+        ) OR idx IN (
+            SELECT MAX(idx) FROM events WHERE run_id=? AND kind IN (
+                'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume'
+            ) GROUP BY kind
+        ) ORDER BY idx""", (run["id"], run["id"])).fetchall()
+        output["events"] = [event_receipt(event) for event in rows]
+        totals = {}
+        for row in db.execute("SELECT data FROM events WHERE run_id=? AND kind='model_usage'", (run["id"],)):
+            usage = reported_usage(decode(row, "data")["data"].get("usage"))
+            for name, count in usage.items():
+                totals[name] = totals.get(name, 0) + count
+        if totals:
+            output["model_usage"] = {name: count for name, count in totals.items() if count < 2**53}
+        return output
+
+    def state(self):
+        projects = []
+        now = time.time()
+        with self.svc.connect() as db:
+            rows = db.execute("""SELECT * FROM projects WHERE source_session=?
+                ORDER BY rowid DESC LIMIT 8""", (self.chat_id,))
+            for row in rows:
+                project = decode(row, "tasks", "chat_snapshot")
+                expires = deadline(project)
+                project = {
+                    **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],
+                    "time_window_expired": expires is not None and expires <= now,
+                }
+                runs = {run["task_key"]: self.run_receipt(db, run) for run in db.execute(
+                    "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
+                for task in project["tasks"]:
+                    task["run"] = runs.get(task["key"])
+                projects.append(project)
+        active_run_id = next((task["run"]["id"] for project in projects for task in project["tasks"]
+                              if task["run"] and task["run"]["state"] in {
+                                  "build", "review", "verify", "publish", "needs_you", "draft",
+                              }), None)
+        return {
+            "backend": "live" if self.svc.live else "demo", "projects": projects,
+            "repository": self.svc.repository_receipt(), "profiles": self.svc.profiles.public(),
+            "accounts": self.svc.account_catalog(active_run_id),
+        }

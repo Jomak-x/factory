@@ -1,0 +1,84 @@
+# Factory for Omnigent
+
+A cloud software factory with Plan, single or stacked PR, and bounded Auto. Work starts in an Omnigent chat. Edit the plan beside the conversation, review the pinned base and checks, and select **Send off**. The background run reports into the original chat while a private controller coordinates the work.
+
+## Start in a native chat
+
+Open an Omnigent chat you own and choose **Plan work**. The Factory drawer holds the plan, current runs, accounts, and collaboration. The same chat shows reviewer objections, requests for a decision, and verified draft receipts. You can open permitted worker chats and use Omnigent's native PR review. The add-on also includes a sidebar view for project history and replay.
+
+The controller uses disposable build workspaces, independent verification and exact-commit evidence. The native router uses Omnigent authentication and the session owner grant. The controller API stays on loopback. [Native add-on setup](integrations/omnigent/native/README.md) · [System sheet](docs/system-sheet.md) · [One-VPS setup](deploy/omnigent/README.md)
+
+## Try the full workflow
+
+The same board can run by itself for a fixture smoke test. Use Python 3.12 and Git. The demo runs with simulated agents and publication while executing real Git and verification.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m uvicorn factory.app:app --host 127.0.0.1 --port 3000
+```
+
+Open the dashboard on that machine, or forward port 3000 through your private Cloud preview.
+
+| To try | What to do |
+| --- | --- |
+| Auto and multi-round review | Select **Load demo project**, review the plan, and approve it. Open **Handle empty order totals** and inspect the timeline. The first two candidates fail the non-empty total check. The final candidate passes both checks. |
+| Dependencies | In the Auto demo, **Ignore case in order tags** waits for the totals draft to merge. Select **Demo merge** on the totals draft and watch the next task start. |
+| Stacked drafts | Create a PR-mode project with stacked PRs enabled. The tags draft targets the totals branch. Merge the totals draft and watch the tags draft use the same PR number with fresh evidence on its new base. |
+| Approval and budget | Set the review limit to one round for the totals task. The run stops in **Needs you** with the remaining blocker. |
+| Operations | Open **Health** to check stage timing, evidence receipts, and worker activity. Pause, renew the approved time window, or stop a project from its page. |
+| Take over | Stop a pinned run from its drawer. When the worker confirms it has stopped, open the listed checkout in the Cloud terminal. Edit it and select **Reverify workspace**. |
+| Replay | Select **Replay lab → Run demo replay**. Both implementations run the same checks. Select **Draft improvement plan** to turn the comparison into a proposal for review. |
+
+The demo uses real Git commits and independent Python test processes. Its agents use scripted responses and its draft PRs stay inside Factory. The fixture is an order-processing library with three tasks. Demo mode runs only that fixture unless you explicitly take over and edit a workspace.
+
+## Run on a private VPS
+
+Run one controller against a persistent data directory. Use a Python virtual environment as above and publish the loopback app through your private HTTPS access layer, such as Tailscale Serve. Keep the data directory owned by the controller user. Set `FACTORY_DATA` to its absolute path and give the service user Git, OpenSSL and access to a dedicated, preferably rootless, Docker engine. Use a process supervisor and one Uvicorn worker. Back up the complete data directory while the service is stopped. It contains the SQLite database, Git evidence objects, and takeover workspaces.
+
+Set these values in the service environment or the private environment settings.
+
+| Setting | Use |
+| --- | --- |
+| `FACTORY_CONFIG` | Absolute path to an operator-owned JSON configuration containing `live`. The example describes the required values. |
+| `FACTORY_USER`, `FACTORY_PASSWORD` | Single-operator dashboard access. Live mode requires a password of at least 20 characters. Use private HTTPS. |
+| `FACTORY_STAGE_TOKEN` | Separate, high-entropy bearer token for Omnigent's staging-only MCP tool. |
+| `FACTORY_DATA` | Durable path for the database and run workspaces. Use separate directories for live and demo. |
+
+Live chat send-off requires the configured, authorized subscription route. On low quota, the controller pauses with the retained workspace and check state. Resume the same run after a reset or manual account switch. [Account configuration](docs/accounts.md)
+
+Preload operator-approved Docker images by digest. The fixture uses the Goose 1.61.1 managed worker against a mock model. Live Codex requires a matching Codex-native worker profile. Preload verifier dependencies and trusted check scripts into the offline verifier image. To require proof of a bug, set a check's optional `base_failure_contains` to a distinctive output marker. Use `task_keys` to apply that check only to its relevant tasks. The controller blocks publication for protected paths, a changed remote base, or an unexpected draft branch head.
+
+Create a repository-scoped GitHub App with Contents write, Pull requests write, and Checks read. Store the installation key as a private file readable only by the controller. Keep workflows triggered by factory branches free of privileged credentials. Factory opens drafts, reports CI and observes merges. The operator merges in GitHub.
+
+To enable labeled issue intake, grant the App Issues read and set the optional `github_issue_label` in the live config. Agree on who can apply this label in the repository. Factory polls only for one approved Auto project at a time, deduplicates open issues, and stays within that project's time and task caps.
+
+The managed adapter uses a staging-only MCP tool, a Docker sandbox provider, and Omnigent's SDK. Set `live.omnigent` to use its native worker sessions. The controller stops dispatch when sandbox termination cannot be confirmed. An optional Firstmate-inspired agent profile scopes staging to one authorized chat. [Managed adapter](integrations/omnigent/README.md) · [Firstmate setup](integrations/firstmate/README.md)
+
+## Observability and improvement
+
+Run events and command receipts are stored alongside the verified base and candidate SHAs. The board's Health view reads the controller's own stage counters, verification outcomes, and worker health. [OpenTelemetry and MLflow setup](docs/observability.md)
+
+Use **Replay candidates** on a settled run with multiple verified candidates to rerun checks on those exact commits. Turn a replay into a reviewable improvement plan. Run and project IDs correlate spans with Factory evidence. Harbor is a reference for expanding the replay suite. [Industry sources and acceptance checks](docs/industry-research.md)
+
+## Approved skills
+
+`profiles.example.json` registers two example `SKILL.md` files. Set `FACTORY_CONFIG` to an operator-owned configuration with the absolute `skills_dir`. A profile pins the skill content by SHA-256 and selects the planner, builder, or reviewer roles that receive its instructions. Profile selection is part of plan approval, and updates to the approved profile block existing runs until a fresh approval. Skill scripts and candidate-repository skill files are outside this registry's execution path.
+
+| Reference | Pattern used |
+| --- | --- |
+| [Omnigent extension SDK](https://github.com/omnigent-ai/omnigent/blob/main/docs/extending/browser_extensions.md) | Packaged sidebar, sandboxed host calls, companion cockpit for service-owned state |
+| [Goose](https://github.com/aaif-goose/goose) and [Stripe Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2) | Headless harness, disposable workspaces, explicit verification gates |
+| [Open-Inspect](https://github.com/open-inspect/background-agents/blob/main/docs/HOW_IT_WORKS.md) | Cloud-owned runs and reconnectable evidence |
+| [OpenTelemetry](https://opentelemetry.io/), [MLflow](https://github.com/mlflow/mlflow), and [Harbor](https://github.com/laude-institute/harbor) | Standard traces, run comparison, verifier-driven replay |
+
+## Checks
+
+```sh
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Engine tests run against real local Git repos and independent regression checks. Live publisher tests use a local Git remote and a GitHub API test double. Omnigent integration tests and their prerequisites are listed in its guide. Production acceptance still requires a real model route, deployed Omnigent, the private VPS endpoint, and an authorized GitHub repository.
+
+For the browser smoke, start a fresh demo data directory on port 3093 and run `python scripts/browser_check.py`. Set `FACTORY_CHROMIUM` to a compatible installed Chromium executable or install Playwright's browser. Screenshot output defaults to `/tmp/factory-browser`.

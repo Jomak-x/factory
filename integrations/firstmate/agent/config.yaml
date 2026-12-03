@@ -1,0 +1,48 @@
+spec_version: 1
+name: firstmate-for-factory
+description: Discuss a group of changes, then stage a bounded plan for Factory workers.
+instructions: planner.md
+skills:
+  - diagnostic-reasoning
+executor:
+  type: omnigent
+  auth:
+    type: provider
+    name: factory-codex-subscription
+  config:
+    harness: codex
+    web_search: false
+    disable_native_tools: true
+async: false
+spawn: false
+timers: false
+tool_groups:
+  browser: false
+  scheduled_tasks: false
+  comments: false
+  policies: false
+  agent_discovery: false
+  journal: false
+  projects: false
+  user_inbox: false
+  memory: false
+  files: false
+  gadgets: false
+guardrails:
+  policies:
+    firstmate_chat_scope:
+      type: function
+      on: [request, tool_call]
+      function:
+        path: omnigent_factory_extension.firstmate_policy.check_firstmate_scope
+tools:
+  factory:
+    type: mcp
+    command: factory-firstmate-mcp
+    env:
+      FACTORY_URL: "${FACTORY_URL}"
+      FACTORY_STAGE_TOKEN: "${FACTORY_STAGE_TOKEN}"
+      FACTORY_FIRSTMATE_SOURCE_SESSION: "${FACTORY_FIRSTMATE_SOURCE_SESSION}"
+    tools:
+      - stage_firstmate_plan
+      - firstmate_fleet_status

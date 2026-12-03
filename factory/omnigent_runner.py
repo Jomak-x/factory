@@ -1,0 +1,405 @@
+"""Optional managed Omnigent build runner. Docker is the write fence."""
+import asyncio
+from contextlib import aclosing, nullcontext, suppress
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import time
+from urllib.parse import quote, urlsplit
+import uuid
+
+from .accounts import AccountPause, CODEX_QUOTA_ERROR, reported_usage
+from .gitops import Interrupted, WorkerFenceError
+
+
+class OmnigentFenceError(WorkerFenceError):
+    """The managed worker could not be fenced and needs operator attention."""
+
+
+def endpoint(value, *, local=False):
+    url = urlsplit(value)
+    if (
+        not url.hostname or url.username or url.password or url.query or url.fragment
+        or not (url.scheme == "https" or (
+            local and url.scheme == "http" and url.hostname in {"127.0.0.1", "::1", "localhost"}
+        ))
+    ):
+        raise ValueError("Use a private HTTPS Omnigent URL")
+    return value.rstrip("/")
+
+
+def response_json(output):
+    messages = [
+        block["text"]
+        for item in output if item.get("type") == "message"
+        for block in item.get("content", [])
+        if block.get("type") == "output_text" and isinstance(block.get("text"), str)
+    ]
+    lines = "".join(messages).strip().splitlines()
+    try:
+        reply = json.loads(lines[-1]) if lines else {}
+    except json.JSONDecodeError:
+        return {}
+    return reply if isinstance(reply, dict) else {}
+
+
+class OmnigentRunner:
+    def __init__(self, config, live, *, client_factory=None, review_transport=None,
+                 allow_split_fixture=False):
+        from omnigent_factory_extension.worker_control import WorkerControl
+
+        self.review_transport = review_transport
+        self.repository = live.repository
+        self.client_factory = client_factory
+        self.url = endpoint(config["url"], local=True)
+        self.ui_url = endpoint(config.get("ui_url", config["url"]))
+        self.agent_id = config["agent_id"]
+        if not isinstance(self.agent_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,150}", self.agent_id):
+            raise ValueError("Invalid registered Omnigent agent ID")
+        self.review_session_id = config.get("review_session_id")
+        if self.review_session_id is not None and (
+            not isinstance(self.review_session_id, str) or
+            not re.fullmatch(r"[a-zA-Z0-9_-]{1,180}", self.review_session_id)
+        ):
+            raise ValueError("Invalid Omnigent review session ID")
+        self.timeout = int(config.get("timeout_seconds", live.timeout))
+        if not 10 <= self.timeout <= 1800:
+            raise ValueError("Omnigent build timeout must be 10 to 1800 seconds")
+        split = config.get("split_codex", False)
+        self.subscription_split = split == "subscription"
+        if type(split) is not bool and not self.subscription_split:
+            raise ValueError('split_codex must be false or "subscription" in a live configuration')
+        if split is True and not allow_split_fixture:
+            raise ValueError("The split Codex provider is available only to the credential-free fixture")
+        self.split_codex = self.subscription_split or split is True
+        self.spool = Path(config["spool"]).expanduser().resolve(strict=True)
+        data_root = live.repo_path.parent.resolve()
+        if self.spool.is_relative_to(data_root) or data_root.is_relative_to(self.spool):
+            raise ValueError("Use an Omnigent worker spool separate from controller data")
+        self.control = WorkerControl(self.spool, live.docker)
+        if not client_factory:
+            from omnigent_client import OmnigentClient
+
+            self.client_factory = OmnigentClient
+            if not os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "").strip():
+                raise ValueError("Bind the dedicated Omnigent account token to the Factory controller")
+
+    def fence(self, host_id):
+        try:
+            self.control.fence(host_id)
+        except (RuntimeError, OSError) as error:
+            raise OmnigentFenceError(
+                "Could not fence the managed Omnigent worker. Its workspace is quarantined."
+            ) from error
+
+    def clean_orphans(self):
+        """Called only with Factory's single-controller lock held."""
+        for host_id in self.control.owned_hosts():
+            self.fence(host_id)
+            shutil.rmtree(self.control.job(host_id))
+
+    @classmethod
+    async def complete_turn(cls, client, session_id, prompt, account=None, *,
+                            native_codex=None, split_codex=False):
+        subscription = account is not None and account.route.kind == "subscription"
+        if native_codex is None:
+            native_codex = subscription
+        active_turn = None
+        native_usage = {}
+        async with aclosing(client.sessions.stream(session_id)) as events:
+            first_task = asyncio.create_task(anext(events, None))
+            try:
+                try:
+                    first = await asyncio.wait_for(asyncio.shield(first_task), timeout=2)
+                    if first is None:
+                        raise RuntimeError("Omnigent closed the session stream before dispatch")
+                    if first.type == "session.status" and first.status == "failed":
+                        raise RuntimeError("Omnigent reported that its builder could not start")
+                except TimeoutError:
+                    # Some deployments do not emit a ready event. The pending
+                    # read is already subscribed, following the SDK chat flow.
+                    pass
+                await client.sessions.post_event(session_id, {
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": prompt}]},
+                })
+                event = await first_task
+                while event is not None:
+                    if not native_codex and event.type == "response.completed" and event.response.status == "completed":
+                        reply = response_json(event.response.output)
+                        if split_codex and not reply:
+                            message = await cls.retained_response(client, session_id, event.response.id)
+                            reply = response_json([message])
+                        return {
+                            "reply": reply,
+                            "usage": reported_usage(getattr(event.response, "usage", None)),
+                        }
+                    if native_codex and event.type == "session.status":
+                        turn = getattr(event, "response_id", None)
+                        if event.status == "running" and isinstance(turn, str) and turn.startswith("codex_turn_"):
+                            if active_turn is not None and active_turn != turn:
+                                raise RuntimeError("More than one Codex turn ran on the Factory worker")
+                            active_turn = turn
+                        if event.status == "idle" and active_turn is not None and turn == active_turn:
+                            return await cls.native_codex_receipt(client, session_id, active_turn, native_usage)
+                    if native_codex and active_turn is not None and event.type == "session.usage":
+                        buckets = getattr(event, "usage_by_model", None)
+                        if isinstance(buckets, dict) and len(buckets) == 1:
+                            native_usage = reported_usage(next(iter(buckets.values())))
+                    if event.type in {"response.failed", "response.cancelled", "response.incomplete"} or (
+                        event.type == "session.status" and event.status == "failed"
+                    ):
+                        error = getattr(getattr(event, "response", event), "error", None)
+                        if subscription and not split_codex and getattr(error, "code", None) in CODEX_QUOTA_ERROR:
+                            snapshot = await asyncio.to_thread(account.check)
+                            raise AccountPause("quota", {**snapshot, "limit_status": "low"})
+                        if subscription and not split_codex:
+                            await asyncio.to_thread(account.check)
+                        raise RuntimeError("Omnigent did not complete the builder turn")
+                    event = await anext(events, None)
+                raise RuntimeError("Omnigent closed the stream before reporting completion")
+            finally:
+                if not first_task.done():
+                    first_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await first_task
+
+    @staticmethod
+    async def retained_response(client, session_id, turn_id):
+        if not isinstance(turn_id, str) or not turn_id:
+            raise RuntimeError("Omnigent did not identify the completed Codex turn")
+        items = await client.sessions.list_items(session_id, order="desc", limit=50)
+        message = next((item for item in items.data if item.get("type") == "message"
+                        and item.get("role") == "assistant" and item.get("response_id") == turn_id), None)
+        if message is None:
+            raise RuntimeError("No assistant response matched the completed Codex turn")
+        return message
+
+    @classmethod
+    async def native_codex_receipt(cls, client, session_id, turn_id, usage):
+        # Codex-native ends on a correlated status edge saved independently
+        # of the in-process response.completed API.
+        message = await cls.retained_response(client, session_id, turn_id)
+        if not usage:
+            snapshot = await client.sessions.get(session_id, include_items=False)
+            buckets = snapshot.usage_by_model
+            if isinstance(buckets, dict) and len(buckets) == 1:
+                usage = reported_usage(next(iter(buckets.values())))
+        return {"reply": response_json([message]), "usage": usage}
+
+    def uses_split_codex(self, account):
+        return bool(self.split_codex and account and account.route.kind == "subscription")
+
+    def subscription_marker(self, account):
+        if not self.subscription_split:
+            return None
+        if not self.uses_split_codex(account) or not account.route.broker:
+            raise ValueError("Select a verified broker subscription for the split Codex worker")
+        return {"workspace_id": account.route.workspace_id, "user_id": account.route.user_id,
+                "pause_at_used_percent": account.policy.low_percent}
+
+    async def confirm_split_profile(self, session_id, agent_id, headers):
+        import httpx
+
+        # The agent resource preserves the concrete profile that the session
+        # snapshot reduces to the canonical `acp` family.
+        loopback = urlsplit(self.url).hostname in {"127.0.0.1", "::1", "localhost"}
+        route = f"{self.url}/v1/sessions/{quote(session_id, safe='')}/agent"
+        async with httpx.AsyncClient(headers=headers, timeout=10, trust_env=not loopback) as http:
+            response = await http.get(route)
+            response.raise_for_status()
+            profile = response.json()
+        if (not isinstance(profile, dict) or profile.get("id") != agent_id
+                or profile.get("harness") != "acp:factory-codex-split"):
+            raise RuntimeError("Omnigent did not confirm the approved split Codex agent profile")
+
+    async def create_and_run(self, host_id, prompt, on_session, account=None, role="builder"):
+        token = os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "")
+        headers = {"Authorization": f"Bearer {token}"} if token else None
+        async with self.client_factory(self.url, headers=headers) as client:
+            info = await client.info()
+            if not info.get("request_managed_sandbox_host_id"):
+                raise RuntimeError("This Omnigent server cannot choose an exact managed host ID")
+            split = self.uses_split_codex(account)
+            agent_id = account.route.agent_id if account else self.agent_id
+            session = await client.sessions.create_from_agent_id(
+                agent_id, title=f"Factory {role}", host_id=host_id,
+                host_type="managed", sandbox_provider="factorycodex" if split else "factorydocker",
+            )
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,180}", session.id):
+                raise RuntimeError("Omnigent returned an invalid session ID")
+            session_url = f"{self.ui_url}/c/{quote(session.id, safe='')}"
+            if on_session:
+                on_session(session_url)
+            while True:
+                current = await client.sessions.get(session.id, include_items=False, include_usage=False)
+                launch_stage = (current.sandbox_status or {}).get("stage")
+                if current.status == "failed" or launch_stage in {"failed", "action_required"}:
+                    raise RuntimeError("Omnigent could not provision the managed Factory host")
+                if current.host_id and current.host_id != host_id:
+                    raise RuntimeError("Omnigent assigned a host outside this Factory job")
+                if current.host_id == host_id and current.runner_id:
+                    break
+                await asyncio.sleep(0.25)
+            subscription = account is not None and account.route.kind == "subscription"
+            if account and current.agent_id != agent_id:
+                raise RuntimeError("Omnigent did not bind the approved model route to this worker")
+            if subscription and current.harness != ("acp" if split else "codex-native"):
+                raise RuntimeError("Omnigent did not bind the approved Codex harness to this worker")
+            state = self.control.state(self.control.job(host_id))
+            if state.get("state") != "running":
+                raise RuntimeError("The managed session did not claim its disposable Factory workspace")
+            if split and (
+                state.get("provider") != "factorycodex" or state.get("route_id") != account.route.id
+                or state.get("prompt_sha256") != hashlib.sha256(prompt.encode()).hexdigest()
+                or state.get("subscription") != self.subscription_marker(account)
+            ):
+                raise RuntimeError("The trusted account runner did not attest this Codex job")
+            if split:
+                await self.confirm_split_profile(session.id, agent_id, headers)
+            turn = await self.complete_turn(client, session.id, prompt, account,
+                                            native_codex=subscription and not split, split_codex=split)
+            rebuttal = turn.get("reply", {}).get("rebuttal")
+            rebuttal = rebuttal.strip()[:2000] if isinstance(rebuttal, str) and rebuttal.strip() else None
+            return {**turn, "session_id": session.id, "session_url": session_url, "rebuttal": rebuttal,
+                    "message": "Omnigent finished on its fenced disposable workspace."}
+
+    async def cancellable(self, host_id, prompt, interrupted, on_session, account=None, role="builder"):
+        task = asyncio.create_task(self.create_and_run(host_id, prompt, on_session, account, role))
+        next_check = time.monotonic() + 20
+        try:
+            async with asyncio.timeout(self.timeout):
+                while not task.done():
+                    if interrupted():
+                        raise Interrupted()
+                    if (account and account.route.kind == "subscription" and not self.uses_split_codex(account)
+                            and time.monotonic() >= next_check):
+                        try:
+                            await asyncio.to_thread(account.check)
+                        except AccountPause:
+                            if not task.done():
+                                raise
+                        next_check = time.monotonic() + 20
+                    await asyncio.wait({task}, timeout=0.2)
+                return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
+              role="builder", read_only=False, capture_interrupted=None):
+        if interrupted():
+            raise Interrupted()
+        host_id = uuid.uuid4().hex
+        binding = {}
+        if self.uses_split_codex(account):
+            binding = {"split_route": account.route.id,
+                       "prompt_sha256": hashlib.sha256(instructions.encode()).hexdigest()}
+        marker = self.subscription_marker(account)
+        if marker:
+            binding["split_subscription"] = marker
+        lock = account.broker_turn_lock() if marker else nullcontext()
+        with lock:
+            return self._build(host_id, workspace, instructions, interrupted, on_session, account,
+                               role, read_only, capture_interrupted, binding)
+
+    def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
+               role, read_only, capture_interrupted, binding):
+        from .live import copy_tree
+
+        if interrupted():
+            raise Interrupted()
+        job = self.control.create(host_id, expires=time.time() + self.timeout, read_only=read_only, **binding)
+        pause = None
+        failure = None
+        stopped = False
+        try:
+            try:
+                copy_tree(workspace, job / "snapshot")
+                options = {"account": account, "role": role} if account or role != "builder" else {}
+                result = asyncio.run(self.cancellable(host_id, instructions, interrupted, on_session, **options))
+            except AccountPause as error:
+                pause = error
+            except Interrupted:
+                stopped = True
+            except Exception as error:
+                reason = None
+                if binding:
+                    from omnigent_factory_extension.codex_split_pause import read_account_pause
+
+                    reason = read_account_pause(job / "account", host_id)
+                if reason:
+                    changes = {"authorization": {"status": "unexpected_account"},
+                               "account_busy": {"status": "busy"},
+                               "quota": {"limit_status": "low"}, "quota_unknown": {"limit_status": "unknown"}}
+                    pause = AccountPause(reason, {**account.snapshot, **changes[reason]})
+                elif isinstance(error, TimeoutError):
+                    failure = RuntimeError("The managed Omnigent builder exceeded its time budget.")
+                else:
+                    # SDK error text can contain server-side detail or model data.
+                    failure = RuntimeError(f"Omnigent builder failed ({type(error).__name__}); inspect its session.")
+            finally:
+                self.fence(host_id)
+            stopped = stopped or interrupted()
+            if stopped and (read_only or not capture_interrupted or not capture_interrupted()):
+                raise Interrupted()
+            if failure is not None and not stopped:
+                raise failure from None
+            if read_only:
+                if pause:
+                    raise pause
+                return result
+            sealed = job / "sealed"
+            if not sealed.is_dir():
+                if stopped:
+                    raise Interrupted()
+                raise RuntimeError("No fenced Omnigent candidate workspace was returned")
+            staged = job / "handoff"
+            copy_tree(sealed, staged)
+            for entry in workspace.iterdir():
+                if entry.name == ".git":
+                    continue
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            copy_tree(staged, workspace)
+            if stopped:
+                raise Interrupted()
+            if pause:
+                raise pause
+            return result
+        finally:
+            if self.control.state(job).get("state") == "fenced":
+                shutil.rmtree(job)
+
+    def attach_pr(self, pr_url):
+        """Attach an already-published draft to the configured online review chat."""
+        if not self.review_session_id:
+            return {}
+        if not re.fullmatch(rf"https://github\.com/{re.escape(self.repository)}/pull/[1-9][0-9]*", pr_url):
+            raise ValueError("Only drafts from the configured repository can be attached")
+        import httpx
+
+        session = f"{self.url}/v1/sessions/{quote(self.review_session_id, safe='')}"
+        headers = {"Authorization": "Bearer " + os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "")}
+        try:
+            with httpx.Client(headers=headers, timeout=12, transport=self.review_transport) as client:
+                request = client.post(f"{session}/resources/github/prs", json={"url": pr_url, "action": "attach"})
+                request.raise_for_status()
+                request = client.get(f"{session}/pull-requests", params={"limit": 100})
+                request.raise_for_status()
+                linked = request.json().get("data", [])
+                if not any(isinstance(pr, dict) and pr.get("url") == pr_url for pr in linked):
+                    raise ValueError("Draft absent from the native review session")
+        except (httpx.HTTPError, TypeError, ValueError, AttributeError) as error:
+            raise RuntimeError("Omnigent did not confirm the draft in its native review chat") from error
+        return {
+            "review_session_id": self.review_session_id,
+            "review_session_url": f"{self.ui_url}/c/{quote(self.review_session_id, safe='')}",
+        }

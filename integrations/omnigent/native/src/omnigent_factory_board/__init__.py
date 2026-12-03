@@ -1,0 +1,1 @@
+"""Omnigent Factory board extension."""

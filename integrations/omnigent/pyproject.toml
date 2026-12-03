@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omnigent-factory-extension"
+version = "0.1.0"
+description = "Factory planning handoff and session navigation for Omnigent"
+requires-python = ">=3.12"
+dependencies = ["mcp>=1.29,<2"]
+license-files = ["LICENSE-omnigent", "NOTICE-omnigent"]
+
+[project.optional-dependencies]
+codex-split = ["agent-client-protocol==1.1.0"]
+
+[project.entry-points."omnigent.extensions"]
+factory = "omnigent_factory_extension.plugin:get_manifest"
+
+[project.entry-points."omnigent.sandbox_providers"]
+factorydocker = "omnigent.community.sandbox.factorydocker:get_contribution"
+factorycodex = "omnigent.community.sandbox.factorycodex:get_contribution"
+
+[project.scripts]
+factory-stage-mcp = "omnigent_factory_extension.stage_mcp:main"
+factory-firstmate-mcp = "omnigent_factory_extension.firstmate_mcp:main"
+factory-omnigent-smoke = "omnigent_factory_extension.session_smoke:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+omnigent_factory_extension = ["dist/extension.js", "dist/extension.css"]

@@ -1,0 +1,236 @@
+"""Trusted ACP adapter for one approved prompt and its separate Codex executor."""
+
+import asyncio
+from contextlib import nullcontext
+from dataclasses import dataclass
+import hashlib
+import hmac
+import json
+from pathlib import Path
+import re
+import subprocess
+from threading import Event
+from uuid import uuid4
+
+from acp import run_agent
+from acp.exceptions import RequestError
+from acp.schema import (
+    AgentCapabilities, AgentMessageChunk, Implementation, InitializeResponse,
+    NewSessionResponse, PromptResponse, TextContentBlock, ToolCallProgress, ToolCallStart, Usage,
+)
+from .codex_credentials import (
+    CODEX_BINARY, CREDENTIALS_DIRECTORY, FILE_STORE_CONFIG, CodexCredentialsBusy,
+    CodexCredentialsUnavailable, codex_process_env, credential_store_lease, validate_egress_proxy,
+)
+from .codex_split_appserver import (
+    CodexAccountExpectation, CodexAccountPreflightFailed, CodexCancelled, CodexProtocolError,
+    CodexSplitAppServer, CodexTurnFailed,
+)
+from .codex_split_pause import record_account_pause
+
+
+CONTROL = Path("/run/factory-account")
+WORKSPACE = "/workspace"
+TOOL_LABELS = {"commandExecution": ("Run command in worker", "execute"),
+               "fileChange": ("Apply patch in worker", "edit")}
+
+
+@dataclass(frozen=True)
+class Binding:
+    job_id: str
+    prompt_sha256: str
+    timeout_seconds: int
+    egress_proxy: str | None
+    account: CodexAccountExpectation | None = None
+
+    @classmethod
+    def load(cls, directory=CONTROL):
+        path = directory / "factory-job.json"
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+            raise ValueError("No trusted Codex job binding is available")
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict) or set(data) - {
+            "job_id", "prompt_sha256", "timeout_seconds", "egress_proxy", "subscription",
+        }:
+            raise ValueError("Invalid Codex job binding")
+        job_id, digest = data.get("job_id"), data.get("prompt_sha256")
+        timeout = data.get("timeout_seconds", 180)
+        proxy = data.get("egress_proxy")
+        if (not isinstance(job_id, str) or not re.fullmatch(r"[a-f0-9]{32}", job_id)
+                or (directory / "job-id").read_text() != f"{job_id}\n"
+                or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                or type(timeout) is not int or not 10 <= timeout <= 1800):
+            raise ValueError("Invalid Codex job binding")
+        if proxy is not None:
+            validate_egress_proxy(proxy)
+        account = None
+        if "subscription" in data:
+            subscription = data["subscription"]
+            if (not proxy or not isinstance(subscription, dict)
+                    or set(subscription) != {"user_id", "workspace_id", "pause_at_used_percent"}):
+                raise ValueError("A Codex subscription job requires approved account routing")
+            account = CodexAccountExpectation(**subscription)
+        return cls(job_id, digest, timeout, proxy, account)
+
+    def start_app_server(self, *, credential_lease=None):
+        # Codex reads a per-job config from its supported application-home setting.
+        # Start from an explicit environment. The Omnigent host token belongs to the
+        # control runner and must never reach the app-server or its tool messages.
+        if (self.account is not None) != (credential_lease is not None):
+            raise CodexCredentialsUnavailable()
+        command = [CODEX_BINARY]
+        lease_descriptors = ()
+        if credential_lease is not None:
+            command.extend(("-c", FILE_STORE_CONFIG))
+            lease_descriptors = (credential_lease.descriptor,)
+        return subprocess.Popen(
+            [*command, "app-server", "--listen", "stdio://"], cwd=WORKSPACE,
+            env=codex_process_env(CONTROL / "codex", egress_proxy=self.egress_proxy),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+            pass_fds=lease_descriptors,
+        )
+
+
+class FactoryCodexAgent:
+    """One ACP session, one server-approved prompt, and no reverse ACP requests."""
+
+    def __init__(self, binding, *, client_factory=CodexSplitAppServer, start_process=None):
+        self.binding = binding
+        self.client_factory = client_factory
+        self.start_process = start_process or binding.start_app_server
+        self.connection = None
+        self.session_id = None
+        self.consumed = False
+        self.cancelled = Event()
+        self.started_tools = set()
+
+    def on_connect(self, connection):
+        self.connection = connection
+
+    async def initialize(self, protocol_version, **_):
+        if protocol_version != 1:
+            raise RequestError.invalid_params()
+        return InitializeResponse(
+            protocol_version=1,
+            agent_info=Implementation(name="factory-codex-split", version="1.0.0"),
+            agent_capabilities=AgentCapabilities(load_session=False),
+            auth_methods=[],
+        )
+
+    async def new_session(self, cwd, additional_directories=None, mcp_servers=None,
+                          system_prompt=None, config_options=None, **_):
+        if (self.session_id or cwd != WORKSPACE or additional_directories
+                or mcp_servers or system_prompt is not None or config_options):
+            raise RequestError.invalid_params()
+        self.session_id = uuid4().hex
+        return NewSessionResponse(session_id=self.session_id)
+
+    async def cancel(self, session_id, **_):
+        if session_id == self.session_id:
+            self.cancelled.set()
+
+    async def close_session(self, session_id, **_):
+        await self.cancel(session_id)
+
+    async def _tool_update(self, event):
+        title, kind = TOOL_LABELS.get(event.kind, ("Worker tool", "other"))
+        if event.item_id not in self.started_tools:
+            self.started_tools.add(event.item_id)
+            await self.connection.session_update(self.session_id, ToolCallStart(
+                session_update="tool_call", tool_call_id=event.item_id, title=title,
+                kind=kind, status="in_progress",
+            ))
+        if event.event == "completed":
+            status = "completed" if event.status == "completed" else "failed"
+            await self.connection.session_update(self.session_id, ToolCallProgress(
+                session_update="tool_call_update", tool_call_id=event.item_id, status=status,
+            ))
+
+    def _run(self, text, on_event):
+        if self.cancelled.is_set():
+            raise CodexCancelled("The Factory job was canceled")
+        lease_scope = credential_store_lease(CREDENTIALS_DIRECTORY) if self.binding.account else nullcontext()
+        try:
+            with lease_scope as lease:
+                if lease is None:
+                    process = self.start_process()
+                else:
+                    lease.link_into(CONTROL / "codex")
+                    process = self.start_process(credential_lease=lease)
+                try:
+                    with self.client_factory(
+                        process, f"factory-{self.binding.job_id}", cancelled=self.cancelled.is_set,
+                        timeout=self.binding.timeout_seconds, account_expectation=self.binding.account,
+                    ) as client:
+                        client.start()
+                        result = client.turn(text, on_event=on_event)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            raise CodexProtocolError("The Codex attachment has not stopped") from None
+                if lease is not None:
+                    lease.require_auth()
+                return result
+        except CodexCredentialsUnavailable:
+            raise CodexAccountPreflightFailed("authorization") from None
+
+    async def prompt(self, session_id, prompt, **_):
+        if (self.consumed or session_id != self.session_id or len(prompt) != 1
+                or not isinstance(prompt[0], TextContentBlock) or not self.connection):
+            raise RequestError.invalid_params()
+        value = prompt[0].text
+        if not hmac.compare_digest(hashlib.sha256(value.encode()).hexdigest(), self.binding.prompt_sha256):
+            raise RequestError.invalid_params()
+        self.consumed = True
+        loop = asyncio.get_running_loop()
+
+        def on_event(event):
+            update = asyncio.run_coroutine_threadsafe(self._tool_update(event), loop)
+            update.result(timeout=5)
+
+        try:
+            result = await asyncio.to_thread(self._run, value, on_event)
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+        except CodexCredentialsBusy as error:
+            record_account_pause(CONTROL, self.binding.job_id, "account_busy")
+            raise RequestError(-32010, str(error), {"reason": "account_busy"}) from None
+        except CodexAccountPreflightFailed as error:
+            record_account_pause(CONTROL, self.binding.job_id, error.code)
+            raise RequestError(-32010, str(error), {"reason": error.code}) from None
+        except CodexTurnFailed as error:
+            if self.binding.account and error.code in {"usageLimitExceeded", "rateLimitExceeded", "unauthorized"}:
+                reason = "authorization" if error.code == "unauthorized" else "quota"
+                record_account_pause(CONTROL, self.binding.job_id, reason)
+            raise RequestError(-32010, "Factory Codex did not complete the turn",
+                               {"reason": error.code or "unknown"}) from None
+        except (CodexCancelled, CodexProtocolError, TimeoutError, OSError):
+            raise RequestError(-32010, "The approved Factory Codex turn did not finish") from None
+        await self.connection.session_update(self.session_id, AgentMessageChunk(
+            session_update="agent_message_chunk", content=TextContentBlock(type="text", text=result.text),
+        ))
+        usage = None
+        if {"input_tokens", "output_tokens", "total_tokens"} <= result.usage.keys():
+            usage = Usage(input_tokens=result.usage["input_tokens"], output_tokens=result.usage["output_tokens"],
+                          total_tokens=result.usage["total_tokens"])
+        return PromptResponse(stop_reason="end_turn", usage=usage)
+
+
+async def _serve():
+    agent = FactoryCodexAgent(Binding.load())
+    try:
+        await run_agent(agent, stdio_buffer_limit_bytes=512 * 1024)
+    finally:
+        agent.cancelled.set()
+
+
+def main():
+    asyncio.run(_serve())
+
+
+if __name__ == "__main__":
+    main()

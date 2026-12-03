@@ -1,0 +1,10 @@
+[Unit]
+Description=Forward the Worker Unix socket to Omnigent only
+Requires=factory-omnigent.service
+After=factory-omnigent.service
+PartOf=factory-omnigent-loopback.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:3010
+NoNewPrivileges=true
+UMask=0077

@@ -1,0 +1,220 @@
+diff --git a/omnigent/extensions/api.py b/omnigent/extensions/api.py
+--- a/omnigent/extensions/api.py
++++ b/omnigent/extensions/api.py
+@@ -21,6 +21,7 @@
+     PROJECTS_WRITE = "projects.write"
+     SESSIONS_READ = "sessions.read"
+     STORAGE_USER = "storage.user"
++    FACTORY_BOARD = "factory.board"
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/omnigent/server/app.py b/omnigent/server/app.py
+--- a/omnigent/server/app.py
++++ b/omnigent/server/app.py
+@@ -4539,6 +4539,15 @@
+         prefix="/v1",
+         tags=["extensions"],
+     )
++    # Opt-in Factory add-on. Use the same authenticated actor as native Omnigent routes.
++    if os.environ.get("OMNIGENT_FACTORY_OWNER"):
++        from omnigent_factory_board.routes import enabled_board_router
++
++        factory_board = enabled_board_router(
++            auth_provider, permission_store, conversation_store
++        )
++        if factory_board is not None:
++            app.include_router(factory_board, prefix="/v1", tags=["factory-board"])
+     from omnigent.server.routes.sandbox_inference import create_sandbox_inference_router
+     from omnigent.server.routes.sandbox_profiles import create_sandbox_profiles_router
+ 
+diff --git a/sdks/web-extension/src/index.ts b/sdks/web-extension/src/index.ts
+--- a/sdks/web-extension/src/index.ts
++++ b/sdks/web-extension/src/index.ts
+@@ -56,6 +56,9 @@
+   view: string;
+   apiVersion: number;
+   capabilities: readonly string[];
++  factory: {
++    board(params: { operation: string; id?: string; body?: Record<string, unknown> }): Promise<unknown>;
++  };
+   navigation: {
+     openPage(
+       pageId: string,
+@@ -179,6 +182,12 @@
+       method,
+       params,
+     };
++    const operation = method === "factory.board" && params && typeof params === "object"
++      ? (params as { operation?: string }).operation
++      : undefined;
++    const timeoutMs = operation === "suggest" || operation === "replay"
++      ? 315_000
++      : method === "factory.board" ? 20_000 : 10_000;
+     return new Promise<T>((resolve, reject) => {
+       const timeout = setTimeout(() => {
+         if (!pending.delete(requestId)) return;
+@@ -192,7 +201,7 @@
+         reject(
+           new ExtensionApiError("Timeout", `Host method ${method} timed out`),
+         );
+-      }, 10_000);
++      }, timeoutMs);
+       pending.set(requestId, {
+         resolve: (value) => resolve(value as T),
+         reject,
+@@ -208,6 +217,9 @@
+     view: identity.view,
+     apiVersion: identity.apiVersion,
+     capabilities: [...grantedCapabilities].sort(),
++    factory: {
++      board: (params) => request("factory.board", params),
++    },
+     navigation: {
+       async openPage(pageId, params) {
+         await request("navigation.openPage", { pageId, params });
+diff --git a/web/src/extensions/services/registry.ts b/web/src/extensions/services/registry.ts
+--- a/web/src/extensions/services/registry.ts
++++ b/web/src/extensions/services/registry.ts
+@@ -15,6 +15,7 @@
+   "sessions.pullRequest": "sessions.read",
+   "projects.list": "projects.read",
+   "projects.create": "projects.write",
++  "factory.board": "factory.board",
+ } as const satisfies Record<string, string | null>;
+ 
+ export function grantedHostMethods<T extends Record<string, unknown>>(
+diff --git a/web/src/extensions/services/useExtensionHostServices.ts b/web/src/extensions/services/useExtensionHostServices.ts
+--- a/web/src/extensions/services/useExtensionHostServices.ts
++++ b/web/src/extensions/services/useExtensionHostServices.ts
+@@ -15,6 +15,7 @@
+ import { useNavigate } from "@/lib/routing";
+ import type { ExtensionCatalogItem, ExtensionPullRequest } from "../types";
+ import { ExtensionHostServiceError } from "./errors";
++import { factoryBoard } from "./factoryBoard";
+ import { grantedHostMethods } from "./registry";
+ import {
+   cachedProjectSummaries,
+@@ -229,6 +230,10 @@
+         throwIfAborted(signal);
+         return cachedProjectSummaries(queryClient) ?? listProjectSummaries();
+       },
++      ...(extension.id === "jomak.factory-board" ? {
++        "factory.board": (params: unknown, signal: AbortSignal) =>
++          factoryBoard(params, signal, externalUrlsRef.current),
++      } : {}),
+       "projects.create": async (params: unknown, signal: AbortSignal) => {
+         const name = parseCreateProjectParams(params);
+         throwIfAborted(signal);
+diff --git a/web/src/extensions/services/useExtensionHostServices.test.tsx b/web/src/extensions/services/useExtensionHostServices.test.tsx
+--- a/web/src/extensions/services/useExtensionHostServices.test.tsx
++++ b/web/src/extensions/services/useExtensionHostServices.test.tsx
+@@ -71,7 +71,7 @@
+   it("declares a permission rule for every exposed host method", () => {
+     const { result } = renderHook(() => useExtensionHostServices(extension), { wrapper });
+     expect(Object.keys(result.current.methods).sort()).toEqual(
+-      Object.keys(HOST_METHOD_PERMISSIONS).sort(),
++      Object.keys(HOST_METHOD_PERMISSIONS).filter((method) => method !== "factory.board").sort(),
+     );
+   });
+ 
+diff --git a/web/src/extensions/ExtensionViewHost.tsx b/web/src/extensions/ExtensionViewHost.tsx
+--- a/web/src/extensions/ExtensionViewHost.tsx
++++ b/web/src/extensions/ExtensionViewHost.tsx
+@@ -213,6 +213,13 @@
+         return;
+       }
+       const controller = new AbortController();
++      const operation = message.method === "factory.board" && message.params &&
++          typeof message.params === "object"
++        ? (message.params as { operation?: string }).operation
++        : undefined;
++      const timeoutMs = operation === "suggest" || operation === "replay"
++        ? 310_000
++        : message.method === "factory.board" ? 18_000 : REQUEST_TIMEOUT_MS;
+       const requestTimeout = setTimeout(() => {
+         if (!pendingRef.current.delete(message.requestId)) return;
+         controller.abort();
+@@ -220,7 +227,7 @@
+           ...response,
+           error: { code: "RequestTimeout", message: "Host request timed out" },
+         });
+-      }, REQUEST_TIMEOUT_MS);
++      }, timeoutMs);
+       pendingRef.current.set(message.requestId, { controller, timeout: requestTimeout });
+       void Promise.resolve()
+         .then(() => method(message.params, controller.signal))
+@@ -230,7 +237,8 @@
+             if (!pending || !pendingRef.current.delete(message.requestId)) return;
+             clearTimeout(pending.timeout);
+             const withinBudget =
+-              message.method === "sessions.listPage" || message.method === "sessions.getCached"
++              message.method === "sessions.listPage" || message.method === "sessions.getCached" ||
++                message.method === "factory.board"
+                 ? isExtensionSessionPageWithinBudget(result)
+                 : isExtensionPayloadWithinBudget(result);
+             if (!withinBudget) {
+diff --git a/web/src/extensions/services/factoryBoard.ts b/web/src/extensions/services/factoryBoard.ts
+new file mode 100644
+--- /dev/null
++++ b/web/src/extensions/services/factoryBoard.ts
+@@ -0,0 +1,59 @@
++import { authenticatedFetch } from "@/lib/identity";
++import { ExtensionHostServiceError } from "./errors";
++
++const ACTIONS = new Set([
++  "state", "metrics", "suggest", "createProject", "editPlan", "projectAction",
++  "intake", "getRun", "runAction", "getDraft", "replay", "proposal",
++]);
++const HTTPS_PR = /^https:\/\/github\.com\/[a-z\d_.-]+\/[a-z\d_.-]+\/pull\/[1-9]\d*$/i;
++const RECORD_ID = /^[0-9a-f]{12}$/;
++const VIEWS = new Set(["overview", "projects", "runs", "replay", "health"]);
++const isObject = (value: unknown): value is Record<string, unknown> =>
++  typeof value === "object" && value !== null && !Array.isArray(value);
++
++function boardLocation(): { search: string } {
++  const search = new URLSearchParams(window.location.search);
++  const next = new URLSearchParams();
++  for (const key of ["project", "run", "view"]) {
++    const value = search.get(key);
++    if (value && (key === "view" ? VIEWS.has(value) : RECORD_ID.test(value))) {
++      next.set(key, value);
++    }
++  }
++  return { search: next.size ? `?${next.toString()}` : "" };
++}
++
++export async function factoryBoard(
++  input: unknown,
++  signal: AbortSignal,
++  externalUrls: Set<string>,
++): Promise<unknown> {
++  if (!isObject(input) || typeof input.operation !== "string") {
++    throw new ExtensionHostServiceError("InvalidParams", "Factory operation is required");
++  }
++  if (input.operation === "location") return boardLocation();
++  if (!ACTIONS.has(input.operation)) {
++    throw new ExtensionHostServiceError("PermissionDenied", "Factory operation is not allowed");
++  }
++  const response = await authenticatedFetch("/v1/extensions/factory-board", {
++    method: "POST",
++    signal,
++    headers: { "Content-Type": "application/json", "X-Omnigent-Factory-Board": "1" },
++    body: JSON.stringify(input),
++  });
++  const data: unknown = await response.json().catch(() => null);
++  if (!response.ok || data === null) {
++    const message = isObject(data) && typeof data.detail === "string"
++      ? data.detail
++      : `Factory board request failed (${response.status})`;
++    throw new ExtensionHostServiceError("HostError", message.slice(0, 512));
++  }
++  if (input.operation === "getRun" && isObject(data) && isObject(data.run) && isObject(data.run.pr)) {
++    const url = data.run.pr.url;
++    if (typeof url === "string" && HTTPS_PR.test(url)) {
++      if (externalUrls.size >= 128) externalUrls.delete(externalUrls.values().next().value ?? "");
++      externalUrls.add(url);
++    }
++  }
++  return data;
++}

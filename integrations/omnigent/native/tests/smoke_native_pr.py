@@ -1,0 +1,367 @@
+"""Verify Factory PR attachment in a real Omnigent chat with a read-only forge fixture."""
+import argparse
+from base64 import b64encode
+import contextlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+from playwright.sync_api import expect, sync_playwright
+
+from smoke_real_omnigent import free_port, readiness, service
+
+ROOT = Path(__file__).resolve().parents[4]
+REPOSITORY = "fixture/orders"
+TITLE = "Fix empty orders in the review fixture"
+PR_URL = f"https://github.com/{REPOSITORY}/pull/42"
+HEAD_SHA = "a" * 40
+BASE_SHA = "b" * 40
+FACTORY_TITLE = "Verify empty order totals from the original chat"
+GH_SOURCE = r'''
+import json
+import sys
+
+args = sys.argv[1:]
+pr = {
+    "number": 42, "title": "Fix empty orders in the review fixture",
+    "url": "https://github.com/fixture/orders/pull/42", "state": "OPEN", "isDraft": True,
+    "author": {"login": "factory-fixture"},
+    "baseRefName": "main", "headRefName": "factory/fix-orders",
+    "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "baseRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "headRepository": {"name": "orders"}, "headRepositoryOwner": {"login": "fixture"},
+    "body": "Independent checks passed on the exact candidate.", "statusCheckRollup": [{
+        "name": "Fixture orders check", "status": "COMPLETED", "conclusion": "SUCCESS",
+    }],
+    "comments": [], "reviews": [], "reviewRequests": [], "latestReviews": [], "labels": [],
+    "mergeStateStatus": "CLEAN", "autoMergeRequest": None,
+}
+files = [{"filename": "orders.py", "status": "modified", "additions": 1, "deletions": 1, "changes": 2,
+          "patch": "@@ -1 +1 @@\n-return None\n+return 0"}]
+if args[:2] == ["auth", "status"]:
+    print(json.dumps({"hosts": {"github.com": [{"login": "factory-fixture", "state": "success", "active": True}]}}))
+elif args[:2] == ["pr", "view"] and "--json" in args:
+    if "-R" not in args or args[args.index("-R") + 1] not in ("fixture/orders", "github.com/fixture/orders"):
+        sys.exit(1)
+    fields = args[args.index("--json") + 1].split(",")
+    print(json.dumps({key: pr[key] for key in fields if key in pr}))
+elif args[:2] == ["pr", "diff"]:
+    if "--name-only" in args:
+        print("orders.py")
+    else:
+        print("diff --git a/orders.py b/orders.py\n--- a/orders.py\n+++ b/orders.py\n" + files[0]["patch"])
+elif args and args[0] == "api":
+    methods = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg in ("--method", "-X")]
+    methods.extend(arg.partition("=")[2] for arg in args if arg.startswith("--method="))
+    if "graphql" in args:
+        try:
+            with open(args[args.index("--input") + 1], encoding="utf-8") as handle:
+                request = json.load(handle)
+        except (IndexError, OSError, TypeError, ValueError):
+            sys.exit(1)
+        query = request.get("query", "")
+        if not query.startswith("query(") or "reviewThreads" not in query:
+            sys.exit(1)
+        print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {
+            "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}
+        }, "headRefOid": pr["headRefOid"], "baseRefOid": pr["baseRefOid"]}}}}))
+    elif any(method != "GET" for method in methods):
+        sys.exit(1)
+    elif any("/pulls/42/files" in arg for arg in args):
+        print(json.dumps(files))
+    elif any(arg.rstrip("/") == "repos/fixture/orders/pulls/42" for arg in args):
+        print(json.dumps({"head": {"sha": pr["headRefOid"]}, "base": {"sha": pr["baseRefOid"]},
+                          "changed_files": 1}))
+    elif any(arg.lstrip("/") == "user" for arg in args):
+        print(json.dumps({"login": "factory-fixture"}))
+    else:
+        print("[]")
+elif args in (["version"], ["--version"]):
+    print("gh version 2.81.0")
+else:
+    sys.exit(1)
+'''
+
+
+@contextlib.contextmanager
+def factory_fixture(owner, password):
+    projects = {}
+    authorization = "Basic " + b64encode(f"factory:{password}".encode()).decode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            match = re.fullmatch(r"/api/factory-chat/([0-9a-f]{32})", self.path)
+            if (
+                not match or self.headers.get("Authorization") != authorization
+                or self.headers.get("X-Factory-Actor") != owner
+                or json.loads(self.rfile.read(int(self.headers["Content-Length"]))) != {"action": "state"}
+            ):
+                self.send_error(403)
+                return
+            data = json.dumps({"backend": "live", "projects": projects.get(match[1], [])}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", projects
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+
+def source_receipt(fallback_id, candidate=HEAD_SHA):
+    return {
+        "id": "c" * 12, "title": FACTORY_TITLE, "goal": "Handle a missing item list.",
+        "mode": "pr", "stack": False, "max_tasks": 1, "max_rounds": 3, "max_minutes": 30,
+        "profile": "default", "revision": 2, "approved_revision": 2, "status": "active",
+        "tasks": [{
+            "key": "totals", "title": FACTORY_TITLE, "description": "Check empty totals.", "depends": [],
+            "run": {
+                "id": "d" * 12, "title": FACTORY_TITLE, "state": "draft", "round": 0,
+                "candidate_sha": candidate, "base_sha": BASE_SHA,
+                "pr": {"number": 42, "url": PR_URL, "review_session_id": fallback_id,
+                       "commit": candidate, "ci": "passed"},
+                "events": [{"kind": "verification", "message": "Independent checks recorded",
+                            "data": {"candidate_sha": candidate, "passed": True,
+                                     "candidate": [{"name": "Fixture orders check", "code": 0}]}}],
+            },
+        }],
+    }
+
+
+def wait_host(client, process):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and process.poll() is None:
+        result = client.get("/v1/hosts")
+        result.raise_for_status()
+        for entry in result.json()["hosts"]:
+            if entry.get("online", False) or entry.get("status") == "online":
+                return entry["host_id"]
+        time.sleep(0.2)
+    raise AssertionError("The fixture host did not connect to Omnigent")
+
+
+def smoke(checkout, output):
+    omni_python = checkout / ".venv/bin/python"
+    assets = checkout / "omnigent/server/static/web-ui"
+    if not omni_python.is_file() or not (assets / "index.html").is_file():
+        raise ValueError("Prepare the patched Omnigent environment and frontend")
+    output.mkdir(parents=True, exist_ok=True)
+    sys.path[:0] = [str(ROOT), str(ROOT / "integrations/omnigent/src")]
+    from factory.omnigent_runner import OmnigentRunner
+
+    origin = f"http://127.0.0.1:{free_port()}"
+    owner = "factory-review-smoke"
+    password = secrets.token_urlsafe(32)
+    factory_password = secrets.token_urlsafe(32)
+    with (
+        tempfile.TemporaryDirectory(prefix="factory-native-pr-") as directory,
+        factory_fixture(owner, factory_password) as (factory_origin, projects),
+    ):
+        data = Path(directory)
+        work = data / "review-workspace"
+        work.mkdir()
+        subprocess.run(["git", "init", "--quiet", "-b", "main", str(work)], check=True)
+        fake_bin = data / "bin"
+        fake_bin.mkdir()
+        gh = fake_bin / "gh"
+        gh.write_text(f"#!{sys.executable}\n" + GH_SOURCE)
+        gh.chmod(0o700)
+        env = {
+            **os.environ,
+            "OMNIGENT_AUTH_PROVIDER": "accounts",
+            "OMNIGENT_ACCOUNTS_COOKIE_SECRET": secrets.token_hex(32),
+            "OMNIGENT_ACCOUNTS_BASE_URL": origin,
+            "OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME": owner,
+            "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD": password,
+            "OMNIGENT_ADMIN_CREDENTIALS_PATH": str(data / "admin-creds"),
+            "OMNIGENT_CONFIG_HOME": str(data / "config"),
+            "OMNIGENT_DATA_DIR": str(data / "server"),
+            "OMNIGENT_WEB_UI_DIST": str(assets),
+            "OMNIGENT_FACTORY_OWNER": owner,
+            "OMNIGENT_FACTORY_PUBLIC_ORIGIN": origin,
+            "OMNIGENT_FACTORY_API_ORIGIN": factory_origin,
+            "OMNIGENT_FACTORY_API_USER": "factory",
+            "OMNIGENT_FACTORY_API_PASSWORD": factory_password,
+            "PYTHONPATH": str(ROOT / "integrations/omnigent/native/src"),
+            "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"],
+        }
+        for key in ("OMNIGENT_OIDC_ISSUER", "GH_TOKEN", "GITHUB_TOKEN",
+                    "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            env.pop(key, None)
+        command = [str(omni_python), "-m", "omnigent.cli", "server", "--host", "127.0.0.1",
+                   "--port", origin.rsplit(":", 1)[1], "--database-uri", f"sqlite:///{data / 'chat.db'}",
+                   "--artifact-location", str(data / "artifacts"), "--no-open"]
+        with contextlib.ExitStack() as stack:
+            server = stack.enter_context(service(command, cwd=checkout, env=env, log=output / "review-server.log"))
+            readiness(origin + "/health", server)
+            client = stack.enter_context(httpx.Client(base_url=origin, trust_env=False, timeout=20))
+            login = client.post("/auth/login", json={"username": owner, "password": password})
+            assert login.is_success, f"Login returned {login.status_code}"
+            token = login.json()["token"]
+            host_env = {**env, "OMNIGENT_DATA_DIR": str(data / "host"), "OMNIGENT_CONFIG_HOME": str(data / "host-config"),
+                        "FACTORY_SMOKE_ACTOR": owner, "FACTORY_SMOKE_TOKEN": token, "FACTORY_SMOKE_URL": origin}
+            host_code = (
+                "from omnigent.cli_auth import store_token\n"
+                "from omnigent.host.connect import run_host_process\n"
+                "import os, time\n"
+                "url = os.environ['FACTORY_SMOKE_URL']\n"
+                "store_token(url, os.environ.pop('FACTORY_SMOKE_TOKEN'), os.environ['FACTORY_SMOKE_ACTOR'], time.time()+600)\n"
+                "run_host_process(url)\n"
+            )
+            host = stack.enter_context(service(
+                [str(omni_python), "-c", host_code], cwd=work, env=host_env, log=output / "review-host.log"
+            ))
+            host_id = wait_host(client, host)
+            agents = client.get("/v1/agents").json()["data"]
+            agent_id = next((agent["id"] for agent in agents if agent["name"] == "polly"), agents[0]["id"])
+
+            def create_chat(title):
+                created = client.post("/v1/sessions", headers={"Origin": origin}, json={
+                    "agent_id": agent_id, "title": title, "host_type": "external",
+                    "host_id": host_id, "workspace": str(work),
+                })
+                assert created.is_success, f"Review session create returned {created.status_code}"
+                return created.json()["id"]
+
+            session_id = create_chat("Factory native PR review")
+            source_id = create_chat("Original Factory planning chat")
+            stale_id = create_chat("Original control with stale PR evidence")
+            projects[source_id] = [source_receipt(session_id)]
+            projects[stale_id] = [source_receipt(session_id, "e" * 40)]
+            spool = data / "spool"
+            spool.mkdir(mode=0o700)
+            live = SimpleNamespace(repository=REPOSITORY, timeout=30, repo_path=data / "factory/repo", docker=["docker"])
+            with patch.dict(os.environ, {"FACTORY_OMNIGENT_API_TOKEN": token}):
+                runner = OmnigentRunner({
+                    "url": origin, "ui_url": "https://fixture.invalid", "review_session_id": session_id,
+                    "agent_id": agent_id, "spool": str(spool),
+                }, live, client_factory=lambda **_: None)
+                receipt = runner.attach_pr(PR_URL)
+            assert receipt["review_session_id"] == session_id
+            prs = client.get(f"/v1/sessions/{session_id}/pull-requests")
+            assert prs.is_success and any(item["url"] == PR_URL for item in prs.json()["data"])
+            threads = client.get(f"/v1/sessions/{session_id}/resources/github/review-threads",
+                                 params={"pr_url": PR_URL})
+            assert threads.is_success and threads.json()["data"] == [], f"Review threads returned {threads.status_code}"
+            print("Factory attached a read-only fixture PR through an actual Omnigent host tunnel.", flush=True)
+
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(executable_path=os.environ.get("FACTORY_CHROMIUM"), args=["--no-sandbox"])
+                context = browser.new_context(viewport={"width": 1500, "height": 1000}, base_url=origin)
+                try:
+                    login = context.request.post("/auth/login", data={"username": owner, "password": password})
+                    assert login.ok, f"Browser login returned {login.status}"
+                    page = context.new_page()
+                    page.goto(f"/c/{session_id}")
+                    page.get_by_role("button", name="#42", exact=True).click(timeout=20_000)
+                    expect(page.get_by_text(TITLE, exact=False).first).to_be_visible(timeout=25_000)
+                    expect(page.get_by_text("Independent checks passed on the exact candidate.", exact=True)).to_be_visible()
+                    page.screenshot(path=output / "omnigent-native-pr-review.png")
+                    page.get_by_label("Pull request", exact=True).get_by_role("tab", name="Changes", exact=True).click()
+                    expect(page.get_by_text("orders.py", exact=True).first).to_be_visible(timeout=20_000)
+                    expect(page.get_by_text("return 0", exact=True)).to_be_visible()
+                    page.screenshot(path=output / "omnigent-native-pr-changes.png")
+
+                    # The preconfigured review chat must not preempt the source
+                    # chat's owner-authenticated native review.
+                    page.goto(f"/c/{source_id}")
+                    activity = page.locator('[aria-label="Factory activity"]')
+                    expect(activity.get_by_text("Draft ready · Verified " + HEAD_SHA[:12])).to_be_visible()
+                    activity.get_by_role("button", name="Run details", exact=True).click()
+                    details = page.get_by_test_id("factory-chat-side-panel")
+                    expect(details.get_by_text("Draft PR #42 · CI passed", exact=True)).to_be_visible()
+                    details.get_by_role("button", name="Close Factory plan").click()
+                    expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+                    activity.get_by_role("button", name="Open review", exact=True).click()
+                    expect(page.get_by_role("tablist", name="Pull request", exact=True)).to_be_visible(timeout=25_000)
+                    expect(page.get_by_role("link", name=f"{TITLE} #42", exact=True)).to_be_visible()
+                    expect(page.get_by_role("button", name="1 passed", exact=True)).to_be_visible()
+                    expect(page).to_have_url(re.compile(rf"/c/{source_id}(?:\?|$)"))
+                    info = client.get(f"/v1/sessions/{source_id}/resources/github", params={"pr_url": PR_URL})
+                    assert info.is_success, info.status_code
+                    native_pr = info.json()["pr"]
+                    assert native_pr["head_sha"] == HEAD_SHA and native_pr["base_sha"] == BASE_SHA
+                    assert native_pr["checks"]["passing"] == 1
+                    page.screenshot(path=output / "omnigent-source-chat-draft.png")
+
+                    phone = browser.new_context(
+                        base_url=origin, storage_state=context.storage_state(),
+                        viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True,
+                    )
+                    try:
+                        mobile = phone.new_page()
+                        mobile.goto(f"/c/{source_id}")
+                        mobile.locator('[aria-label="Factory activity"]').get_by_role(
+                            "button", name="Open review", exact=True,
+                        ).click()
+                        expect(mobile.get_by_role("tablist", name="Pull request", exact=True)).to_be_visible(
+                            timeout=25_000,
+                        )
+                        expect(mobile.get_by_role("link", name=f"{TITLE} #42", exact=True)).to_be_visible()
+                        expect(mobile.get_by_role("button", name="1 passed", exact=True)).to_be_visible()
+                        expect(mobile).to_have_url(re.compile(rf"/c/{source_id}(?:\?|$)"))
+                        mobile.screenshot(path=output / "omnigent-source-chat-draft-mobile.png",
+                                          animations="disabled")
+                    finally:
+                        phone.close()
+
+                    # A PR's existing scoped URL is insufficient after its head moves.
+                    page.goto(f"/c/{stale_id}")
+                    activity.get_by_role("button", name="Open review", exact=True).click()
+                    expect(activity.get_by_role("alert")).to_have_text(
+                        "The pull request changed. Refresh CI to review current evidence.",
+                        timeout=25_000,
+                    )
+                    expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+                    expect(page).to_have_url(re.compile(rf"/c/{stale_id}(?:\?|$)"))
+                finally:
+                    browser.close()
+            (output / "same-chat-native-pr-review.json").write_text(json.dumps({
+                "environment": "Codex Cloud fixture",
+                "omnigent": subprocess.check_output(
+                    ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True,
+                ).strip(),
+                "forge": "Read-only fake GitHub CLI, PR #42",
+                "live_github": False,
+                "assertions": {
+                    "operator_configured_fallback_was_separate": True,
+                    "factory_run_and_ci_visible_in_original_chat": True,
+                    "owner_opened_native_pr_without_leaving_original_chat": True,
+                    "mobile_drawer_opened_pr_without_leaving_original_chat": True,
+                    "native_head_and_base_match_verified_candidate": True,
+                    "connected_native_host_reported_one_passing_check": True,
+                    "changed_head_refused_without_redirect_to_fallback": True,
+                },
+                "fixture_candidate": HEAD_SHA,
+                "fixture_base": BASE_SHA,
+            }, indent=2) + "\n", encoding="utf-8")
+            print("Omnigent opened the verified draft in the original chat and refused the changed head.", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("checkout", type=Path)
+    parser.add_argument("--output", type=Path, default=Path("/tmp/factory-native-pr-smoke"))
+    args = parser.parse_args()
+    smoke(args.checkout.resolve(), args.output.resolve())

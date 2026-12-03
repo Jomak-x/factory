@@ -1,0 +1,20 @@
+[Unit]
+Description=Omnigent HTTP and WebSocket relay for the isolated worker bridge
+BindsTo=factory-omnigent-loopback.socket
+After=docker.service factory-omnigent-loopback.socket
+PartOf=factory-omnigent-loopback.socket factory-omnigent.service
+
+[Service]
+Type=exec
+Environment=FACTORY_OMNI_RELAY_SOCKET=%t/factory-omnigent-relay/omnigent.sock
+EnvironmentFile=%h/.config/factory-omnigent/relay.env
+ExecStartPre=%h/factory/deploy/omnigent/relay.sh preflight
+ExecStart=%h/factory/deploy/omnigent/relay.sh run
+ExecStartPost=%h/factory/deploy/omnigent/relay.sh wait
+ExecStop=%h/factory/deploy/omnigent/relay.sh stop
+Restart=on-failure
+RestartSec=4
+TimeoutStartSec=100
+TimeoutStopSec=20
+NoNewPrivileges=true
+UMask=0077

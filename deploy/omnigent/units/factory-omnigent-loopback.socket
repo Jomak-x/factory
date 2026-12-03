@@ -1,0 +1,14 @@
+[Unit]
+Description=Private worker socket to the Omnigent loopback listener
+DefaultDependencies=no
+BindsTo=factory-omnigent.service
+After=factory-omnigent.service
+PartOf=factory-omnigent.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Socket]
+ListenStream=%t/factory-omnigent-relay/omnigent.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes

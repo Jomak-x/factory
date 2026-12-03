@@ -1,0 +1,222 @@
+"""Prove the chat-first handoff using the compiled host and the Factory fixture."""
+import argparse
+import contextlib
+import os
+import re
+import secrets
+import sys
+import tempfile
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+from smoke_real_omnigent import FACTORY_ROOT, free_port, readiness, service
+
+
+def chat(request, origin, title):
+    agents = request.get("/v1/agents")
+    assert agents.ok and agents.json()["data"]
+    created = request.post(
+        "/v1/sessions", headers={"Origin": origin},
+        data={"agent_id": agents.json()["data"][0]["id"], "title": title},
+    )
+    assert created.ok, created.status
+    return created.json()["id"]
+
+
+def receipt(request, origin, session):
+    result = request.post(
+        f"/v1/extensions/factory-chat/{session}",
+        headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"},
+        data={"action": "state"},
+    )
+    assert result.ok, (result.status, result.text())
+    return result.json()["projects"][0]
+
+
+def draft_plan(page, panel, title, mode):
+    page.get_by_role("button", name="Plan work").click(timeout=15_000)
+    expect(panel).to_be_visible()
+    panel.get_by_label("Title", exact=True).fill(title)
+    panel.get_by_label("Plan", exact=True).fill(
+        "Handle an empty order while preserving normal order totals. Check both behaviors independently."
+    )
+    if mode != "Single draft PR":
+        panel.get_by_label("Mode", exact=True).click()
+        page.get_by_role("option", name=mode, exact=True).click()
+    if mode == "Bounded Auto":
+        panel.get_by_role("checkbox", name="Stack dependent drafts").check()
+    panel.get_by_role("button", name="Save plan").click()
+    expect(panel.get_by_text("Revision 1", exact=True)).to_be_visible()
+
+
+def screenshot(page, path):
+    page.screenshot(path=path, animations="disabled")
+
+
+def settled_mobile_drawer(page, drawer):
+    expect(drawer).to_have_attribute("data-state", "open")
+    page.wait_for_function("""() => {
+        const bounds = document.querySelector('[data-testid="factory-chat-drawer"]')?.getBoundingClientRect();
+        return bounds && Math.abs(bounds.left) < 1 && Math.abs(bounds.right - window.innerWidth) < 1;
+    }""")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+
+def smoke(checkout, output):
+    output.mkdir(parents=True, exist_ok=True)
+    demo_port, omni_port = free_port(), free_port()
+    base = f"http://127.0.0.1:{omni_port}"
+    factory_url = f"http://127.0.0.1:{demo_port}"
+    owner = "chat-factory-smoke"
+    factory_password, login_password = secrets.token_urlsafe(28), secrets.token_urlsafe(28)
+    with tempfile.TemporaryDirectory(prefix="factory-chat-smoke-") as temp, contextlib.ExitStack() as stack:
+        root = Path(temp)
+        data = root / "omni"
+        data.mkdir()
+        factory_env = {**os.environ, "FACTORY_PASSWORD": factory_password, "FACTORY_DATA": str(root / "factory")}
+        factory_env.pop("FACTORY_CONFIG", None)
+        omni_env = {
+            **os.environ,
+            "PYTHONPATH": str(FACTORY_ROOT / "integrations/omnigent/native/src"),
+            "OMNIGENT_AUTH_PROVIDER": "accounts",
+            "OMNIGENT_ACCOUNTS_BASE_URL": base,
+            "OMNIGENT_ACCOUNTS_COOKIE_SECRET": secrets.token_hex(32),
+            "OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME": owner,
+            "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD": login_password,
+            "OMNIGENT_ADMIN_CREDENTIALS_PATH": str(root / "admin-creds"),
+            "OMNIGENT_CONFIG_HOME": str(root / "config"),
+            "OMNIGENT_DATA_DIR": str(data),
+            "OMNIGENT_WEB_UI_DIST": str(checkout / "omnigent/server/static/web-ui"),
+            "OMNIGENT_FACTORY_OWNER": owner,
+            "OMNIGENT_FACTORY_PUBLIC_ORIGIN": base,
+            "OMNIGENT_FACTORY_API_ORIGIN": factory_url,
+            "OMNIGENT_FACTORY_API_USER": "factory",
+            "OMNIGENT_FACTORY_API_PASSWORD": factory_password,
+        }
+        omni_env.pop("OMNIGENT_OIDC_ISSUER", None)
+        factory = stack.enter_context(service(
+            [sys.executable, "-m", "uvicorn", "factory.app:app", "--host", "127.0.0.1", "--port", str(demo_port)],
+            cwd=FACTORY_ROOT, env=factory_env, log=output / "factory-chat.log",
+        ))
+        readiness(f"{factory_url}/healthz", factory)
+        host = stack.enter_context(service(
+            [str(checkout / ".venv/bin/python"), "-m", "omnigent.cli", "server", "--host", "127.0.0.1",
+             "--port", str(omni_port), "--database-uri", f"sqlite:///{data / 'chat.db'}",
+             "--artifact-location", str(data / "artifacts"), "--no-open"],
+            cwd=checkout, env=omni_env, log=output / "omnigent-chat.log",
+        ))
+        readiness(f"{base}/health", host)
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                executable_path=os.environ.get("FACTORY_CHROMIUM"),
+                args=["--no-sandbox"],
+            )
+            context = browser.new_context(base_url=base, viewport={"width": 1540, "height": 1000})
+            request = context.request
+            auth = request.post("/auth/login", data={"username": owner, "password": login_password})
+            assert auth.ok, auth.status
+            source = chat(request, base, "Fix empty order totals")
+            page = context.new_page()
+            page.goto(f"/c/{source}")
+            side = page.get_by_test_id("factory-chat-side-panel")
+            draft_plan(page, side, "Fix empty order totals", "Single draft PR")
+            assert receipt(request, base, source)["approved_revision"] is None
+            side.get_by_role("button", name="Edit plan").click()
+            plan = side.get_by_label("Plan", exact=True)
+            plan.fill(plan.input_value() + "\nKeep the verifier independent.")
+            side.get_by_role("button", name="Save plan").click()
+            expect(side.get_by_text("Revision 2", exact=True)).to_be_visible()
+            screenshot(page, output / "chat-desktop-plan.png")
+            side.get_by_role("button", name="Send off").click()
+            expect(page.get_by_test_id("factory-chat-phase")).to_have_text(
+                re.compile(r"Draft ready · Verified [0-9a-f]{12}"), timeout=40_000,
+            )
+            expect(page).to_have_url(re.compile(rf"/c/{source}(?:\?|$)"))
+            expect(side.get_by_text("Independent checks passed", exact=False)).to_be_visible()
+            state = receipt(request, base, source)
+            run = state["tasks"][0]["run"]
+            assert state["approved_revision"] == 2
+            assert run["candidate_sha"] == run["pr"]["commit"]
+            events = run["events"]
+            assert any(event["kind"] == "challenge" and event["data"]["reproduction"]["code"] != 0
+                       for event in events)
+            assert any(event["kind"] == "verification" and event["data"]["passed"]
+                       and event["data"]["candidate_sha"] == run["candidate_sha"] for event in events)
+            side.get_by_text("Review history", exact=True).click()
+            expect(side.get_by_text("Reproduced with preserve non-empty totals").first).to_be_visible()
+            screenshot(page, output / "chat-desktop-receipt.png")
+            items_path = f"/v1/sessions/{source}/items"
+            items_before = request.get(items_path).json()["data"]
+            page.get_by_role("button", name="Discuss in chat", exact=True).click()
+            page.wait_for_function("""(candidate) => {
+                const input = document.querySelector('[data-composer-input]');
+                const draft = input?.value ?? input?.textContent ?? "";
+                return draft.includes(candidate) && draft.includes("Independent checks passed");
+            }""", arg=run["candidate_sha"])
+            assert request.get(items_path).json()["data"] == items_before
+            screenshot(page, output / "chat-desktop-discuss.png")
+
+            mobile = browser.new_context(
+                base_url=base, storage_state=context.storage_state(),
+                viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True,
+            )
+            phone = mobile.new_page()
+            phone.goto(f"/c/{source}")
+            expect(phone.get_by_test_id("factory-chat-phase")).to_have_text(
+                re.compile(r"Draft ready · Verified [0-9a-f]{12}"),
+            )
+            phone.get_by_role("button", name="Run details").click()
+            drawer = phone.get_by_test_id("factory-chat-drawer")
+            settled_mobile_drawer(phone, drawer)
+            expect(drawer.get_by_text("Independent checks passed", exact=False)).to_be_visible()
+            screenshot(phone, output / "chat-mobile-receipt.png")
+            drawer.get_by_role("button", name="Close", exact=True).click()
+            expect(drawer).to_have_attribute("data-state", "closed")
+
+            plan_only = chat(request, base, "Plan-only order change")
+            phone.goto(f"/c/{plan_only}")
+            draft_plan(phone, drawer, "Plan-only order change", "Plan only")
+            settled_mobile_drawer(phone, drawer)
+            screenshot(phone, output / "chat-mobile-plan.png")
+            drawer.get_by_role("button", name="Approve plan").click()
+            expect(phone.get_by_test_id("factory-chat-phase")).to_have_text("Plan approved")
+            expect(drawer).to_have_attribute("data-state", "closed")
+            approved = receipt(request, base, plan_only)
+            assert approved["approved_revision"] == 1 and all(task["run"] is None for task in approved["tasks"])
+            for mode, run_count in (("Stacked draft PRs", 2), ("Bounded Auto", 3)):
+                source_id = chat(request, base, mode)
+                page.goto(f"/c/{source_id}")
+                draft_plan(page, side, mode, mode)
+                side.get_by_role("button", name="Send off").click()
+                expect(side.get_by_text("Draft ready", exact=True)).to_have_count(run_count, timeout=50_000)
+                project = receipt(request, base, source_id)
+                plans = {task["key"]: task["run"] for task in project["tasks"]}
+                assert plans["tags"]["pr"]["base"] == plans["totals"]["pr"]["head"]
+                assert plans["tags"]["base_sha"] == plans["totals"]["candidate_sha"]
+
+            collaboration = chat(request, base, "Investigate order changes")
+            page.goto(f"/c/{collaboration}")
+            page.get_by_role("button", name="Plan work").click()
+            side.get_by_role("button", name="Board", exact=True).click()
+            board = side.get_by_role("region", name="Collaboration board")
+            board.get_by_role("button", name="New task").click()
+            board.get_by_label("Task title").fill("Check invoice totals")
+            board.get_by_label("What should be investigated?").fill("Record failing and passing invoice examples.")
+            board.get_by_role("button", name="Create task").click()
+            thread = board.get_by_role("region", name="Task thread")
+            expect(thread.get_by_role("heading", name="Check invoice totals")).to_be_visible()
+            thread.get_by_label("Reply to task").fill("Use the independent verifier for each example.")
+            thread.get_by_role("button", name="Reply", exact=True).click()
+            expect(thread.get_by_text("Use the independent verifier for each example.")).to_be_visible()
+            screenshot(page, output / "chat-desktop-board.png")
+            browser.close()
+    print("Actual Omnigent passed same-chat handoff and discussion draft, exact-commit evidence, all four modes, mobile, and board collaboration.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkout", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    smoke(args.checkout.resolve(), args.output.resolve())

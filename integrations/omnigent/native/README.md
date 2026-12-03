@@ -1,0 +1,88 @@
+# Factory inside Omnigent
+
+Start from an owned Omnigent chat. Select **Plan work** above the composer. Save the plan next to the chat, inspect its exact revision and repository receipt, and select **Send off**. The chat receives structured background status, evidence, and the draft when ready. The separate **Factory board** sidebar remains available to inspect projects and replay.
+
+Omnigent's web extension V1 supports sidebar pages. The chat add-on uses a small pinned React host overlay for the native placement, with Omnigent controls and its existing mobile drawer. Its authenticated bridge checks the configured Factory owner, browser origin and native chat owner grant before accessing chat work. The sidebar uses the existing opaque, network-disabled extension iframe. [Omnigent browser boundary](https://github.com/omnigent-ai/omnigent/blob/b4d8705dd968b128a50344d66ca866643fd9ef5b/docs/extending/browser_extensions.md)
+
+## Prepare an Omnigent instance
+
+Use a disposable Omnigent checkout pinned at `b4d8705dd968b128a50344d66ca866643fd9ef5b`, Python 3.12, Node 22.13 or newer, and the upstream pnpm version. From the Factory root:
+
+```sh
+OMNI_CHECKOUT=/absolute/path/to/omnigent
+FACTORY_CHECKOUT="$PWD"
+git -C "$OMNI_CHECKOUT" apply --check "$FACTORY_CHECKOUT/integrations/omnigent/native/upstream.patch"
+git -C "$OMNI_CHECKOUT" apply "$FACTORY_CHECKOUT/integrations/omnigent/native/upstream.patch"
+git -C "$OMNI_CHECKOUT" apply --check "$FACTORY_CHECKOUT/integrations/omnigent/native/chat-ui.patch"
+git -C "$OMNI_CHECKOUT" apply "$FACTORY_CHECKOUT/integrations/omnigent/native/chat-ui.patch"
+node integrations/omnigent/native/build.mjs "$OMNI_CHECKOUT"
+
+(
+  cd "$OMNI_CHECKOUT"
+  pnpm install --frozen-lockfile --filter web
+  pnpm --dir web run build
+  OMNIGENT_SKIP_WEB_UI=true uv sync --frozen --no-dev
+)
+uv pip install --python "$OMNI_CHECKOUT/.venv/bin/python" integrations/omnigent/native
+```
+
+The upstream web assets are built first and served from `$OMNI_CHECKOUT/omnigent/server/static/web-ui`. The environment variable on the Python install skips a duplicate web build. Use the same explicit checkout and `OMNIGENT_WEB_UI_DIST` when starting the service. For chat staging and optional managed runners, install [the Factory integration package](../README.md) too. Its existing sidebar entry focuses on recent sessions. **Factory board** is the project and evidence cockpit.
+
+The checked-in board bundle is built from the shared Factory frontend. Rebuild and reinstall the board wheel after changing that frontend or the upstream SDK. The overlay is additive and specific to the pinned Omnigent version. Verify the patch and the browser smoke again before upgrading the host.
+
+## Open the authenticated demo
+
+With the Factory Python dependencies installed, put a first-run account password in `FACTORY_NATIVE_ADMIN_PASSWORD` and an independent, at least 20-character internal API password in `FACTORY_NATIVE_API_PASSWORD`. Supply both through private environment settings. Then run:
+
+```sh
+integrations/omnigent/native/run-demo.sh "$OMNI_CHECKOUT"
+```
+
+Open `http://127.0.0.1:3010` from the same machine and sign in as `factory-operator`. Open an owned chat to use **Plan work** or open the **Factory board** in the sidebar for the projects and replay screens. The script starts both processes and stores the accounts database, session cookie key, Factory runs, and Git objects under `.factory-data/native-demo`. The account password is used for first-time setup. `FACTORY_NATIVE_DATA` selects another data directory. The internal API binds to port 3011 on loopback. The fixture uses Git checkouts, independent checks, scripted model behavior and simulated PRs.
+
+For private browser access via a reverse proxy, set `OMNIGENT_FACTORY_PUBLIC_ORIGIN` to the exact private HTTPS origin. Set `FACTORY_NATIVE_OMNIGENT_BIND` to the listener address required by that proxy. Both inside the sidebar and when following a deep link from chat, control stays in Omnigent.
+
+## Configure the native board for live Factory
+
+Run a private authenticated Omnigent instance and the normal live Factory controller on the same host. Keep the Factory API on loopback. Set these values in the Omnigent server's private environment:
+
+| Setting | Value |
+| --- | --- |
+| `OMNIGENT_FACTORY_OWNER` | The exact signed-in Omnigent account allowed to list runs and control the queue |
+| `OMNIGENT_FACTORY_PUBLIC_ORIGIN` | The Omnigent URL origin with scheme and host, without a trailing slash or path |
+| `OMNIGENT_FACTORY_API_ORIGIN` | The Factory API's fixed loopback address and port, for example `http://127.0.0.1:3011` |
+| `OMNIGENT_FACTORY_API_USER` | The internal Factory Basic-auth username |
+| `OMNIGENT_FACTORY_API_PASSWORD` | The controller's private API password |
+| `OMNIGENT_WEB_UI_DIST` | The compiled pinned Omnigent frontend directory |
+
+The bridge uses Omnigent's configured authentication provider and checks the selected account and same-origin POST before reading a request. Use accounts or OIDC auth, or Omnigent's documented trusted-proxy configuration with an edge that strips all caller-provided identity headers. The bridge sends only enumerated operations to the local controller. It never returns the API password or forwards requests to user-supplied destinations. The request and response size limits are enforced by both the bridge and the extension host.
+
+To have an agent draft the editable plan, connect the [staging-only MCP tool](../README.md) or the [optional Firstmate profile](../../firstmate/README.md). A plan staged with its native session ID appears in that chat. The signed-in owner sends the exact revision. Open live drafts in native Omnigent PR review from the receipt or follow an authorized managed builder link.
+
+In the plan panel's **Board** tab, a read-only investigation records findings from up to six scopes of an exact local Git commit. Overlapping scopes share one finding per source location and rule. **Approve as task** makes a discussion thread. **Plan in this chat** reproduces its approved finding on the current base and stores the verified location and line digest with the plan. If the base changed, rerun the investigation and approve the current finding. **Send off** is the separate build approval. The pinned receipt follows the builder and reviewer through the task thread.
+
+**Pause queue** holds future stages while the stage already in progress can finish. Select **Take over** and confirm **Stop worker and take over** to stop and fence a pinned worker. When the checkout appears, edit it over private SSH as the Factory host user. The retained worker changes are already a Git commit, so inspect them with `git show --stat HEAD`. Choose **Reverify workspace** in the original chat to submit an exact new candidate. If you paused the queue, choose **Resume queue** to run verification. A retry leaves each prior handback available in its own checkout.
+
+## Verify the integration
+
+Run the authenticated bridge tests against a real disposable Factory controller:
+
+```sh
+PYTHONPATH=integrations/omnigent/native/src \
+  python3 -m unittest discover -s integrations/omnigent/native/tests -p 'test_*.py' -v
+```
+
+The chat and sidebar browser checks each boot compiled Omnigent with disposable account data and a separate Factory fixture. Install Playwright in the Factory environment and point `FACTORY_CHROMIUM` at an installed Chromium binary if needed.
+
+```sh
+python3 integrations/omnigent/native/tests/smoke_chat_factory.py "$OMNI_CHECKOUT" \
+  --output /tmp/factory-chat-smoke
+
+python3 integrations/omnigent/native/tests/smoke_chat_board.py "$OMNI_CHECKOUT" \
+  --output /tmp/factory-chat-board
+
+python3 integrations/omnigent/native/tests/smoke_real_omnigent.py "$OMNI_CHECKOUT" \
+  --output /tmp/factory-native-smoke
+```
+
+Both checks create local fixture credentials and stop their own processes. The chat check exercises plan editing, exact-revision send-off, independent review history and evidence in the source chat, mobile layout, all four plan choices, and board task replies. The sidebar check covers history, replay, health, and source-chat navigation. The live repository, model route, and managed worker are configured separately.

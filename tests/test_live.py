@@ -1,0 +1,424 @@
+from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from factory.gitops import Interrupted, git
+from factory.live import FactoryLive, GitHubApp, GitHubError, copy_tree
+
+
+class MockGitHub:
+    owner = "test-org"
+    repo_api = "/repos/test-org/sample"
+
+    def __init__(self, base):
+        self.base = base
+        self.head = None
+        self.entries = []
+        self.created = 0
+        self.patched = 0
+        self.lose_response = False
+
+    @staticmethod
+    def token(_purpose):
+        return "test-placeholder"
+
+    @staticmethod
+    def git_env(_purpose):
+        return {}
+
+    @staticmethod
+    def pr(raw):
+        return GitHubApp.pr(type("Repo", (), {"repository": "test-org/sample"})(), raw)
+
+    def request(self, method, path, _token, data=None):
+        if method == "GET" and "/pulls?" in path:
+            return self.entries
+        if method == "GET" and "/git/ref/heads/" in path:
+            value = self.base if path.endswith("/main") or path.endswith("/parent") else self.head
+            if value is None:
+                raise GitHubError(method, path, 404)
+            return {"object": {"sha": value}}
+        if method == "GET" and "/pulls/7" in path:
+            return self.entries[0]
+        if method == "GET" and "check-runs?" in path:
+            return {"total_count": 1, "check_runs": [{"status": "completed", "conclusion": "success"}]}
+        if method in ("POST", "PATCH"):
+            if method == "POST":
+                self.created += 1
+            else:
+                self.patched += 1
+            pr = {
+                "number": 7, "title": data["title"], "body": data["body"],
+                "state": "open", "draft": True,
+                "head": {"sha": self.head, "ref": "factory/project/item"},
+                "base": {"ref": data["base"]},
+            }
+            self.entries[:] = [pr]
+            if self.lose_response:
+                raise RuntimeError("Connection dropped after saving")
+            return pr
+        raise AssertionError((method, path))
+
+
+class LivePublishTest(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "--initial-branch", "main")
+        self.source = self.repo / "main.py"
+        self.source.write_text("print(1)\n")
+        self.base = self.commit("base")
+        self.source.write_text("print(2)\n")
+        self.candidate = self.commit("candidate")
+        key = self.root / "app.pem"
+        key.write_text("placeholder used only in mocked transport")
+        key.chmod(0o600)
+        image = f"local/project@sha256:{'b' * 64}"
+        self.live = FactoryLive({
+            "repository": "test-org/sample", "github_app_id": "1", "github_installation_id": "2",
+            "github_private_key_file": str(key), "goose_image": image, "goose_model": "model",
+            "goose_network": "gateway-network", "goose_gateway": "http://gateway:4000",
+            "verifier_image": image, "checks": [{"name": "test", "command": ["python", "main.py"]}],
+        }, self.root / "mirror")
+        self.remote = self.live.github = MockGitHub(self.base)
+        real_git = git
+
+        def push_to_mock(path, *args, **kwargs):
+            if args[0] != "push":
+                return real_git(path, *args, **kwargs)
+            self.assertEqual(args[1], f"--force-with-lease=refs/heads/factory/project/item:{self.remote.head or ''}")
+            self.remote.head = args[-1].split(":")[0]
+            for entry in self.remote.entries:
+                entry["head"]["sha"] = self.remote.head
+
+        mocked = patch("factory.live.git", side_effect=push_to_mock)
+        self.addCleanup(mocked.stop)
+        mocked.start()
+
+    def commit(self, message):
+        git(self.repo, "add", "--all")
+        git(self.repo, "commit", "-m", message)
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def test_split_subscription_starts_without_a_goose_gateway(self):
+        config = {key: value for key, value in self.live.config.items() if not key.startswith("goose_")}
+        config["omnigent"] = {"split_codex": "subscription"}
+        with patch("factory.omnigent_runner.OmnigentRunner") as managed:
+            live = FactoryLive(config, self.root / "split-mirror")
+        managed.assert_called_once_with(config["omnigent"], live)
+        self.assertIs(live.omnigent, managed.return_value)
+        with self.assertRaisesRegex(RuntimeError, "broker subscription"):
+            live.goose(self.repo, "test", lambda: False)
+
+    def publish(self, candidate=None, base="main", previous_sha=None, **options):
+        return self.live.publish(
+            self.repo, "factory/project/item", base, candidate or self.candidate,
+            "Sample draft", "Demo body", "run-1", base_sha=self.base, previous_sha=previous_sha, **options,
+        )
+
+    def test_reconcile_when_github_saves_before_losing_response(self):
+        self.remote.lose_response = True
+        first = self.publish()
+        second = self.publish()
+        self.assertEqual(first["number"], second["number"])
+        self.assertEqual(self.remote.created, 1)
+        self.assertEqual(second["commit"], self.candidate)
+        self.assertEqual(self.live.status(second)["ci"], "passed")
+
+    def test_retarget_and_replace_an_owned_stack_head(self):
+        first = self.publish(base="factory/project/parent")
+        self.source.write_text("print(3)\n")
+        newer = self.commit("new candidate")
+        updated = self.publish(newer, previous_sha=first["commit"])
+        self.assertEqual(updated["number"], first["number"])
+        self.assertEqual(updated["base"], "main")
+        self.assertEqual(updated["commit"], newer)
+        self.assertEqual(self.remote.created, 1)
+        self.assertEqual(self.remote.patched, 1)
+
+    def test_refuse_a_remote_head_changed_outside_factory(self):
+        self.publish()
+        self.remote.entries[0]["head"]["sha"] = "a" * 40
+        self.remote.head = "a" * 40
+        self.source.write_text("print(3)\n")
+        newer = self.commit("new candidate")
+        with self.assertRaisesRegex(RuntimeError, "outside Factory"):
+            self.publish(newer, previous_sha=self.candidate)
+        self.assertEqual(self.remote.head, "a" * 40)
+
+    def test_retarget_after_interrupted_draft_update(self):
+        first = self.publish(base="factory/project/parent")
+        self.source.write_text("print(3)\n")
+        interrupted_head = self.commit("first retarget")
+        intents = []
+        remote_request = self.remote.request
+
+        def interrupt_patch(method, *args):
+            if method == "PATCH":
+                self.assertEqual(self.remote.head, interrupted_head)
+                self.assertEqual(intents[-1]["observed_head"], first["commit"])
+                raise RuntimeError("Connection dropped before saving retarget")
+            return remote_request(method, *args)
+
+        with patch.object(self.remote, "request", side_effect=interrupt_patch):
+            with self.assertRaisesRegex(RuntimeError, "before saving retarget"):
+                self.publish(interrupted_head, previous_sha=first["commit"], on_intent=intents.append)
+        self.assertEqual(self.remote.entries[0]["base"]["ref"], "factory/project/parent")
+        self.source.write_text("print(4)\n")
+        newer = self.commit("retarget with fresh evidence")
+        updated = self.publish(newer, previous_sha=first["commit"], prior_intent=intents[-1])
+        self.assertEqual(updated["number"], first["number"])
+        self.assertEqual(updated["commit"], newer)
+        self.assertEqual(updated["base"], "main")
+        self.assertEqual(self.remote.created, 1)
+        self.assertEqual(self.remote.patched, 1)
+
+    def test_recover_branch_push_without_a_created_draft(self):
+        intents = []
+        remote_request = self.remote.request
+
+        def interrupt_post(method, *args):
+            if method == "POST":
+                self.assertEqual(self.remote.head, self.candidate)
+                self.assertIsNone(intents[-1]["observed_head"])
+                raise RuntimeError("Connection dropped before creating draft")
+            return remote_request(method, *args)
+
+        with patch.object(self.remote, "request", side_effect=interrupt_post):
+            with self.assertRaisesRegex(RuntimeError, "before creating draft"):
+                self.publish(on_intent=intents.append)
+        self.source.write_text("print(3)\n")
+        newer = self.commit("repin after failure")
+        published = self.publish(newer, prior_intent=intents[-1])
+        self.assertEqual(published["commit"], newer)
+        self.assertEqual(self.remote.created, 1)
+
+    def test_recover_saved_draft_after_the_base_moves_during_post(self):
+        intents = []
+        old_base = self.base
+        git(self.repo, "checkout", "--quiet", "--detach", old_base)
+        (self.repo / "unrelated.py").write_text("print('base advanced')\n")
+        advanced_base = self.commit("unrelated work on main")
+        remote_request = self.remote.request
+
+        def advance_after_post(method, *args):
+            result = remote_request(method, *args)
+            if method == "POST":
+                self.remote.base = advanced_base
+            return result
+
+        with patch.object(self.remote, "request", side_effect=advance_after_post):
+            with self.assertRaisesRegex(RuntimeError, "base moved"):
+                self.publish(on_intent=intents.append)
+        self.assertEqual(self.remote.created, 1)
+        self.base = advanced_base
+        self.source.write_text("print(2)\n")
+        newer = self.commit("verified on the new main")
+        updated = self.publish(newer, prior_intent=intents[-1])
+        self.assertEqual(updated["number"], 7)
+        self.assertEqual(updated["commit"], newer)
+        self.assertEqual(updated["base_sha"], advanced_base)
+        self.assertEqual(self.remote.created, 1)
+        self.assertEqual(self.remote.patched, 1)
+
+    def test_publication_does_not_write_if_intent_cannot_be_saved(self):
+        def fail_to_save(_intent):
+            raise RuntimeError("Intent could not be committed")
+
+        with self.assertRaisesRegex(RuntimeError, "Intent could not be committed"):
+            self.publish(on_intent=fail_to_save)
+        self.assertIsNone(self.remote.head)
+        self.assertEqual(self.remote.created, 0)
+
+    def test_write_callback_can_stop_after_preflight_without_pushing(self):
+        intents = []
+
+        def expired():
+            self.assertEqual(intents[-1]["candidate_sha"], self.candidate)
+            self.assertIsNone(self.remote.head)
+            raise Interrupted()
+
+        with self.assertRaises(Interrupted):
+            self.publish(on_intent=intents.append, before_write=expired)
+        self.assertIsNone(self.remote.head)
+        self.assertEqual(self.remote.created, 0)
+
+    def test_write_callback_can_stop_after_push_without_creating_the_draft(self):
+        heads = []
+        intents = []
+
+        def expire_after_push():
+            heads.append(self.remote.head)
+            if self.remote.head is not None:
+                raise Interrupted()
+
+        with self.assertRaises(Interrupted):
+            self.publish(on_intent=intents.append, before_write=expire_after_push)
+        self.assertEqual(heads, [None, self.candidate])
+        self.assertEqual(self.remote.created, 0)
+        self.assertIsNone(self.live.recover_published_draft(intents[-1], "run-1"))
+
+    def test_existing_draft_update_checks_budget_before_patch_even_without_push(self):
+        first = self.publish(base="factory/project/parent")
+        intents = []
+
+        def expired():
+            self.assertEqual(intents[-1]["number"], first["number"])
+            self.assertEqual(self.remote.head, first["commit"])
+            raise Interrupted()
+
+        with self.assertRaises(Interrupted):
+            self.publish(previous_sha=first["commit"], on_intent=intents.append, before_write=expired)
+        self.assertEqual(self.remote.patched, 0)
+        self.assertEqual(self.remote.entries[0]["base"]["ref"], "factory/project/parent")
+
+    def test_expired_recovery_reads_only_the_exact_already_published_draft(self):
+        intents = []
+        published = self.publish(on_intent=intents.append)
+        with (
+            patch.object(self.remote, "token", wraps=self.remote.token) as token,
+            patch.object(self.remote, "request", wraps=self.remote.request) as request,
+            patch("factory.live.git", side_effect=AssertionError("Recovery cannot write Git refs")),
+        ):
+            actual = self.live.recover_published_draft({**intents[-1], "number": published["number"]}, "run-1")
+        token.assert_called_once_with("reconcile")
+        self.assertEqual([event.args[0] for event in request.call_args_list], ["GET", "GET", "GET"])
+        self.assertEqual(
+            [event.args[1].removeprefix(self.remote.repo_api) for event in request.call_args_list[1:]],
+            ["/git/ref/heads/factory/project/item", "/git/ref/heads/main"],
+        )
+        self.assertEqual(actual, published)
+        self.assertEqual(self.remote.created, 1)
+
+    def test_reconcile_installation_token_has_only_read_permissions(self):
+        client = GitHubApp(self.live.repository, self.live.config)
+        with (
+            patch.object(client, "jwt", return_value="fixture-jwt"),
+            patch.object(client, "request", return_value={"token": "fixture-token"}) as request,
+        ):
+            self.assertEqual(client.token("reconcile"), "fixture-token")
+        request.assert_called_once_with(
+            "POST", "/app/installations/2/access_tokens", "fixture-jwt",
+            {"repositories": ["sample"], "permissions": {"contents": "read", "pull_requests": "read"}},
+        )
+
+    def test_expired_recovery_rejects_unrelated_missing_or_changed_proof(self):
+        intents = []
+        self.publish(on_intent=intents.append)
+        exact = deepcopy(self.remote.entries[0])
+        intent = {**intents[-1], "number": exact["number"]}
+        for changes in (
+            {"repository": "test-org/another"}, {"branch": "main"}, {"base": "release"},
+            {"candidate_sha": "invalid"}, {"base_sha": "invalid"}, {"number": 20},
+        ):
+            with self.subTest(changes=changes):
+                self.assertIsNone(self.live.recover_published_draft({**intent, **changes}, "run-1"))
+        for changes in (
+            {"body": "<!-- factory-run:another-run -->"}, {"draft": False}, {"state": "closed"},
+            {"head": {**exact["head"], "sha": "b" * 40}}, {"base": {"ref": "factory/project/parent"}},
+            {"head": {**exact["head"], "ref": "factory/project/other"}},
+            {"head": {**exact["head"], "repo": {"full_name": "test-org/another"}}},
+        ):
+            with self.subTest(changes=changes):
+                self.remote.entries[:] = [{**exact, **changes}]
+                self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
+        self.remote.entries[:] = [exact, exact]
+        self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
+        self.remote.entries[:] = [exact]
+        self.remote.head = "d" * 40
+        self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
+        self.remote.head = None
+        self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
+        self.remote.head = self.candidate
+        self.remote.base = "c" * 40
+        self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
+        self.remote.base = None
+        self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
+
+    def test_prior_intent_cannot_override_an_unrelated_head_or_marker(self):
+        intents = []
+        self.publish(on_intent=intents.append)
+        self.source.write_text("print(3)\n")
+        newer = self.commit("new candidate")
+        self.remote.head = self.remote.entries[0]["head"]["sha"] = "a" * 40
+        with self.assertRaisesRegex(RuntimeError, "outside Factory"):
+            self.publish(newer, prior_intent=intents[-1], on_intent=intents.append)
+        self.assertEqual(len(intents), 1)
+        self.assertEqual(self.remote.head, "a" * 40)
+        self.remote.head = self.remote.entries[0]["head"]["sha"] = self.candidate
+        with self.assertRaisesRegex(RuntimeError, "outside Factory"):
+            self.publish(newer, prior_intent={**intents[-1], "repository": "test-org/another"})
+        self.remote.entries[0]["body"] = "<!-- factory-run:another-run -->"
+        with self.assertRaisesRegex(RuntimeError, "another pull request"):
+            self.publish(newer, prior_intent=intents[-1])
+        self.assertEqual(self.remote.patched, 0)
+
+    def test_refuse_publishing_a_changed_workflow(self):
+        workflows = self.repo / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "test.yml").write_text("name: test\n")
+        new = self.commit("change policy")
+        with self.assertRaisesRegex(RuntimeError, "protected path"):
+            self.publish(new)
+
+    def test_refuse_a_moved_base(self):
+        self.remote.base = "a" * 40
+        with self.assertRaisesRegex(RuntimeError, "base moved"):
+            self.publish()
+        self.assertEqual(self.remote.created, 0)
+
+    def test_recovered_draft_checks_current_base_before_accepting_prior_publication(self):
+        draft = self.publish()
+        self.remote.base = "a" * 40
+        with self.assertRaisesRegex(RuntimeError, "base moved"):
+            self.publish()
+        self.assertEqual(self.live.status(draft)["base_sha"], self.remote.base)
+        self.assertEqual(self.remote.created, 1)
+
+    def test_issue_intake_matches_open_issues_with_exact_label_only(self):
+        records = [
+            {"number": 1, "state": "open", "title": "Eligible", "labels": [{"name": "factory ok"}]},
+            {"number": 2, "state": "closed", "title": "Closed", "labels": [{"name": "factory ok"}]},
+            {"number": 3, "state": "open", "title": "Wrong label", "labels": [{"name": "factory"}]},
+            {"number": 4, "state": "open", "title": "PR", "labels": [{"name": "factory ok"}],
+             "pull_request": {"url": "test"}},
+        ]
+        with patch.object(self.remote, "request", return_value=records) as request:
+            self.assertEqual(self.live.intake_issues(), [])
+            request.assert_not_called()
+            self.live.issue_label = "factory ok"
+            self.assertEqual([issue["number"] for issue in self.live.intake_issues()], [1])
+            self.assertEqual(request.call_args.args[0], "GET")
+            self.assertIn("labels=factory+ok", request.call_args.args[1])
+
+    def test_builder_returns_only_explicit_rebuttal(self):
+        event = json.dumps({"type": "message", "message": {"role": "assistant", "content": [{
+            "type": "text", "text": '{"rebuttal":"Measured delta was zero"}',
+        }]}})
+        with patch.object(self.live, "goose", return_value=event):
+            result = self.live.build(self.repo, {"title": "Test rebuttal"}, "Review finding", lambda: False)
+        self.assertEqual(result["rebuttal"], "Measured delta was zero")
+
+
+class WorkspaceSnapshotTest(TestCase):
+    def test_reject_symlinks_and_keep_controller_git_metadata_out(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / ".git").mkdir()
+            (source / ".git" / "config").write_text("metadata")
+            (source / "app.py").write_text("print('hello')\n")
+            snapshot = root / "snapshot"
+            copy_tree(source, snapshot)
+            self.assertTrue((snapshot / "app.py").exists())
+            self.assertFalse((snapshot / ".git").exists())
+            (source / "link").symlink_to(root / "somewhere")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                copy_tree(source, root / "invalid")

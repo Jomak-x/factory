@@ -1,0 +1,92 @@
+# Model accounts and quota checkpoints
+
+Factory can require named Codex subscriptions for managed Omnigent model stages. The account panel shows the plan name, reported usage, reset time, and last observation. Missing values display as unknown. Neon credits appear separately and remain unknown until a Neon telemetry source is connected.
+
+Factory runs the builder, planner, and reviewer through the selected account. Planning and review mount the pinned repository read-only. The account broker starts the exact approved prompt after AppServer verifies the ChatGPT user, workspace and included usage. Factory reads the matching native transcript and provider-reported token counts when available.
+
+## Connect a split Codex subscription
+
+Prepare the [isolated proxy and account network](../deploy/omnigent/CODEX-EGRESS.md), the [pinned split worker image](../integrations/omnigent/worker/README.md#optional-split-codex-worker-image), and one owner-only directory per account. Keep each directory on a local filesystem outside the source checkout, controller data, and worker spool. Complete [device sign-in in the broker](../deploy/omnigent/CODEX-EGRESS.md#provision-one-subscription) to identify the immutable workspace and user. Disable provider overage before setting `overage_disabled` to `true`. That setting records the operator's provider configuration.
+
+Set `live.omnigent.split_codex` to `"subscription"` in Factory's private live configuration. Add `accounts` alongside `live`. Substitute the image ID from the worker build receipt and the agent ID of the registered `factory-codex-split` Omnigent profile. Match the account directory and network to the broker provisioned on this host.
+
+For this mode, configure the independent verifier image and repository checks in `live`. The broker supplies planning, building, and review. The Goose image and gateway settings are optional in this mode.
+
+```json
+{
+  "accounts": {
+    "default": "codex",
+    "pause_at_used_percent": 90,
+    "routes": [
+      {
+        "id": "codex",
+        "label": "Codex primary",
+        "kind": "subscription",
+        "agent_id": "ag_codex_primary",
+        "workspace_id": "approved_workspace_id",
+        "user_id": "approved_user_id",
+        "codex_broker": {
+          "credential_directory": "/home/factory/private/codex-primary",
+          "image": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+          "network": "factory-codex-account",
+          "egress_proxy": "http://10.213.77.2:3128",
+          "overage_disabled": true
+        }
+      }
+    ]
+  }
+}
+```
+
+In Omnigent's operator-owned config, set `sandbox.factorycodex.account_network` to the same network. Include the existing provider fields for the pinned worker image, control bridge, spool, socket, owner, worker user, and relay URL. Add the named account under `sandbox.factorycodex.subscriptions`.
+
+```yaml
+sandbox:
+  provider: factorycodex
+  factorycodex:
+    account_network: factory-codex-account
+    subscriptions:
+      codex:
+        credential_directory: /home/factory/private/codex-primary
+        workspace_id: approved_workspace_id
+        user_id: approved_user_id
+        pause_at_used_percent: 90
+        egress_proxy: http://10.213.77.2:3128
+        overage_disabled: true
+```
+
+Factory and Omnigent must agree on the account identity and pause threshold. Add further routes with their own credential directories and immutable identity. They can share the same registered split profile. Select a backup explicitly if the primary pauses. Existing `codex-native` deployments can retain a dedicated `codex_socket` per account with split mode disabled. [Codex AppServer](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/app-server/README.md)
+
+The experimental Codex exec-server supports a separate stdio execution environment. On Cloud and the VPS, Codex 0.172.0 ran this executor inside a disposable worker with its standard isolation and networking disabled. The tool wrote to the mounted workspace. The synthetic account file and Docker socket were outside its reach. This was a direct executor RPC.
+
+A second Cloud fixture ran the official AppServer with `include_local = false` and a local mock Responses API. Actual model shell and patch calls wrote only to the selected disposable job. The shell could not see a dummy account file, RPC socket, or environment value. The account-side filesystem RPC was denied. After the job stopped, the next model command reported `exec-server transport disconnected` and the account-side workspace remained untouched. [Codex environment configuration](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/exec-server/src/environment_toml.rs#L29) · [Codex shell routing](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/core/src/unified_exec/process_manager.rs#L1366)
+
+The `factorycodex` provider adds a worker profile through Omnigent's Agent Client Protocol integration. It creates the Codex thread in the assigned executor, accepts the controller's pinned prompt once, and routes the tool status and final reply through native worker chat. The provider accepts an internal mock endpoint and a digest-pinned model catalog. Production controller configuration rejects this fixture route. [Split worker build and registration](../integrations/omnigent/worker/README.md#optional-split-codex-worker-image)
+
+The split fixture runs the native Omnigent host, Codex account broker, and repository executor as separate containers. Omnigent's owner terminal and file actions remain available on its host. That host has only a read-only mount for the job's ACP socket and its own configuration. The account broker has the model network and a transport to the repository executor. The repository executor is offline and mounts the disposable Git snapshot.
+
+In the managed smokes on Cloud and the VPS, an authenticated Omnigent owner could list the control file on its worker host. The same route reported the account directory absent. The real Codex tools changed only the networkless snapshot. Omnigent retained the assistant reply and tool statuses at the exact response ID. Factory removed all three containers before returning the sealed workspace. The tests used a local mock model and synthetic usage.
+
+```mermaid
+flowchart LR
+    O["Native Omnigent worker chat"] -->|One approved prompt over ACP| A["Codex account broker and AppServer"]
+    A -->|One job executor| E["Offline repository workspace"]
+    A -->|Fixture requests| M["Private mock model"]
+    E -->|Fenced handback| F["Factory and independent verifier"]
+```
+
+The subscription broker alone mounts the persistent credential directory. Each job has a disposable Codex home with a link to the persistent credential file. Official Codex refresh can replace that file atomically. Device sign-in, status queries, and live turns share an exclusive lock on the account directory. [Omnigent session resources](https://github.com/omnigent-ai/omnigent/blob/b4d8705dd968b128a50344d66ca866643fd9ef5b/omnigent/server/routes/sessions/routes_resources.py#L3595) · [Codex account identity fields](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L584)
+
+The optional Squid egress policy permits TLS tunnels to the exact approved account and inference hosts. The offline test blocked unapproved hosts, ports, IP literals, and direct connections from the isolated account network. The real Codex AppServer completed identity, quota, and streamed HTTPS inference requests through the proxy against a local fixture. The authorized provider route still needs live acceptance. [Egress setup and tests](../deploy/omnigent/CODEX-EGRESS.md)
+
+The pinned real CLI passed the account gate against loopback fixtures. The exact AppServer matched the approved user and workspace and accepted a known quota below the threshold before it started a thread. It denied missing or high quota and all tested identity mismatches before any thread or model request. In-turn quota updates can pause the job, with a private broker receipt carrying the reason to the controller for fenced checkpointing. Resume requires a fresh provider check. [Account gate test](../integrations/omnigent/worker/README.md#repeat-the-account-gate-check)
+
+## When quota is low
+
+Factory checks the chosen route before model work. During a split subscription turn, the running AppServer handles quota updates while the account panel can show its last observation as busy. A quota or authorization pause fences the writer first. Factory retains the partial workspace as a private Git commit, records the current stage, existing candidate, trusted check outcome and next action in SQLite, and pauses the project queue. Resume from the same chat once the provider confirms included usage or after deliberately switching to a connected backup route. A provider's reported reset time is an estimate. The selected route, attempt, base, and candidate evidence survive controller restart.
+
+In the original chat, open **Run details** and expand **Checkpoint details** to see the run ID and full workspace commit. If the time window expired during the wait, choose **Renew time window** to approve another window of the same duration. The quota checkpoint stays paused. Choose **Resume checkpoint** after the same account has recovered or after selecting a different approved account. Factory uses a fresh quota check before admitting the resumed run.
+
+A VPS fixture raised synthetic usage at the repair worker's native Codex preflight, then confirmed that the worker was fenced before repair inference. The browser refused resume both while usage was high and after recovery with an expired window. A mobile-width browser renewed the 30-minute window, then separately resumed the same run, attempt, account and workspace. The independent verifier checked the repair before the local forge attached the simulated draft and CI.
+
+Paid routes require a per-run operator amount and a separate enforcement permit for that exact route, run and cap. The bundled controller supplies no paid permit, so paid routes remain disabled. A Neon credit report grants no permission to run that route or incur additional charges.

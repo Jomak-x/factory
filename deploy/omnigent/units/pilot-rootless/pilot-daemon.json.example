@@ -1,0 +1,6 @@
+{
+  "hosts": ["unix:///home/factory/factory-pilot/run/docker.sock"],
+  "data-root": "/home/factory/factory-pilot/docker-data",
+  "exec-root": "/run/user/1000/factory-pilot-docker/exec",
+  "pidfile": "/run/user/1000/factory-pilot-docker/dockerd.pid"
+}

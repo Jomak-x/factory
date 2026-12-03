@@ -1,0 +1,18 @@
+[Unit]
+Description=Factory controller
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/factory
+Environment=FACTORY_DATA=%h/.local/share/factory/data
+EnvironmentFile=%h/.config/factory/controller.env
+ExecStart=%h/.local/share/factory/venv/bin/python -m uvicorn factory.app:app --host 127.0.0.1 --port 3000 --workers 1 --no-proxy-headers --no-access-log
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=120
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

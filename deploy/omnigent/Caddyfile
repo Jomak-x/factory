@@ -1,0 +1,11 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+http://:6767 {
+	reverse_proxy unix//relay/omnigent.sock {
+		flush_interval -1
+	}
+}

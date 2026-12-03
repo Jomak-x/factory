@@ -1,0 +1,13 @@
+ARG FACTORY_WORKER_BASE=factory-omnigent-worker:b4d8705-goose-1.61.1
+FROM ${FACTORY_WORKER_BASE}
+ARG CODEX_VERSION
+LABEL org.jomak.factory.codex-version=${CODEX_VERSION}
+ENV PATH="/opt/factory-codex/bin:/opt/factory-codex/codex-path:$PATH"
+
+COPY tmux.deb libutempter.deb /tmp/factory-codex-debs/
+RUN dpkg --install /tmp/factory-codex-debs/*.deb \
+ && rm -rf /tmp/factory-codex-debs
+
+COPY codex/ /opt/factory-codex/
+COPY --chmod=0644 CODEX-LICENSE /usr/local/share/licenses/codex/LICENSE
+COPY --chmod=0644 agent/config.yaml /opt/factory-codex/factory-agent.yaml

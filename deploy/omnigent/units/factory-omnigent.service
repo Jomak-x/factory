@@ -1,0 +1,21 @@
+[Unit]
+Description=Private Omnigent server and Factory board
+After=network-online.target
+PartOf=factory-omnigent.target
+
+[Service]
+Type=exec
+WorkingDirectory=%h/omnigent
+Environment=OMNIGENT_CONFIG_HOME=%h/.config/factory-omnigent
+Environment=OMNIGENT_DATA_DIR=%h/.local/share/factory-omnigent/data
+Environment=OMNIGENT_ADMIN_CREDENTIALS_PATH=%h/.local/share/factory-omnigent/admin-credentials
+Environment=OMNIGENT_WEB_UI_DIST=%h/omnigent/omnigent/server/static/web-ui
+Environment=OMNIGENT_TELEMETRY_ENABLED=0
+EnvironmentFile=%h/.config/factory-omnigent/omnigent.env
+ExecStart=%h/omnigent/.venv/bin/omni server --host 127.0.0.1 --port 3010 --no-open --config %h/.config/factory-omnigent/omnigent.yaml --agent %h/.config/factory-omnigent/agents
+ExecStartPost=%h/factory/deploy/omnigent/relay.sh wait-server
+Restart=on-failure
+RestartSec=4
+TimeoutStartSec=70
+NoNewPrivileges=true
+UMask=0077

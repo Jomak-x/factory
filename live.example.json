@@ -1,0 +1,25 @@
+{
+  "live": {
+    "repository": "your-github-org/approved-project",
+    "base_branch": "main",
+    "github_app_id": "0",
+    "github_installation_id": "0",
+    "github_private_key_file": "/home/factory/private/github-app.pem",
+    "goose_image": "factory-goose@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "goose_model": "model-configured-on-your-gateway",
+    "goose_gateway": "http://model-gateway:8080",
+    "goose_base_path": "v1/chat/completions",
+    "goose_network": "factory-model-internal",
+    "verifier_image": "factory-verifier@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "checks": [
+      {
+        "name": "Repository acceptance checks",
+        "command": ["/opt/verifier/check-repo"]
+      }
+    ],
+    "protected_paths": ["deploy", "ops"],
+    "runner_timeout_seconds": 240,
+    "runner_memory": "1536m",
+    "runner_cpus": 1
+  }
+}

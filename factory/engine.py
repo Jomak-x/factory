@@ -1,0 +1,1568 @@
+"""Durable single-worker controller. Each stage commits its receipt with its next state."""
+import hashlib
+import json
+import re
+import sqlite3
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from . import demo
+from .accounts import AccountPause, AccountRoutes, reported_usage
+from .gitops import Interrupted, WorkerFenceError, execute, git
+from .profiles import Profiles
+from .telemetry import Telemetry
+
+WORKING = {"queued", "build", "verify", "review", "publish", "stopping"}
+TERMINAL = {"merged", "taken_over", "cancelled"}
+KEY = re.compile(r"[a-z][a-z0-9-]{0,31}")
+BUDGET_ERROR = "Project time budget exhausted"
+QUESTION_ERROR = "The worker is waiting for your answer"
+STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
+
+
+class Conflict(Exception):
+    pass
+
+
+def iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def deadline(project):
+    start = project["budget_renewed_at"] or project["approved_at"]
+    return start + project["max_minutes"] * 60 if start is not None else None
+
+
+def json_dump(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def decode(row, *fields):
+    if not row:
+        return None
+    item = dict(row)
+    for field in fields:
+        value = item.get(field)
+        if value is not None:
+            item[field] = json.loads(value)
+    return item
+
+
+def check_identity(check):
+    return check["name"], json.dumps(check["command"], separators=(",", ":"))
+
+
+def plan_tasks(tasks, max_tasks):
+    if len(tasks) > max_tasks or not tasks:
+        raise ValueError("The plan must contain between one task and the project task limit")
+    previous = set()
+    for task in tasks:
+        key = task["key"]
+        if not KEY.fullmatch(key) or key in previous or not set(task["depends"]) <= previous:
+            raise ValueError("Use unique task keys and list each dependency before its child task")
+        previous.add(key)
+    return tasks
+
+
+class Controller:
+    def __init__(self, root, live=None, profiles=None):
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.database = self.root / "factory.sqlite3"
+        self.repo = self.root / "repository"
+        self.live = live
+        self.accounts = AccountRoutes()
+        self.chat_fixture_model = False
+        self.profiles = profiles if profiles is not None else Profiles()
+        self.telemetry = Telemetry()
+        self.git_guard = threading.RLock()
+        self.execution_guard = threading.Lock()
+        self.publish_guard = threading.Lock()
+        self.demo_delay = 0.35
+        self.next_sync = time.monotonic() + 60
+        self.next_intake = time.monotonic() + 10
+        self.halt = threading.Event()
+        self.wakeup = threading.Event()
+        self.last_tick = None
+        self.last_worker_error = None
+        with self.connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL,
+                    mode TEXT NOT NULL, stack INTEGER NOT NULL, status TEXT NOT NULL,
+                    revision INTEGER NOT NULL, approved_revision INTEGER,
+                    max_tasks INTEGER NOT NULL, max_rounds INTEGER NOT NULL,
+                    max_minutes INTEGER NOT NULL, approved_at REAL,
+                    tasks TEXT NOT NULL, source_session TEXT, created_at TEXT NOT NULL,
+                    issue_intake INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS runs (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+                    task_key TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
+                    round INTEGER NOT NULL DEFAULT 0, base_sha TEXT, candidate_sha TEXT,
+                    base_branch TEXT, pr TEXT, error TEXT, session_url TEXT,
+                    stop_action TEXT, attempt INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, UNIQUE(project_id,task_key)
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                    idx INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id),
+                    kind TEXT NOT NULL, created_at TEXT NOT NULL, message TEXT NOT NULL,
+                    data TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS demo_drafts (
+                    number INTEGER PRIMARY KEY, run_id TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS replays (
+                    id TEXT PRIMARY KEY, case_name TEXT NOT NULL, created_at TEXT NOT NULL,
+                    baseline TEXT NOT NULL, proposed TEXT NOT NULL, control TEXT, provenance TEXT
+                );
+                CREATE TABLE IF NOT EXISTS intake (
+                    project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL,
+                    task_key TEXT NOT NULL, PRIMARY KEY(project_id,source)
+                );
+                CREATE TABLE IF NOT EXISTS worker_runtime (
+                    id INTEGER PRIMARY KEY CHECK (id=1), fingerprint TEXT NOT NULL,
+                    clean INTEGER NOT NULL CHECK (clean IN (0, 1))
+                );
+                CREATE TABLE IF NOT EXISTS stage_samples (
+                    id INTEGER PRIMARY KEY, stage TEXT NOT NULL, elapsed_ms INTEGER NOT NULL
+                );
+            """)
+            project_cols = {row["name"] for row in db.execute("PRAGMA table_info(projects)")}
+            for field, declaration in (
+                ("issue_intake", "INTEGER NOT NULL DEFAULT 0"),
+                ("profile", "TEXT NOT NULL DEFAULT 'default'"),
+                ("profile_signature", "TEXT"),
+                ("budget_renewed_at", "REAL"),
+                ("chat_snapshot", "TEXT"),
+                ("parent_project_id", "TEXT REFERENCES projects(id)"),
+                ("chat_request_id", "TEXT"),
+                ("chat_intent_sha", "TEXT"),
+            ):
+                if field not in project_cols:
+                    db.execute(f"ALTER TABLE projects ADD COLUMN {field} {declaration}")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS project_chat_request
+                ON projects(source_session,chat_request_id) WHERE chat_request_id IS NOT NULL""")
+            db.execute("CREATE INDEX IF NOT EXISTS project_source_session ON projects(source_session)")
+            run_cols = {row["name"] for row in db.execute("PRAGMA table_info(runs)")}
+            for field, declaration in (
+                ("budget_stage", "TEXT"),
+                ("infra_retries", "INTEGER NOT NULL DEFAULT 0"),
+                ("retry_after", "REAL"),
+                ("worker_fence", "TEXT"),
+            ):
+                if field not in run_cols:
+                    db.execute(f"ALTER TABLE runs ADD COLUMN {field} {declaration}")
+            replay_cols = {row["name"] for row in db.execute("PRAGMA table_info(replays)")}
+            for field in ("control", "provenance"):
+                if field not in replay_cols:
+                    db.execute(f"ALTER TABLE replays ADD COLUMN {field} TEXT")
+        if not live and not self.repo.exists():
+            self.check_worker_runtime(None)
+            with TemporaryDirectory(dir=self.root) as scratch:
+                seed = Path(scratch)
+                git(seed, "init", "-b", "main")
+                (seed / "orders.py").write_text(demo.BASE_SOURCE)
+                git(seed, "add", "orders.py")
+                git(seed, "commit", "-m", "Demo order processing baseline")
+                git(seed, "branch", "demo-base")
+                seed.rename(self.repo)
+
+    @contextmanager
+    def connect(self, write=False):
+        db = sqlite3.connect(self.database, timeout=10)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        try:
+            with db:
+                if write:
+                    db.execute("BEGIN IMMEDIATE")
+                yield db
+        finally:
+            db.close()
+
+    def row(self, db, table, item_id):
+        row = db.execute(f"SELECT * FROM {table} WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise KeyError("Unknown project or run")
+        return decode(row, *("tasks", "chat_snapshot") if table == "projects" else ("pr",))
+
+    def event(self, db, run_id, kind, message, **data):
+        db.execute("INSERT INTO events(run_id,kind,created_at,message,data) VALUES(?,?,?,?,?)",
+                   (run_id, kind, iso(), message, json_dump(data)))
+
+    def prepare_plan(self, payload):
+        mode = payload["mode"]
+        stack = payload.get("stack", False)
+        issue_intake = payload.get("issue_intake", False)
+        profile = payload.get("profile", "default")
+        self.profiles.require(profile)
+        if issue_intake and (mode != "auto" or not self.issue_intake_available()):
+            raise ValueError("Labeled issue intake requires Auto mode and a configured GitHub issue label")
+        tasks = payload.get("tasks")
+        max_tasks = payload.get("max_tasks", 6)
+        if tasks is None:
+            if self.live:
+                raise ValueError("Provide a plan with explicit tasks for the connected repository")
+            tasks = demo.TASKS if mode == "auto" or stack else demo.TASKS[:1]
+            if stack and mode == "pr":
+                tasks = [demo.TASKS[0], demo.TASKS[2]]
+        tasks = plan_tasks(tasks, max_tasks)
+        self.validate_mode(mode, stack, tasks)
+        return {**payload, "tasks": tasks, "profile": profile, "max_tasks": max_tasks}
+
+    def create(self, payload, source_session=None, *, snapshot=None, parent_id=None, request_id=None):
+        payload = self.prepare_plan(payload)
+        project_id = uuid4().hex[:12]
+        intent = hashlib.sha256(json.dumps(
+            [parent_id, payload], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode()).hexdigest() if request_id is not None else None
+        with self.connect(True) as db:
+            if request_id is not None:
+                previous = db.execute("""SELECT id,revision,chat_intent_sha FROM projects
+                    WHERE source_session=? AND chat_request_id=?""", (source_session, request_id)).fetchone()
+                if previous:
+                    if previous["chat_intent_sha"] != intent:
+                        raise Conflict("This request ID already belongs to an existing plan. Reload or start a new draft.")
+                    return {"id": previous["id"], "revision": previous["revision"],
+                            "url": f"/?project={previous['id']}"}
+            if snapshot and snapshot.get("base_sha"):
+                self.retain_plan_base(project_id, 1, snapshot["base_sha"])
+            db.execute("""
+                INSERT INTO projects(id,title,goal,mode,stack,status,revision,max_tasks,
+                    max_rounds,max_minutes,tasks,source_session,created_at,issue_intake,profile,
+                    chat_snapshot,parent_project_id,chat_request_id,chat_intent_sha)
+                VALUES(?,?,?,?,?,'planning',1,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, (project_id, payload["title"], payload["goal"], payload["mode"],
+                      payload.get("stack", False), payload["max_tasks"],
+                      payload.get("max_rounds", 3), payload.get("max_minutes", 30),
+                      json_dump(payload["tasks"]), source_session, iso(), payload.get("issue_intake", False),
+                      payload["profile"], json_dump(snapshot) if snapshot else None, parent_id, request_id, intent))
+        return {"id": project_id, "revision": 1, "url": f"/?project={project_id}"}
+
+    def validate_mode(self, mode, stack, tasks):
+        if mode == "pr" and not stack and len(tasks) != 1:
+            raise ValueError("Use a single task or enable stacked PRs")
+        if not self.live and mode != "plan" and any(task["key"] not in demo.PATCHES for task in tasks):
+            raise ValueError("The demo supports the totals, names, and tags tasks")
+
+    def edit(self, project_id, payload):
+        with self.connect(True) as db:
+            project = self.row(db, "projects", project_id)
+            if project["status"] != "planning" or project["approved_revision"] is not None:
+                raise Conflict("This plan has already been approved")
+            tasks = plan_tasks(payload["tasks"], project["max_tasks"])
+            self.validate_mode(project["mode"], project["stack"], tasks)
+            db.execute("UPDATE projects SET title=?,goal=?,tasks=?,revision=revision+1 WHERE id=?",
+                       (payload["title"], payload["goal"], json_dump(tasks), project_id))
+            return {"id": project_id, "revision": project["revision"] + 1}
+
+    def edit_chat_plan(self, chat_id, project_id, revision, payload, snapshot):
+        payload = self.prepare_plan(payload)
+        with self.connect(True) as db:
+            project = self.row(db, "projects", project_id)
+            if project["source_session"] != chat_id:
+                raise KeyError("Plan is not in this chat")
+            if project["approved_revision"] is not None or project["revision"] != revision:
+                raise Conflict("The draft changed. Reload it before saving your revision.")
+            if snapshot.get("base_sha"):
+                self.retain_plan_base(project_id, revision + 1, snapshot["base_sha"])
+            db.execute("""UPDATE projects SET title=?,goal=?,mode=?,stack=?,max_tasks=?,max_rounds=?,
+                max_minutes=?,issue_intake=?,profile=?,tasks=?,chat_snapshot=?,revision=revision+1 WHERE id=?""",
+                (payload["title"], payload["goal"], payload["mode"], payload["stack"], payload["max_tasks"],
+                 payload["max_rounds"], payload["max_minutes"], payload["issue_intake"], payload["profile"],
+                 json_dump(payload["tasks"]), json_dump(snapshot), project_id))
+
+    def retain_plan_base(self, project_id, revision, commit):
+        git(self.repo, "update-ref", f"refs/factory/plans/{project_id}/{revision}", commit)
+
+    def repository_receipt(self, *, refresh=False, task_keys=None):
+        if self.live:
+            checks = self.live.verify_checks
+            base_branch = self.live.base_branch
+            label = self.live.repository
+            verifier = self.live.verifier_image
+            base = None
+            if refresh:
+                with self.git_guard:
+                    base = self.live.prepare()
+        else:
+            checks = demo.CHECKS
+            base_branch = "demo-base"
+            label = "Orders fixture"
+            verifier = "factory.demo"
+            base = git(self.repo, "rev-parse", "refs/heads/demo-base")
+        if self.live:
+            names = [check["name"] for check in checks if task_keys is None or "task_keys" not in check
+                     or any(key in check["task_keys"] for key in task_keys)]
+        else:
+            names = [name for key, task_checks in checks.items() if task_keys is None or key in task_keys
+                     for name, _ in task_checks]
+        signature = hashlib.sha256(json.dumps(
+            [verifier, checks], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode()).hexdigest()
+        return {"label": label, "base_branch": base_branch, "base_sha": base,
+                "checks": names, "checks_sha256": signature}
+
+    def queue(self, db, project_id, task):
+        run_id = uuid4().hex[:12]
+        db.execute("INSERT INTO runs(id, project_id, task_key, title, state, created_at) VALUES(?,?,?,?,'queued',?)",
+                   (run_id, project_id, task["key"], task["title"], iso()))
+        self.event(db, run_id, "queued", "Task queued", dependencies=task["depends"])
+        return run_id
+
+    def check_issue_consumer(self, db, project):
+        if project["issue_intake"] and db.execute("""
+            SELECT 1 FROM projects WHERE id!=? AND issue_intake=1 AND status IN ('active','paused')
+            AND COALESCE(budget_renewed_at,approved_at) + max_minutes*60 > ? LIMIT 1
+        """, (project["id"], time.time())).fetchone():
+            raise Conflict("Labeled issues already feed an approved Auto project")
+
+    def project_action(self, project_id, action, revision=None, minutes=None, *, repeat=False):
+        if action == "stop":
+            # Serialize the last external write with a project stop.
+            with self.publish_guard:
+                return self.stop_project(project_id)
+        with self.connect(True) as db:
+            project = self.row(db, "projects", project_id)
+            if action == "approve":
+                if repeat and revision is not None and project["approved_revision"] == revision:
+                    return {"id": project_id}
+                if project["status"] != "planning" or project["approved_revision"] is not None:
+                    raise Conflict("The project is already approved")
+                if revision != project["revision"]:
+                    raise Conflict("Review the current plan revision before approving")
+                if (project["chat_snapshot"] and project["mode"] != "plan" and self.live
+                        and self.accounts.fixture and not self.chat_fixture_model):
+                    raise Conflict("Connect the approved subscription route before sending live work")
+                self.check_issue_consumer(db, project)
+                status = "planning" if project["mode"] == "plan" else "active"
+                signature = self.profiles.signature(project["profile"])
+                db.execute("""UPDATE projects SET approved_revision=?,approved_at=?,status=?,profile_signature=?
+                    WHERE id=?""", (revision, time.time(), status, signature, project_id))
+                if status == "active":
+                    for task in project["tasks"]:
+                        self.queue(db, project_id, task)
+            elif action == "renew":
+                if project["status"] not in {"active", "paused"} or type(minutes) is not int or not 1 <= minutes <= 1440:
+                    raise Conflict("Choose a 1–1440 minute window for an active or paused project")
+                self.check_issue_consumer(db, project)
+                db.execute("UPDATE projects SET budget_renewed_at=?,max_minutes=? WHERE id=?",
+                           (time.time(), minutes, project_id))
+                for run in db.execute("""SELECT id,budget_stage FROM runs WHERE project_id=?
+                    AND state='needs_you' AND budget_stage IS NOT NULL""", (project_id,)):
+                    db.execute("UPDATE runs SET state=?,error=NULL,budget_stage=NULL WHERE id=?",
+                               (run["budget_stage"], run["id"]))
+                    self.event(db, run["id"], "renewed", "Operator renewed the project time window", minutes=minutes)
+            else:
+                expected = {"pause": "active", "resume": "paused"}[action]
+                if project["status"] != expected:
+                    raise Conflict(f"Project must be {expected} to {action}")
+                db.execute("UPDATE projects SET status=? WHERE id=?",
+                           ("paused" if action == "pause" else "active", project_id))
+        self.wakeup.set()
+        return {"id": project_id}
+
+    def stop_project(self, project_id):
+        with self.connect(True) as db:
+            project = self.row(db, "projects", project_id)
+            if project["status"] not in {"active", "paused"}:
+                raise Conflict("Only active or paused projects may be stopped")
+            db.execute("UPDATE projects SET status='complete' WHERE id=?", (project_id,))
+            for entry in db.execute("SELECT id,state FROM runs WHERE project_id=?", (project_id,)):
+                if entry["state"] == "queued":
+                    db.execute("UPDATE runs SET state='cancelled' WHERE id=?", (entry["id"],))
+                    self.event(db, entry["id"], "cancelled", "Operator stopped the project before dispatch")
+                elif entry["state"] in (WORKING - {"stopping"}) | {"needs_you"}:
+                    changed = db.execute("""UPDATE runs SET state='stopping',stop_action='cancel'
+                        WHERE id=? AND worker_fence IS NULL""", (entry["id"],))
+                    if changed.rowcount:
+                        self.event(db, entry["id"], "stop", "Operator stopped the project")
+        self.wakeup.set()
+        return {"id": project_id}
+
+    def receive(self, project_id, source, task, *, github=False):
+        with self.connect(True) as db:
+            project = self.row(db, "projects", project_id)
+            if project["mode"] != "auto" or project["status"] not in {"active", "paused"}:
+                raise Conflict("Enable Auto and approve the project before accepting tasks")
+            if github and not project["issue_intake"]:
+                raise Conflict("This project has not approved labeled issue intake")
+            if not github and source.startswith("github:"):
+                raise ValueError("The github: source prefix is reserved for verified issue intake")
+            if time.time() >= deadline(project):
+                raise Conflict("This project's time budget has expired")
+            existing = db.execute("SELECT task_key FROM intake WHERE project_id=? AND source=?",
+                                  (project_id, source)).fetchone()
+            if existing:
+                return {"task_key": existing["task_key"], "duplicate": True}
+            tasks = plan_tasks([*project["tasks"], task], project["max_tasks"])
+            self.validate_mode("auto", project["stack"], tasks)
+            db.execute("INSERT INTO intake VALUES(?,?,?)", (project_id, source, task["key"]))
+            db.execute("UPDATE projects SET tasks=? WHERE id=?", (json_dump(tasks), project_id))
+            self.queue(db, project_id, task)
+        self.wakeup.set()
+        return {"task_key": task["key"], "duplicate": False}
+
+    def state(self):
+        with self.connect() as db:
+            projects = [decode(row, "tasks") for row in db.execute(
+                "SELECT * FROM projects ORDER BY created_at DESC, rowid DESC")]
+            for project in projects:
+                project["deadline_at"] = (datetime.fromtimestamp(
+                    deadline(project), timezone.utc
+                ).isoformat() if project["approved_at"] is not None else None)
+                runs = {row["task_key"]: decode(row, "pr") for row in db.execute(
+                    "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
+                for task in project["tasks"]:
+                    task["run"] = runs.get(task["key"])
+            replays = [decode(row, "baseline", "proposed", "control", "provenance") for row in db.execute(
+                "SELECT * FROM replays ORDER BY created_at DESC, rowid DESC LIMIT 12")]
+        return {"backend": "live" if self.live else "demo", "projects": projects, "replays": replays,
+                "issue_intake_available": self.issue_intake_available(), "profiles": self.profiles.public(),
+                "planner_available": bool(self.live and hasattr(self.live, "plan"))}
+
+    def metrics(self):
+        with self.connect() as db:
+            grouped = {}
+            for table, field in (("projects", "status"), ("runs", "state"), ("events", "kind")):
+                rows = db.execute(f"SELECT {field},COUNT(*) FROM {table} GROUP BY {field}")
+                grouped["event_counts" if table == "events" else table] = dict(rows)
+            check_rows = db.execute("""SELECT COUNT(*) receipts,
+                COALESCE(SUM(json_extract(data,'$.passed')=1),0) passed,
+                COALESCE(SUM(json_extract(data,'$.passed')=0),0) failed,
+                COALESCE(SUM(json_array_length(data,'$.missing_regressions')),0) missing_regressions
+                FROM events WHERE kind='verification'""")
+            stages = [dict(row) for row in db.execute("""SELECT stage,COUNT(*) count,
+                ROUND(AVG(elapsed_ms),1) mean_ms,MAX(elapsed_ms) max_ms
+                FROM (SELECT * FROM stage_samples ORDER BY id DESC LIMIT 10000)
+                GROUP BY stage ORDER BY stage""")]
+            quarantined = db.execute("SELECT 1 FROM runs WHERE worker_fence IS NOT NULL").fetchone() is not None
+            return {
+                **grouped, "checks": dict(check_rows.fetchone()), "stages": stages,
+                "worker": {"active": self.execution_guard.locked(), "last_tick": self.last_tick,
+                           "last_error": ("A worker is quarantined until termination is confirmed"
+                                          if quarantined else self.last_worker_error)},
+            }
+
+    def suggest(self, payload):
+        profile = payload["profile"]
+        self.profiles.require(profile)
+        if not self.live:
+            raise Conflict("Planning inference is available only with an approved live model route")
+        if not self.execution_guard.acquire(blocking=False):
+            raise Conflict("Wait for the active job before requesting a plan")
+        try:
+            with TemporaryDirectory(dir=self.root) as scratch:
+                work = Path(scratch) / "planner"
+                with self.git_guard:
+                    base_sha = self.live.prepare()
+                    self.worktree(work, base_sha)
+                instructions = self.profiles.instructions(profile, "planner")
+                try:
+                    with self.telemetry.planning(self.live.repository, base_sha, self.profiles.signature(profile)):
+                        options = {}
+                        if not self.accounts.fixture:
+                            account = self.accounts.bind()
+                            self.telemetry.record_model(account.route.id)
+
+                            def record_usage(usage):
+                                self.telemetry.record_model(account.route.id, usage)
+
+                            options = {"account": account, "on_usage": record_usage}
+                        return self.live.plan(work, payload, instructions, self.halt.is_set, **options)
+                except AccountPause as error:
+                    raise Conflict(str(error)) from None
+        finally:
+            self.execution_guard.release()
+
+    def issue_intake_available(self):
+        return bool(self.live and self.live.config.get("github_issue_label"))
+
+    def poll_issues(self):
+        with self.connect() as db:
+            row = db.execute("""SELECT * FROM projects WHERE issue_intake=1 AND status='active'
+                AND COALESCE(budget_renewed_at,approved_at) + max_minutes*60 > ? LIMIT 1""", (time.time(),)).fetchone()
+            if not row:
+                return
+            project = decode(row, "tasks")
+            if (
+                len(project["tasks"]) >= project["max_tasks"]
+                or time.time() >= deadline(project)
+            ):
+                return
+            known = {entry["source"] for entry in db.execute(
+                "SELECT source FROM intake WHERE source LIKE 'github:%'")}
+        for issue in self.live.intake_issues():
+            source = f"github:{issue['number']}"
+            key = f"issue-{issue['number']}"
+            if source in known or any(task["key"] == key for task in project["tasks"]):
+                continue
+            try:
+                self.receive(project["id"], source, {
+                    "key": key, "title": issue["title"][:100],
+                    "description": f"{issue['url']}\n\n{issue['body']}"[:4000], "depends": [],
+                }, github=True)
+            except (Conflict, ValueError):
+                break
+
+    def detail(self, run_id):
+        with self.connect() as db:
+            run = self.row(db, "runs", run_id)
+            events = [decode(row, "data") for row in db.execute(
+                "SELECT kind,created_at,message,data FROM events WHERE run_id=? ORDER BY idx", (run_id,)
+            )]
+        diff = ""
+        if run["base_sha"] and run["candidate_sha"]:
+            try:
+                diff = git(self.repo, "diff", "--no-ext-diff", run["base_sha"],
+                           run["candidate_sha"], "--")[:24000]
+            except RuntimeError:
+                pass
+        return {"run": run, "events": events, "preview_diff": diff}
+
+    def worktree(self, destination, sha):
+        git(destination.parent, "clone", "--quiet", "--no-hardlinks", "--no-checkout",
+            str(self.repo), str(destination))
+        git(destination, "checkout", "--quiet", "--detach", sha)
+
+    def account_history(self, db, run):
+        return {row["kind"]: {**json.loads(row["data"]), "message": row["message"], "event_id": row["idx"]}
+                for row in db.execute("""
+            SELECT kind,data,message,idx FROM events WHERE run_id=? AND kind IN ('account_pause','account_resume','account_route')
+            AND json_extract(data,'$.attempt')=? ORDER BY idx
+        """, (run["id"], run["attempt"]))}
+
+    def account_catalog(self, run_id=None):
+        selected = None
+        if run_id:
+            with self.connect() as db:
+                history = self.account_history(db, self.row(db, "runs", run_id))
+            selected = next((history[key]["route_id"] for key in ("account_resume", "account_route", "account_pause")
+                             if key in history), None)
+        if self.accounts.fixture and self.live:
+            return {"selected_route": selected, "accounts": [], "neon": dict(self.accounts.neon)}
+        return self.accounts.catalog(selected)
+
+    def account_binding(self, run):
+        with self.connect() as db:
+            history = self.account_history(db, run)
+        if self.accounts.fixture:
+            if history:
+                raise Conflict("Restore the account configuration before resuming this run")
+            return None
+        options = history.get("account_resume") or history.get("account_route") or history.get("account_pause") or {}
+        account = self.accounts.bind(options.get("route_id"), run_id=run["id"],
+                                     approved_cap_cents=options.get("approved_cap_cents"))
+        if self.update(run, "account_route", "Selected the approved model route",
+                       route_id=account.route.id, snapshot=account.snapshot, attempt=run["attempt"]):
+            self.telemetry.record_model(account.route.id)
+        return account
+
+    def record_model_usage(self, run, account, usage):
+        usage = reported_usage(usage)
+        if account and usage and self.update(
+            run, "model_usage", "Provider reported model usage", route_id=account.route.id,
+            stage=run["state"], round=run["round"], attempt=run["attempt"], usage=usage,
+        ):
+            self.telemetry.record_model(account.route.id, usage)
+
+    def pause_account(self, run, error):
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
+                return
+            # Stop queued siblings at the same project boundary while preserving the current stage.
+            paused = db.execute("UPDATE projects SET status='paused' WHERE id=? AND status='active'",
+                                (run["project_id"],)).rowcount == 1
+            checks = db.execute("""
+                SELECT data FROM events WHERE run_id=? AND kind='verification'
+                AND json_extract(data,'$.candidate_sha')=? ORDER BY idx DESC LIMIT 1
+            """, (run["id"], current["candidate_sha"])).fetchone()
+            previous = self.account_history(db, current).get("account_pause", {})
+            workspace_sha = (error.workspace_sha or
+                             (previous.get("workspace_sha") if previous.get("round") == run["round"] else None) or
+                             current["candidate_sha"] or current["base_sha"])
+            db.execute("UPDATE runs SET state='needs_you',error=?,retry_after=NULL WHERE id=?",
+                       (str(error), run["id"]))
+            self.event(db, run["id"], "account_pause", str(error), route_id=error.snapshot["id"],
+                       reason=error.reason, snapshot=error.snapshot, attempt=run["attempt"], stage=run["state"],
+                       round=run["round"], project_paused=paused, base_sha=current["base_sha"],
+                       candidate_sha=current["candidate_sha"], workspace_sha=workspace_sha,
+                       checks_passed=json.loads(checks["data"])["passed"] if checks else None,
+                       worker_session_url=current["session_url"], next_action="resume_same_stage")
+
+    def resume_account(self, run_id, route_id=None, approved_cap_cents=None):
+        if self.accounts.fixture:
+            raise Conflict("This controller has no authorized account routes")
+        with self.connect() as db:
+            run = self.row(db, "runs", run_id)
+            history = self.account_history(db, run)
+            pause = history.get("account_pause")
+            prior_resume = history.get("account_resume", {}).get("event_id", 0)
+        if run["state"] != "needs_you" or not pause or run["error"] != pause["message"]:
+            raise Conflict("This run is not waiting for an account")
+        if prior_resume > pause["event_id"]:
+            raise Conflict("This account checkpoint has already been resumed")
+        selected = route_id or pause["route_id"]
+        try:
+            account = self.accounts.bind(
+                selected, run_id=run_id, approved_cap_cents=approved_cap_cents,
+                require_recovered=selected == pause["route_id"] and pause["reason"] in {"quota", "quota_unknown"},
+            )
+        except AccountPause as error:
+            raise Conflict(str(error)) from None
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run_id)
+            project = self.row(db, "projects", current["project_id"])
+            if (
+                current["state"] != "needs_you" or current["attempt"] != run["attempt"]
+                or self.account_history(db, current) != history
+                or current["worker_fence"] or project["status"] == "complete"
+            ):
+                raise Conflict("The paused run changed before resuming")
+            if time.time() >= deadline(project):
+                raise Conflict("Renew the project time window before resuming")
+            db.execute("UPDATE runs SET state=?,error=NULL,infra_retries=0,retry_after=NULL WHERE id=?",
+                       (pause["stage"], run_id))
+            if pause["project_paused"] and project["status"] == "paused":
+                db.execute("UPDATE projects SET status='active' WHERE id=?", (project["id"],))
+            self.event(db, run_id, "account_resume", "Operator resumed the same work and selected its route",
+                       route_id=account.route.id, snapshot=account.snapshot, attempt=run["attempt"],
+                       stage=pause["stage"], approved_cap_cents=approved_cap_cents,
+                       workspace_sha=pause["workspace_sha"])
+        self.wakeup.set()
+        return {"id": run_id, "route_id": account.route.id}
+
+    def run_action(self, run_id, action):
+        if action in {"merge", "sync"}:
+            return self.merge_or_sync(run_id, action)
+        if action == "reverify":
+            return self.reverify_takeover(run_id)
+        with self.connect(True) as db:
+            run = self.row(db, "runs", run_id)
+            if run["worker_fence"]:
+                raise Conflict("Restart the controller and confirm worker termination before operating this run")
+            state = run["state"]
+            if action == "retry":
+                if state not in {"needs_you", "taken_over", "cancelled"}:
+                    raise Conflict("Only a stopped run can be retried")
+                history = self.account_history(db, run)
+                pause = history.get("account_pause")
+                if (state == "needs_you" and pause
+                        and history.get("account_resume", {}).get("event_id", 0) < pause["event_id"]):
+                    raise Conflict("Resume this paused model route to preserve its checkpoint")
+                if self.row(db, "projects", run["project_id"])["status"] == "complete":
+                    raise Conflict("Create a new plan to restart a completed project")
+                db.execute("""UPDATE runs SET state='queued', round=0, stop_action=NULL, error=NULL,
+                    base_sha=NULL, candidate_sha=NULL, budget_stage=NULL, retry_after=NULL,
+                    infra_retries=0, attempt=attempt+1 WHERE id=?""", (run_id,))
+                self.event(db, run_id, "retry", "Retry requested")
+            else:
+                if state not in (WORKING - {"stopping", "publish"}) | {"needs_you"}:
+                    raise Conflict("This run has no active work to stop")
+                if action == "takeover" and not run["base_sha"]:
+                    raise Conflict("Wait for the run to pin a base before taking over")
+                db.execute("UPDATE runs SET state='stopping', stop_action=? WHERE id=?", (action, run_id))
+                self.event(db, run_id, "stop", "Waiting for the worker to stop", action=action)
+        self.wakeup.set()
+        return {"id": run_id}
+
+    def dependencies(self, db, project, task):
+        branch = self.live.base_branch if self.live else f"demo/{project['id']}"
+        if not self.live:
+            if git(self.repo, "branch", "--list", branch) == "":
+                try:
+                    git(self.repo, "branch", branch, "demo-base")
+                except RuntimeError:
+                    if git(self.repo, "branch", "--list", branch) == "":
+                        raise
+        open_parents = []
+        for dependency in task["depends"]:
+            row = db.execute("SELECT * FROM runs WHERE project_id=? AND task_key=?",
+                             (project["id"], dependency)).fetchone()
+            if not row:
+                return None
+            parent = decode(row, "pr")
+            if parent["state"] == "merged":
+                continue
+            if not project["stack"] or parent["state"] != "draft":
+                return None
+            open_parents.append(parent)
+        if len(open_parents) > 1:
+            return None
+        if open_parents:
+            parent = open_parents[0]
+            return parent["pr"]["head"], parent["candidate_sha"]
+        return branch, None
+
+    def next_run(self):
+        with self.connect(True) as db:
+            if db.execute("SELECT 1 FROM runs WHERE worker_fence IS NOT NULL").fetchone():
+                return None
+            for row in db.execute("""SELECT runs.* FROM runs JOIN projects ON runs.project_id=projects.id
+                WHERE runs.state IN ('queued','build','verify','review','publish','stopping')
+                ORDER BY (runs.state='stopping') DESC, (runs.state!='queued') DESC, runs.rowid"""):
+                run = decode(row, "pr")
+                project = self.row(db, "projects", run["project_id"])
+                if run["state"] == "stopping":
+                    return run, project, None, None
+                if project["status"] != "active" and (
+                    project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]
+                ):
+                    continue
+                task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
+                if time.time() >= deadline(project):
+                    return run, project, task, None
+                if run["retry_after"] is not None and time.time() < run["retry_after"]:
+                    continue
+                dep = self.dependencies(db, project, task) if run["state"] == "queued" else None
+                if run["state"] != "queued" or dep:
+                    return run, project, task, dep
+        return None
+
+    def update(self, run, kind, message, *, fields=None, require_expired=False, **data):
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
+                return False
+            if require_expired and time.time() < deadline(self.row(db, "projects", run["project_id"])):
+                return False
+            if fields:
+                if fields.get("state", run["state"]) != run["state"]:
+                    fields = {"infra_retries": 0, "retry_after": None, **fields}
+                clause = ",".join(f"{key}=?" for key in fields)
+                db.execute(f"UPDATE runs SET {clause} WHERE id=?", (*fields.values(), run["id"]))
+            self.event(db, run["id"], kind, message, **data)
+            return True
+
+    def interrupted(self, run):
+        if self.halt.is_set():
+            return True
+        with self.connect() as db:
+            current = self.row(db, "runs", run["id"])
+            project = self.row(db, "projects", run["project_id"])
+            return (
+                current["state"] != run["state"] or current["attempt"] != run["attempt"]
+                or time.time() >= deadline(project)
+            )
+
+    def takeover_path(self, run_id, attempt=0):
+        name = f"{run_id}-{attempt}" if attempt else run_id
+        return self.root / "workspaces" / name
+
+    def stop_run(self, run):
+        takeover = run["stop_action"] == "takeover"
+        state = "taken_over" if takeover else "cancelled"
+        data = {}
+        if takeover:
+            with self.connect() as db:
+                pause = self.account_history(db, run).get("account_pause", {})
+                questions = self.question_events(db, run)
+                candidate_event = db.execute("SELECT MAX(idx) FROM events WHERE run_id=? AND kind='candidate'",
+                                             (run["id"],)).fetchone()[0] or 0
+                transferred = db.execute("""SELECT idx,data FROM events WHERE run_id=? AND kind='takeover_saved'
+                    AND json_extract(data,'$.attempt')=? ORDER BY idx DESC LIMIT 1""",
+                    (run["id"], run["attempt"])).fetchone()
+            saved = [(pause.get("event_id", 0), self.build_checkpoint(run, pause))]
+            saved.extend((item["idx"], item["data"]["workspace_sha"]) for item in questions
+                         if item["kind"] == "question")
+            if transferred:
+                saved.append((transferred["idx"], json.loads(transferred["data"])["workspace_sha"]))
+            checkpoint = max((item for item in saved if item[1] and item[0] > candidate_event),
+                             default=(0, None))[1]
+            source = checkpoint or run["candidate_sha"] or run["base_sha"]
+        else:
+            source = None
+        if source:
+            path = self.takeover_path(run["id"], run["attempt"])
+            path.parent.mkdir(exist_ok=True)
+            with self.git_guard:
+                if not path.exists():
+                    with TemporaryDirectory(dir=path.parent) as scratch:
+                        work = Path(scratch) / "snapshot"
+                        self.worktree(work, source)
+                        work.rename(path)
+            data["workspace"] = str(path)
+        self.update(run, state, "Worker stopped. No automated writes remain.",
+                    fields={"state": state}, **data)
+
+    def reverify_takeover(self, run_id):
+        with self.publish_guard, self.git_guard:
+            with self.connect() as db:
+                run = self.row(db, "runs", run_id)
+                if self.row(db, "projects", run["project_id"])["status"] == "complete":
+                    raise Conflict("Create a new plan to restart a completed project")
+                handback = db.execute("""SELECT json_extract(data,'$.workspace') AS workspace FROM events
+                    WHERE run_id=? AND kind='taken_over' ORDER BY idx DESC LIMIT 1""", (run_id,)).fetchone()
+            work = self.takeover_path(run_id, run["attempt"])
+            if handback and handback["workspace"] and Path(handback["workspace"]).name == run_id:
+                work = self.takeover_path(run_id)
+            if run["state"] != "taken_over" or not (work / ".git").is_dir():
+                raise Conflict("Take over a pinned run before submitting an edited workspace")
+            git(work, "add", "--all")
+            if git(work, "status", "--porcelain"):
+                git(work, "commit", "-m", "Operator changes for Factory verification")
+            snapshot = git(work, "rev-parse", "HEAD")
+            git(work, "merge-base", "--is-ancestor", run["base_sha"], snapshot)
+            if snapshot == run["base_sha"]:
+                raise Conflict("The workspace has no changes to verify")
+            ref = f"refs/heads/evidence/{run_id}/takeover-{run['attempt']}-{snapshot[:12]}"
+            git(work, "push", str(self.repo), f"HEAD:{ref}")
+            self.update(run, "candidate", "Operator submitted a new candidate for verification", fields={
+                "state": "verify", "candidate_sha": snapshot, "error": None,
+                "attempt": run["attempt"] + 1, "stop_action": None,
+            }, candidate_sha=snapshot, resume="operator")
+        self.wakeup.set()
+        return {"id": run_id}
+
+    def step(self):
+        if not self.execution_guard.acquire(blocking=False):
+            return False
+        try:
+            return self.locked_step()
+        finally:
+            self.execution_guard.release()
+
+    def locked_step(self):
+        item = self.next_run()
+        if not item:
+            return False
+        run, project, task, dep = item
+        started = time.monotonic()
+        try:
+            with self.telemetry.stage(run, project) as span:
+                try:
+                    self.advance(run, project, task, dep)
+                except Interrupted:
+                    outcome = "interrupted"
+                except AccountPause as exc:
+                    outcome = "account_paused"
+                    self.pause_account(run, exc)
+                except WorkerFenceError as exc:
+                    outcome = "quarantined"
+                    with self.connect(True) as db:
+                        db.execute("""UPDATE runs SET state='needs_you',worker_fence=?,error=?
+                            WHERE id=?""", (exc.fence_scope, str(exc)[:1500], run["id"]))
+                        db.execute("""UPDATE projects SET status='paused'
+                            WHERE id=? AND status='active'""", (run["project_id"],))
+                        self.event(db, run["id"], "worker_fence", "Worker termination could not be confirmed")
+                except Exception as exc:
+                    if getattr(exc, "retryable", False) and run["infra_retries"] < 2:
+                        count = run["infra_retries"] + 1
+                        delay = (8, 25)[count - 1]
+                        outcome = "retry"
+                        self.update(run, "infra_retry", f"Temporary service failure. Retrying in {delay} seconds",
+                                    fields={"infra_retries": count, "retry_after": time.time() + delay},
+                                    reason=str(exc)[:500], retry=count, stage=run["state"])
+                    else:
+                        outcome = "needs_you"
+                        self.update(run, "error", "Stage stopped for operator review",
+                                    fields={"state": "needs_you", "error": str(exc)[:1500]})
+                else:
+                    outcome = "recorded"
+                if span and span.is_recording():
+                    with self.connect() as db:
+                        current = self.row(db, "runs", run["id"])
+                    self.telemetry.stage_result(span, current, project, outcome)
+        finally:
+            with self.connect(True) as db:
+                db.execute("INSERT INTO stage_samples(stage,elapsed_ms) VALUES(?,?)",
+                           (run["state"], round((time.monotonic() - started) * 1000)))
+        return True
+
+    def advance(self, run, project, task, dep):
+        stage = run["state"]
+        if stage == "stopping":
+            self.stop_run(run)
+        elif time.time() >= deadline(project):
+            if stage == "publish" and self.live and self.recover_expired_publication(run, project, task):
+                return
+            self.update(run, "budget", BUDGET_ERROR, require_expired=True, fields={
+                "state": "needs_you", "error": BUDGET_ERROR, "budget_stage": stage})
+        elif self.profiles.signature(project["profile"]) != (
+            project["profile_signature"] or Profiles().signature("default")
+        ):
+            self.update(run, "profile_changed", "Approved skill configuration has changed", fields={
+                "state": "needs_you", "error": "Start a new plan to approve the current skill profile"})
+        elif project["chat_snapshot"] and self.approval_context_changed(project["chat_snapshot"]):
+            self.update(run, "approval_changed", "The approved repository, base branch, or checks changed", fields={
+                "state": "needs_you", "error": "Start a new plan to approve the current repository and checks"})
+        elif stage == "queued":
+            branch, pinned = dep
+            with self.git_guard:
+                snapshot = project["chat_snapshot"]
+                approved = snapshot["base_sha"] if snapshot and not task["depends"] else None
+                root_sha = self.live.prepare() if self.live and not (pinned or approved) else None
+                base = pinned or approved or root_sha or git(self.repo, "rev-parse", "--verify", f"refs/heads/{branch}")
+            self.update(run, "pinned", "Pinned the approved plan and base commit",
+                        fields={"base_sha": base, "base_branch": branch, "state": "build"},
+                        plan_revision=project["approved_revision"], base_sha=base, base_branch=branch,
+                        profile=project["profile"], profile_signature=project["profile_signature"])
+        elif stage == "build":
+            self.build(run, project, task, self.account_binding(run))
+        elif stage == "verify":
+            self.verify(run, task)
+        elif stage == "review":
+            self.review(run, project, task, self.account_binding(run))
+        elif stage == "publish":
+            with self.publish_guard:
+                if self.interrupted(run):
+                    raise Interrupted()
+                self.publish(run, project, task)
+
+    def approval_context_changed(self, snapshot):
+        current = self.repository_receipt()
+        return any(snapshot.get(name) != current[name] for name in ("label", "base_branch", "checks_sha256"))
+
+    @staticmethod
+    def build_checkpoint(run, pause):
+        if (pause.get("stage") == "build" and pause.get("round") == run["round"]
+                and pause.get("candidate_sha") == run["candidate_sha"]):
+            return pause.get("workspace_sha")
+        return None
+
+    def question_events(self, db, run):
+        return [decode(row, "data") for row in db.execute("""
+            SELECT idx,kind,data FROM events WHERE run_id=? AND kind IN ('question','answer')
+              AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
+            ORDER BY idx
+        """, (run["id"], run["attempt"], run["round"]))]
+
+    def answer_question(self, run_id, question_id, answer):
+        with self.connect(True) as db:
+            run = self.row(db, "runs", run_id)
+            history = self.question_events(db, run)
+            if (run["state"] != "needs_you" or run["error"] != QUESTION_ERROR or run["worker_fence"]
+                    or not history or history[-1]["kind"] != "question"
+                    or history[-1]["data"]["question_id"] != question_id):
+                raise Conflict("This question is no longer awaiting an answer")
+            project = self.row(db, "projects", run["project_id"])
+            if project["status"] not in {"active", "paused"} or time.time() >= deadline(project):
+                raise Conflict("The project is stopped or its time window needs renewal")
+            db.execute("UPDATE runs SET state='build', error=NULL WHERE id=?", (run_id,))
+            self.event(db, run_id, "answer", "Operator answered. Work can continue.",
+                       question_id=question_id, answer=answer,
+                       round=run["round"], attempt=run["attempt"])
+        self.wakeup.set()
+
+    def save_checkpoint(self, work, run, name):
+        git(work, "add", "--all")
+        if not git(work, "status", "--porcelain"):
+            return None
+        git(work, "commit", "-m", "Retain partial Factory workspace")
+        commit = git(work, "rev-parse", "HEAD")
+        ref = f"refs/heads/evidence/{run['id']}/{name}-{commit}"
+        git(work, "push", str(self.repo), f"HEAD:{ref}")
+        return commit
+
+    def takeover_requested(self, run):
+        with self.connect() as db:
+            current = self.row(db, "runs", run["id"])
+        return (current["state"] == "stopping" and current["stop_action"] == "takeover"
+                and current["attempt"] == run["attempt"])
+
+    def capture_takeover(self, work, run, checkpoint=None):
+        if not self.takeover_requested(run):
+            return
+        checkpoint = checkpoint or self.save_checkpoint(work, run, "takeover")
+        if checkpoint:
+            with self.connect(True) as db:
+                current = self.row(db, "runs", run["id"])
+                if (current["state"] == "stopping" and current["stop_action"] == "takeover"
+                        and current["attempt"] == run["attempt"]):
+                    self.event(db, run["id"], "takeover_saved", "Retained the fenced worker workspace",
+                               workspace_sha=checkpoint, attempt=run["attempt"])
+
+    def build(self, run, project, task, account=None):
+        managed = getattr(self.live, "omnigent", None)
+        with TemporaryDirectory(dir=self.root) as scratch:
+            work = Path(scratch) / "builder"
+            previous = run["candidate_sha"] if self.live else None
+            pause = {}
+            with self.connect() as db:
+                questions = self.question_events(db, run)
+                if account:
+                    pause = self.account_history(db, run).get("account_pause", {})
+            checkpoint = self.build_checkpoint(run, pause)
+            if questions and questions[-1]["kind"] == "answer":
+                asked, answer = questions[-2:]
+                if not checkpoint or asked["idx"] > pause.get("event_id", 0):
+                    checkpoint = asked["data"]["workspace_sha"]
+            else:
+                asked = answer = None
+            with self.git_guard:
+                self.worktree(work, checkpoint or previous or run["base_sha"])
+            if self.live:
+                detail = self.detail(run["id"])
+                instructions = {"task": task, "feedback": [e["data"] for e in detail["events"]
+                    if e["kind"] in {"review", "challenge", "verification"}][-5:]}
+                investigation = (project.get("chat_snapshot") or {}).get("investigation")
+                if investigation and investigation["commit"] == run["base_sha"]:
+                    instructions["investigation"] = investigation
+                if checkpoint and checkpoint not in {run["base_sha"], previous}:
+                    instructions["resume_from"] = {
+                        "workspace_commit": checkpoint,
+                        "next_action": "Inspect the retained edits, finish the approved task, and report an outcome.",
+                    }
+                if answer:
+                    instructions["operator_decision"] = {
+                        "question": asked["data"]["question"], "answer": answer["data"]["answer"],
+                    }
+                prompt = self.profiles.instructions(project["profile"], "builder") + "\n\n" + json_dump(instructions)
+                def on_session(url):
+                    self.update(run, "session", "Opened a native Omnigent worker session",
+                                fields={"session_url": url}, url=url,
+                                round=run["round"], attempt=run["attempt"])
+
+                try:
+                    options = {"account": account} if account else {}
+                    if managed:
+                        options["capture_interrupted"] = lambda: self.takeover_requested(run)
+                    result = self.live.build(work, task, prompt, lambda: self.interrupted(run),
+                                             on_session=on_session, **options)
+                except AccountPause as error:
+                    error.workspace_sha = self.save_checkpoint(work, run, "checkpoint")
+                    if managed:
+                        self.capture_takeover(work, run, checkpoint=error.workspace_sha)
+                    raise
+                except Interrupted:
+                    if managed:
+                        self.capture_takeover(work, run)
+                    raise
+                self.record_model_usage(run, account, result.get("usage"))
+            else:
+                demo.apply_patch(work, task["key"], run["round"])
+                result = {}
+            if self.interrupted(run):
+                if managed:
+                    self.capture_takeover(work, run)
+                raise Interrupted()
+            reply = result.get("reply") or {}
+            question = reply.get("question") if isinstance(reply, dict) else None
+            if project.get("source_session") and isinstance(question, str) and question.strip():
+                if len(questions) >= 6:
+                    self.update(run, "needs_you", "The worker used its three questions for this review round",
+                                fields={"state": "needs_you", "error": "Worker question limit reached"})
+                    return
+                saved = self.save_checkpoint(work, run, "question") or git(work, "rev-parse", "HEAD")
+                recorded = self.update(run, "question", QUESTION_ERROR, fields={"state": "needs_you", "error": QUESTION_ERROR},
+                                       question=question.strip()[:500], question_id=uuid4().hex[:12],
+                                       workspace_sha=saved, round=run["round"], attempt=run["attempt"])
+                if not recorded and managed:
+                    self.capture_takeover(work, run, checkpoint=saved)
+                return
+            git(work, "add", "--all")
+            if previous and checkpoint in {None, previous} and not git(work, "status", "--porcelain") and result.get("rebuttal"):
+                self.update(run, "rebuttal", "Builder contested a finding with the candidate unchanged",
+                            fields={"state": "verify"}, candidate_sha=previous,
+                            rebuttal=result["rebuttal"], round=run["round"])
+                return
+            if previous or (checkpoint and checkpoint != run["base_sha"]):
+                git(work, "reset", "--soft", run["base_sha"])
+            git(work, "commit", "-m", run["title"])
+            sha = git(work, "rev-parse", "HEAD")
+            # A killed worker may have pushed an object before recording the candidate.
+            ref = f"refs/heads/evidence/{run['id']}/{run['attempt']}-{run['round']}-{sha[:12]}"
+            git(work, "push", str(self.repo), f"HEAD:{ref}")
+            recorded = self.update(run, "candidate", "Builder produced a candidate commit", fields={
+                "candidate_sha": sha, "session_url": result.get("session_url"), "state": "verify"},
+                candidate_sha=sha, round=run["round"])
+            if not recorded and managed:
+                self.capture_takeover(work, run, checkpoint=sha)
+
+    def demo_checks(self, workspace, task, cancel=lambda: False):
+        checks = []
+        for name, check in demo.CHECKS[task["key"]]:
+            code, output = execute([sys.executable, "-c", check], cwd=workspace,
+                                   timeout=10, interrupted=cancel)
+            checks.append({"name": name, "command": check, "code": code, "output": output})
+        return checks
+
+    def verify(self, run, task):
+        check = self.live.verify if self.live else self.demo_checks
+        with TemporaryDirectory(dir=self.root) as scratch:
+            path = Path(scratch)
+            base, candidate = path / "base", path / "candidate"
+            with self.git_guard:
+                self.worktree(base, run["base_sha"])
+                self.worktree(candidate, run["candidate_sha"])
+            cancel = lambda: self.interrupted(run)
+            baseline = check(base, task, cancel)
+            observed = check(candidate, task, cancel)
+        if not observed or len(observed) != len(baseline):
+            raise RuntimeError("Verifier did not return a complete check set")
+        absent = [c["name"] for c in baseline if c.get("expected_base_failure") and
+                  (c["code"] == 0 or c["expected_base_failure"] not in c["output"])]
+        passed = not absent and all(c["code"] == 0 for c in observed)
+        fields = {"state": "review"}
+        if absent:
+            fields = {"state": "needs_you", "error": "Base did not fail as specified: " + ", ".join(absent)}
+        self.update(run, "verification", "Independent verification recorded", fields=fields,
+                    base_sha=run["base_sha"], candidate_sha=run["candidate_sha"], base=baseline,
+                    candidate=observed, passed=passed, missing_regressions=absent)
+
+    def review(self, run, project, task, account=None):
+        events = self.detail(run["id"])["events"]
+        receipt = next(e["data"] for e in reversed(events)
+                       if e["kind"] == "verification" and e["data"]["candidate_sha"] == run["candidate_sha"])
+        if self.live:
+            with TemporaryDirectory(dir=self.root) as scratch:
+                work = Path(scratch) / "reviewer"
+                with self.git_guard:
+                    self.worktree(work, run["candidate_sha"])
+                rebuttal = next((e["data"]["rebuttal"] for e in reversed(events)
+                                 if e["kind"] == "rebuttal" and e["data"]["round"] == run["round"]), None)
+                prior = [e["data"] for e in events if e["kind"] == "challenge"][-3:]
+                evidence = {"task": task, "rebuttal": rebuttal, "prior_challenges": prior, **receipt}
+                prompt = self.profiles.instructions(project["profile"], "reviewer") + "\n\n" + json_dump(evidence)
+                def on_session(url):
+                    self.update(run, "session", "Opened a read-only Omnigent reviewer session",
+                                url=url, role="reviewer", round=run["round"], attempt=run["attempt"])
+
+                options = {"account": account, "on_session": on_session} if account else {}
+                finding = self.live.critique(work, task, prompt, lambda: self.interrupted(run), **options)
+                self.record_model_usage(run, account, finding.pop("usage", None))
+        else:
+            finding = demo.critique(task["key"], receipt["candidate"])
+        checks_failed = not receipt["passed"]
+        if checks_failed and finding["verdict"] == "accept":
+            finding = {"verdict": "challenge", "finding": "One or more mandatory checks failed"}
+        blocked = checks_failed or finding["verdict"] != "accept"
+        fields = {"state": "publish"}
+        message = "Reviewer accepted the candidate and required checks passed"
+        if blocked:
+            message = "Reviewer challenged the candidate"
+            index = finding.get("check")
+            if type(index) is int and 0 <= index < len(receipt["candidate"]):
+                check = self.live.verify if self.live else self.demo_checks
+                with TemporaryDirectory(dir=self.root) as scratch:
+                    work = Path(scratch) / "challenge"
+                    with self.git_guard:
+                        self.worktree(work, run["candidate_sha"])
+                    finding["reproduction"] = check(work, task, lambda: self.interrupted(run))[index]
+            operator_candidate = any(
+                event["kind"] == "candidate" and event["data"].get("resume") == "operator"
+                and event["data"].get("candidate_sha") == run["candidate_sha"]
+                for event in events
+            )
+            if not operator_candidate and run["round"] < project["max_rounds"]:
+                fields = {"state": "build", "round": run["round"] + 1}
+                message += " and requested another round"
+            else:
+                fields = {"state": "needs_you", "error": finding["finding"]}
+                message += " and the review budget was exhausted"
+        self.update(run, "challenge" if blocked else "review", message, fields=fields,
+                    candidate_sha=run["candidate_sha"], round=run["round"], **finding)
+
+    def demo_publish(self, run, branch):
+        with self.connect(True) as db:
+            row = db.execute("SELECT receipt FROM demo_drafts WHERE run_id=?", (run["id"],)).fetchone()
+            if row:
+                receipt = json.loads(row["receipt"])
+                receipt.update(base=run["base_branch"], head=branch, commit=run["candidate_sha"], state="open")
+                db.execute("UPDATE demo_drafts SET receipt=? WHERE run_id=?", (json_dump(receipt), run["id"]))
+                return receipt
+            number = db.execute("SELECT COALESCE(MAX(number),0)+1 FROM demo_drafts").fetchone()[0]
+            receipt = {"url": f"/?run={run['id']}", "number": number, "title": run["title"], "state": "open",
+                       "base": run["base_branch"], "head": branch, "commit": run["candidate_sha"],
+                       "ci": "Demo publisher"}
+            db.execute("INSERT INTO demo_drafts VALUES(?,?,?)", (number, run["id"], json_dump(receipt)))
+            return receipt
+
+    def publish(self, run, project, task):
+        branch = f"factory/{project['id']}/{task['key']}"
+        if self.live:
+            body = f"Factory run: {run['id']}\n\nPlan revision {project['approved_revision']}\n\n"
+            body += f"Verified candidate: `{run['candidate_sha']}`\n\n{task['description']}"
+            events = self.detail(run["id"])["events"]
+            checks = next(e["data"]["candidate"] for e in reversed(events)
+                          if e["kind"] == "verification" and e["data"]["candidate_sha"] == run["candidate_sha"])
+            body += "\n\nRequired checks passed:\n" + "\n".join(f"- {check['name']}" for check in checks)
+            prior_intent = next((e["data"] for e in reversed(events) if e["kind"] == "publish_intent"), None)
+
+            def record_intent(intent):
+                if not self.update(run, "publish_intent", "Recorded the verified draft publication intent", **intent):
+                    raise Interrupted()
+
+            def require_budget():
+                if self.interrupted(run):
+                    raise Interrupted()
+
+            receipt = self.live.publish(self.repo, branch, run["base_branch"], run["candidate_sha"],
+                                        run["title"], body, run["id"], base_sha=run["base_sha"],
+                                        previous_sha=(run["pr"] or {}).get("commit"),
+                                        prior_intent=prior_intent, on_intent=record_intent,
+                                        before_write=require_budget)
+            receipt = self.native_review(receipt, run["pr"])
+        else:
+            receipt = self.demo_publish(run, branch)
+        self.update(run, "draft", "Draft is ready for human review", fields={
+            "state": "draft", "pr": json_dump(receipt)}, **receipt)
+
+    def recover_expired_publication(self, run, project, task):
+        with self.connect() as db:
+            row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='publish_intent'
+                ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+        if row is None or self.halt.is_set():
+            return False
+        intent = json.loads(row["data"])
+        expected = {"branch": f"factory/{project['id']}/{task['key']}", "candidate_sha": run["candidate_sha"],
+                    "base": run["base_branch"], "base_sha": run["base_sha"]}
+        if any(intent.get(key) != value for key, value in expected.items()):
+            return False
+        try:
+            receipt = self.live.recover_published_draft(intent, run["id"])
+        except (RuntimeError, ValueError):
+            return False
+        if receipt is None:
+            return False
+        return self.update(run, "draft", "Recovered the existing draft after the work window expired", fields={
+            "state": "draft", "pr": json_dump(receipt),
+        }, **receipt, recovered_after_budget=True)
+
+    def native_review(self, receipt, previous):
+        runner = getattr(self.live, "omnigent", None)
+        if runner is None or not getattr(runner, "review_session_id", None):
+            return receipt
+        previous = previous or {}
+        if previous.get("url") == receipt["url"] and previous.get("review_session_url"):
+            return {**receipt, "review_session_url": previous["review_session_url"],
+                    "review_session_id": previous["review_session_id"]}
+        if receipt["state"] != "open":
+            return receipt
+        try:
+            return {**receipt, **runner.attach_pr(receipt["url"])}
+        except Exception:
+            return {**receipt, "review_error": "Draft published. Native review attachment needs attention."}
+
+    def merge_or_sync(self, run_id, action):
+        with self.publish_guard, self.git_guard:
+            with self.connect() as db:
+                run = self.row(db, "runs", run_id)
+                project = self.row(db, "projects", run["project_id"])
+            if run["state"] != "draft" or not run["pr"]:
+                raise Conflict("This task has no draft to review")
+            if self.live:
+                if action != "sync":
+                    raise Conflict("Merge in GitHub, then sync the draft here")
+                receipt = self.live.status(run["pr"])
+                merged = receipt["state"] == "merged"
+                if (
+                    receipt.get("commit") and receipt["commit"] != run["candidate_sha"]
+                    or receipt["state"] == "closed"
+                ):
+                    stale_receipt = {**run["pr"], "ci": "stale"}
+                    self.update(run, "stale", "GitHub draft head changed outside Factory", fields={
+                        "state": "needs_you", "error": "Draft closed or GitHub head changed outside Factory",
+                        "pr": json_dump(stale_receipt),
+                    })
+                    with self.connect(True) as db:
+                        self.invalidate_children(db, project, run["task_key"])
+                    return {"id": run_id}
+                if receipt["state"] == "open" and (
+                    receipt["base"] != run["base_branch"] or receipt["base_sha"] != run["base_sha"]
+                ):
+                    stale_receipt = {**receipt, "ci": "stale"}
+                    self.update(run, "stale", STALE_BASE_ERROR, fields={
+                        "state": "needs_you", "error": STALE_BASE_ERROR, "pr": json_dump(stale_receipt),
+                    })
+                    with self.connect(True) as db:
+                        self.invalidate_children(db, project, run["task_key"])
+                    return {"id": run_id}
+                receipt = self.native_review(receipt, run["pr"])
+                if receipt == run["pr"]:
+                    return {"id": run_id}
+            else:
+                if action != "merge":
+                    raise Conflict("Use the demo merge action")
+                branch = f"demo/{project['id']}"
+                if run["base_branch"] != branch:
+                    raise Conflict("Merge the parent draft and reverify this child first")
+                with TemporaryDirectory(dir=self.root) as scratch:
+                    work = Path(scratch) / "merge"
+                    old = git(self.repo, "rev-parse", f"refs/heads/{branch}")
+                    if old != run["base_sha"]:
+                        task = next(item for item in project["tasks"] if item["key"] == run["task_key"])
+                        if project["chat_snapshot"] and not task["depends"]:
+                            self.update(run, "stale", "The base moved. Approve a fresh plan to continue.", fields={
+                                "state": "needs_you", "error": STALE_BASE_ERROR,
+                            })
+                        else:
+                            with self.connect(True) as db:
+                                self.stale(db, run, "The main branch advanced. Rebuilding against the new base.")
+                        return {"id": run_id}
+                    self.worktree(work, old)
+                    git(work, "merge", "--ff-only", run["candidate_sha"])
+                    git(self.repo, "update-ref", f"refs/heads/{branch}", run["candidate_sha"], old)
+                receipt = {**run["pr"], "state": "merged", "merge_commit_sha": run["candidate_sha"]}
+                merged = True
+            with self.connect(True) as db:
+                current = self.row(db, "runs", run_id)
+                if current["state"] != "draft":
+                    raise Conflict("Draft state changed. Refresh and try again.")
+                db.execute("UPDATE runs SET state=?,pr=? WHERE id=?",
+                           ("merged" if merged else "draft", json_dump(receipt), run_id))
+                self.event(db, run_id, "merged" if merged else "ci", "Draft merged" if merged else "GitHub status refreshed",
+                           **receipt)
+                if merged:
+                    self.invalidate_children(db, project, run["task_key"])
+                    if project["mode"] == "pr" and not db.execute(
+                        "SELECT 1 FROM runs WHERE project_id=? AND state!='merged'", (project["id"],)
+                    ).fetchone():
+                        db.execute("UPDATE projects SET status='complete' WHERE id=?", (project["id"],))
+        self.wakeup.set()
+        return {"id": run_id}
+
+    def stale(self, db, run, message):
+        complete = self.row(db, "projects", run["project_id"])["status"] == "complete"
+        db.execute("""UPDATE runs SET state=?,error=?,base_sha=NULL,candidate_sha=NULL,
+            round=0, infra_retries=0, retry_after=NULL, attempt=attempt+1 WHERE id=?""",
+                   ("needs_you" if complete else "queued", message if complete else None, run["id"]))
+        self.event(db, run["id"], "stale", message)
+
+    def invalidate_children(self, db, project, parent_key):
+        descendants = {parent_key}
+        for task in project["tasks"]:
+            if not descendants.intersection(task["depends"]):
+                continue
+            descendants.add(task["key"])
+            row = db.execute("SELECT * FROM runs WHERE project_id=? AND task_key=?",
+                             (project["id"], task["key"])).fetchone()
+            if row and (row["state"] not in TERMINAL | {"queued", "stopping", "needs_you"}
+                        or row["error"] == STALE_BASE_ERROR and row["base_branch"] != (
+                            self.live.base_branch if self.live else f"demo/{project['id']}"
+                        )):
+                self.stale(db, decode(row, "pr"), "A prerequisite merged. Old evidence is stale.")
+
+    def replay(self, run_id=None):
+        if not run_id and not self.live:
+            return self.record_replay(None)
+        if not self.execution_guard.acquire(blocking=False):
+            raise Conflict("Wait for the active stage before starting a replay")
+        try:
+            return self.record_replay(run_id)
+        finally:
+            self.execution_guard.release()
+
+    def recorded_candidates(self, run_id):
+        detail = self.detail(run_id)
+        run = detail["run"]
+        if run["state"] not in {"draft", "merged", "needs_you"} or not run["candidate_sha"]:
+            raise Conflict("Choose a settled run with candidate evidence")
+        with self.connect() as db:
+            project = self.row(db, "projects", run["project_id"])
+        task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
+        receipts = [
+            event["data"] for event in detail["events"]
+            if event["kind"] == "verification" and event["data"]["base_sha"] == run["base_sha"]
+        ]
+        if len({receipt["candidate_sha"] for receipt in receipts}) < 2 or (
+            receipts[-1]["candidate_sha"] != run["candidate_sha"]
+        ):
+            raise Conflict("Replay needs at least two verified candidates on the current base")
+        baseline = next((receipt for receipt in receipts if (
+            receipt["candidate_sha"] != run["candidate_sha"] and not receipt["passed"]
+        )), receipts[0])
+        if baseline["candidate_sha"] == run["candidate_sha"]:
+            baseline = next(receipt for receipt in receipts if receipt["candidate_sha"] != run["candidate_sha"])
+        control = [check for check in baseline["base"] if check["code"] == 0 and not check.get("expected_base_failure")]
+        return {
+            "task": task, "run": run, "project": project, "control": control,
+            "baseline": baseline, "proposed": receipts[-1],
+        }
+
+    def record_replay(self, run_id):
+        if run_id:
+            case = self.recorded_candidates(run_id)
+            task, run, project = case["task"], case["run"], case["project"]
+            versions = (case["baseline"]["candidate_sha"], case["proposed"]["candidate_sha"])
+            check = self.live.verify if self.live else self.demo_checks
+            base = run["base_sha"]
+            snapshot = project.get("chat_snapshot") or {}
+            if snapshot.get("checks_sha256") and (
+                snapshot["checks_sha256"] != self.repository_receipt()["checks_sha256"]
+            ):
+                raise Conflict("The approved verifier configuration changed since this run")
+            provenance = {
+                "kind": "retained_run", "run_id": run_id, "base_sha": base,
+                "project_id": project["id"], "source_session": project["source_session"],
+                "approved_revision": project["approved_revision"],
+                "profile_sha256": project.get("profile_signature"),
+                "checks_sha256": snapshot.get("checks_sha256"),
+            }
+            expected = case["control"]
+        elif self.live:
+            raise Conflict("Choose a run with multiple verified candidates to compare")
+        else:
+            case = run = project = None
+            task, versions, check = demo.TASKS[0], (0, 2), self.demo_checks
+            base = git(self.repo, "rev-parse", "refs/heads/demo-base")
+            provenance = {"kind": "demo_fixture", "base_sha": base}
+            expected = [
+                {"name": name, "command": command}
+                for name, command in demo.CHECKS[task["key"]] if name == "preserve non-empty totals"
+            ]
+        replay_id = uuid4().hex[:12]
+        with self.telemetry.replay(replay_id, run, project) as span:
+            results, control = self.replay_checks(check, task, versions, base, expected, case)
+            replay = {
+                "id": replay_id, "case_name": task["title"] if run_id else "Preserve non-empty order totals",
+                "created_at": iso(), "baseline": results[0], "proposed": results[1],
+                "control": control, "provenance": provenance,
+            }
+            with self.connect(True) as db:
+                db.execute("""INSERT INTO replays(id,case_name,created_at,baseline,proposed,control,provenance)
+                    VALUES(?,?,?,?,?,?,?)""", (
+                        replay["id"], replay["case_name"], replay["created_at"],
+                        *(json_dump(replay[key]) for key in ("baseline", "proposed", "control", "provenance")),
+                    ))
+            if span and span.is_recording():
+                span.set_attributes({
+                    "factory.commit.base_sha": base,
+                    "factory.replay.baseline.passed": results[0]["passed"],
+                    "factory.replay.proposed.passed": results[1]["passed"],
+                    "factory.replay.control.status": control["status"],
+                })
+        return replay
+
+    def replay_checks(self, check, task, versions, base, expected, case):
+        results = []
+        with TemporaryDirectory(dir=self.root) as scratch:
+            for label, revision in zip(("baseline", "proposed"), versions):
+                folder = Path(scratch) / label
+                with self.git_guard:
+                    self.worktree(folder, revision if case else base)
+                if not case:
+                    demo.apply_patch(folder, task["key"], revision)
+                checks = check(folder, task, self.halt.is_set)
+                if not checks or (case and (
+                    {check_identity(item) for item in checks}
+                    != {check_identity(item) for item in case[label]["candidate"]}
+                )):
+                    raise Conflict("The verifier no longer returns the recorded check set")
+                results.append({"passed": sum(c["code"] == 0 for c in checks),
+                                "total": len(checks), "checks": checks,
+                                "candidate_sha": revision if case else None})
+            if not expected:
+                return results, {"status": "unavailable", "base_sha": base}
+            folder = Path(scratch) / "control"
+            with self.git_guard:
+                self.worktree(folder, base)
+            actual = {check_identity(item): item for item in check(folder, task, self.halt.is_set)}
+            matched = [actual.get(check_identity(item)) for item in expected]
+            missing = [item["name"] for item, result in zip(expected, matched) if result is None]
+            control_checks = [item for item in matched if item is not None]
+            green = sum(item["code"] == 0 for item in control_checks)
+            control = {"status": "passed" if green == len(expected) else "failed", "base_sha": base,
+                       "checks": control_checks, "passed": green, "total": len(expected), "missing": missing}
+        return results, control
+
+    def propose_improvement(self, replay_id):
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM replays WHERE id=?", (replay_id,)).fetchone()
+        if not row:
+            raise KeyError("Unknown replay")
+        replay = decode(row, "baseline", "proposed", "control", "provenance")
+        baseline = {check["name"] for check in replay["baseline"]["checks"] if check["code"] == 0}
+        proposed = {check["name"] for check in replay["proposed"]["checks"] if check["code"] == 0}
+        gains, losses = sorted(proposed - baseline), sorted(baseline - proposed)
+        control_status = (replay["control"] or {}).get("status", "unavailable")
+        if losses or not gains or control_status != "passed":
+            title = "Investigate the replay results"
+            task_title = "Reproduce unresolved checks"
+            recommendation = (
+                "Investigate failing checks or missing control evidence before promoting any change. "
+                "Record a reproducible cause and repeat the comparison."
+            )
+        else:
+            title = "Preserve the verified improvement"
+            task_title = "Add a replay regression fixture"
+            recommendation = (
+                "Use the improved checks as a regression fixture. Retain the passing control "
+                "and rerun both cases before promoting the change."
+            )
+        evidence = f"Replay {replay_id}\nNewly passing: {', '.join(gains) or 'none'}\n"
+        evidence += f"New regressions: {', '.join(losses) or 'none'}\nClean control: {control_status}"
+        if (source := replay["provenance"]):
+            evidence += f" on {source['base_sha']}"
+        if (candidate := replay["proposed"].get("candidate_sha")):
+            evidence += f"\nProposed commit: {candidate}"
+        return self.create({
+            "title": title, "goal": f"{recommendation}\n\n{evidence}"[:4000], "mode": "plan",
+            "tasks": [{
+                "key": "evaluate-replay", "title": task_title,
+                "description": recommendation, "depends": [],
+            }],
+        })
+
+    def loop(self):
+        while not self.halt.is_set():
+            self.last_tick = iso()
+            try:
+                advanced = self.step()
+                self.last_worker_error = None
+                if self.issue_intake_available() and time.monotonic() >= self.next_intake:
+                    self.next_intake = time.monotonic() + 90
+                    self.poll_issues()
+                if self.live and not advanced and time.monotonic() >= self.next_sync:
+                    self.next_sync = time.monotonic() + 60
+                    with self.connect() as db:
+                        drafts = [row["id"] for row in db.execute("""SELECT runs.id FROM runs
+                            JOIN projects ON projects.id=runs.project_id
+                            WHERE runs.state='draft' AND projects.status='active'
+                            ORDER BY runs.rowid""")]
+                    for run_id in drafts:
+                        if self.halt.is_set():
+                            break
+                        try:
+                            self.merge_or_sync(run_id, "sync")
+                        except (Conflict, RuntimeError):
+                            import logging
+                            logging.warning("Unable to refresh GitHub status for run %s", run_id)
+            except Exception:
+                import logging
+                logging.exception("Controller could not acquire or advance work")
+                self.last_worker_error = "Worker loop could not advance or refresh work"
+                advanced = False
+            self.wakeup.wait(self.demo_delay if advanced else 0.8)
+            self.wakeup.clear()
+
+    def recover_fences(self, scopes):
+        with self.connect(True) as db:
+            for scope in scopes:
+                for row in db.execute("SELECT id FROM runs WHERE worker_fence=?", (scope,)):
+                    db.execute("UPDATE runs SET worker_fence=NULL WHERE id=?", (row["id"],))
+                    self.event(db, row["id"], "worker_recovered", "Startup confirmed orphan worker termination")
+
+    def check_worker_runtime(self, fingerprint):
+        with self.connect() as db:
+            previous = db.execute("SELECT fingerprint, clean FROM worker_runtime WHERE id=1").fetchone()
+            if previous is not None:
+                if fingerprint is None:
+                    raise RuntimeError("Restore the live configuration or use separate Factory demo data")
+                if previous["fingerprint"] != fingerprint and not previous["clean"]:
+                    raise RuntimeError(
+                        "The worker runtime changed after an unclean shutdown. "
+                        "Restore the previous runtime and stop Factory cleanly."
+                    )
+            elif fingerprint is not None and db.execute("""
+                SELECT 1 FROM runs WHERE worker_fence IS NOT NULL OR state IN ('build','verify','review','publish','stopping')
+            """).fetchone():
+                raise RuntimeError(
+                    "The previous Factory release has interrupted work. "
+                    "Reconcile it on its original runtime before upgrading."
+                )
+
+    def record_worker_runtime(self, fingerprint, *, clean):
+        with self.connect(True) as db:
+            db.execute("""INSERT INTO worker_runtime (id, fingerprint, clean) VALUES (1,?,?)
+                ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,clean=excluded.clean""",
+                       (fingerprint, clean))

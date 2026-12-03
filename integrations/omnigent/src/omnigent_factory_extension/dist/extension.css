@@ -1,0 +1,21 @@
+:root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; }
+:root[data-theme=light] { color-scheme: light; }
+:root[data-theme=dark] { color-scheme: dark; }
+body { margin: 0; color: CanvasText; background: Canvas; }
+main { max-width: 780px; margin: 0 auto; padding: 32px clamp(14px, 4vw, 36px); }
+header, .toolbar, li { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+h1, h2 { margin: 0; font-weight: 650; }
+h1 { font-size: 2rem; letter-spacing: -.04em; }
+h2 { font-size: 1rem; }
+p { margin: 8px 0 0; opacity: .84; }
+section { margin-top: 20px; padding: 16px; border: 1px solid color-mix(in srgb, CanvasText 17%, Canvas); border-radius: 12px; }
+button { flex: none; color: inherit; background: transparent; font: inherit; cursor: pointer; border: 1px solid color-mix(in srgb, CanvasText 23%, Canvas); border-radius: 8px; padding: 5px 9px; }
+button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+button:disabled { opacity: .54; cursor: progress; }
+.primary { background: #386652; border-color: #386652; color: white; }
+ul { list-style: none; padding: 0; margin: 8px 0 0; }
+li { padding: 6px 0; border-top: 1px solid color-mix(in srgb, CanvasText 12%, Canvas); }
+.session { flex: 1; border-color: transparent; text-align: start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session:hover { text-decoration: underline; }
+.badge, output { opacity: .77; font-size: .86rem; }
+output { display: block; margin: 8px 0; }

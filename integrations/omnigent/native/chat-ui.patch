@@ -2727,10 +2727,11 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..d1383ff
+index 0000000..0976988
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,555 @@
++import { useState } from "react";
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -2934,10 +2935,8 @@ index 0000000..d1383ff
 +  const selected = projectId
 +    ? projects.find((p) => p.id === projectId)
 +    : projects.find((p) => runId && p.tasks.some((task) => task.run?.id === runId));
-+  const chat =
-+    params.get("chat") ??
-+    selected?.source_session ??
-+    projects.find((p) => nativeSessionPath(p.source_session))?.source_session;
++  const [initialSource, setInitialSource] = useState<string>();
++  const chat = params.get("chat") ?? selected?.source_session ?? initialSource;
 +  const sources = Array.from(
 +    new Set(
 +      [chat, ...projects.map((p) => p.source_session)].filter(
@@ -2945,6 +2944,10 @@ index 0000000..d1383ff
 +      ),
 +    ),
 +  );
++  // Pin the first usable board source before mounting its editable task thread.
++  if (board && view === "overview" && chat == null && sources.length > 0) {
++    setInitialSource(sources[0]);
++  }
 +  const pickedRun = selected?.tasks.find((t) => t.run?.id === params.get("run"))?.run;
 +  const detail = useQuery({
 +    queryKey: ["factory-board-run", selected?.id, pickedRun?.id],

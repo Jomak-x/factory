@@ -4,7 +4,8 @@ import re
 from contextlib import nullcontext
 
 ID = re.compile(r"[A-Za-z0-9_-]{1,150}")
-SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+GIT_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+SHA256_DIGEST = re.compile(r"[0-9a-f]{64}")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 USAGE_ATTRIBUTES = {
     "input_tokens": "gen_ai.usage.input_tokens",
@@ -25,11 +26,11 @@ def attributes_for(run, project):
     for name, value, pattern in (
         ("factory.chat.session_id", project.get("source_session"), ID),
         ("factory.repository", snapshot.get("label"), REPOSITORY),
-        ("factory.plan.checks_sha256", snapshot.get("checks_sha256"), SHA),
-        ("factory.plan.profile_sha256", project.get("profile_signature"), SHA),
-        ("factory.commit.base_sha", run.get("base_sha") or snapshot.get("base_sha"), SHA),
-        ("factory.commit.candidate_sha", run.get("candidate_sha"), SHA),
-        ("factory.pull_request.head_sha", pr.get("commit"), SHA),
+        ("factory.plan.checks_sha256", snapshot.get("checks_sha256"), SHA256_DIGEST),
+        ("factory.plan.profile_sha256", project.get("profile_signature"), SHA256_DIGEST),
+        ("factory.commit.base_sha", run.get("base_sha") or snapshot.get("base_sha"), GIT_OBJECT_ID),
+        ("factory.commit.candidate_sha", run.get("candidate_sha"), GIT_OBJECT_ID),
+        ("factory.pull_request.head_sha", pr.get("commit"), GIT_OBJECT_ID),
     ):
         if isinstance(value, str) and pattern.fullmatch(value):
             attributes[name] = value
@@ -94,8 +95,8 @@ class Telemetry:
             name: value
             for name, value, pattern in (
                 ("factory.repository", repository, REPOSITORY),
-                ("factory.commit.base_sha", base_sha, SHA),
-                ("factory.plan.profile_sha256", profile_sha, SHA),
+                ("factory.commit.base_sha", base_sha, GIT_OBJECT_ID),
+                ("factory.plan.profile_sha256", profile_sha, SHA256_DIGEST),
             )
             if isinstance(value, str) and pattern.fullmatch(value)
         }

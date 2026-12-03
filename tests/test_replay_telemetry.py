@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from factory.engine import Controller
+from factory.telemetry import Telemetry
 
 
 class TraceRecorder:
@@ -39,6 +40,43 @@ class TraceSpan:
 
     def set_attributes(self, attributes):
         self.attributes.update(attributes)
+
+
+class DigestTracingTests(unittest.TestCase):
+    def test_stage_and_planning_require_sha256_digests(self):
+        with patch.dict("os.environ", clear=True):
+            telemetry = Telemetry()
+        recorder = TraceRecorder()
+        telemetry.tracer = recorder
+        repository = "owner/repo"
+        for value, is_object_id, is_digest in (
+            ("a" * 40, True, False),
+            ("b" * 64, True, True),
+            ("g" * 64, False, False),
+        ):
+            with self.subTest(value=value):
+                project = {
+                    "chat_snapshot": {"label": repository, "checks_sha256": value},
+                    "profile_signature": value,
+                }
+                run = {
+                    "project_id": "project", "id": "run", "attempt": 1, "round": 1,
+                    "state": "build", "base_sha": value, "candidate_sha": value,
+                    "pr": {"commit": value},
+                }
+                with telemetry.stage(run, project) as stage:
+                    telemetry.stage_result(stage, run, project, "recorded")
+                with telemetry.planning(repository, value, value) as planning:
+                    pass
+                for span in (stage, planning):
+                    self.assertEqual(span.attributes["factory.repository"], repository)
+                    self.assertEqual(span.attributes.get("factory.commit.base_sha"), value if is_object_id else None)
+                    self.assertEqual(span.attributes.get("factory.plan.profile_sha256"), value if is_digest else None)
+                self.assertEqual(
+                    stage.attributes.get("factory.plan.checks_sha256"), value if is_digest else None,
+                )
+                for attribute in ("factory.commit.candidate_sha", "factory.pull_request.head_sha"):
+                    self.assertEqual(stage.attributes.get(attribute), value if is_object_id else None)
 
 
 class ReplayTracingTests(unittest.TestCase):

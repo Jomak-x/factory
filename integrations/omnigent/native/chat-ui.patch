@@ -878,7 +878,7 @@ index 0000000..e062de7
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..7560b05
+index 0000000..efd3959
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
 @@ -0,0 +1,426 @@
@@ -931,7 +931,7 @@ index 0000000..7560b05
 +};
 +
 +export function factoryRunLabel(run: FactoryRun, draftChanged: boolean) {
-+  return draftChanged && run.state !== "stale"
++  return draftChanged && run.state === "draft"
 +    ? "PR changed after verification"
 +    : (RUN_LABELS[run.state] ?? run.state.replaceAll("_", " "));
 +}
@@ -1006,7 +1006,7 @@ index 0000000..7560b05
 +  const prUrl = githubDraftUrl(run);
 +  const reviewable =
 +    !draftChanged &&
-+    (run.state === "draft" || run.state === "merged") &&
++    run.state === "draft" &&
 +    verificationForCandidate(run)?.data?.passed === true;
 +  const review = useMutation({
 +    mutationKey: ["factory-native-review", chatId, run.id, run.candidate_sha, run.base_sha],

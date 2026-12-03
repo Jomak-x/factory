@@ -102,5 +102,44 @@ def check_pr_observations(page, source, project, url, head, base):
             expect(selected.get_by_text(changed, exact=True)).to_be_visible()
             seed([changed_head, base_only, matched])
             expect(selected.get_by_text("Draft ready", exact=True)).to_be_visible()
+        # A merged run is history. A later read of the same PR may legitimately see a new base.
+        source_run = project["tasks"][0]["run"]
+        original_pr = source_run["pr"]
+        try:
+            for entry in (source_run, run):
+                entry.update(state="merged", pr={**original_pr, "state": "merged"})
+            page.goto(path)
+            expect(phase).to_contain_text("Merged")
+            seed([changed_base, head_only])
+            expect(phase).to_have_text("Merged")
+            page.locator("summary").filter(has_text="Factory work").click()
+            expect(picker_row).to_contain_text("Merged")
+            activity.get_by_role("button", name="Run details", exact=True).click()
+            panel = page.get_by_test_id("factory-chat-side-panel")
+            expect(panel.get_by_text("Merged", exact=True)).to_be_visible()
+            for records, expected in (
+                ([changed_base, head_only], "Merged"),
+                ([changed_base, head_only, matched], "Merged · Verified " + head[:12]),
+            ):
+                seed(records)
+                expect(phase).to_have_text(expected)
+                for scope in (activity, panel):
+                    expect(scope.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+                    expect(scope.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+            seed([changed_base, head_only])
+            for extension in ("jomak.factory", "jomak.factory-board"):
+                navigate(f'/extensions/{extension}/home?project={project["id"]}&run={run["id"]}')
+                selected = page.get_by_role("heading", name=run["title"], exact=True).last.locator("..")
+                expect(selected.get_by_text("Merged", exact=True)).to_be_visible()
+                expect(link).to_contain_text("Merged")
+        finally:
+            for entry in (source_run, run):
+                entry.update(state="draft", pr=original_pr)
+        page.goto(path)
+        expect(phase).to_have_text(verified)
+        seed([changed_base, head_only])
+        expect(phase).to_have_text(changed)
+        seed([changed_base, head_only, matched])
+        expect(activity.get_by_role("button", name="Open review", exact=True)).to_be_visible()
     finally:
         page.unroute(board_api)

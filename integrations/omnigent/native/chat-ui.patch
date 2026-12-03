@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..670e570
+index 0000000..46f0b54
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,826 @@
+@@ -0,0 +1,847 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -104,6 +104,7 @@ index 0000000..670e570
 +  FactoryReviewLink,
 +  FactoryRunStatus,
 +  factoryRunLabel,
++  currentFactoryReceipt,
 +  isActiveRun,
 +  useFactoryDraftIssue,
 +} from "./FactoryChatRuns";
@@ -137,6 +138,8 @@ index 0000000..670e570
 +  select: (project: string, run: string | undefined, openerId: string) => void;
 +  run?: FactoryRun;
 +  unavailable?: string;
++  refreshFailed: boolean;
++  retryState: () => void;
 +}
 +
 +interface PlanEdit {
@@ -161,17 +164,18 @@ index 0000000..670e570
 +
 +/** A compact, live receipt inside the source chat, above its native composer. */
 +export function FactoryChatActivity({ onDiscuss }: { onDiscuss: (receipt: string) => boolean }) {
++  const client = useQueryClient();
 +  const activity = useContext(ChatActivityContext);
 +  const run = activity?.run;
 +  const draftIssue = useFactoryDraftIssue(activity?.demo ? undefined : activity?.chatId, run);
 +  if (!activity) return null;
-+  const { project, show, chatId, demo, open } = activity;
-+  const evidence = run && verificationForCandidate(run);
-+  const attention = run && runAttention(run);
++  const { project, show, chatId, demo, open, refreshFailed } = activity;
++  const evidence = !refreshFailed && run ? verificationForCandidate(run) : undefined;
++  const attention = !refreshFailed && run && runAttention(run);
 +  const discussion =
-+    !draftIssue && project && run && factoryDiscussionReceipt(project, run, demo);
++    !refreshFailed && !draftIssue && project && run && factoryDiscussionReceipt(project, run, demo);
 +  const worker = run && nativeSessionPath(run.session_url);
-+  const phase = run
++  const phase = refreshFailed ? "Factory status unconfirmed" : run
 +    ? factoryRunLabel(run, draftIssue)
 +    : project?.approved_revision
 +      ? "Plan approved"
@@ -213,7 +217,7 @@ index 0000000..670e570
 +              >
 +                {p.title}
 +                {r && " · " + r.title} ·{" "}
-+                {r
++                {refreshFailed ? "Status unconfirmed" : r
 +                  ? <FactoryRunStatus run={r} chatId={demo ? undefined : chatId} />
 +                  : p.approved_revision === null
 +                    ? "Awaiting approval"
@@ -269,7 +273,8 @@ index 0000000..670e570
 +              </p>
 +            )}
 +          </div>
-+          {run && (
++          {refreshFailed && <Button type="button" size="sm" variant="outline" onClick={activity.retryState}>Retry refresh</Button>}
++          {!refreshFailed && run && (
 +            <FactoryReviewLink run={run} projectId={project.id} chatId={chatId} demo={demo} draftIssue={draftIssue} />
 +          )}
 +          {discussion && (
@@ -278,14 +283,17 @@ index 0000000..670e570
 +              size="sm"
 +              variant="ghost"
 +              onClick={() => {
-+                if (!onDiscuss(discussion)) toast.error("The chat draft is unavailable.");
++                const current = currentFactoryReceipt(client, chatId, project.id, run);
++                if (!current || factoryDiscussionReceipt(current.project, current.run, current.demo) !== discussion)
++                  toast.error("Factory status changed. Refresh to discuss this run.");
++                else if (!onDiscuss(discussion)) toast.error("The chat draft is unavailable.");
 +              }}
 +              className="min-h-9 md:min-h-0"
 +            >
 +              <MessageSquareIcon className="size-3.5" /> Discuss in chat
 +            </Button>
 +          )}
-+          {worker && run && isActiveRun(run) && (
++          {!refreshFailed && worker && run && isActiveRun(run) && (
 +            <Button asChild variant="ghost" size="sm">
 +              <Link to={worker}>
 +                Worker <ArrowUpRightIcon className="size-3.5" />
@@ -392,6 +400,11 @@ index 0000000..670e570
 +      return factoryChatRequest(chatId, action);
 +    },
 +    onSuccess: async (next) => {
++      // Only a successful owner refresh may restore proof after the state poll failed.
++      if (queryClient.getQueryState(queryKey)?.status === "error") {
++        await state.refetch();
++        return;
++      }
 +      await queryClient.cancelQueries({ queryKey, exact: true });
 +      queryClient.setQueryData(queryKey, next);
 +    },
@@ -560,6 +573,13 @@ index 0000000..670e570
 +              void queryClient.invalidateQueries({ queryKey, exact: true });
 +            }}
 +          />
++        </div>
++      ) : state.isError ? (
++        <div className="space-y-2 p-4">
++          {project && <p>{project.title}</p>}
++          {run && <h3 className="font-medium">{run.title}</h3>}
++          <p role="alert">Factory status unconfirmed. {state.error.message}</p>
++          <Button type="button" size="sm" variant="outline" onClick={() => void state.refetch()}>Retry refresh</Button>
 +        </div>
 +      ) : (
 +        <>
@@ -843,6 +863,7 @@ index 0000000..670e570
 +
 +  const activity: ChatActivity | null = supported && chatId ? {
 +    chatId, demo, open, show, project, projects: supported.projects, run, unavailable,
++    refreshFailed: state.isError, retryState: () => void state.refetch(),
 +    select: (id, nextRun, trigger) => {
 +      show(trigger);
 +      chooseProject(id, nextRun);
@@ -888,11 +909,11 @@ index 0000000..670e570
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..6cbb615
+index 0000000..4b4aee1
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,483 @@
-+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+@@ -0,0 +1,491 @@
++import { type QueryClient, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
 +import {
 +  ArrowUpRightIcon,
@@ -993,6 +1014,22 @@ index 0000000..6cbb615
 +
 +class FactoryReviewRevisionError extends Error {}
 +
++/** Recheck the owner and exact receipt at the moment a handoff uses it. */
++export function currentFactoryReceipt(client: QueryClient, chat: string, projectId: string, displayed: FactoryRun) {
++  if (useChatStore.getState().conversationId !== chat) return undefined;
++  const snapshot = client.getQueryState<FactoryChatState>(["factory-chat", chat]);
++  if (snapshot?.status !== "success" || snapshot.fetchFailureCount || !snapshot.data) return undefined;
++  const project = snapshot.data.projects.find(entry => entry.id === projectId);
++  const run = project?.tasks.find(task => task.run?.id === displayed.id)?.run;
++  const url = run && githubDraftUrl(run);
++  if (!project || !run || run.state !== displayed.state || run.base_sha !== displayed.base_sha ||
++      run.candidate_sha !== displayed.candidate_sha || url?.toLowerCase() !== githubDraftUrl(displayed)?.toLowerCase() ||
++      verificationForCandidate(run)?.data?.passed !== true) return undefined;
++  const demo = snapshot.data.backend === "demo";
++  const known = !demo && url ? client.getQueryData<Observations>(observationKey(chat, url)) : undefined;
++  return draftIssueFor(run, known ?? {}) ? undefined : { project, run, demo };
++}
++
 +export function FactoryReviewLink({
 +  run,
 +  projectId,
@@ -1027,15 +1064,7 @@ index 0000000..6cbb615
 +  function stillReviewable(target: object | null) {
 +    if (!target || target !== selection.current || !prUrl || useChatStore.getState().conversationId !== chatId)
 +      return false;
-+    const snapshot = client.getQueryState<FactoryChatState>(["factory-chat", chatId]);
-+    const current = snapshot?.data?.projects.find(project => project.id === projectId)
-+      ?.tasks.find(task => task.run?.id === run.id)?.run;
-+    if (snapshot?.status !== "success" || !current || current.state !== "draft" ||
-+        current.base_sha !== run.base_sha || current.candidate_sha !== run.candidate_sha ||
-+        githubDraftUrl(current)?.toLowerCase() !== prUrl.toLowerCase() ||
-+        verificationForCandidate(current)?.data?.passed !== true) return false;
-+    const known = client.getQueryData<Observations>(observationKey(chatId, prUrl)) ?? {};
-+    return !draftIssueFor(current, known);
++    return run.state === "draft" && !!currentFactoryReceipt(client, chatId, projectId, run);
 +  }
 +  const review = useMutation({
 +    mutationKey: ["factory-native-review", chatId, run.id, run.candidate_sha, run.base_sha],
@@ -2833,10 +2862,10 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..10add03
+index 0000000..34e1262
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,596 @@
 +import { useState } from "react";
 +import { hashKey, useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
@@ -2952,6 +2981,7 @@ index 0000000..10add03
 +    queryFn: ({ signal }) =>
 +      source ? factoryChatRequest(source, { action: "state" }, signal) : null,
 +    enabled: !!source,
++    retry: false,
 +    refetchInterval: 5000,
 +  });
 +  const standalone = useQuery({
@@ -2959,6 +2989,7 @@ index 0000000..10add03
 +    queryFn: async ({ signal }) =>
 +      (await factoryBoard({ operation: "getRun", id: run.id }, signal, new Set())) as RunDetail,
 +    enabled: !source,
++    retry: false,
 +    refetchInterval: 5000,
 +  });
 +  const detail = standalone.data;
@@ -3024,6 +3055,7 @@ index 0000000..10add03
 +          : await factoryBoard(input, signal, new Set())
 +      ) as BoardData;
 +    },
++    retry: false,
 +    refetchInterval: 5000,
 +  });
 +  const replay = useMutation({
@@ -3079,6 +3111,7 @@ index 0000000..10add03
 +        : await factoryBoard(input, signal, new Set())) as RunDetail;
 +    },
 +    enabled: !!pickedRun,
++    retry: false,
 +    refetchInterval: 5000,
 +  });
 +  const health = useQuery({
@@ -3134,12 +3167,19 @@ index 0000000..10add03
 +  const run = enriched ?? pickedRun;
 +  const changed = useFactoryDraftIssue(selected?.source_session, run ?? undefined);
 +  const evidence = enriched && !changed && verificationForCandidate(enriched);
-+  if (unavailable) {
++  if (unavailable || snapshot.isError) {
 +    return (
 +      <main data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
 +        className="mx-auto max-w-4xl space-y-3 px-4 pt-16">
 +        <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
-+        <p role="status">{snapshot.isPending ? "Loading Factory work…" : snapshot.error?.message ?? unavailable}</p>
++        {snapshot.isError ? (
++          <>
++            {selected && <p>{selected.title}</p>}
++            {pickedRun && <h2>{pickedRun.title}</h2>}
++            <p role="alert">Factory status unconfirmed. {snapshot.error.message}</p>
++            <Button type="button" size="sm" variant="outline" onClick={() => void snapshot.refetch()}>Retry refresh</Button>
++          </>
++        ) : <p role="status">{snapshot.isPending ? "Loading Factory work…" : unavailable}</p>}
 +        <Link className="inline-flex min-h-9 items-center underline" to={
 +          board ? "/extensions/jomak.factory-board/home" : "/extensions/jomak.factory/home"
 +        }>Back to overview</Link>

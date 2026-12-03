@@ -9,7 +9,7 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import uvicorn
@@ -21,6 +21,7 @@ from omnigent.inner.codex_executor import populate_codex_skills_from_bundle
 from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.types import EvaluationContext, Phase, PolicyAction
 from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.server.routes._sessions import orchestration
 from omnigent.spec import load
 from omnigent_factory_extension.firstmate_ledger import MAX_EVENTS, MAX_TAIL_BYTES, read_fleet_activity
 from omnigent_factory_extension.firstmate_policy import AUTO_REQUESTED, check_firstmate_scope
@@ -144,6 +145,52 @@ class FirstmateBundleTest(unittest.TestCase):
 
 
 class FirstmatePolicyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_proxy_enforces_the_planning_profile_before_dispatch(self):
+        spec = load(BUNDLE, expand_env=False)
+        policy = FunctionPolicy(spec.guardrails.policies[0], check_firstmate_scope)
+        store = Mock()
+
+        async def evaluate(session_id, _spec, _store, _conversation, context):
+            engine = PolicyEngine(
+                policies=[policy], label_defs={}, ask_timeout=60,
+                conversation_id=session_id, initial_labels={}, conversation_store=store,
+            )
+            return engine, await engine.evaluate(context)
+
+        with (
+            patch.dict(os.environ, {"FACTORY_FIRSTMATE_SOURCE_SESSION": CHAT}),
+            patch.object(orchestration, "_load_agent_spec_for_session", return_value=spec),
+            patch.object(orchestration, "_evaluate_policy_with_fresh_engine", side_effect=evaluate),
+        ):
+            for session_id, name, arguments, allowed in (
+                (CHAT, "sys_session_rename", {"title": "Fixture"}, False),
+                (CHAT, "sys_space_create", {"name": "Fixture"}, False),
+                (CHAT, "sys_cancel_task", {}, False),
+                (CHAT, "unrelated__search", {}, False),
+                (CHAT, "load_skill", {"name": "unrelated-skill"}, False),
+                (CHAT, "load_skill", {}, False),
+                (OTHER_CHAT, "load_skill", {"name": SKILL_NAME}, True),
+                (CHAT, TOOL, {"proposal": PROPOSAL}, True),
+                (CHAT, f"factory__{TOOL}", {"proposal": PROPOSAL}, True),
+                (CHAT, FLEET_TOOL, {}, True),
+                (CHAT, f"factory__{FLEET_TOOL}", {}, True),
+                (OTHER_CHAT, f"factory__{TOOL}", {"proposal": PROPOSAL}, False),
+                (OTHER_CHAT, f"factory__{FLEET_TOOL}", {}, False),
+            ):
+                with self.subTest(session_id=session_id, name=name, arguments=arguments):
+                    execute = AsyncMock(return_value={"result": {"content": []}})
+                    response = await orchestration._handle_mcp_tools_call(
+                        1, session_id, {"name": name, "arguments": arguments},
+                        store, Mock(), None, execute_tool=execute,
+                    )
+                    payload = json.loads(response.body)
+                    if allowed:
+                        self.assertIn("result", payload)
+                        execute.assert_awaited_once_with(arguments)
+                    else:
+                        execute.assert_not_awaited()
+                        self.assertIn("Denied by policy", payload["error"]["message"])
+
     async def test_user_can_stage_one_auto_plan_only_in_bound_chat(self):
         with patch.dict(os.environ, {"FACTORY_FIRSTMATE_SOURCE_SESSION": CHAT}):
             spec = load(BUNDLE, expand_env=False)

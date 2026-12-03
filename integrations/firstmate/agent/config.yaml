@@ -27,6 +27,7 @@ tool_groups:
   user_inbox: false
   memory: false
   files: false
+  # Older hosts require this name. The guardrail also covers newer framework tools.
   gadgets: false
 guardrails:
   policies:

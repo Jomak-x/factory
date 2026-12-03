@@ -14,7 +14,7 @@ FLEET_TOOLS = {"factory__firstmate_fleet_status", "firstmate_fleet_status"}
 
 
 def check_firstmate_scope(event: PolicyEvent) -> PolicyResponse:
-    """Scope plan staging and fleet activity to the owner-configured chat."""
+    """Allow Firstmate planning tools and bind Factory actions to the configured chat."""
     phase = event.get("type")
     context = event.get("context") or {}
     chat = context.get("conversation_id") or ""
@@ -29,16 +29,26 @@ def check_firstmate_scope(event: PolicyEvent) -> PolicyResponse:
         return {"result": "ALLOW", "state_updates": [
             {"key": AUTO_REQUESTED, "action": "set", "value": auto},
         ]}
-    target = event.get("target")
-    if phase != "tool_call" or target not in STAGE_TOOLS | FLEET_TOOLS:
+    if phase != "tool_call":
         return {"result": "ALLOW"}
+
+    target = event.get("target")
+    data = event.get("data")
+    arguments = data.get("arguments") if isinstance(data, dict) else None
+    if (
+        target == "load_skill"
+        and isinstance(arguments, dict)
+        and arguments.get("name") == "diagnostic-reasoning"
+    ):
+        return {"result": "ALLOW"}
+    if not isinstance(target, str) or target not in STAGE_TOOLS | FLEET_TOOLS:
+        return {"result": "DENY", "reason": "This tool is outside the Firstmate planning profile."}
+
     if not in_scope:
         return {"result": "DENY", "reason": "Use the operator-bound Firstmate chat for this tool."}
     if target in FLEET_TOOLS:
         return {"result": "ALLOW"}
 
-    data = event.get("data")
-    arguments = data.get("arguments") if isinstance(data, dict) else None
     proposal = arguments.get("proposal") if isinstance(arguments, dict) else None
     if isinstance(proposal, dict) and proposal.get("auto_flag") == "/auto":
         if (event.get("session_state") or {}).get(AUTO_REQUESTED) is not True:

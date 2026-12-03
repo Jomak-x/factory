@@ -31,7 +31,7 @@ const statusLabels = {
   planning: ["Plan", "blue"], active: ["Active", "green"], paused: ["Paused", "amber"],
   complete: ["Complete", "green"], queued: ["Queued", "slate"], build: ["Building", "blue"],
   verify: ["Verifying", "blue"], review: ["Reviewing", "blue"], publish: ["Publishing", "blue"],
-  draft: ["Draft PR", "green"], merged: ["Merged", "green"], needs_you: ["Needs you", "amber"],
+  awaiting_ci: ["Awaiting required CI", "amber"], draft: ["Draft PR", "green"], merged: ["Merged", "green"], needs_you: ["Needs you", "amber"],
   stopping: ["Stopping", "amber"], taken_over: ["Taken over", "amber"], cancelled: ["Cancelled", "slate"],
   waiting: ["Waiting", "slate"], planned: ["Planned", "slate"], failed: ["Failed", "red"],
   blocked: ["Blocked", "amber"], held: ["Held", "amber"],
@@ -297,7 +297,7 @@ function runList() {
   const all = runs().map(item => ({...item, ...taskPosition(item.project, item.task)}));
   const matched = all.filter(({status}) => state.filter === "all" || (state.filter === "active" ? active.has(status) : status === state.filter));
   const filters = [["all", "All runs"], ["active", "Running"], ["queued", "Queued"], ["blocked", "Blocked"],
-    ["held", "Held"], ["needs_you", "Needs you"], ["draft", "Draft PRs"], ["merged", "Merged"], ["cancelled", "Cancelled"]];
+    ["held", "Held"], ["awaiting_ci", "Awaiting CI"], ["needs_you", "Needs you"], ["draft", "Draft PRs"], ["merged", "Merged"], ["cancelled", "Cancelled"]];
   const controls = `<label><span class="sr-only">Filter runs</span><select id="run-filter">${filters.map(([value, label]) =>
     `<option value="${value}"${state.filter === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>`;
   const rows = matched.map(({run, task, project, status, reason}) =>
@@ -571,6 +571,11 @@ function confirmApproval(project) {
         ? "The demo uses real Git commits and checks. Draft publication is simulated."
         : "The controller may publish verified draft PRs within this project scope."}</p>`}
       ${project.mode === "auto" && state.data.issue_intake_available ? `<p class="help">Labeled GitHub issue intake is ${project.issue_intake ? "enabled" : "disabled"}.</p>` : ""}
+      ${!planOnly && state.data.required_ci?.length ? `<fieldset><legend>Required GitHub checks</legend>
+        <ul>${state.data.required_ci.map(rule => `<li>${esc(rule.name)} · App ${esc(rule.app_id)}</li>`).join("")}</ul>
+        <p>Failed checks may use the approved repair rounds.</p></fieldset>` : ""}
+      ${project.routing ? `<fieldset><legend>Codex subscription models</legend>${Object.entries(project.routing.roles).map(([role, choice]) =>
+        `<p>${esc(role === "repair" ? "One repair round" : role)} · ${esc(choice.model)} (${esc(choice.route)})</p>`).join("")}</fieldset>` : ""}
       ${profile && !planOnly ? `<fieldset><legend>Execution profile</legend><p>${esc(profile.title || profile.id)}</p>${skillsMarkup(profile)}</fieldset>` : ""}
       <p class="form-error" role="alert"></p>
       <div class="form-actions">${button("Cancel", "close-dialog")}<button class="button button-primary" type="submit">${planOnly ? "Approve revision" : "Approve and start"}</button></div>
@@ -658,14 +663,15 @@ function inspectorContent() {
     : null;
   if (workspace) controls.push(btn("Verify edited workspace", "reverify", "primary"));
   if (run.state === "draft" && state.data.backend === "demo") controls.push(btn("Demo merge", "merge", "primary"));
-  if (run.state === "draft" && state.data.backend === "live") controls.push(btn("Sync GitHub", "sync"));
+  if (["draft", "awaiting_ci"].includes(run.state) && state.data.backend === "live") controls.push(btn("Sync GitHub", "sync"));
   const pr = run.pr;
   const receipt = state.data.backend === "demo" && pr ? `/api/drafts/${encodeURIComponent(run.id)}` : null;
   const prUrl = state.data.backend === "live" ? linkUrl(pr?.url) : null;
   const sessionUrl = linkUrl(run.session_url);
   const nativeSession = host ? sessionId(run.session_url) : null;
-  const reviewUrl = linkUrl(pr?.review_session_url);
-  const nativeReview = host && (pr?.review_session_id || sessionId(pr?.review_session_url));
+  const reviewable = !pr?.ci_required || (pr.ci === "passed" && pr.commit === run.candidate_sha);
+  const reviewUrl = reviewable && linkUrl(pr?.review_session_url);
+  const nativeReview = reviewable && host && (pr?.review_session_id || sessionId(pr?.review_session_url));
   const actionLink = (href, label) => `<a class="button button-secondary button-small" target="_blank" rel="noopener noreferrer" href="${esc(href)}">${label}</a>`;
   if (prUrl && host?.openExternal) controls.push(button("Open GitHub PR", "open-external", `data-id="${esc(prUrl)}"`, "secondary", true));
   else if (prUrl && !host) controls.push(actionLink(prUrl, "Open GitHub PR"));
@@ -706,6 +712,7 @@ function inspectorContent() {
       ${pr ? `<section class="replay-result"><h3>${state.data.backend === "demo" ? "Simulated draft PR" : "GitHub draft PR"}${pr.number ? ` #${esc(pr.number)}` : ""}</h3>
         ${pr.title ? `<p>${esc(pr.title)}</p>` : ""}<div class="meta">${pr.head && pr.base ? `<code>${esc(pr.head)} → ${esc(pr.base)}</code>` : ""}
         ${pr.ci ? `<span>CI · ${typeof pr.ci === "string" ? esc(pr.ci) : raw(pr.ci)}</span>` : ""}</div>
+        ${pr.ci_checks?.length ? `<ul>${pr.ci_checks.map(check => `<li>${esc(check.name)} · ${esc(check.state)}</li>`).join("")}</ul>` : ""}
         ${pr.review_error ? `<p class="help">${esc(pr.review_error)}</p>` : ""}</section>` : ""}
       <section><div class="section-head"><h3>Run timeline</h3><div class="actions event-filters" aria-label="Filter timeline">
         ${[["all", "All events"], ["evidence", "Checks and review"]].map(([value, label]) => button(label, "event-filter",

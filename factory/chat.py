@@ -9,18 +9,18 @@ RUN_FIELDS = (
     "session_url", "attempt", "created_at", "worker_fence",
 )
 PR_FIELDS = (
-    "url", "number", "title", "state", "base", "base_sha", "head", "commit", "ci",
+    "url", "number", "title", "state", "base", "base_sha", "head", "commit", "ci", "ci_required", "ci_checks",
     "review_session_id", "review_session_url", "review_error",
 )
 EVENT_FIELDS = (
     "candidate_sha", "base_sha", "base_branch", "plan_revision", "round", "passed", "url",
-    "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "resume",
+    "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "role", "model", "route_pinned", "resume",
     "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage",
 )
 PROJECT_FIELDS = (
     "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
     "max_rounds", "max_minutes", "issue_intake", "profile", "source_session", "created_at",
-    "parent_project_id", "chat_snapshot",
+    "parent_project_id", "chat_snapshot", "routing",
 )
 
 
@@ -69,7 +69,7 @@ class ChatFactory:
             if not follow_up and project["approved_revision"] is not None:
                 raise Conflict("This plan was sent. Start a follow-up to revise it.")
         plan = self.svc.prepare_plan(plan)
-        snapshot = self.svc.repository_receipt(refresh=True, task_keys=[task["key"] for task in plan["tasks"]])
+        snapshot = self.svc.plan_receipt(plan)
         if project_id and not follow_up:
             self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot)
         else:
@@ -125,7 +125,7 @@ class ChatFactory:
             rows = db.execute("""SELECT * FROM projects WHERE source_session=?
                 ORDER BY rowid DESC LIMIT 8""", (self.chat_id,))
             for row in rows:
-                project = decode(row, "tasks", "chat_snapshot")
+                project = decode(row, "tasks", "chat_snapshot", "routing")
                 expires = deadline(project)
                 project = {
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],

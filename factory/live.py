@@ -12,6 +12,7 @@ Use a dedicated, quota-limited scratch filesystem. Set GitHub Actions for Factor
 branches to run with read-only credentials and no privileged secrets.
 """
 import base64
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -30,6 +31,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
 from .gitops import Interrupted, TransientFailure, WorkerFenceError, execute, git, safe_ref
+from .profiles import check_applies, select_checks
+from .required_ci import check_receipt, combined_state, required_checks
 
 SHA = re.compile(r"[0-9a-f]{40}")
 IMAGE = re.compile(r"(?:[a-z0-9][a-zA-Z0-9_./:@-]*@)?sha256:[0-9a-f]{64}")
@@ -265,6 +268,9 @@ class FactoryLive:
         omnigent_config = config.get("omnigent")
         split_subscription = isinstance(omnigent_config, dict) and omnigent_config.get("split_codex") == "subscription"
         self.verifier_image = self.pinned_image(config["verifier_image"])
+        self.verifier_pids_limit = config.get("verifier_pids_limit", 128)
+        if type(self.verifier_pids_limit) is not int or not 1 <= self.verifier_pids_limit <= 4096:
+            raise ValueError("verifier_pids_limit must be an integer from 1 to 4096")
         self.goose_image = None
         if not split_subscription:
             self.goose_image = self.pinned_image(config["goose_image"])
@@ -282,7 +288,8 @@ class FactoryLive:
             self.goose_base_path = config.get("goose_base_path", "v1/chat/completions")
             if not re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*", self.goose_base_path):
                 raise ValueError("Invalid model gateway request path")
-        self.verify_checks = config.get("checks")
+        self.required_ci_checks = required_checks(config)
+        self.verify_checks = deepcopy(config.get("checks"))
         if not isinstance(self.verify_checks, list) or not 1 <= len(self.verify_checks) <= 12:
             raise ValueError("Live mode requires one to twelve operator-owned checks")
         for check in self.verify_checks:
@@ -373,7 +380,7 @@ class FactoryLive:
             raise WorkerFenceError("Could not confirm the live container stopped")
 
     def run_container(self, workspace, image, args, *, interrupted, network="none",
-                      executable=None, extra=(), workspace_readonly=False):
+                      executable=None, extra=(), workspace_readonly=False, pids_limit=128):
         if interrupted():
             raise Interrupted()
         name = f"factory-{uuid.uuid4().hex}"
@@ -383,7 +390,7 @@ class FactoryLive:
         command = [
             *self.docker, "run", "--name", name, "--label", self.container_label, "--pull", "never",
             "--network", network, "--cap-drop", "ALL", "--read-only",
-            "--security-opt", "no-new-privileges", "--pids-limit", "128",
+            "--security-opt", "no-new-privileges", "--pids-limit", str(pids_limit),
             "--memory", self.config.get("runner_memory", "1536m"),
             "--log-driver", "local", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
             "--log-opt", "compress=false",
@@ -506,18 +513,21 @@ class FactoryLive:
             on_usage(usage)
         return value.get("tasks")
 
-    def verify(self, workspace: Path, task: dict, interrupted):
+    def verify(self, workspace: Path, task: dict, interrupted, *, check_names=None):
         receipts = []
-        for check in self.verify_checks:
-            if "task_keys" in check and task["key"] not in check["task_keys"]:
+        container_options = {}
+        if "verifier_pids_limit" in self.config:
+            container_options["pids_limit"] = self.verifier_pids_limit
+        for check in select_checks(self.verify_checks, check_names):
+            if not check_applies(check, task["key"]):
                 continue
             with tempfile.TemporaryDirectory(prefix="verify-", dir=self.repo_path.parent) as tmp:
                 snapshot = Path(tmp) / "snapshot"
                 copy_tree(workspace, snapshot)
-                command = check["command"]
+                command = check["command"].copy()
                 code, output = self.run_container(
                     snapshot, self.verifier_image, command[1:], executable=command[0],
-                    interrupted=interrupted,
+                    interrupted=interrupted, **container_options,
                 )
                 if code in (124, 125, 126, 127):
                     raise RuntimeError(f"Verifier could not complete {check['name']}: {output[:500]}")
@@ -573,7 +583,7 @@ class FactoryLive:
 
     def publish(self, workspace: Path, branch: str, base_branch: str, candidate_sha: str,
                 title: str, body: str, run_id: str, *, base_sha=None, previous_sha=None,
-                prior_intent=None, on_intent=None, before_write=None):
+                prior_intent=None, on_intent=None, before_write=None, strict_previous=False):
         candidate_sha = sha(candidate_sha)
         base_branch = safe_ref(base_branch)
         branch = safe_ref(branch)
@@ -609,6 +619,9 @@ class FactoryLive:
             if previous_sha is not None:
                 owned_heads.add(previous_sha)
             old_head = entry["head"]["sha"]
+            if strict_previous and (old_head not in {previous_sha, candidate_sha}
+                                    or entry["base"]["ref"] != base_branch or entry["head"]["ref"] != branch):
+                raise RuntimeError("CI repair draft changed outside Factory")
             if (entry["state"] != "open" or not entry.get("draft") or old_head not in owned_heads
                     or expected_number is not None and entry["number"] != expected_number):
                 raise RuntimeError("Existing draft changed outside Factory. Review it before publishing.")
@@ -625,6 +638,8 @@ class FactoryLive:
                 raise
             remote_head = None
         actual_head = remote_head["object"]["sha"] if remote_head is not None else None
+        if strict_previous and actual_head not in {previous_sha, candidate_sha}:
+            raise RuntimeError("CI repair branch changed outside Factory")
         if actual_head is not None and actual_head not in owned_heads:
             raise RuntimeError("Factory branch exists with an unexpected SHA")
         if on_intent:
@@ -633,18 +648,30 @@ class FactoryLive:
                 "base": base_branch, "base_sha": verified_base, "observed_head": actual_head,
                 "number": entry["number"] if found else None,
             })
-        if actual_head != candidate_sha:
-            publish_env = self.github.git_env("publish")
+        def authorize_write(expected_head):
+            if strict_previous:
+                current = self.github.request("GET", f"{endpoint}/{entry['number']}", token)
+                if (current.get("draft") is not True or current["state"] != "open"
+                        or marker not in (current.get("body") or "").splitlines()
+                        or current["base"]["ref"] != base_branch or current["head"]["ref"] != branch
+                        or current["head"]["sha"] != expected_head
+                        or any((current[key].get("repo") or {}).get("full_name", "").lower() != self.repository.lower()
+                               for key in ("head", "base"))):
+                    raise RuntimeError("CI repair draft changed before publication")
+                self.require_publish_base(base_branch, verified_base, token)
             if before_write:
                 before_write()
+
+        if actual_head != candidate_sha:
+            publish_env = self.github.git_env("publish")
+            authorize_write(actual_head)
             git(
                 workspace, "push", f"--force-with-lease=refs/heads/{branch}:{actual_head or ''}",
                 self.remote, f"{candidate_sha}:refs/heads/{branch}",
                 env=publish_env,
             )
         metadata = {"title": title[:250], "base": base_branch, "body": f"{body}\n\n{marker}"}
-        if before_write:
-            before_write()
+        authorize_write(candidate_sha)
         try:
             if found:
                 result = self.github.request("PATCH", f"{endpoint}/{entry['number']}", token, metadata)
@@ -720,6 +747,54 @@ class FactoryLive:
                 raise
             return None
         return {**self.github.pr(draft), "base_sha": verified_base}
+
+    def required_status(self, pr, rules, run_id):
+        """Read required checks between two observations of the owned draft and its refs."""
+        number = pr["number"]
+        if type(number) is not int or number < 1:
+            raise ValueError("Invalid pull request number")
+        token = self.github.token("status")
+        endpoint = f"{self.github.repo_api}/pulls/{number}"
+        marker = f"<!-- factory-run:{run_id} -->"
+
+        def observe():
+            raw = self.github.request("GET", endpoint, token)
+            current = self.github.pr(raw)
+            current["ci_required"] = True
+            if (marker not in (raw.get("body") or "").splitlines()
+                    or any(current[key] != pr[key] for key in ("url", "number", "base", "head", "commit"))
+                    or any((raw[key].get("repo") or {}).get("full_name", "").lower() != self.repository.lower()
+                           for key in ("head", "base"))):
+                return {**current, "ci": "stale"}
+            if current["state"] == "merged":
+                return current
+            if current["state"] != "open" or raw.get("draft") is not True:
+                return {**current, "ci": "stale"}
+            ref_token = self.github.token("checkout")
+            try:
+                current["base_sha"] = self.branch_sha(current["base"], ref_token)
+                head = self.branch_sha(current["head"], ref_token)
+            except GitHubError as error:
+                if error.status != 404:
+                    raise
+                return {**current, "ci": "stale"}
+            if current["base_sha"] != pr["base_sha"] or head != pr["commit"]:
+                current["ci"] = "stale"
+            return current
+
+        current = observe()
+        if current["state"] != "open" or current["ci"] == "stale":
+            return current
+        commit = sha(current["commit"])
+        checks = []
+        for rule in rules:
+            query = urlencode({"filter": "latest", "per_page": 100, "check_name": rule["name"], "app_id": rule["app_id"]})
+            page = self.github.request("GET", f"{self.github.repo_api}/commits/{commit}/check-runs?{query}", token)
+            checks.append(check_receipt(rule, page, commit))
+        current = observe()
+        if current["state"] == "open" and current["ci"] != "stale":
+            current.update(ci=combined_state(checks), ci_checks=checks)
+        return current
 
     def status(self, pr: dict):
         number = pr.get("number")

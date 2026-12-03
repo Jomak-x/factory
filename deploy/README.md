@@ -82,6 +82,8 @@ Use a provider account with a verified hard spending limit or prepaid credits wi
 
 Put trusted verification scripts and all dependencies inside a pinned verifier image. Use operator-defined argv in `checks`. For regressions, set an exact `base_failure_contains` marker and scope it with `task_keys` when appropriate. Leave the evidence script outside candidate-controlled paths. Candidate programs and tests run without provider keys or access to GitHub, so bake dependencies into trusted images. [Verifier example](images/verify_orders.py) · [Goose release and checksums](https://github.com/aaif-goose/goose/releases/tag/v1.61.1)
 
+Trusted checks that spawn Chromium or many subprocesses can set `live.verifier_pids_limit` from 1 to 4096. The default is 128. The native Factory verifier fixture passed with a cap of 256. The verifier retains its existing network and filesystem isolation.
+
 ## Back up and restore
 
 Back up the complete data directory when the controller is stopped. The helper holds the controller lock and checks SQLite and Git integrity before archiving. Store the private archive separately. Back up the operator config and secrets using the account's secure secret backup mechanism. Keep private keys out of the Factory data directory.

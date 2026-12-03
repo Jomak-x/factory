@@ -92,6 +92,7 @@ class CodexAccountExpectation:
     workspace_id: str
     user_id: str
     pause_at_used_percent: int
+    model: str | None = None
 
     def __post_init__(self):
         if not _identifier(self.workspace_id) or not _identifier(self.user_id):
@@ -476,6 +477,24 @@ class CodexSplitAppServer:
             "excludeResetCreditDetails": True, "supportsLunaReserve": False,
         }, deadline)
 
+    def _verify_model(self, model, deadline):
+        cursor = None
+        for _ in range(4):
+            params = {"limit": 100, "includeHidden": False}
+            if cursor:
+                params["cursor"] = cursor
+            result = self._request("model/list", params, deadline)
+            entries = result.get("data")
+            if not isinstance(entries, list) or len(entries) > 100:
+                break
+            if any(isinstance(item, dict) and item.get("hidden") is False and item.get("model") == model
+                   for item in entries):
+                return
+            cursor = result.get("nextCursor")
+            if not isinstance(cursor, str) or not 0 < len(cursor) <= 2048:
+                break
+        raise CodexProtocolError("The approved model is absent from the account's visible Codex catalog")
+
     def _verify_account(self, expectation, deadline):
         try:
             account = self._read_account(deadline)
@@ -547,10 +566,17 @@ class CodexSplitAppServer:
             self._initialize(deadline)
             if self._account_expectation is not None:
                 self._verify_account(self._account_expectation, deadline)
+            model = self._account_expectation.model if self._account_expectation else None
+            route = {}
+            if model:
+                self._verify_model(model, deadline)
+                route = {"model": model, "modelProvider": "openai"}
             result = self._request("thread/start", {
-                **self._scope(), "sandbox": "read-only", "ephemeral": True,
+                **self._scope(), **route, "sandbox": "read-only", "ephemeral": True,
                 "allowProviderModelFallback": False,
             }, deadline)
+            if model and (result.get("model") != model or result.get("modelProvider") != "openai"):
+                raise CodexProtocolError("Codex did not confirm the approved model and provider")
             thread = _object(result.get("thread"), "thread")
             if (
                 result.get("cwd") != WORKSPACE or result.get("approvalPolicy") != "never"

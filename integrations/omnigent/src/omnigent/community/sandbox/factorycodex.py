@@ -69,6 +69,7 @@ class SubscriptionAccountConfig(BaseModel):
     pause_at_used_percent: int = Field(strict=True, ge=1, le=100)
     egress_proxy: str
     overage_disabled: StrictBool
+    allowed_models: list[MODEL_ID] = Field(default_factory=list, max_length=16)
     model: MODEL_ID = "gpt-6.2-sol"
     timeout_seconds: int = Field(default=180, ge=10, le=1800)
 
@@ -81,14 +82,34 @@ class SubscriptionAccountConfig(BaseModel):
         account_proxy_address(self.egress_proxy)
         return self
 
-    def binding(self):
-        return self.model_dump(include={"workspace_id", "user_id", "pause_at_used_percent"})
+    def binding(self, model=None):
+        binding = self.model_dump(include={"workspace_id", "user_id", "pause_at_used_percent"})
+        if model is not None:
+            if model != self.model and model not in self.allowed_models:
+                raise PermissionError("The approved model is unavailable on this subscription route")
+            binding["model"] = model
+        return binding
+
+
+class ContainerResourceLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cpus: float | None = Field(default=None, strict=True, ge=0.1, le=8, allow_inf_nan=False)
+    memory_mb: int | None = Field(default=None, strict=True, ge=256, le=16384)
+    pids_limit: int | None = Field(default=None, strict=True, ge=1, le=4096)
+
+
+class SplitResourceLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    executor: ContainerResourceLimits = Field(default_factory=ContainerResourceLimits)
+    broker: ContainerResourceLimits = Field(default_factory=ContainerResourceLimits)
+    chat: ContainerResourceLimits = Field(default_factory=ContainerResourceLimits)
 
 
 class FactoryCodexProviderConfig(ProviderConfig):
     account_network: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$")
     accounts: dict[ROUTE_ID, FixtureAccountConfig] = Field(default_factory=dict)
     subscriptions: dict[ROUTE_ID, SubscriptionAccountConfig] = Field(default_factory=dict)
+    resources: SplitResourceLimits = Field(default_factory=SplitResourceLimits)
 
     @model_validator(mode="after")
     def validate_routes(self):
@@ -146,8 +167,8 @@ stream_max_retries = 0
 """.encode()
 
 
-def _codex_subscription_config(account):
-    return f"""model = {json.dumps(account.model)}
+def _codex_subscription_config(account, model=None):
+    return f"""model = {json.dumps(model or account.model)}
 model_provider = "openai"
 chatgpt_base_url = "https://chatgpt.com/backend-api/"
 cli_auth_credentials_store = "file"
@@ -202,11 +223,13 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
         credentials = models = None
         if "subscription" in state:
             account = self.config.subscriptions.get(route)
-            if account is None or account.binding() != state["subscription"]:
+            expected = state["subscription"]
+            selected_model = expected.get("model")
+            if account is None or account.binding(selected_model) != expected:
                 raise PermissionError("No approved Codex subscription matches this Factory job")
             credentials = self.control.check_credential_directory(account.credential_directory)
             self.control.check_account_network(self.config.account_network, account.egress_proxy)
-            codex_config = _codex_subscription_config(account)
+            codex_config = _codex_subscription_config(account, selected_model)
         else:
             account = self.config.accounts.get(route)
             if account is None:
@@ -225,7 +248,7 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
             "timeout_seconds": account.timeout_seconds,
         }
         if credentials is not None:
-            binding.update(subscription=account.binding(), egress_proxy=account.egress_proxy)
+            binding.update(subscription=expected, egress_proxy=account.egress_proxy)
         if models is not None:
             _write_private(directory / "models.json", models)
         _write_private(directory / "factory-job.json", _json_bytes(binding))
@@ -238,12 +261,15 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
         _write_private(codex / "config.toml", codex_config)
         return credentials
 
-    def _container_options(self, network, directory):
+    def _container_options(self, network, directory, limits):
+        memory = limits.memory_mb if limits.memory_mb is not None else self.config.worker_memory_mb
+        cpus = limits.cpus if limits.cpus is not None else self.config.worker_cpus
+        pids = limits.pids_limit if limits.pids_limit is not None else 128
         return [
             "--pull", "never", "--init", "--network", network,
             "--user", self.config.worker_user, "--read-only", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges", "--pids-limit", "128",
-            "--memory", f"{self.config.worker_memory_mb}m", "--cpus", str(self.config.worker_cpus),
+            "--security-opt", "no-new-privileges", "--pids-limit", str(pids),
+            "--memory", f"{memory}m", "--cpus", str(cpus),
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
             "--log-driver", "local", "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
             "--log-opt", "compress=false",
@@ -264,22 +290,23 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
         if on_stage:
             on_stage("starting")
         self.started_sandbox_id = host_id
+        resources = self.config.resources
 
         exec_args = [
-            *self._container_options("none", "/workspace"),
+            *self._container_options("none", "/workspace", resources.executor),
             "--entrypoint", PYTHON, self.config.worker_image,
             "-m", "omnigent_factory_extension.split_executor", "serve",
             "--directory", EXEC_DIRECTORY, "--job-id", host_id,
         ]
         empty_workspace = "/workspace:rw,nosuid,nodev,size=8m,mode=1777"
         broker_args = [
-            *self._container_options(self.config.account_network, "/workspace"),
+            *self._container_options(self.config.account_network, "/workspace", resources.broker),
             "--tmpfs", empty_workspace,
             "--entrypoint", PYTHON, self.config.worker_image,
             *self._broker_command("serve", host_id),
         ]
         host_args = [
-            *self._container_options(self.config.worker_network, "/workspace"),
+            *self._container_options(self.config.worker_network, "/workspace", resources.chat),
             "--tmpfs", empty_workspace,
             "--env", "OMNIGENT_CONFIG_HOME=/tmp/.omnigent",
             "--env", "OMNIGENT_DATA_DIR=/tmp/.omnigent-data",

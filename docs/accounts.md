@@ -55,6 +55,17 @@ sandbox:
         overage_disabled: true
 ```
 
+The optional `sandbox.factorycodex.resources` mapping sets limits for each split container. Omitted fields inherit `worker_cpus`, `worker_memory_mb`, and a PID cap of 128. The following settings are a starting point for the native Factory UI workload. A VPS sample of one active build peaked at 2,363 MiB for the repository executor, 113 MiB for the broker, and 308 MiB for the chat transport. Validate the example on your workload before adopting it.
+
+```yaml
+resources:
+  executor: {cpus: 3, memory_mb: 4096, pids_limit: 128}
+  broker: {cpus: 0.5, memory_mb: 768, pids_limit: 96}
+  chat: {cpus: 0.5, memory_mb: 768, pids_limit: 96}
+```
+
+`cpus` accepts numbers from 0.1 to 8. `memory_mb` accepts integer MiB from 256 to 16384. `pids_limit` accepts integers from 1 to 4096.
+
 Factory and Omnigent must agree on the account identity and pause threshold. Add further routes with their own credential directories and immutable identity. They can share the same registered split profile. Select a backup explicitly if the primary pauses. Existing `codex-native` deployments can retain a dedicated `codex_socket` per account with split mode disabled. [Codex AppServer](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/app-server/README.md)
 
 The experimental Codex exec-server supports a separate stdio execution environment. On Cloud and the VPS, Codex 0.172.0 ran this executor inside a disposable worker with its standard isolation and networking disabled. The tool wrote to the mounted workspace. The synthetic account file and Docker socket were outside its reach. This was a direct executor RPC.

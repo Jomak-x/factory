@@ -1,4 +1,4 @@
-"""Locally installed, digest-pinned instructions for each factory role."""
+"""Operator-owned role instructions and trusted check selections."""
 import hashlib
 import json
 import re
@@ -10,14 +10,31 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 MAX_SKILL_BYTES = 24_000
 
 
+def select_checks(definitions, names):
+    if names is None:
+        return definitions
+    selected = []
+    for name in names:
+        matches = [check for check in definitions if check["name"] == name]
+        if len(matches) != 1:
+            raise ValueError(f"Profile check must name one operator-owned live check: {name}")
+        selected.append(matches[0])
+    return selected
+
+
+def check_applies(check, task_key):
+    keys = check.get("task_keys")
+    return keys is None or task_key in keys
+
+
 class Profiles:
     def __init__(self, config=None):
         config = config or {}
-        self.items = {"default": {"id": "default", "title": "Default", "skills": []}}
+        self.items = {"default": {"id": "default", "title": "Default", "skills": [], "checks": None}}
         custom = config.get("profiles", {})
         if not isinstance(custom, dict) or len(custom) > 20:
             raise ValueError("Configure no more than 20 Factory profiles")
-        root = Path(config["skills_dir"]).resolve() if custom else None
+        root = Path(config["skills_dir"]).resolve() if config.get("skills_dir") else None
         for name, profile in custom.items():
             if not PROFILE_ID.fullmatch(name) or not isinstance(profile, dict):
                 raise ValueError("Invalid Factory profile")
@@ -27,10 +44,20 @@ class Profiles:
             entries = profile.get("skills", [])
             if not isinstance(entries, list) or len(entries) > 6:
                 raise ValueError("Configure no more than six skills per profile")
+            if entries and root is None:
+                raise ValueError("Configure skills_dir to load profile skills")
             skills = [self.load_skill(root, entry) for entry in entries]
             if len({skill["name"] for skill in skills}) != len(skills):
                 raise ValueError("Profile skill names must be unique")
-            self.items[name] = {"id": name, "title": title, "skills": skills}
+            checks = profile.get("checks")
+            if "checks" in profile and (
+                not isinstance(checks, list) or not 1 <= len(checks) <= 12
+                or any(not isinstance(check, str) or not check.strip() for check in checks)
+                or len(set(checks)) != len(checks)
+            ):
+                raise ValueError("Configure one to twelve unique live check names per profile")
+            self.items[name] = {"id": name, "title": title, "skills": skills,
+                                "checks": tuple(checks) if checks is not None else None}
 
     @staticmethod
     def load_skill(root, entry):
@@ -63,7 +90,7 @@ class Profiles:
 
     def public(self):
         return [
-            {**item, "skills": [
+            {**item, "checks": list(item["checks"]) if item["checks"] is not None else None, "skills": [
                 {key: value for key, value in skill.items() if key != "content"}
                 for skill in item["skills"]
             ]}
@@ -74,6 +101,13 @@ class Profiles:
         if profile not in self.items:
             raise ValueError("Unknown Factory profile")
         return self.items[profile]
+
+    def validate_checks(self, live):
+        for item in self.items.values():
+            if item["checks"] is not None:
+                if live is None:
+                    raise ValueError("Profile check selections require live mode")
+                select_checks(live.verify_checks, item["checks"])
 
     def signature(self, profile):
         record = self.require(profile)

@@ -2,6 +2,8 @@
 
 A cloud software factory with Plan, single or stacked PR, and bounded Auto. Work starts in an Omnigent chat. Edit the plan beside the conversation, review the pinned base and checks, and select **Send off**. The background run reports into the original chat while a private controller coordinates the work.
 
+Pin included Codex models by role and authorize one repair round per task. [Send off model routing](docs/send-off-routing.md)
+
 ## Start in a native chat
 
 Open an Omnigent chat you own and choose **Plan work**. The Factory drawer holds the plan, current runs, accounts, and collaboration. The same chat shows reviewer objections, requests for a decision, and verified draft receipts. You can open permitted worker chats and use Omnigent's native PR review. The add-on also includes a sidebar view for project history and replay.
@@ -61,9 +63,25 @@ Run events and command receipts are stored alongside the verified base and candi
 
 Use **Replay candidates** on a settled run with multiple verified candidates to rerun checks on those exact commits. Turn a replay into a reviewable improvement plan. Run and project IDs correlate spans with Factory evidence. Harbor is a reference for expanding the replay suite. [Industry sources and acceptance checks](docs/industry-research.md)
 
-## Approved skills
+## Required GitHub checks
 
-`profiles.example.json` registers two example `SKILL.md` files. Set `FACTORY_CONFIG` to an operator-owned configuration with the absolute `skills_dir`. A profile pins the skill content by SHA-256 and selects the planner, builder, or reviewer roles that receive its instructions. Profile selection is part of plan approval, and updates to the approved profile block existing runs until a fresh approval. Skill scripts and candidate-repository skill files are outside this registry's execution path.
+To wait for GitHub before handing back a live draft, add an operator-owned list to the live configuration. Each entry identifies a GitHub check run by exact name and publishing GitHub App ID.
+
+```json
+"required_ci_checks": [{"name": "Repository acceptance", "app_id": 12345}]
+```
+
+Use the App ID that actually publishes your repository’s check. The project pins this list at approval. Existing approved projects keep their original publication behavior. Configure checks that report on the draft head SHA. Legacy commit statuses and results published only on a synthetic merge commit do not satisfy this gate.
+
+Factory records each check’s name, App ID, run ID when available, and outcome. A draft waits until every required check succeeds for the verified commit. Missing or queued reports, infrastructure errors, and inconclusive check runs keep the draft waiting. A completed failure can send that exact candidate through a repair round within the approved time and round limits. The builder receives the check identities and the failed commit. Factory reruns the execution profile’s approved local checks and independent review before updating the owned draft, then waits for the same approved GitHub check identities on the new head. GitHub Actions logs are outside this receipt. The operator still merges on GitHub.
+
+## Execution profiles
+
+`profiles.example.json` registers two example `SKILL.md` files. Set `FACTORY_CONFIG` to an operator-owned configuration with the absolute `skills_dir`. A profile pins the skill content by SHA-256 and selects the planner, builder, or reviewer roles that receive its instructions. Skill scripts and candidate-repository skill files are outside this registry's execution path.
+
+In live mode, add an ordered `checks` list to a profile as shown in `live.example.json`. Each entry must match a unique name in the operator's `live.checks` list. Profiles without a `checks` list inherit all live checks. You can configure skills, checks, or both in the same profile. A selected check retains its `task_keys` filter and expected base failure marker. Every task in an execution plan with an explicit selection must have at least one applicable check.
+
+Approval pins the profile's skill digests and roles, plus the verifier image and selected check definitions. Factory uses the selected checks on both the base and candidate commits. If the approved configuration changes, start a fresh plan for approval.
 
 | Reference | Pattern used |
 | --- | --- |

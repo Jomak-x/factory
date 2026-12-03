@@ -12,8 +12,9 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
+from deploy.smoke import fixture_container_user
 from factory.gitops import Interrupted, WorkerFenceError
-from factory.omnigent_runner import OmnigentRunner
+from factory.omnigent_runner import FencedBuildFailure, OmnigentRunner
 from factory.accounts import AccountPause
 from omnigent_factory_extension.codex_split_pause import record_account_pause
 from omnigent_factory_extension.worker_control import WorkerControl
@@ -305,6 +306,71 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue((self.workspace / ".git").is_dir())
         self.assertEqual(list(self.spool.iterdir()), [])
 
+    def test_failed_builder_imports_only_validated_source_after_fencing(self):
+        runner = OmnigentRunner(self.config, self.live, client_factory=object)
+        private = "fixture-token-in-sdk-error"
+
+        async def fail(host_id, prompt, interrupted, on_session):
+            job = runner.control.job(host_id)
+            (job / "snapshot" / "app.py").write_text("valid partial source\n")
+            (job / "snapshot" / "new.py").write_text("retained new source\n")
+            account = job / "account"
+            account.mkdir()
+            (account / "signed.json").write_text(private)
+            (job / "snapshot" / ".git").mkdir()
+            (job / "snapshot" / ".git" / "private").write_text(private)
+            raise RuntimeError(private)
+
+        with patch.object(runner, "cancellable", side_effect=fail), patch.object(
+            runner.control, "call", return_value=SimpleNamespace(returncode=1, stderr="No such object")
+        ) as stop:
+            with self.assertRaises(FencedBuildFailure) as failure:
+                runner.build(self.workspace, "task", lambda: False)
+        self.assertEqual(stop.call_count, 2)
+        self.assertNotIn(private, str(failure.exception))
+        self.assertEqual((self.workspace / "app.py").read_text(), "valid partial source\n")
+        self.assertEqual((self.workspace / "new.py").read_text(), "retained new source\n")
+        self.assertFalse((self.workspace / "account").exists())
+        self.assertFalse((self.workspace / ".git" / "private").exists())
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_failed_builder_rejects_unsafe_output_and_preserves_input(self):
+        runner = OmnigentRunner(self.config, self.live, client_factory=object)
+
+        async def fail(host_id, prompt, interrupted, on_session):
+            snapshot = runner.control.job(host_id) / "snapshot"
+            (snapshot / "app.py").write_text("discard\n")
+            (snapshot / "unsafe").symlink_to(self.workspace / "app.py")
+            raise RuntimeError("sensitive failure detail")
+
+        with patch.object(runner, "cancellable", side_effect=fail), patch.object(
+            runner.control, "call", return_value=SimpleNamespace(returncode=1, stderr="No such object")
+        ):
+            with self.assertRaises(RuntimeError) as failure:
+                runner.build(self.workspace, "task", lambda: False)
+        self.assertNotIsInstance(failure.exception, FencedBuildFailure)
+        self.assertNotIn("sensitive failure detail", str(failure.exception))
+        self.assertEqual((self.workspace / "app.py").read_text(), "base\n")
+        self.assertFalse((self.workspace / "unsafe").exists())
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_failed_builder_without_confirmed_fence_keeps_the_workspace_quarantined(self):
+        runner = OmnigentRunner(self.config, self.live, client_factory=object)
+
+        async def fail(host_id, prompt, interrupted, on_session):
+            (runner.control.job(host_id) / "snapshot" / "app.py").write_text("partial source\n")
+            raise RuntimeError("transport failed")
+
+        with patch.object(runner, "cancellable", side_effect=fail), patch.object(
+            runner.control, "call", side_effect=RuntimeError("Docker could not confirm the worker stopped")
+        ):
+            with self.assertRaises(WorkerFenceError):
+                runner.build(self.workspace, "task", lambda: False)
+        self.assertEqual((self.workspace / "app.py").read_text(), "base\n")
+        quarantined = next(self.spool.iterdir())
+        self.assertEqual(runner.control.state(quarantined)["state"], "revoked")
+        self.assertEqual((quarantined / "snapshot" / "app.py").read_text(), "partial source\n")
+
     def test_cancel_fences_without_importing_changes(self):
         runner = OmnigentRunner(self.config, self.live, client_factory=object)
 
@@ -371,9 +437,11 @@ class DockerFenceSmoke(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("FACTORY_OMNIGENT_DOCKER_IMAGE"), "set an installed Python image")
     def test_real_docker_worker_stops_before_candidate_is_copied(self):
         image = os.environ["FACTORY_OMNIGENT_DOCKER_IMAGE"]
+        socket_path = os.environ.get("FACTORY_OMNIGENT_DOCKER_SOCKET")
         docker = ["docker"]
-        if socket_path := os.environ.get("FACTORY_OMNIGENT_DOCKER_SOCKET"):
+        if socket_path:
             docker += ["--host", socket_path]
+        worker_user = fixture_container_user(socket_path)
         with tempfile.TemporaryDirectory() as root:
             control = WorkerControl(Path(root), docker)
             host_id = uuid.uuid4().hex
@@ -382,7 +450,7 @@ class DockerFenceSmoke(unittest.TestCase):
             try:
                 control.launch(host_id, [
                     "--pull", "never", "--network", "none", "--cap-drop", "ALL", "--read-only",
-                    "--user", f"{os.getuid()}:{os.getgid()}", image, "python", "-c",
+                    "--user", worker_user, image, "python", "-c",
                     "from pathlib import Path; import time; Path('/workspace/receipt').write_text('written'); time.sleep(60)",
                 ], {})
                 for _ in range(80):

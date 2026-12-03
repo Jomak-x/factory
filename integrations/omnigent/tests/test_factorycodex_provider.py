@@ -96,6 +96,10 @@ class FactoryCodexProviderTests(unittest.TestCase):
 
         self.assertEqual(len(calls), 3)
         (executor, executor_env), (account, account_env), (chat_host, chat_env) = calls
+        for args in (executor, account, chat_host):
+            self.assertEqual(args[args.index("--cpus") + 1], "1")
+            self.assertEqual(args[args.index("--memory") + 1], "1536m")
+            self.assertEqual(args[args.index("--pids-limit") + 1], "128")
         self.assertEqual(executor[executor.index("--network") + 1], "none")
         self.assertEqual(account[account.index("--network") + 1], "factory-account")
         self.assertEqual(chat_host[chat_host.index("--network") + 1], "factory-fixture")
@@ -135,6 +139,40 @@ class FactoryCodexProviderTests(unittest.TestCase):
         self.assertFalse(settings["model_providers"]["local-fixture"]["requires_openai_auth"])
         self.assertEqual((account_dir / "models.json").read_bytes(), CATALOG)
         self.assertEqual(self.launcher.control.state(job)["state"], "running")
+
+    def test_resource_overrides_are_independent_for_each_role(self):
+        config = self.config.model_validate({
+            **self.config.model_dump(), "worker_cpus": 2, "worker_memory_mb": 2048,
+            "resources": {
+                "executor": {"cpus": 3, "memory_mb": 4096, "pids_limit": 192},
+                "broker": {"cpus": 0.5, "memory_mb": 768, "pids_limit": 96},
+                "chat": {"pids_limit": 64},
+            },
+        })
+        self.launcher = type(self.launcher)(config=config)
+        self.launcher.bind_owner(config.owner)
+        with patch.object(self.launcher.control, "launch_split") as launch:
+            self.start()
+
+        for role, expected in (
+            ("exec_args", ("3.0", "4096m", "192")),
+            ("broker_args", ("0.5", "768m", "96")),
+            ("host_args", ("2", "2048m", "64")),
+        ):
+            with self.subTest(role=role):
+                args = launch.call_args.kwargs[role]
+                self.assertEqual(tuple(args[args.index(flag) + 1] for flag in
+                                       ("--cpus", "--memory", "--pids-limit")), expected)
+
+    def test_rejects_invalid_resource_overrides(self):
+        for resources in (
+            {"unknown": {}}, {"chat": {"memory_mib": 768}},
+            *({"broker": {"cpus": value}} for value in (False, "0.5", 0, 9, float("inf"), float("nan"))),
+            *({"executor": {"memory_mb": value}} for value in (True, 0, 16385, 4096.5)),
+            *({"chat": {"pids_limit": value}} for value in (True, -1, 0, 4097, 128.5)),
+        ):
+            with self.subTest(resources=resources), self.assertRaises(ValidationError):
+                self.config.model_validate({**self.config.model_dump(), "resources": resources})
 
     def test_unapproved_route_fails_before_launch(self):
         job = self.create_job("other-route")
@@ -212,6 +250,20 @@ class FactoryCodexProviderTests(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, "No approved Codex subscription"):
                 self.start()
         docker.assert_not_called()
+
+    def test_subscription_model_allowlist_reaches_per_job_config_and_account_binding(self):
+        self.configure_live(allowed_models=["fixture-repair"])
+        state = {**SUBSCRIPTION, "model": "fixture-repair"}
+        job = self.create_job("live-codex", state)
+        with patch.object(self.launcher.control, "check_account_network"):
+            self.launcher._prepare_job(job, self.launcher.control.state(job))
+        config = tomllib.loads((job / "account/codex/config.toml").read_text())
+        self.assertEqual((config["model"], config["model_provider"]), ("fixture-repair", "openai"))
+        self.assertEqual(json.loads((job / "account/factory-job.json").read_text())["subscription"], state)
+        other = self.create_job("live-codex", {**state, "model": "unapproved"}, host_id="c" * 32)
+        with self.assertRaisesRegex(PermissionError, "model"):
+            self.launcher._prepare_job(other, self.launcher.control.state(other))
+        self.assertFalse((other / "account").exists())
 
     def test_subscription_route_requires_exact_live_binding(self):
         self.configure_live()

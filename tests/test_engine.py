@@ -320,8 +320,11 @@ class EngineTests(unittest.TestCase):
     def test_issue_poll_is_opt_in_and_deduplicates(self):
         issue = {"number": 24, "title": "Issue intake", "body": "Approved GitHub task",
                  "url": "https://github.com/example/orders/issues/24"}
-        self.engine.live = SimpleNamespace(config={"github_issue_label": "factory-ready"},
-                                           intake_issues=lambda: [issue])
+        self.engine.live = SimpleNamespace(
+            config={"github_issue_label": "factory-ready"}, intake_issues=lambda: [issue],
+            verify_checks=[{"name": "fixture", "command": ["test"]}],
+            verifier_image="fixture", repository="fixture/orders", base_branch="main",
+        )
         pid = self.create("auto", tasks=demo.TASKS[:1], issue_intake=True)
         self.engine.poll_issues()
         self.assertEqual(list(self.tasks(pid)), ["totals"])

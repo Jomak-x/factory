@@ -19,6 +19,10 @@ class OmnigentFenceError(WorkerFenceError):
     """The managed worker could not be fenced and needs operator attention."""
 
 
+class FencedBuildFailure(RuntimeError):
+    """A failed builder returned a validated workspace after the writer stopped."""
+
+
 def endpoint(value, *, local=False):
     url = urlsplit(value)
     if (
@@ -198,8 +202,11 @@ class OmnigentRunner:
             return None
         if not self.uses_split_codex(account) or not account.route.broker:
             raise ValueError("Select a verified broker subscription for the split Codex worker")
-        return {"workspace_id": account.route.workspace_id, "user_id": account.route.user_id,
-                "pause_at_used_percent": account.policy.low_percent}
+        marker = {"workspace_id": account.route.workspace_id, "user_id": account.route.user_id,
+                  "pause_at_used_percent": account.policy.low_percent}
+        if account.model is not None:
+            marker["model"] = account.model
+        return marker
 
     async def confirm_split_profile(self, session_id, agent_id, headers):
         import httpx
@@ -318,9 +325,11 @@ class OmnigentRunner:
         pause = None
         failure = None
         stopped = False
+        seeded = False
         try:
             try:
                 copy_tree(workspace, job / "snapshot")
+                seeded = True
                 options = {"account": account, "role": role} if account or role != "builder" else {}
                 result = asyncio.run(self.cancellable(host_id, instructions, interrupted, on_session, **options))
             except AccountPause as error:
@@ -346,9 +355,11 @@ class OmnigentRunner:
             finally:
                 self.fence(host_id)
             stopped = stopped or interrupted()
-            if stopped and (read_only or not capture_interrupted or not capture_interrupted()):
+            if stopped and (not seeded or read_only or not capture_interrupted or not capture_interrupted()):
                 raise Interrupted()
-            if failure is not None and not stopped:
+            if failure is not None and not stopped and (
+                read_only or role != "builder" or not seeded or self.control.state(job).get("state") != "fenced"
+            ):
                 raise failure from None
             if read_only:
                 if pause:
@@ -358,9 +369,16 @@ class OmnigentRunner:
             if not sealed.is_dir():
                 if stopped:
                     raise Interrupted()
+                if failure:
+                    raise failure from None
                 raise RuntimeError("No fenced Omnigent candidate workspace was returned")
             staged = job / "handoff"
-            copy_tree(sealed, staged)
+            try:
+                copy_tree(sealed, staged)
+            except (OSError, ValueError):
+                if failure and not stopped:
+                    raise failure from None
+                raise
             for entry in workspace.iterdir():
                 if entry.name == ".git":
                     continue
@@ -373,6 +391,8 @@ class OmnigentRunner:
                 raise Interrupted()
             if pause:
                 raise pause
+            if failure:
+                raise FencedBuildFailure(str(failure)) from None
             return result
         finally:
             if self.control.state(job).get("state") == "fenced":

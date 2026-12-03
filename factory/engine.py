@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -15,7 +16,9 @@ from uuid import uuid4
 from . import demo
 from .accounts import AccountPause, AccountRoutes, reported_usage
 from .gitops import Interrupted, WorkerFenceError, execute, git
-from .profiles import Profiles
+from .omnigent_runner import FencedBuildFailure
+from .profiles import Profiles, check_applies, select_checks
+from .required_ci import repeated_failed_check
 from .telemetry import Telemetry
 
 WORKING = {"queued", "build", "verify", "review", "publish", "stopping"}
@@ -80,6 +83,7 @@ class Controller:
         self.accounts = AccountRoutes()
         self.chat_fixture_model = False
         self.profiles = profiles if profiles is not None else Profiles()
+        self.profiles.validate_checks(live)
         self.telemetry = Telemetry()
         self.git_guard = threading.RLock()
         self.execution_guard = threading.Lock()
@@ -140,6 +144,9 @@ class Controller:
                 ("issue_intake", "INTEGER NOT NULL DEFAULT 0"),
                 ("profile", "TEXT NOT NULL DEFAULT 'default'"),
                 ("profile_signature", "TEXT"),
+                ("required_ci", "TEXT"),
+                ("approved_checks_sha256", "TEXT"),
+                ("routing", "TEXT"),
                 ("budget_renewed_at", "REAL"),
                 ("chat_snapshot", "TEXT"),
                 ("parent_project_id", "TEXT REFERENCES projects(id)"),
@@ -157,6 +164,8 @@ class Controller:
                 ("infra_retries", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_after", "REAL"),
                 ("worker_fence", "TEXT"),
+                ("repair_round", "INTEGER"),
+                ("repair_attempt", "INTEGER"),
             ):
                 if field not in run_cols:
                     db.execute(f"ALTER TABLE runs ADD COLUMN {field} {declaration}")
@@ -192,11 +201,21 @@ class Controller:
         row = db.execute(f"SELECT * FROM {table} WHERE id=?", (item_id,)).fetchone()
         if not row:
             raise KeyError("Unknown project or run")
-        return decode(row, *("tasks", "chat_snapshot") if table == "projects" else ("pr",))
+        return decode(row, *("tasks", "chat_snapshot", "required_ci", "routing") if table == "projects" else ("pr",))
 
     def event(self, db, run_id, kind, message, **data):
         db.execute("INSERT INTO events(run_id,kind,created_at,message,data) VALUES(?,?,?,?,?)",
                    (run_id, kind, iso(), message, json_dump(data)))
+
+    def routing_receipt(self, profile):
+        if not self.accounts.role_routes:
+            return None
+        endpoint = getattr(getattr(self.live, "omnigent", None), "url", None)
+        return self.accounts.routing_receipt(self.profiles.signature(profile), endpoint)
+
+    def draft_routing(self, profile):
+        receipt = self.routing_receipt(profile)
+        return json_dump(receipt) if receipt else None
 
     def prepare_plan(self, payload):
         mode = payload["mode"]
@@ -238,13 +257,14 @@ class Controller:
             db.execute("""
                 INSERT INTO projects(id,title,goal,mode,stack,status,revision,max_tasks,
                     max_rounds,max_minutes,tasks,source_session,created_at,issue_intake,profile,
-                    chat_snapshot,parent_project_id,chat_request_id,chat_intent_sha)
-                VALUES(?,?,?,?,?,'planning',1,?,?,?,?,?,?,?,?,?,?,?,?)
+                    chat_snapshot,parent_project_id,chat_request_id,chat_intent_sha,routing)
+                VALUES(?,?,?,?,?,'planning',1,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """, (project_id, payload["title"], payload["goal"], payload["mode"],
                       payload.get("stack", False), payload["max_tasks"],
                       payload.get("max_rounds", 3), payload.get("max_minutes", 30),
                       json_dump(payload["tasks"]), source_session, iso(), payload.get("issue_intake", False),
-                      payload["profile"], json_dump(snapshot) if snapshot else None, parent_id, request_id, intent))
+                      payload["profile"], json_dump(snapshot) if snapshot else None, parent_id, request_id, intent,
+                      self.draft_routing(payload["profile"])))
         return {"id": project_id, "revision": 1, "url": f"/?project={project_id}"}
 
     def validate_mode(self, mode, stack, tasks):
@@ -260,8 +280,8 @@ class Controller:
                 raise Conflict("This plan has already been approved")
             tasks = plan_tasks(payload["tasks"], project["max_tasks"])
             self.validate_mode(project["mode"], project["stack"], tasks)
-            db.execute("UPDATE projects SET title=?,goal=?,tasks=?,revision=revision+1 WHERE id=?",
-                       (payload["title"], payload["goal"], json_dump(tasks), project_id))
+            db.execute("UPDATE projects SET title=?,goal=?,tasks=?,routing=?,revision=revision+1 WHERE id=?",
+                       (payload["title"], payload["goal"], json_dump(tasks), self.draft_routing(project["profile"]), project_id))
             return {"id": project_id, "revision": project["revision"] + 1}
 
     def edit_chat_plan(self, chat_id, project_id, revision, payload, snapshot):
@@ -275,17 +295,22 @@ class Controller:
             if snapshot.get("base_sha"):
                 self.retain_plan_base(project_id, revision + 1, snapshot["base_sha"])
             db.execute("""UPDATE projects SET title=?,goal=?,mode=?,stack=?,max_tasks=?,max_rounds=?,
-                max_minutes=?,issue_intake=?,profile=?,tasks=?,chat_snapshot=?,revision=revision+1 WHERE id=?""",
+                max_minutes=?,issue_intake=?,profile=?,tasks=?,chat_snapshot=?,routing=?,revision=revision+1 WHERE id=?""",
                 (payload["title"], payload["goal"], payload["mode"], payload["stack"], payload["max_tasks"],
                  payload["max_rounds"], payload["max_minutes"], payload["issue_intake"], payload["profile"],
-                 json_dump(payload["tasks"]), json_dump(snapshot), project_id))
+                 json_dump(payload["tasks"]), json_dump(snapshot), self.draft_routing(payload["profile"]), project_id))
 
     def retain_plan_base(self, project_id, revision, commit):
         git(self.repo, "update-ref", f"refs/factory/plans/{project_id}/{revision}", commit)
 
-    def repository_receipt(self, *, refresh=False, task_keys=None):
+    def plan_receipt(self, plan):
+        return self.repository_receipt(refresh=True, profile=plan["profile"],
+                                       task_keys=[task["key"] for task in plan["tasks"]])
+
+    def repository_receipt(self, *, refresh=False, task_keys=None, profile="default"):
+        selection = self.profiles.require(profile)["checks"]
         if self.live:
-            checks = self.live.verify_checks
+            checks = select_checks(self.live.verify_checks, selection)
             base_branch = self.live.base_branch
             label = self.live.repository
             verifier = self.live.verifier_image
@@ -300,16 +325,29 @@ class Controller:
             verifier = "factory.demo"
             base = git(self.repo, "rev-parse", "refs/heads/demo-base")
         if self.live:
-            names = [check["name"] for check in checks if task_keys is None or "task_keys" not in check
-                     or any(key in check["task_keys"] for key in task_keys)]
+            names = [check["name"] for check in checks if task_keys is None
+                     or any(check_applies(check, key) for key in task_keys)]
         else:
             names = [name for key, task_checks in checks.items() if task_keys is None or key in task_keys
                      for name, _ in task_checks]
+        definitions = [verifier, checks]
+        if selection is not None:
+            definitions.append(selection)
         signature = hashlib.sha256(json.dumps(
-            [verifier, checks], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            definitions, sort_keys=True, ensure_ascii=False, separators=(",", ":")
         ).encode()).hexdigest()
+        rules = getattr(self.live, "required_ci_checks", [])
         return {"label": label, "base_branch": base_branch, "base_sha": base,
-                "checks": names, "checks_sha256": signature}
+                "checks": names, "checks_sha256": signature, "profile_sha256": self.profiles.signature(profile),
+                **({"required_ci": rules} if rules else {})}
+
+    def require_check_coverage(self, profile, task_keys):
+        selection = self.profiles.require(profile)["checks"]
+        if selection is not None:
+            checks = select_checks(self.live.verify_checks, selection)
+            uncovered = [key for key in task_keys if not any(check_applies(check, key) for check in checks)]
+            if uncovered:
+                raise Conflict("The profile has no trusted checks for tasks: " + ", ".join(uncovered))
 
     def queue(self, db, project_id, task):
         run_id = uuid4().hex[:12]
@@ -339,14 +377,32 @@ class Controller:
                     raise Conflict("The project is already approved")
                 if revision != project["revision"]:
                     raise Conflict("Review the current plan revision before approving")
-                if (project["chat_snapshot"] and project["mode"] != "plan" and self.live
+                if project["routing"] != self.routing_receipt(project["profile"]):
+                    raise Conflict("Routing or skills changed. Save and review a new plan revision before sending.")
+                snapshot = project["chat_snapshot"]
+                if (snapshot and project["mode"] != "plan" and self.live
                         and self.accounts.fixture and not self.chat_fixture_model):
                     raise Conflict("Connect the approved subscription route before sending live work")
                 self.check_issue_consumer(db, project)
                 status = "planning" if project["mode"] == "plan" else "active"
-                signature = self.profiles.signature(project["profile"])
-                db.execute("""UPDATE projects SET approved_revision=?,approved_at=?,status=?,profile_signature=?
-                    WHERE id=?""", (revision, time.time(), status, signature, project_id))
+                profile = project["profile"]
+                current = self.repository_receipt(profile=profile) if self.live or snapshot else {}
+                signature = current["profile_sha256"] if current else self.profiles.signature(profile)
+                rules = current.get("required_ci", [])
+                if snapshot and snapshot.get("required_ci", []) != rules:
+                    raise Conflict("Save the plan again to approve the current required GitHub checks")
+                if snapshot and (
+                    self.repository_context_changed(snapshot, current)
+                    or snapshot.get("profile_sha256", signature) != signature
+                ):
+                    raise Conflict("The repository, checks or skill profile changed. Save the plan again before approving.")
+                if status == "active":
+                    self.require_check_coverage(profile, [task["key"] for task in project["tasks"]])
+                db.execute("""UPDATE projects SET approved_revision=?,approved_at=?,status=?,profile_signature=?,
+                    approved_checks_sha256=?,required_ci=? WHERE id=?""", (
+                    revision, time.time(), status, signature,
+                    current["checks_sha256"] if self.live else None, json_dump(rules) if rules else None, project_id,
+                ))
                 if status == "active":
                     for task in project["tasks"]:
                         self.queue(db, project_id, task)
@@ -405,6 +461,7 @@ class Controller:
                 return {"task_key": existing["task_key"], "duplicate": True}
             tasks = plan_tasks([*project["tasks"], task], project["max_tasks"])
             self.validate_mode("auto", project["stack"], tasks)
+            self.require_check_coverage(project["profile"], [task["key"]])
             db.execute("INSERT INTO intake VALUES(?,?,?)", (project_id, source, task["key"]))
             db.execute("UPDATE projects SET tasks=? WHERE id=?", (json_dump(tasks), project_id))
             self.queue(db, project_id, task)
@@ -413,7 +470,7 @@ class Controller:
 
     def state(self):
         with self.connect() as db:
-            projects = [decode(row, "tasks") for row in db.execute(
+            projects = [decode(row, "tasks", "required_ci", "routing") for row in db.execute(
                 "SELECT * FROM projects ORDER BY created_at DESC, rowid DESC")]
             for project in projects:
                 project["deadline_at"] = (datetime.fromtimestamp(
@@ -427,7 +484,8 @@ class Controller:
                 "SELECT * FROM replays ORDER BY created_at DESC, rowid DESC LIMIT 12")]
         return {"backend": "live" if self.live else "demo", "projects": projects, "replays": replays,
                 "issue_intake_available": self.issue_intake_available(), "profiles": self.profiles.public(),
-                "planner_available": bool(self.live and hasattr(self.live, "plan"))}
+                "planner_available": bool(self.live and hasattr(self.live, "plan")),
+                **({"required_ci": self.live.required_ci_checks} if getattr(self.live, "required_ci_checks", []) else {})}
 
     def metrics(self):
         with self.connect() as db:
@@ -470,7 +528,8 @@ class Controller:
                     with self.telemetry.planning(self.live.repository, base_sha, self.profiles.signature(profile)):
                         options = {}
                         if not self.accounts.fixture:
-                            account = self.accounts.bind()
+                            account = (self.accounts.bind_role("planner") if self.accounts.role_routes
+                                       else self.accounts.bind())
                             self.telemetry.record_model(account.route.id)
 
                             def record_usage(usage):
@@ -545,8 +604,8 @@ class Controller:
         if run_id:
             with self.connect() as db:
                 history = self.account_history(db, self.row(db, "runs", run_id))
-            selected = next((history[key]["route_id"] for key in ("account_resume", "account_route", "account_pause")
-                             if key in history), None)
+            if history:
+                selected = max(history.values(), key=lambda event: event["event_id"])["route_id"]
         if self.accounts.fixture and self.live:
             return {"selected_route": selected, "accounts": [], "neon": dict(self.accounts.neon)}
         return self.accounts.catalog(selected)
@@ -558,11 +617,20 @@ class Controller:
             if history:
                 raise Conflict("Restore the account configuration before resuming this run")
             return None
-        options = history.get("account_resume") or history.get("account_route") or history.get("account_pause") or {}
-        account = self.accounts.bind(options.get("route_id"), run_id=run["id"],
-                                     approved_cap_cents=options.get("approved_cap_cents"))
+        selection = {}
+        if self.accounts.role_routes:
+            role = "reviewer" if run["state"] == "review" else "builder"
+            if (role == "builder" and run["repair_round"] == run["round"]
+                    and run["repair_attempt"] == run["attempt"]):
+                role = "repair"
+            account = self.accounts.bind_role(role, run_id=run["id"])
+            selection = {"role": role, "model": account.model, "round": run["round"]}
+        else:
+            options = history.get("account_resume") or history.get("account_route") or history.get("account_pause") or {}
+            account = self.accounts.bind(options.get("route_id"), run_id=run["id"],
+                                         approved_cap_cents=options.get("approved_cap_cents"))
         if self.update(run, "account_route", "Selected the approved model route",
-                       route_id=account.route.id, snapshot=account.snapshot, attempt=run["attempt"]):
+                       route_id=account.route.id, snapshot=account.snapshot, attempt=run["attempt"], **selection):
             self.telemetry.record_model(account.route.id)
         return account
 
@@ -571,6 +639,7 @@ class Controller:
         if account and usage and self.update(
             run, "model_usage", "Provider reported model usage", route_id=account.route.id,
             stage=run["state"], round=run["round"], attempt=run["attempt"], usage=usage,
+            **({"model": account.model} if account.model else {}),
         ):
             self.telemetry.record_model(account.route.id, usage)
 
@@ -590,9 +659,17 @@ class Controller:
             workspace_sha = (error.workspace_sha or
                              (previous.get("workspace_sha") if previous.get("round") == run["round"] else None) or
                              current["candidate_sha"] or current["base_sha"])
+            pinned = bool(self.row(db, "projects", run["project_id"])["routing"])
+            message = str(error)
+            if pinned:
+                message = {
+                    "quota": "Wait for included quota on the approved subscription to reset.",
+                    "quota_unknown": "Wait for the approved subscription to confirm included quota.",
+                    "account_busy": "Wait for the approved subscription to finish its current job.",
+                }.get(error.reason, message)
             db.execute("UPDATE runs SET state='needs_you',error=?,retry_after=NULL WHERE id=?",
-                       (str(error), run["id"]))
-            self.event(db, run["id"], "account_pause", str(error), route_id=error.snapshot["id"],
+                       (message, run["id"]))
+            self.event(db, run["id"], "account_pause", message, route_id=error.snapshot["id"], route_pinned=pinned,
                        reason=error.reason, snapshot=error.snapshot, attempt=run["attempt"], stage=run["state"],
                        round=run["round"], project_paused=paused, base_sha=current["base_sha"],
                        candidate_sha=current["candidate_sha"], workspace_sha=workspace_sha,
@@ -605,6 +682,7 @@ class Controller:
         with self.connect() as db:
             run = self.row(db, "runs", run_id)
             history = self.account_history(db, run)
+            project = self.row(db, "projects", run["project_id"])
             pause = history.get("account_pause")
             prior_resume = history.get("account_resume", {}).get("event_id", 0)
         if run["state"] != "needs_you" or not pause or run["error"] != pause["message"]:
@@ -612,6 +690,10 @@ class Controller:
         if prior_resume > pause["event_id"]:
             raise Conflict("This account checkpoint has already been resumed")
         selected = route_id or pause["route_id"]
+        if project["routing"] != self.routing_receipt(project["profile"]):
+            raise Conflict("Start a new plan to approve the current routing and skill profile")
+        if project["routing"] and (selected != pause["route_id"] or approved_cap_cents is not None):
+            raise Conflict("This revision pins the included model route. Approve a new plan to change it.")
         try:
             account = self.accounts.bind(
                 selected, run_id=run_id, approved_cap_cents=approved_cap_cents,
@@ -716,6 +798,7 @@ class Controller:
                     return run, project, None, None
                 if project["status"] != "active" and (
                     project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]
+                    or (run["pr"] or {}).get("ci_required")
                 ):
                     continue
                 task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
@@ -752,6 +835,7 @@ class Controller:
             return (
                 current["state"] != run["state"] or current["attempt"] != run["attempt"]
                 or time.time() >= deadline(project)
+                or (bool((run["pr"] or {}).get("ci_required")) and project["status"] != "active")
             )
 
     def takeover_path(self, run_id, attempt=0):
@@ -768,9 +852,14 @@ class Controller:
                 questions = self.question_events(db, run)
                 candidate_event = db.execute("SELECT MAX(idx) FROM events WHERE run_id=? AND kind='candidate'",
                                              (run["id"],)).fetchone()[0] or 0
-                transferred = db.execute("""SELECT idx,data FROM events WHERE run_id=? AND kind='takeover_saved'
-                    AND json_extract(data,'$.attempt')=? ORDER BY idx DESC LIMIT 1""",
-                    (run["id"], run["attempt"])).fetchone()
+                transferred = db.execute("""SELECT idx,data FROM events WHERE run_id=?
+                    AND json_extract(data,'$.attempt')=?
+                    AND (kind='takeover_saved' OR (kind='error' AND json_extract(data,'$.stage')='build'
+                        AND json_extract(data,'$.workspace_sha') IS NOT NULL
+                        AND json_extract(data,'$.round')=? AND json_extract(data,'$.base_sha')=?
+                        AND json_extract(data,'$.candidate_sha') IS ?))
+                    ORDER BY idx DESC LIMIT 1""", (run["id"], run["attempt"], run["round"],
+                                                  run["base_sha"], run["candidate_sha"])).fetchone()
             saved = [(pause.get("event_id", 0), self.build_checkpoint(run, pause))]
             saved.extend((item["idx"], item["data"]["workspace_sha"]) for item in questions
                          if item["kind"] == "question")
@@ -819,7 +908,7 @@ class Controller:
             self.update(run, "candidate", "Operator submitted a new candidate for verification", fields={
                 "state": "verify", "candidate_sha": snapshot, "error": None,
                 "attempt": run["attempt"] + 1, "stop_action": None,
-            }, candidate_sha=snapshot, resume="operator")
+            }, candidate_sha=snapshot, resume="operator", attempt=run["attempt"] + 1, round=run["round"])
         self.wakeup.set()
         return {"id": run_id}
 
@@ -887,12 +976,15 @@ class Controller:
                 return
             self.update(run, "budget", BUDGET_ERROR, require_expired=True, fields={
                 "state": "needs_you", "error": BUDGET_ERROR, "budget_stage": stage})
+        elif project["routing"] != self.routing_receipt(project["profile"]):
+            self.update(run, "routing_changed", "Approved model routing or skill profile changed", fields={
+                "state": "needs_you", "error": "Start a new plan to approve the current routing and skill profile"})
         elif self.profiles.signature(project["profile"]) != (
             project["profile_signature"] or Profiles().signature("default")
         ):
             self.update(run, "profile_changed", "Approved skill configuration has changed", fields={
                 "state": "needs_you", "error": "Start a new plan to approve the current skill profile"})
-        elif project["chat_snapshot"] and self.approval_context_changed(project["chat_snapshot"]):
+        elif self.approval_context_changed(project):
             self.update(run, "approval_changed", "The approved repository, base branch, or checks changed", fields={
                 "state": "needs_you", "error": "Start a new plan to approve the current repository and checks"})
         elif stage == "queued":
@@ -905,11 +997,47 @@ class Controller:
             self.update(run, "pinned", "Pinned the approved plan and base commit",
                         fields={"base_sha": base, "base_branch": branch, "state": "build"},
                         plan_revision=project["approved_revision"], base_sha=base, base_branch=branch,
-                        profile=project["profile"], profile_signature=project["profile_signature"])
+                        profile=project["profile"], profile_signature=project["profile_signature"],
+                        checks_sha256=project["approved_checks_sha256"] or (snapshot or {}).get("checks_sha256"))
         elif stage == "build":
+            if project["required_ci"] and run["pr"] and run["pr"].get("ci") == "failed" and (
+                run["candidate_sha"] == run["pr"]["commit"]
+            ):
+                with self.publish_guard:
+                    if self.interrupted(run):
+                        raise Interrupted()
+                    if project["routing"]:
+                        with self.connect() as db:
+                            authorized = db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='ci_repair'
+                                AND json_extract(data,'$.round')=? AND json_extract(data,'$.attempt')=?
+                                AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha')=?
+                                LIMIT 1""", (run["id"], run["round"], run["attempt"], run["base_sha"],
+                                             run["candidate_sha"])).fetchone()
+                        if not authorized:
+                            message = "Missing the required CI repair receipt for this attempt and commit"
+                            self.update(run, "ci_blocked", message, fields={"state": "needs_you", "error": message})
+                            return
+                    receipt = self.observe_ci(run, project)
+                    if self.interrupted(run):
+                        raise Interrupted()
+                    if project["routing"] and run["repair_round"] is None:
+                        repeated = repeated_failed_check(run["pr"], receipt)
+                        if repeated:
+                            self.update(run, "ci_model_repair", "Two required check runs failed on the same candidate",
+                                        fields={"pr": json_dump(receipt), "repair_round": run["round"],
+                                                "repair_attempt": run["attempt"]},
+                                        candidate_sha=run["candidate_sha"], round=run["round"],
+                                        attempt=run["attempt"], check_runs=repeated)
+                            return
+                    if receipt != run["pr"] or receipt["ci"] != "failed":
+                        self.update(run, "ci_wait", "Required CI changed before repair dispatch", fields={
+                            "state": "awaiting_ci"}, ci_required=True, candidate_sha=run["candidate_sha"])
+                        self.wakeup.set()
+                        self.next_sync = 0
+                        return
             self.build(run, project, task, self.account_binding(run))
         elif stage == "verify":
-            self.verify(run, task)
+            self.verify(run, project, task)
         elif stage == "review":
             self.review(run, project, task, self.account_binding(run))
         elif stage == "publish":
@@ -918,9 +1046,20 @@ class Controller:
                     raise Interrupted()
                 self.publish(run, project, task)
 
-    def approval_context_changed(self, snapshot):
-        current = self.repository_receipt()
+    @staticmethod
+    def repository_context_changed(snapshot, current):
         return any(snapshot.get(name) != current[name] for name in ("label", "base_branch", "checks_sha256"))
+
+    def approval_context_changed(self, project):
+        snapshot = project["chat_snapshot"]
+        approved = project["approved_checks_sha256"]
+        profile = project["profile"]
+        if not snapshot and not approved:
+            # Older cockpit approvals predate check pins and can only use inherited checks.
+            return self.profiles.require(profile)["checks"] is not None
+        current = self.repository_receipt(profile=profile)
+        return bool((approved and approved != current["checks_sha256"])
+                    or (snapshot and self.repository_context_changed(snapshot, current)))
 
     @staticmethod
     def build_checkpoint(run, pause):
@@ -1002,8 +1141,20 @@ class Controller:
                 self.worktree(work, checkpoint or previous or run["base_sha"])
             if self.live:
                 detail = self.detail(run["id"])
-                instructions = {"task": task, "feedback": [e["data"] for e in detail["events"]
-                    if e["kind"] in {"review", "challenge", "verification"}][-5:]}
+                feedback = [e["data"] for e in detail["events"] if e["kind"] in {"review", "challenge", "verification"}]
+                if project["routing"]:
+                    feedback = [item for item in feedback if item.get("attempt") == run["attempt"]
+                                and item.get("candidate_sha") == run["candidate_sha"]
+                                and item.get("round") == run["round"] - 1]
+                instructions = {"task": task, "feedback": feedback[-5:]}
+                if ((run["pr"] or {}).get("ci_required") and run["pr"].get("ci") == "failed"
+                        and run["pr"].get("commit") == run["candidate_sha"]):
+                    if project["routing"]:
+                        instructions["feedback"] = []
+                    instructions["required_ci_failure"] = {
+                        "commit": run["pr"]["commit"], "base": run["pr"]["base_sha"],
+                        "checks": run["pr"].get("ci_checks", []),
+                    }
                 investigation = (project.get("chat_snapshot") or {}).get("investigation")
                 if investigation and investigation["commit"] == run["base_sha"]:
                     instructions["investigation"] = investigation
@@ -1037,6 +1188,19 @@ class Controller:
                     if managed:
                         self.capture_takeover(work, run)
                     raise
+                except FencedBuildFailure as error:
+                    if self.interrupted(run):
+                        self.capture_takeover(work, run)
+                        raise Interrupted() from None
+                    checkpoint = self.save_checkpoint(work, run, "worker-failure")
+                    if not checkpoint:
+                        raise
+                    message = f"{error} Partial changes were saved. Choose Take over to recover them."
+                    if not self.update(run, "error", message, fields={"state": "needs_you", "error": message},
+                                       workspace_sha=checkpoint, stage="build", attempt=run["attempt"],
+                                       round=run["round"], base_sha=run["base_sha"], candidate_sha=previous):
+                        self.capture_takeover(work, run, checkpoint=checkpoint)
+                    return
                 self.record_model_usage(run, account, result.get("usage"))
             else:
                 demo.apply_patch(work, task["key"], run["round"])
@@ -1063,7 +1227,7 @@ class Controller:
             if previous and checkpoint in {None, previous} and not git(work, "status", "--porcelain") and result.get("rebuttal"):
                 self.update(run, "rebuttal", "Builder contested a finding with the candidate unchanged",
                             fields={"state": "verify"}, candidate_sha=previous,
-                            rebuttal=result["rebuttal"], round=run["round"])
+                            rebuttal=result["rebuttal"], round=run["round"], attempt=run["attempt"])
                 return
             if previous or (checkpoint and checkpoint != run["base_sha"]):
                 git(work, "reset", "--soft", run["base_sha"])
@@ -1074,7 +1238,7 @@ class Controller:
             git(work, "push", str(self.repo), f"HEAD:{ref}")
             recorded = self.update(run, "candidate", "Builder produced a candidate commit", fields={
                 "candidate_sha": sha, "session_url": result.get("session_url"), "state": "verify"},
-                candidate_sha=sha, round=run["round"])
+                candidate_sha=sha, round=run["round"], attempt=run["attempt"])
             if not recorded and managed:
                 self.capture_takeover(work, run, checkpoint=sha)
 
@@ -1086,8 +1250,14 @@ class Controller:
             checks.append({"name": name, "command": check, "code": code, "output": output})
         return checks
 
-    def verify(self, run, task):
-        check = self.live.verify if self.live else self.demo_checks
+    def verification_for(self, profile):
+        if not self.live:
+            return self.demo_checks
+        selection = self.profiles.require(profile)["checks"]
+        return self.live.verify if selection is None else partial(self.live.verify, check_names=selection)
+
+    def verify(self, run, project, task):
+        check = self.verification_for(project["profile"])
         with TemporaryDirectory(dir=self.root) as scratch:
             path = Path(scratch)
             base, candidate = path / "base", path / "candidate"
@@ -1107,10 +1277,15 @@ class Controller:
             fields = {"state": "needs_you", "error": "Base did not fail as specified: " + ", ".join(absent)}
         self.update(run, "verification", "Independent verification recorded", fields=fields,
                     base_sha=run["base_sha"], candidate_sha=run["candidate_sha"], base=baseline,
-                    candidate=observed, passed=passed, missing_regressions=absent)
+                    candidate=observed, passed=passed, missing_regressions=absent,
+                    round=run["round"], attempt=run["attempt"])
 
     def review(self, run, project, task, account=None):
         events = self.detail(run["id"])["events"]
+        if project["routing"]:
+            events = [e for e in events if e["data"].get("attempt") == run["attempt"]
+                      and e["data"].get("candidate_sha") == run["candidate_sha"]
+                      and e["data"].get("round") == run["round"]]
         receipt = next(e["data"] for e in reversed(events)
                        if e["kind"] == "verification" and e["data"]["candidate_sha"] == run["candidate_sha"])
         if self.live:
@@ -1141,13 +1316,20 @@ class Controller:
         if blocked:
             message = "Reviewer challenged the candidate"
             index = finding.get("check")
+            if project["routing"] and checks_failed:
+                index = next(i for i, value in enumerate(receipt["candidate"]) if value["code"] != 0)
+            reproduced = False
             if type(index) is int and 0 <= index < len(receipt["candidate"]):
-                check = self.live.verify if self.live else self.demo_checks
+                check = self.verification_for(project["profile"])
                 with TemporaryDirectory(dir=self.root) as scratch:
                     work = Path(scratch) / "challenge"
                     with self.git_guard:
                         self.worktree(work, run["candidate_sha"])
                     finding["reproduction"] = check(work, task, lambda: self.interrupted(run))[index]
+                    observed = receipt["candidate"][index]
+                    repeat = finding["reproduction"]
+                    reproduced = (observed["code"] != 0 and repeat["code"] == observed["code"]
+                                  and check_identity(repeat) == check_identity(observed))
             operator_candidate = any(
                 event["kind"] == "candidate" and event["data"].get("resume") == "operator"
                 and event["data"].get("candidate_sha") == run["candidate_sha"]
@@ -1156,11 +1338,20 @@ class Controller:
             if not operator_candidate and run["round"] < project["max_rounds"]:
                 fields = {"state": "build", "round": run["round"] + 1}
                 message += " and requested another round"
+                if project["routing"]:
+                    if run["repair_round"] is not None or (checks_failed and not reproduced):
+                        reason = ("The approved repair round was used" if run["repair_round"] is not None
+                                  else "Candidate check failure did not reproduce")
+                        fields = {"state": "needs_you", "error": reason}
+                        message = reason
+                    else:
+                        fields.update(repair_attempt=run["attempt"], repair_round=run["round"] + 1)
+                        message = "Reviewer requested the approved repair model for one round"
             else:
                 fields = {"state": "needs_you", "error": finding["finding"]}
                 message += " and the review budget was exhausted"
         self.update(run, "challenge" if blocked else "review", message, fields=fields,
-                    candidate_sha=run["candidate_sha"], round=run["round"], **finding)
+                    candidate_sha=run["candidate_sha"], round=run["round"], attempt=run["attempt"], **finding)
 
     def demo_publish(self, run, branch):
         with self.connect(True) as db:
@@ -1200,12 +1391,26 @@ class Controller:
                                         run["title"], body, run["id"], base_sha=run["base_sha"],
                                         previous_sha=(run["pr"] or {}).get("commit"),
                                         prior_intent=prior_intent, on_intent=record_intent,
-                                        before_write=require_budget)
-            receipt = self.native_review(receipt, run["pr"])
+                                        before_write=require_budget,
+                                        **({"strict_previous": True} if run["pr"] and run["pr"].get("ci_required")
+                                           and run["pr"].get("ci") == "failed" else {}))
+            if not project["required_ci"]:
+                receipt = self.native_review(receipt, run["pr"])
         else:
             receipt = self.demo_publish(run, branch)
-        self.update(run, "draft", "Draft is ready for human review", fields={
-            "state": "draft", "pr": json_dump(receipt)}, **receipt)
+        self.record_draft(run, project, receipt)
+
+    def record_draft(self, run, project, receipt, *, recovered=False):
+        if project["required_ci"]:
+            receipt = {**receipt, "ci_required": True, "ci": "pending"}
+            state, message = "awaiting_ci", "Draft published and waiting for required GitHub checks"
+            self.next_sync = 0
+        else:
+            state, message = "draft", "Draft is ready for human review"
+        if recovered:
+            message = "Recovered the existing draft after the work window expired"
+        return self.update(run, "draft", message, fields={"state": state, "pr": json_dump(receipt)},
+                           **receipt, **({"recovered_after_budget": True} if recovered else {}))
 
     def recover_expired_publication(self, run, project, task):
         with self.connect() as db:
@@ -1224,9 +1429,7 @@ class Controller:
             return False
         if receipt is None:
             return False
-        return self.update(run, "draft", "Recovered the existing draft after the work window expired", fields={
-            "state": "draft", "pr": json_dump(receipt),
-        }, **receipt, recovered_after_budget=True)
+        return self.record_draft(run, project, receipt, recovered=True)
 
     def native_review(self, receipt, previous):
         runner = getattr(self.live, "omnigent", None)
@@ -1243,17 +1446,84 @@ class Controller:
         except Exception:
             return {**receipt, "review_error": "Draft published. Native review attachment needs attention."}
 
+    def observe_ci(self, run, project):
+        try:
+            return self.live.required_status(run["pr"], project["required_ci"], run["id"])
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, IndexError, OSError):
+            # An incomplete observation cannot authorize work or preserve a previous green result.
+            return {**run["pr"], "ci": "infra", "ci_checks": [], "ci_required": True}
+
+    def sync_required_ci(self, run, project, receipt):
+        if receipt["ci"] == "passed":
+            receipt = self.native_review(receipt, run["pr"])
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            project = self.row(db, "projects", run["project_id"])
+            if any(current[key] != run[key] for key in ("state", "attempt", "candidate_sha", "base_sha", "pr")):
+                raise Conflict("Draft changed during CI observation")
+            previous = run["pr"]
+            state, error = "awaiting_ci", None
+            kind, message = "ci", "Refreshed required GitHub checks"
+            changes = {}
+            if receipt["ci"] == "stale" or (
+                receipt.get("commit") != run["candidate_sha"] or receipt.get("base_sha") != run["base_sha"]
+            ):
+                state, kind, error = "needs_you", "stale", "Draft identity or verified base changed outside Factory"
+                if receipt.get("base_sha") != run["base_sha"] or receipt.get("base") != run["base_branch"]:
+                    error = STALE_BASE_ERROR
+                receipt = {**previous, "ci": "stale", "ci_checks": []}
+                message = error
+            elif receipt["ci"] == "passed":
+                state, kind, message = "draft", "ci_ready", "Exact draft commit passed all required GitHub checks"
+            elif project["status"] == "active" and time.time() >= deadline(project):
+                state, kind, message, error = "needs_you", "budget", BUDGET_ERROR, BUDGET_ERROR
+                changes["budget_stage"] = "awaiting_ci"
+            elif receipt["ci"] == "failed" and project["status"] == "active":
+                attempted = db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='ci_repair'
+                    AND json_extract(data,'$.candidate_sha')=? LIMIT 1""",
+                    (run["id"], run["candidate_sha"])).fetchone()
+                operator = db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='candidate'
+                    AND json_extract(data,'$.candidate_sha')=? AND json_extract(data,'$.resume')='operator'""",
+                    (run["id"], run["candidate_sha"])).fetchone()
+                if (attempted or operator or run["round"] >= project["max_rounds"]
+                        or (project["routing"] and run["repair_round"] is not None)):
+                    state, kind = "needs_you", "ci_blocked"
+                    error = message = "Required CI failed. This candidate needs operator review."
+                else:
+                    state, kind = "build", "ci_repair"
+                    message = "Required GitHub check failed. Repair the published candidate."
+                    changes["round"] = run["round"] + 1
+            if receipt == previous and state == run["state"] and error == current["error"]:
+                return
+            if (state != "draft" and run["state"] == "draft") or kind == "stale":
+                self.invalidate_children(db, project, run["task_key"])
+            changes.update(state=state, error=error, pr=json_dump(receipt))
+            db.execute("UPDATE runs SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=?",
+                       (*changes.values(), run["id"]))
+            self.event(db, run["id"], kind, message, **receipt, candidate_sha=run["candidate_sha"],
+                       round=changes.get("round", run["round"]), attempt=run["attempt"])
+        self.wakeup.set()
+
     def merge_or_sync(self, run_id, action):
         with self.publish_guard, self.git_guard:
             with self.connect() as db:
                 run = self.row(db, "runs", run_id)
                 project = self.row(db, "projects", run["project_id"])
-            if run["state"] != "draft" or not run["pr"]:
+            if run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]:
                 raise Conflict("This task has no draft to review")
             if self.live:
                 if action != "sync":
                     raise Conflict("Merge in GitHub, then sync the draft here")
-                receipt = self.live.status(run["pr"])
+                if project["required_ci"]:
+                    receipt = self.observe_ci(run, project)
+                    if receipt["state"] != "merged" or receipt["ci"] == "stale" or receipt.get("commit") != run["candidate_sha"]:
+                        self.sync_required_ci(run, project, receipt)
+                        return {"id": run_id}
+                    # An external merge is recorded independently of CI. Retain prior proof only for this exact head.
+                    if run["state"] == "draft" and run["pr"]["ci"] == "passed":
+                        receipt.update(ci="passed", ci_checks=run["pr"]["ci_checks"])
+                else:
+                    receipt = self.live.status(run["pr"])
                 merged = receipt["state"] == "merged"
                 if (
                     receipt.get("commit") and receipt["commit"] != run["candidate_sha"]
@@ -1277,7 +1547,8 @@ class Controller:
                     with self.connect(True) as db:
                         self.invalidate_children(db, project, run["task_key"])
                     return {"id": run_id}
-                receipt = self.native_review(receipt, run["pr"])
+                if not project["required_ci"]:
+                    receipt = self.native_review(receipt, run["pr"])
                 if receipt == run["pr"]:
                     return {"id": run_id}
             else:
@@ -1306,7 +1577,7 @@ class Controller:
                 merged = True
             with self.connect(True) as db:
                 current = self.row(db, "runs", run_id)
-                if current["state"] != "draft":
+                if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
                     raise Conflict("Draft state changed. Refresh and try again.")
                 db.execute("UPDATE runs SET state=?,pr=? WHERE id=?",
                            ("merged" if merged else "draft", json_dump(receipt), run_id))
@@ -1384,19 +1655,17 @@ class Controller:
             case = self.recorded_candidates(run_id)
             task, run, project = case["task"], case["run"], case["project"]
             versions = (case["baseline"]["candidate_sha"], case["proposed"]["candidate_sha"])
-            check = self.live.verify if self.live else self.demo_checks
             base = run["base_sha"]
             snapshot = project.get("chat_snapshot") or {}
-            if snapshot.get("checks_sha256") and (
-                snapshot["checks_sha256"] != self.repository_receipt()["checks_sha256"]
-            ):
+            if self.approval_context_changed(project):
                 raise Conflict("The approved verifier configuration changed since this run")
+            check = self.verification_for(project["profile"])
             provenance = {
                 "kind": "retained_run", "run_id": run_id, "base_sha": base,
                 "project_id": project["id"], "source_session": project["source_session"],
                 "approved_revision": project["approved_revision"],
                 "profile_sha256": project.get("profile_signature"),
-                "checks_sha256": snapshot.get("checks_sha256"),
+                "checks_sha256": project["approved_checks_sha256"] or snapshot.get("checks_sha256"),
             }
             expected = case["control"]
         elif self.live:
@@ -1512,13 +1781,15 @@ class Controller:
                 if self.issue_intake_available() and time.monotonic() >= self.next_intake:
                     self.next_intake = time.monotonic() + 90
                     self.poll_issues()
-                if self.live and not advanced and time.monotonic() >= self.next_sync:
-                    self.next_sync = time.monotonic() + 60
+                if self.live and time.monotonic() >= self.next_sync:
                     with self.connect() as db:
                         drafts = [row["id"] for row in db.execute("""SELECT runs.id FROM runs
                             JOIN projects ON projects.id=runs.project_id
-                            WHERE runs.state='draft' AND projects.status='active'
-                            ORDER BY runs.rowid""")]
+                            WHERE runs.state IN ('draft','awaiting_ci') AND projects.status='active'
+                            AND (? OR projects.required_ci IS NOT NULL)
+                            ORDER BY runs.rowid""", (not advanced,))]
+                    if drafts or not advanced:
+                        self.next_sync = time.monotonic() + 60
                     for run_id in drafts:
                         if self.halt.is_set():
                             break

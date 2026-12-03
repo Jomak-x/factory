@@ -1,5 +1,6 @@
 """Named model routes and non-secret Codex account telemetry."""
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
@@ -255,6 +256,36 @@ class AccountRoutes:
                                  or self.routes[self.default].kind != "subscription"):
             raise ValueError("The default account must be a configured Codex subscription")
 
+        self.role_routes = {}
+        if "send_off_routing" in config:
+            roles = config["send_off_routing"]
+            if not isinstance(roles, dict) or set(roles) != {"planner", "builder", "reviewer", "repair"}:
+                raise ValueError("Pin the planner, builder, reviewer and repair route and model")
+            for role, item in roles.items():
+                if not isinstance(item, dict) or set(item) != {"route", "model"}:
+                    raise ValueError("Each Send off role needs an exact subscription route and model")
+                route = self.routes.get(item["route"]) if isinstance(item["route"], str) else None
+                if not route or not route.broker or route.kind != "subscription":
+                    raise ValueError("Send off routing requires a configured included Codex broker subscription")
+                if not isinstance(item["model"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", item["model"]):
+                    raise ValueError("Pin an exact Codex model identifier for each role")
+                self.role_routes[role] = dict(item)
+            if roles["builder"]["model"] == roles["repair"]["model"]:
+                raise ValueError("Select a distinct operator-approved repair model")
+
+    def routing_receipt(self, profile_digest, endpoint):
+        if not self.role_routes:
+            return None
+        bindings = [asdict(self.routes[key]) for key in sorted({r["route"] for r in self.role_routes.values()})]
+        approval = [self.role_routes, bindings, self.low_percent, profile_digest, endpoint]
+        digest = hashlib.sha256(json.dumps(approval, sort_keys=True, default=str).encode()).hexdigest()
+        return {"roles": self.role_routes, "provider": "openai", "billing": "included", "sha256": digest}
+
+    def bind_role(self, role, *, run_id=None):
+        choice = self.role_routes[role]
+        account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
+        return replace(account, model=choice["model"])
+
     @staticmethod
     def unknown_snapshot(route):
         return {"id": route.id, "label": route.label, "kind": route.kind, "status": "unknown",
@@ -454,6 +485,7 @@ class BoundAccount:
     route: Route
     snapshot: dict
     options: dict
+    model: str | None = None
 
     def check(self):
         """Recheck the same route while its worker is active."""

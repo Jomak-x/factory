@@ -27,6 +27,7 @@ from .codex_split_appserver import (
     CodexSplitAppServer, CodexTurnFailed,
 )
 from .codex_split_pause import record_account_pause
+from .worker_control import validate_split_subscription
 
 
 CONTROL = Path("/run/factory-account")
@@ -66,8 +67,8 @@ class Binding:
         account = None
         if "subscription" in data:
             subscription = data["subscription"]
-            if (not proxy or not isinstance(subscription, dict)
-                    or set(subscription) != {"user_id", "workspace_id", "pause_at_used_percent"}):
+            validate_split_subscription(subscription)
+            if not proxy:
                 raise ValueError("A Codex subscription job requires approved account routing")
             account = CodexAccountExpectation(**subscription)
         return cls(job_id, digest, timeout, proxy, account)

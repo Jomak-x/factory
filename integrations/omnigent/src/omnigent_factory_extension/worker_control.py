@@ -23,8 +23,11 @@ ACCOUNT_IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
 
 
 def validate_split_subscription(subscription):
-    if not isinstance(subscription, dict) or set(subscription) != SUBSCRIPTION_KEYS:
+    if not isinstance(subscription, dict) or set(subscription) not in (SUBSCRIPTION_KEYS, SUBSCRIPTION_KEYS | {"model"}):
         raise ValueError("A Codex subscription job requires its approved identity and usage threshold")
+    if "model" in subscription and (not isinstance(subscription["model"], str)
+                                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", subscription["model"])):
+        raise ValueError("Specify the approved Codex model ID")
     identifiers = (subscription["workspace_id"], subscription["user_id"])
     if any(not isinstance(value, str) or not ACCOUNT_IDENTIFIER.fullmatch(value) for value in identifiers):
         raise ValueError("The Codex subscription identity is invalid")

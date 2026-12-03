@@ -303,7 +303,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         snapshot = None
         if body.source_session and re.fullmatch(NATIVE_CHAT_PATTERN, body.source_session):
             plan = svc.prepare_plan(plan)
-            snapshot = svc.repository_receipt(refresh=True, task_keys=[task["key"] for task in plan["tasks"]])
+            snapshot = svc.plan_receipt(plan)
         return svc.create(plan, body.source_session, snapshot=snapshot)
 
     @app.post("/api/factory-chat/{chat_id}", dependencies=Auth)

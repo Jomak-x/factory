@@ -125,13 +125,27 @@ if scenario.startswith("account_"):
         write({"id": limits["id"], "error": {"code": 1, "message": "fixture-private-marker"}})
     else:
         result(limits, report)
+pin = {}
+if scenario.startswith("account_model_"):
+    listing = read("model/list")
+    assert listing["params"] == {"includeHidden": False, "limit": 100}
+    result(listing, {"data": [], "nextCursor": "second"})
+    listing = read("model/list")
+    assert listing["params"]["cursor"] == "second"
+    result(listing, {"data": [{"model": "fixture-repair", "hidden": scenario == "account_model_hidden"}],
+                     "nextCursor": None})
+    pin = {"model": "fixture-repair", "modelProvider": "openai"}
 start = read("thread/start")
 assert start["params"] == {
-    **scope, "sandbox": "read-only", "ephemeral": True, "allowProviderModelFallback": False,
+    **scope, **pin, "sandbox": "read-only", "ephemeral": True, "allowProviderModelFallback": False,
 }
 thread_scope = [environment, {"environmentId": "local", "cwd": "/workspace"}] if scenario == "fallback" else [environment]
+if scenario == "account_model_mismatch":
+    pin["model"] = "other"
+if scenario == "account_model_provider":
+    pin["modelProvider"] = "other"
 result(start, {
-    "cwd": "/workspace", "approvalPolicy": "never",
+    **pin, "cwd": "/workspace", "approvalPolicy": "never",
     "sandbox": {"type": "readOnly", "networkAccess": False},
     "thread": {"id": thread_id, "cwd": "/workspace", "environments": thread_scope},
 })
@@ -301,6 +315,24 @@ class CodexSplitAppServerTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, code)
                 self.assertNotIn("fixture-", str(raised.exception))
                 self.assert_attachment_closed(process)
+
+    def test_approved_model_requires_catalog_and_exact_openai_thread_before_turn(self):
+        for scenario in ("account_model_ok", "account_model_hidden", "account_model_mismatch", "account_model_provider"):
+            with self.subTest(scenario=scenario):
+                process = self.start_process(scenario)
+                expectation = CodexAccountExpectation("fixture-workspace", "fixture-user", 90, "fixture-repair")
+                server = CodexSplitAppServer(process, "fixture-worker", timeout=3, account_expectation=expectation)
+                with patch.object(server, "_request", wraps=server._request) as requests:
+                    if scenario == "account_model_ok":
+                        self.assertEqual(server.start(), "factory-thread")
+                        self.assertEqual(server.turn("prompt 1").text, "Result 1")
+                    else:
+                        with self.assertRaisesRegex(CodexProtocolError, "model"):
+                            server.start()
+                        methods = [call.args[0] for call in requests.call_args_list]
+                        self.assertNotIn("turn/start", methods)
+                        if scenario.endswith("hidden"):
+                            self.assertNotIn("thread/start", methods)
 
     def test_rejects_partial_account_opt_in(self):
         for fields in (("fixture-workspace", "", 90), ("", "fixture-user", 90),

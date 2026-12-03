@@ -11,6 +11,7 @@
     "goose_base_path": "v1/chat/completions",
     "goose_network": "factory-model-internal",
     "verifier_image": "factory-verifier@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "required_ci_checks": [],
     "checks": [
       {
         "name": "Repository acceptance checks",
@@ -20,6 +21,13 @@
     "protected_paths": ["deploy", "ops"],
     "runner_timeout_seconds": 240,
     "runner_memory": "1536m",
-    "runner_cpus": 1
+    "runner_cpus": 1,
+    "verifier_pids_limit": 128
+  },
+  "profiles": {
+    "repository-acceptance": {
+      "title": "Repository acceptance",
+      "checks": ["Repository acceptance checks"]
+    }
   }
 }

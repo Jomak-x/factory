@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, TransientFailure, WorkerFenceError, git
+from factory.omnigent_runner import FencedBuildFailure
 from factory.profiles import Profiles
 
 
@@ -93,6 +94,67 @@ class OperationsTest(unittest.TestCase):
         workspace = self.controller.takeover_path(run_id)
         self.assertIn("sum(items or [])", (workspace / "orders.py").read_text())
         self.assertNotEqual(git(workspace, "rev-parse", "HEAD"), base)
+
+    def test_failed_managed_build_recovers_after_restart_and_requires_fresh_verification(self):
+        project = self.controller.create({
+            "title": "Fix totals", "goal": "Retain managed edits", "mode": "pr",
+        }, "conv_owner")
+        self.controller.project_action(project["id"], "approve", project["revision"])
+        base = git(self.controller.repo, "rev-parse", "HEAD")
+        replacement = "def total(items):\n    return sum(items or [])\n"
+
+        def build(work, task, prompt, interrupted, **options):
+            (work / "orders.py").write_text(replacement)
+            raise FencedBuildFailure("Omnigent builder failed (RuntimeError); inspect its session.")
+
+        def verify(work, task, interrupted):
+            head = git(work, "rev-parse", "HEAD")
+            return [{"name": "Totals", "command": ["test"], "code": 0, "output": head}]
+
+        live = SimpleNamespace(
+            base_branch="main", repository="fixture/orders", verifier_image="fixture",
+            verify_checks=[{"name": "Totals", "command": ["test"]}], prepare=lambda: base,
+            build=build, verify=Mock(side_effect=verify), config={}, omnigent=object(),
+        )
+        self.controller.live = live
+        self.assertTrue(self.controller.step())
+        self.assertTrue(self.controller.step())
+        failed = self.current()
+        self.assertEqual(failed["state"], "needs_you")
+        self.assertIsNone(failed["candidate_sha"])
+        self.assertIn("Take over", failed["error"])
+        events = self.controller.detail(failed["id"])["events"]
+        failure = next(event["data"] for event in events if event["kind"] == "error")
+        self.assertFalse(any(event["kind"] == "candidate" for event in events))
+        self.assertEqual(git(self.controller.repo, "show", f"{failure['workspace_sha']}:orders.py"), replacement.strip())
+        live.verify.assert_not_called()
+
+        self.controller = Controller(self.root / "runtime", live)
+        with self.assertRaises(KeyError):
+            ChatFactory(self.controller, "conv_other").action("takeover", project["id"], run_id=failed["id"])
+        chat = ChatFactory(self.controller, "conv_owner")
+        receipt = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(receipt["events"][-1]["data"]["workspace_sha"], failure["workspace_sha"])
+        chat.action("takeover", project["id"], run_id=failed["id"])
+        self.assertTrue(self.controller.step())
+        workspace = self.controller.takeover_path(failed["id"])
+        self.assertEqual((workspace / "orders.py").read_text(), replacement)
+        self.assertIsNone(self.current()["candidate_sha"])
+
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET approved_at=0 WHERE id=?", (project["id"],))
+        chat.action("reverify", project["id"], run_id=failed["id"])
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["budget_stage"], "verify")
+        live.verify.assert_not_called()
+        chat.action("renew", project["id"], minutes=5)
+        self.assertTrue(self.controller.step())
+        current = self.current()
+        self.assertEqual(current["state"], "review")
+        self.assertEqual(current["candidate_sha"], failure["workspace_sha"])
+        verification = self.controller.detail(failed["id"])["events"][-1]["data"]
+        self.assertEqual(verification["base"][0]["output"], base)
+        self.assertEqual(verification["candidate"][0]["output"], failure["workspace_sha"])
 
     def test_takeover_preserves_late_edits_in_a_separate_workspace_per_attempt(self):
         self.start()

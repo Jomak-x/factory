@@ -192,7 +192,7 @@ new file mode 100644
 index 0000000..ab21371
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,641 @@
+@@ -0,0 +1,654 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -583,6 +583,9 @@ index 0000000..ab21371
 +                  </p>
 +                )}
 +                {!!repository.checks?.length && <p>Checks · {repository.checks.join(", ")}</p>}
++                {!!repository.required_ci?.length && (
++                  <p>Required GitHub checks · {repository.required_ci.map(check => `${check.name} (App ${check.app_id})`).join(", ")}. Failures may use approved repair rounds.</p>
++                )}
 +              </div>
 +            )}
 +            {demo && (
@@ -611,6 +614,16 @@ index 0000000..ab21371
 +            ) : project ? (
 +              <>
 +                <PlanSummary project={project} />
++                {project.routing && (
++                  <section aria-label="Approved models" className="space-y-1 text-sm">
++                    <h2 className="font-medium">Codex subscription models</h2>
++                    {Object.entries(project.routing.roles).map(([role, choice]) => (
++                      <p key={role}>
++                        {role === "repair" ? "One repair round" : role} · {choice.model} ({choice.route})
++                      </p>
++                    ))}
++                  </section>
++                )}
 +                {project.time_window_expired &&
 +                  (project.status === "active" || project.status === "paused") && (
 +                    <section
@@ -839,7 +852,7 @@ new file mode 100644
 index 0000000..cff3747
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,424 @@
 +import { useMutation, useQueries } from "@tanstack/react-query";
 +import { useState } from "react";
 +import {
@@ -877,6 +890,7 @@ index 0000000..cff3747
 +  verify: "Verifying",
 +  review: "In review",
 +  publish: "Preparing draft",
++  awaiting_ci: "Awaiting required CI",
 +  draft: "Draft ready",
 +  merged: "Merged",
 +  needs_you: "Needs your input",
@@ -961,7 +975,7 @@ index 0000000..cff3747
 +    !!run.candidate_sha &&
 +    (run.state === "draft" || run.state === "merged") &&
 +    run.pr?.commit === run.candidate_sha &&
-+    run.pr.ci !== "stale" &&
++    run.pr.ci !== "stale" && (!run.pr.ci_required || run.pr.ci === "passed") &&
 +    verificationForCandidate(run)?.data?.passed === true;
 +  const review = useMutation({
 +    mutationKey: ["factory-native-review", chatId, run.id, run.candidate_sha, run.base_sha],
@@ -1075,6 +1089,7 @@ index 0000000..cff3747
 +    ["account_route", "account_resume", "account_pause"].includes(kind),
 +  )?.data?.route_id;
 +  const route = accounts?.accounts.find(({ id }) => id === routeId);
++  const model = run.events?.findLast(({ kind }) => kind === "account_route")?.data?.model;
 +  const reportedTokens = (
 +    [
 +      ["input", run.model_usage?.input_tokens],
@@ -1129,7 +1144,7 @@ index 0000000..cff3747
 +        <p className="break-words text-sm text-destructive">{attention.message}</p>
 +      )}
 +      {run.error && <p className="break-words text-sm text-destructive">{run.error}</p>}
-+      {route && <p className="text-sm text-muted-foreground">Model route · {route.label}</p>}
++      {route && <p className="text-sm text-muted-foreground">Model route · {route.label}{model ? ` · ${model}` : ""}</p>}
 +      {reportedTokens.length > 0 && (
 +        <p className="break-words text-sm text-muted-foreground">
 +          Reported tokens · {reportedTokens.join(" · ")}
@@ -1219,6 +1234,7 @@ index 0000000..cff3747
 +            ? "Fixture draft"
 +            : `${merged ? "PR" : "Draft PR"}${run.pr.number ? ` #${run.pr.number}` : ""}`}
 +          {ciLabel ? ` · CI ${ciLabel.replaceAll("_", " ")}` : ""}
++          {run.pr?.ci_checks?.map(check => ` · ${check.name} (${check.state})`).join("")}
 +        </p>
 +      )}
 +      <div className="flex flex-wrap items-center gap-1.5">
@@ -1229,7 +1245,7 @@ index 0000000..cff3747
 +          draftChanged={draftChanged}
 +          onReview={onReview}
 +        />
-+        {run.state === "draft" && !demo && (
++        {["draft", "awaiting_ci"].includes(run.state) && !demo && (
 +          <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onSync}>
 +            Refresh CI
 +          </Button>
@@ -2455,7 +2471,7 @@ index 0000000..d4a3fb7
 +  const previous = event.data?.route_id;
 +  const [selected, setSelected] = useState(previous);
 +  const [cap, setCap] = useState<number>();
-+  const accounts = catalog?.accounts ?? [];
++  const accounts = (catalog?.accounts ?? []).filter(({ id }) => !event.data?.route_pinned || id === previous);
 +  const route = accounts.find(({ id: routeId }) => routeId === selected);
 +  const reset = accounts.find(({ id: routeId }) => routeId === previous)?.resets_at;
 +
@@ -2530,7 +2546,7 @@ new file mode 100644
 index 0000000..866d5b5
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,217 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -2565,6 +2581,9 @@ index 0000000..866d5b5
 +    rebuttal?: string;
 +    reason?: string;
 +    route_id?: string;
++    route_pinned?: boolean;
++    model?: string;
++    role?: string;
 +    workspace_sha?: string | null;
 +    workspace?: string;
 +    question?: string;
@@ -2598,6 +2617,8 @@ index 0000000..866d5b5
 +    url?: string;
 +    commit?: string;
 +    review_session_id?: string;
++    ci_required?: boolean;
++    ci_checks?: Array<{ name: string; state: string; app_id: number; run_id?: number }>;
 +    ci?: string | { status?: string; conclusion?: string | null };
 +  } | null;
 +  events?: RunEvent[];
@@ -2610,11 +2631,13 @@ index 0000000..866d5b5
 +  status: string;
 +  time_window_expired?: boolean;
 +  tasks: (PlanTask & { run?: FactoryRun | null })[];
++  routing?: { roles: Record<string, { route: string; model: string }> } | null;
 +  chat_snapshot?: {
 +    label: string;
 +    base_branch?: string;
 +    base_sha?: string | null;
 +    checks?: string[];
++    required_ci?: Array<{ name: string; app_id: number }>;
 +    checks_sha256?: string;
 +  } | null;
 +}
@@ -2721,6 +2744,7 @@ index 0000000..866d5b5
 +  if (
 +    !["draft", "merged"].includes(run.state) ||
 +    !evidence?.data?.passed ||
++    (run.pr?.ci_required && (run.pr.ci !== "passed" || !run.pr.ci_checks?.length || !run.base_sha)) ||
 +    run.pr?.commit !== run.candidate_sha
 +  )
 +    return null;
@@ -2733,6 +2757,10 @@ index 0000000..866d5b5
 +    goal,
 +    `Verified commit ${run.candidate_sha}`,
 +    checks ? `Independent checks passed: ${checks}` : "Independent checks passed.",
++    ...(run.pr?.ci_required && run.pr.ci === "passed" ? [
++      `Verified base ${run.base_sha}`,
++      `Required GitHub checks passed: ${run.pr.ci_checks?.map(check => `${check.name} (App ${check.app_id}, run ${check.run_id})`).join(", ")}`,
++    ] : []),
 +    url ? `Draft PR: ${url}` : fixture ? "Fixture draft." : "Draft receipt in Factory.",
 +  ].join("\n");
 +}

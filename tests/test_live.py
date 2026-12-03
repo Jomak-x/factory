@@ -116,6 +116,23 @@ class LivePublishTest(TestCase):
         with self.assertRaisesRegex(RuntimeError, "broker subscription"):
             live.goose(self.repo, "test", lambda: False)
 
+    def test_verifier_pids_limit_reaches_the_offline_runner(self):
+        for config, expected in (({}, "128"), ({"verifier_pids_limit": 256}, "256")):
+            live = FactoryLive({**self.live.config, **config}, self.root / "verifier-mirror")
+            with (patch("factory.live.bounded_runner", return_value=(0, "ok")) as run,
+                  patch.object(live, "stop_container") as stop):
+                self.assertEqual(live.verify(self.repo, {"key": "test"}, lambda: False)[0]["code"], 0)
+            args = run.call_args.args[0]
+            self.assertEqual(args[args.index("--pids-limit") + 1], expected)
+            self.assertEqual(args[args.index("--network") + 1], "none")
+            self.assertIn("--read-only", args)
+            stop.assert_called_once()
+
+    def test_rejects_invalid_verifier_pids_limit(self):
+        for value in (False, "256", 0, -1, 4097):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "verifier_pids_limit"):
+                FactoryLive({**self.live.config, "verifier_pids_limit": value}, self.root / "verifier-mirror")
+
     def publish(self, candidate=None, base="main", previous_sha=None, **options):
         return self.live.publish(
             self.repo, "factory/project/item", base, candidate or self.candidate,

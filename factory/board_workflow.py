@@ -146,7 +146,16 @@ class BoardWorkflow:
                     self._holder(db, link, task, "builder")
             elif kind == "verification":
                 self._verification(db, link, task, event, data)
-            elif kind in {"challenge", "draft"}:
+            elif kind == "draft" and data.get("ci_required"):
+                continue
+            elif kind in {"ci", "ci_wait", "ci_repair", "ci_blocked", "budget"} and data.get("ci_required"):
+                if task["role"] is None or kind in {"ci_wait", "ci_repair"}:
+                    self._release(db, link, task, event["message"])
+                    role = "builder" if kind == "ci_repair" else "reviewer"
+                    db.execute("UPDATE collaboration_tasks SET role=?,updated_at=? WHERE id=?",
+                               (role, iso(), task["id"]))
+                self.board._note(db, task["id"], "Factory", kind, event["message"])
+            elif kind in {"challenge", "draft", "ci_ready"}:
                 self._review(db, link, task, event, data)
             elif kind == "stale":
                 self._release(db, link, task, event["message"])
@@ -250,6 +259,10 @@ class BoardWorkflow:
         accepted = self._matching_event(db, link, "review", commit, event["idx"])
         if accepted is None or accepted["idx"] <= verified["idx"] or not checks["passed"]:
             return
+        if event["kind"] == "ci_ready":
+            if receipt.get("ci") != "passed" or not receipt.get("ci_checks"):
+                return
+            evidence.append({"kind": "check", "reference": f"Required GitHub checks passed · event {event['idx']}"})
         draft = receipt.get("url")
         if draft:
             evidence.append({"kind": "artifact", "reference": draft[:400]})

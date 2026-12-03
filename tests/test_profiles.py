@@ -1,0 +1,202 @@
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock
+
+from factory import demo
+from factory.chat import ChatFactory
+from factory.engine import Conflict, Controller
+from factory.gitops import git
+from factory.live import FactoryLive
+from factory.profiles import Profiles
+
+
+class TrustedProfileTest(TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.runtime = self.root / "runtime"
+        self.repo = Controller(self.runtime).repo
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        key = self.root / "app.pem"
+        key.write_text("fixture for mocked transport")
+        key.chmod(0o600)
+        image = f"local/project@sha256:{'b' * 64}"
+        self.config = {
+            "live": {
+                "repository": "example/orders", "github_app_id": "1", "github_installation_id": "2",
+                "github_private_key_file": str(key), "goose_image": image, "goose_model": "model",
+                "goose_network": "model-network", "goose_gateway": "http://model-gateway:4000",
+                "verifier_image": image, "checks": [
+                    {"name": "Global", "command": ["/trusted/global"]},
+                    {"name": "Regression", "command": ["/trusted/regression", "--orders"],
+                     "base_failure_contains": "missing totals"},
+                    {"name": "Lint", "command": ["/trusted/lint"]},
+                    {"name": "Names", "command": ["/trusted/names"], "task_keys": ["names"]},
+                ],
+            },
+            "profiles": {"orders": {"checks": ["Lint", "Regression", "Names"]}},
+        }
+        self.connect(self.config)
+
+    def connect(self, config):
+        self.live = FactoryLive(config["live"], self.repo)
+        self.live.prepare = Mock(return_value=self.base)
+        self.service = Controller(self.runtime, self.live, profiles=Profiles(config))
+        self.service.chat_fixture_model = True
+        self.chat = ChatFactory(self.service, "conv_orders")
+
+    def plan(self, profile="orders"):
+        return {"title": "Fix orders", "goal": "Preserve totals", "mode": "pr", "profile": profile,
+                "tasks": demo.TASKS[:1]}
+
+    def direct_approval(self, profile="orders"):
+        project = self.service.create(self.plan(profile))
+        self.service.project_action(project["id"], "approve", project["revision"])
+        return project["id"]
+
+    def run_for(self, project_id):
+        project = next(project for project in self.service.state()["projects"] if project["id"] == project_id)
+        return project["tasks"][0]["run"]
+
+    def test_selected_checks_verify_both_commits_and_repeat_for_review_and_replay(self):
+        self.chat.stage({**self.plan(), "max_rounds": 1})
+        staged = self.chat.state()["projects"][0]
+        snapshot = staged["chat_snapshot"]
+        self.assertEqual(snapshot["checks"], ["Lint", "Regression"])
+        self.assertEqual(self.chat.state()["repository"]["checks"], ["Global", "Regression", "Lint", "Names"])
+        self.chat.action("send", staged["id"], staged["revision"])
+
+        def build(work, task, prompt, interrupted, **options):
+            (work / "profiles.json").write_text(json.dumps({"profiles": {"orders": {"checks": ["Global"]}}}))
+            (work / "generation").write_text(str(self.live.build.call_count))
+            return {}
+
+        invocations = []
+
+        def run_container(work, image, args, *, executable, interrupted):
+            candidate = work / "generation"
+            generation = int(candidate.read_text()) if candidate.exists() else 0
+            invocations.append((generation, executable, args))
+            if executable == "/trusted/regression":
+                return [(1, "missing totals"), (1, "broken candidate"), (0, "fixed")][generation]
+            self.assertEqual(executable, "/trusted/lint")
+            return 0, "clean"
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(side_effect=run_container)
+        self.live.critique = Mock(side_effect=[
+            {"verdict": "challenge", "finding": "Reproduce the regression", "check": 1},
+            {"verdict": "challenge", "finding": "Request operator review"},
+        ])
+        for _ in range(7):
+            self.assertTrue(self.service.step())
+        run = self.run_for(staged["id"])
+        self.assertEqual(run["state"], "needs_you")
+        details = self.service.detail(run["id"])
+        verifications = [e["data"] for e in details["events"] if e["kind"] == "verification"]
+        self.assertEqual([receipt["passed"] for receipt in verifications], [False, True])
+        challenge = next(e["data"] for e in details["events"] if e["kind"] == "challenge")
+        self.assertEqual(challenge["reproduction"]["name"], "Regression")
+        check_pair = [("/trusted/lint", []), ("/trusted/regression", ["--orders"])]
+        self.assertEqual(invocations, [(version, path, args) for version in [0, 1, 1, 0, 2]
+                                       for path, args in check_pair])
+        invocations.clear()
+        replay = self.service.replay(run["id"])
+        self.assertEqual(replay["provenance"]["checks_sha256"], snapshot["checks_sha256"])
+        self.assertEqual(invocations, [(version, path, args) for version in [1, 2, 0] for path, args in check_pair])
+
+    def test_check_drift_blocks_direct_approval_but_unselected_drift_does_not(self):
+        project_id = self.direct_approval()
+        initial = self.service.repository_receipt(profile="orders")["checks_sha256"]
+        config = deepcopy(self.config)
+        config["live"]["checks"][0]["command"] = ["/trusted/global-v2"]
+        self.connect(config)
+        self.assertEqual(self.service.repository_receipt(profile="orders")["checks_sha256"], initial)
+        self.assertTrue(self.service.step())
+        self.assertEqual(self.run_for(project_id)["state"], "build")
+        config["live"]["checks"][1]["command"].append("--strict")
+        self.connect(config)
+        self.live.build = Mock()
+        self.assertTrue(self.service.step())
+        self.live.build.assert_not_called()
+        run = self.run_for(project_id)
+        self.assertEqual(run["state"], "needs_you")
+        self.assertIn("current repository and checks", run["error"])
+
+    def test_chat_cannot_approve_staged_check_or_skill_drift(self):
+        skill = self.root / "skills" / "orders" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: orders\n---\nConfirm expected totals.\n")
+        config = deepcopy(self.config)
+        config["skills_dir"] = str(skill.parent.parent)
+        config["profiles"]["orders"]["skills"] = [
+            {"file": "orders/SKILL.md", "sha256": hashlib.sha256(skill.read_bytes()).hexdigest(),
+             "roles": ["reviewer"]},
+        ]
+        self.connect(config)
+        self.chat.stage(self.plan())
+        staged = self.chat.state()["projects"][0]
+        baseline = deepcopy(config)
+        for change in ("marker", "role"):
+            with self.subTest(change=change):
+                config = deepcopy(baseline)
+                if change == "marker":
+                    config["live"]["checks"][1]["base_failure_contains"] = "different proof"
+                else:
+                    config["profiles"]["orders"]["skills"][0]["roles"] = ["builder"]
+                self.connect(config)
+                with self.assertRaisesRegex(Conflict, "Save the plan again"):
+                    self.chat.action("send", staged["id"], staged["revision"])
+                self.assertIsNone(self.run_for(staged["id"]))
+
+    def test_legacy_approval_keeps_inherited_checks_and_cannot_pick_up_new_selection(self):
+        config = deepcopy(self.config)
+        config["profiles"]["orders"].pop("checks")
+        self.connect(config)
+        direct = self.direct_approval()
+        self.chat.stage(self.plan())
+        staged = self.chat.state()["projects"][0]
+        self.chat.action("send", staged["id"], staged["revision"])
+        snapshot = staged["chat_snapshot"]
+        snapshot.pop("profile_sha256")
+        legacy_hash = hashlib.sha256(json.dumps(
+            [self.live.verifier_image, self.live.verify_checks], sort_keys=True, ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()).hexdigest()
+        self.assertEqual(snapshot["checks_sha256"], legacy_hash)
+        with self.service.connect(True) as db:
+            db.execute("UPDATE projects SET approved_checks_sha256=NULL")
+            db.execute("UPDATE projects SET chat_snapshot=? WHERE id=?", (json.dumps(snapshot), staged["id"]))
+        self.assertFalse(self.service.approval_context_changed(self.chat.project(staged["id"])))
+        self.assertTrue(self.service.step())
+        self.assertEqual(self.run_for(direct)["state"], "build")
+        self.connect(self.config)
+        self.live.build = Mock()
+        self.assertTrue(self.service.step())
+        self.assertTrue(self.service.step())
+        self.live.build.assert_not_called()
+        self.assertEqual(self.run_for(direct)["state"], "needs_you")
+        self.assertEqual(self.run_for(staged["id"])["state"], "needs_you")
+
+    def test_invalid_selections_and_uncovered_tasks_are_rejected(self):
+        for checks in ([], ["Lint", "Lint"], [{"command": ["/arbitrary"]}]):
+            with self.subTest(checks=checks):
+                with self.assertRaisesRegex(ValueError, "unique live check names"):
+                    Profiles({"profiles": {"orders": {"checks": checks}}})
+        for checks, definitions in ((["Missing"], self.live.verify_checks),
+                                    (["Lint"], self.live.verify_checks + [{"name": "Lint"}])):
+            with self.subTest(checks=checks):
+                registry = Profiles({"profiles": {"orders": {"checks": checks}}})
+                self.live.verify_checks = definitions
+                with self.assertRaisesRegex(ValueError, "one operator-owned live check"):
+                    Controller(self.runtime, self.live, profiles=registry)
+        config = deepcopy(self.config)
+        config["profiles"]["orders"]["checks"] = ["Names"]
+        self.connect(config)
+        with self.assertRaisesRegex(Conflict, "no trusted checks for tasks: totals"):
+            self.direct_approval()

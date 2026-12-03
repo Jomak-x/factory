@@ -1,6 +1,7 @@
 """Exercise the native board, approval boundary, evidence thread, and pinned scan."""
 import argparse
 import contextlib
+import json
 import os
 import re
 import secrets
@@ -10,9 +11,55 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
+from factory.engine import Controller
 from factory.gitops import git
 from smoke_chat_factory import chat, receipt, screenshot, settled_mobile_drawer
 from smoke_real_omnigent import FACTORY_ROOT, free_port, readiness, service
+
+
+def check_queue_dependencies(context, root, output):
+    # Freeze real controller snapshots so the rendered queue and scheduler see the same run states.
+    controller = Controller(root)
+    sha = git(controller.repo, "rev-parse", "demo-base")
+    cases = (
+        ("Mixed stacked parents", True, "draft", "build", "Waiting for Parent B"),
+        ("Two open drafts", True, "draft", "draft", "Waiting for one of Parent A or Parent B to merge"),
+        ("One stack base", True, "draft", "merged", ""),
+        ("Unstacked parents", False, "draft", "build", "Waiting for Parent A, Parent B"),
+        ("Merged parents", False, "merged", "merged", ""),
+    )
+    for title, stack, first, second, wait in cases:
+        tasks = [
+            {"key": "totals", "title": "Parent A", "depends": []},
+            {"key": "names", "title": "Parent B", "depends": []},
+            {"key": "tags", "title": "Child", "depends": ["totals", "names"]},
+        ]
+        project_id = controller.create({"title": title, "goal": title, "mode": "auto",
+                                        "stack": stack, "tasks": tasks})["id"]
+        controller.project_action(project_id, "approve", 1)
+        with controller.connect(True) as db:
+            for key, state in (("totals", first), ("names", second)):
+                db.execute("UPDATE runs SET state=?,candidate_sha=?,pr=? WHERE project_id=? AND task_key=?",
+                           (state, sha, json.dumps({"head": key}), project_id, key))
+            project = controller.row(db, "projects", project_id)
+            base = controller.dependencies(db, project, tasks[-1])
+            assert (base is None) == bool(wait), title
+            if stack and not wait:
+                assert base == ("totals", sha), title
+
+    page = context.new_page()
+    try:
+        snapshot = controller.state()
+        page.route("**/v1/extensions/factory-board", lambda route: route.fulfill(json=snapshot))
+        page.goto("/extensions/jomak.factory-board/home?view=queue")
+        queue = page.get_by_test_id("factory-board-surface")
+        for title, _, _, _, wait in cases:
+            row = queue.get_by_role("link", name=re.compile(r"^Child.*" + re.escape(title)))
+            expected = title + " · Queued" + (" · " + wait if wait else "")
+            expect(row.locator("span").first).to_have_text(expected)
+        screenshot(page, output / "queue-dependencies.png")
+    finally:
+        page.close()
 
 
 def smoke(checkout, output):
@@ -76,6 +123,7 @@ def smoke(checkout, output):
             request = context.request
             sign_in = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert sign_in.ok, sign_in.status
+            check_queue_dependencies(context, root / "queue-cases", output)
             source = chat(request, origin, "Order totals collaboration")
             page = context.new_page()
             page.goto(f"/c/{source}")

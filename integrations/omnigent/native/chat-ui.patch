@@ -2653,10 +2653,10 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..b1d07f0
+index 0000000..3528bfa
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,415 @@
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -2707,6 +2707,21 @@ index 0000000..b1d07f0
 +  if (isActiveRun(run)) return "Active";
 +  if (run.state === "draft") return "Draft receipts";
 +  return "History";
++}
++
++function waitingFor(project: Project, dependencies: string[]) {
++  const required: string[] = [];
++  const drafts: string[] = [];
++  for (const key of dependencies) {
++    const parent = project.tasks.find((task) => task.key === key);
++    if (parent?.run?.state === "merged") continue;
++    if (project.stack && parent?.run?.state === "draft") drafts.push(parent.title);
++    else required.push(parent?.title ?? key);
++  }
++  // The scheduler can use the one remaining open draft as the child's base.
++  if (drafts.length === 2) required.push(`one of ${drafts.join(" or ")} to merge`);
++  if (drafts.length > 2) required.push(`all but one of ${drafts.join(", ")} to merge`);
++  return required.length ? " · Waiting for " + required.join(", ") : "";
 +}
 +
 +function DraftReceipt({ project, run }: { project: Project; run: FactoryRun }) {
@@ -3007,12 +3022,6 @@ index 0000000..b1d07f0
 +                  <section key={label}>
 +                    <h2 className="font-semibold">{label}</h2>
 +                    {rows.map(({ project, task, run }) => {
-+                      const parents = task.depends
-+                        .map((key) => project.tasks.find((t) => t.key === key))
-+                        .filter((t) => t && t.run?.state !== "merged");
-+                      const waiting = parents.filter(
-+                        (t) => !project.stack || parents.length > 1 || t?.run?.state !== "draft",
-+                      );
 +                      return (
 +                        <div
 +                          key={run.id}
@@ -3023,9 +3032,7 @@ index 0000000..b1d07f0
 +                            <span className="block text-sm text-muted-foreground">
 +                              <span>{project.title}</span> · {factoryRunLabel(run)}
 +                              {project.status === "paused" && " · Project paused"}
-+                              {run.state === "queued" &&
-+                                waiting.length > 0 &&
-+                                " · Waiting for " + waiting.map((t) => t?.title).join(", ")}
++                              {run.state === "queued" && waitingFor(project, task.depends)}
 +                            </span>
 +                          </Link>
 +                          {sourceLink(project, run)}

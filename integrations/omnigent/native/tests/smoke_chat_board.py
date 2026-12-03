@@ -555,10 +555,15 @@ def check_reply_on_snapshot_error(context, source, task_title):
         page.close()
 
 
-def check_form_drafts_on_snapshot_error(context, origin, source, task_title, pinned, case="both"):
+def check_form_drafts_on_snapshot_error(context, origin, task_title, pinned, case="both"):
     page = context.new_page()
     headers = {"Origin": origin, "X-Omnigent-Factory-Chat": "1"}
+    source = chat(context.request, origin, "Board form refresh fixture")
     thread_path = f"/v1/extensions/factory-chat/{source}/board"
+    seed = context.request.post(thread_path, headers=headers, data={
+        "action": "create", "title": task_title, "description": "Existing dependency for this test.",
+    })
+    assert seed.ok, (seed.status, seed.text())
     outer_status = None
     scoped_status = None
     held_action = None
@@ -888,7 +893,7 @@ def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None):
             assert proof["tasks"][0]["candidate"] == run["pr"]["commit"]
             assert run["pr"]["commit"] == run["candidate_sha"]
             if not poll_draft_only:
-                check_form_drafts_on_snapshot_error(context, origin, source, title, pinned, form_draft_only or "both")
+                check_form_drafts_on_snapshot_error(context, origin, title, pinned, form_draft_only or "both")
             if form_draft_only:
                 browser.close()
                 print("Verified Board form fields, request identity, acknowledgement, and scope across failed refreshes.")

@@ -219,6 +219,49 @@ def check_pinned_run_on_poll(page, source, projects):
             page.set_viewport_size(viewport)
 
 
+def check_work_list_route(page, source, projects, fallback_id, output):
+    earlier = projects[source][0]
+    run = earlier["tasks"][0]["run"]
+    latest = source_receipt(fallback_id, "2" * 40)
+    latest.update(id="2" * 12, title="Newer invoice plan")
+    latest["tasks"][0]["run"].update(id="3" * 12, title="Verify invoice tags")
+    latest["tasks"][0]["run"]["pr"].update(number=43, url=PR_URL.rsplit("/", 1)[0] + "/43")
+    projects[source].insert(0, latest)
+    viewport = page.viewport_size
+    bare = f"/c/{source}"
+    target = f"{bare}?project={earlier['id']}&run={run['id']}"
+    try:
+        for width in (1540, 390):
+            page.set_viewport_size({"width": width, "height": 900})
+            page.goto(bare)
+            cockpit = page.get_by_test_id("factory-chat-cockpit")
+            activity = cockpit.get_by_label("Factory activity")
+            expect(activity.get_by_text(latest["title"], exact=True)).to_be_visible()
+            expect(page).to_have_url(re.compile(re.escape(bare) + "$"))
+            listing = cockpit.locator("details")
+            listing.locator("summary").press("Enter")
+            listing.get_by_role("button", name=re.compile(earlier["title"])).press("Enter")
+            panel = page.get_by_test_id("factory-chat-drawer" if width == 390 else "factory-chat-side-panel")
+            expect(panel.get_by_text("Draft PR #42 · CI passed", exact=True)).to_be_visible()
+            address = page.url
+            page.reload()
+            expect(panel.get_by_text("Draft PR #42 · CI passed", exact=True)).to_be_visible()
+            assert address.endswith(target), address
+            page.go_back()
+            expect(page).to_have_url(re.compile(re.escape(bare) + "$"))
+            expect(activity.get_by_text(latest["title"], exact=True)).to_be_visible()
+            # Open the copied address as a new document; the source must pin the same run.
+            page.goto(address)
+            expect(panel.get_by_text("Draft PR #42 · CI passed", exact=True)).to_be_visible()
+            expect(panel.get_by_text("Draft PR #43", exact=False)).to_have_count(0)
+            expect(panel.locator(f'code[title="{run["candidate_sha"]}"]')).to_be_visible()
+            page.screenshot(path=output / f"work-list-restored-{width}.png", animations="disabled")
+    finally:
+        projects[source].remove(latest)
+        if viewport:
+            page.set_viewport_size(viewport)
+
+
 def check_source_targets(page, source, projects, fallback_id):
     project = projects[source][0]
     first = project["tasks"][0]["run"]
@@ -554,6 +597,9 @@ def smoke(checkout, output, *, installed_host=False):
                     )
                     expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
                     expect(page).to_have_url(re.compile(rf"/c/{stale_id}(?:\?|$)"))
+                    work_source = create_chat("Choose a draft from the source work list")
+                    projects[work_source] = [source_receipt(session_id)]
+                    check_work_list_route(page, work_source, projects, session_id, output)
                 finally:
                     browser.close()
             (output / "same-chat-native-pr-review.json").write_text(json.dumps({

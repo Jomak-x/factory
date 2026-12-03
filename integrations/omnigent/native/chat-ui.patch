@@ -59,7 +59,7 @@ index 0000000..cd434b6
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..a93fea2
+index 0000000..739aab2
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
 @@ -0,0 +1,1022 @@
@@ -1044,7 +1044,7 @@ index 0000000..a93fea2
 +    refreshFailed: state.isError, retryState: () => void state.refetch(),
 +    select: (id, nextRun, trigger) => {
 +      show(trigger);
-+      chooseProject(id, nextRun);
++      chooseProject(id, nextRun, true);
 +    },
 +  } : null;
 +  return (

@@ -867,6 +867,7 @@ class Controller:
     def parallel_builder_route(self, run, project):
         if (not self.parallel_builds or project["status"] != "active"
                 or run["state"] not in {"queued", "build"} or run["round"] != 0
+                or project["profile"] not in self.profiles.items
                 or (run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"])):
             return None
         previous = run["pr"]
@@ -1174,6 +1175,9 @@ class Controller:
                 return
             self.update(run, "budget", BUDGET_ERROR, require_expired=True, fields={
                 "state": "needs_you", "error": BUDGET_ERROR, "budget_stage": stage})
+        elif project["profile"] not in self.profiles.items:
+            self.update(run, "profile_changed", "The approved Factory profile is unavailable", fields={
+                "state": "needs_you", "error": "Start a new plan to approve an available Factory profile"})
         elif project["routing"] != self.routing_receipt(project["profile"]):
             self.update(run, "routing_changed", "Approved model routing or skill profile changed", fields={
                 "state": "needs_you", "error": "Start a new plan to approve the current routing and skill profile"})

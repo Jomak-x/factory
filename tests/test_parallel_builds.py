@@ -167,6 +167,22 @@ class ParallelBuildTests(TestCase):
         gate.release.set()
         side.result(timeout=3)
 
+    def test_removed_profile_pauses_its_build_and_does_not_block_other_plans(self):
+        self.start()
+        first = self.approve(0, "primary")
+        second = self.approve(1, "backup")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.row(first)["state"], "build")
+        self.controller.profiles.items.pop("primary")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.row(first)["state"], "needs_you")
+        self.assertIn("available Factory profile", self.row(first)["error"])
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.row(second)["state"], "build")
+        self.assertTrue(self.controller.step())
+        self.controller.side_stage.future.result(timeout=3)
+        self.assertEqual(self.row(second)["state"], "verify")
+
     def test_stop_waits_for_side_builder_and_shutdown_joins_it(self):
         self.start()
         first, gate, side = self.started_side()

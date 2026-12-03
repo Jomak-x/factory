@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..dfef31b
+index 0000000..2963016
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,1020 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -78,6 +78,7 @@ index 0000000..dfef31b
 +  useState,
 +  type FormEvent,
 +  type ReactNode,
++  type RefObject,
 +} from "react";
 +
 +import { toast } from "sonner";
@@ -321,6 +322,47 @@ index 0000000..dfef31b
 +  );
 +}
 +
++type EditorFocus = {
++  scope: string;
++  field: string;
++  value: string;
++  start: number;
++  end: number;
++  direction: "forward" | "backward" | "none";
++  retry?: HTMLButtonElement;
++};
++
++function FactoryChatEditorBody({ scope, focus, children }: {
++  scope: string;
++  focus: RefObject<EditorFocus | null>;
++  children: ReactNode;
++}) {
++  const body = useRef<HTMLDivElement>(null);
++  useLayoutEffect(() => {
++    const container = body.current;
++    return () => {
++      const active = document.activeElement;
++      // Capture the selection before React removes the currently focused field.
++      if (!(active instanceof HTMLTextAreaElement) || !container?.contains(active)) return;
++      const field = active.dataset.factoryEditorFocus;
++      if (!field) return;
++      focus.current = {
++        scope,
++        field,
++        value: active.value,
++        start: active.selectionStart,
++        end: active.selectionEnd,
++        direction: active.selectionDirection,
++      };
++    };
++  }, [focus, scope]);
++  return (
++    <div ref={body} className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4">
++      {children}
++    </div>
++  );
++}
++
 +export function FactoryChatFrame({ chatId, children }: { chatId?: string; children: ReactNode }) {
 +  const mobile = useIsMobileViewport();
 +  const queryClient = useQueryClient();
@@ -453,6 +495,53 @@ index 0000000..dfef31b
 +    setCheckpointDrafts({});
 +  }
 +
++  const editorFocus = useRef<EditorFocus | null>(null);
++  const formSurface = useRef<HTMLDivElement>(null);
++  const retryRefresh = useRef<HTMLButtonElement>(null);
++  const editorScope = JSON.stringify([
++    draftScope, mobile, project?.revision, editing?.projectId, editing?.revision, editing?.followUp,
++  ]);
++  const ownerConfirmed = state.isSuccess && !!supported;
++  useLayoutEffect(() => {
++    const saved = editorFocus.current;
++    const surface = formSurface.current;
++    if (!saved || saved.scope !== editorScope || !open || unavailable || !surface) {
++      editorFocus.current = null;
++      return;
++    }
++    const dialog = surface.closest('[role="dialog"]');
++    const automaticFocus = (target: EventTarget | null) => target === document.body || target === dialog;
++    const retry = retryRefresh.current;
++    if (state.isError && retry) {
++      if (!saved.retry) {
++        saved.retry = retry;
++        retry.focus({ preventScroll: true });
++      }
++      const abandon = (event: Event) => {
++        const target = event.target;
++        if (target instanceof Node && retry.contains(target)) return;
++        if (event.type === "focusin" && automaticFocus(target)) return;
++        editorFocus.current = null;
++      };
++      document.addEventListener("pointerdown", abandon, true);
++      document.addEventListener("focusin", abandon, true);
++      return () => {
++        document.removeEventListener("pointerdown", abandon, true);
++        document.removeEventListener("focusin", abandon, true);
++      };
++    }
++    editorFocus.current = null;
++    if (!saved.retry || !ownerConfirmed || !document.hasFocus()) return;
++    const active = document.activeElement;
++    if (active !== saved.retry && !automaticFocus(active)) return;
++    const field = Array.from(surface.querySelectorAll<HTMLTextAreaElement>("textarea[data-factory-editor-focus]"))
++      .find((entry) => entry.dataset.factoryEditorFocus === saved.field);
++    if (!field || field.disabled || field.value !== saved.value) return;
++    field.focus({ preventScroll: true });
++    field.setSelectionRange(saved.start, saved.end, saved.direction);
++    return undefined;
++  }, [editorScope, open, ownerConfirmed, state.isError, unavailable]);
++
 +  const newPlan = useCallback(() => {
 +    interaction.current += 1;
 +    setEditing({ plan: { ...EMPTY_PLAN }, requestId: crypto.randomUUID() });
@@ -575,7 +664,7 @@ index 0000000..dfef31b
 +  }
 +
 +  const panelBody = supported && chatId && (
-+    <div className="flex min-h-0 flex-1 flex-col">
++    <div ref={formSurface} className="flex min-h-0 flex-1 flex-col">
 +      <nav
 +        aria-label="Factory views"
 +        className="flex shrink-0 items-center gap-2 border-border border-b px-4 py-2"
@@ -617,11 +706,13 @@ index 0000000..dfef31b
 +          {project && <p>{project.title}</p>}
 +          {run && <h3 className="font-medium">{run.title}</h3>}
 +          <p role="alert">Factory status unconfirmed. {state.error.message}</p>
-+          <Button type="button" size="sm" variant="outline" onClick={() => void state.refetch()}>Retry refresh</Button>
++          <Button ref={retryRefresh} type="button" size="sm" variant="outline" onClick={() => void state.refetch()}>
++            Retry refresh
++          </Button>
 +        </div>
 +      ) : (
 +        <>
-+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4">
++          <FactoryChatEditorBody scope={editorScope} focus={editorFocus}>
 +            {!editing && projects.length > 1 && (
 +              <Select value={project?.id} onValueChange={chooseProject}>
 +                <SelectTrigger aria-label="Project in this chat" className="w-full">
@@ -849,7 +940,7 @@ index 0000000..dfef31b
 +              </Button>
 +            )}
 +            {supported.accounts && <FactoryAccountInfo catalog={supported.accounts} />}
-+          </div>
++          </FactoryChatEditorBody>
 +          {error && (
 +            <p role="alert" className="border-border border-t px-4 py-2 text-sm text-destructive">
 +              {error.message}
@@ -991,10 +1082,10 @@ index 0000000..dfef31b
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..677054c
+index 0000000..a87e391
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,515 @@
+@@ -0,0 +1,516 @@
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
 +import {
@@ -1353,6 +1444,7 @@ index 0000000..677054c
 +      {attention?.kind === "question" && (
 +        <FactoryRunQuestion
 +          key={attention.data?.question_id}
++          runId={run.id}
 +          event={attention}
 +          busy={busy}
 +          answer={answerDraft && answerDraft.questionId === attention.data?.question_id ? answerDraft.answer : ""}
@@ -1512,13 +1604,13 @@ index 0000000..677054c
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..4bbacc6
+index 0000000..17efade
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,1032 @@
+@@ -0,0 +1,1068 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
-+import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent } from "react";
++import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent, type Ref } from "react";
 +
 +import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 +import { Button } from "@/components/ui/button";
@@ -1628,6 +1720,15 @@ index 0000000..4bbacc6
 +
 +type BoardWriteResult = { task?: BoardTask; swarm?: Investigation; project_id?: string };
 +
++class ChatBoardRequestError extends Error {
++  readonly status: number;
++
++  constructor(status: number, message: string) {
++    super(message);
++    this.status = status;
++  }
++}
++
 +async function boardRequest(
 +  chatId: string,
 +  body: { action: "state"; task_id?: string },
@@ -1658,7 +1759,14 @@ index 0000000..4bbacc6
 +    if (body.action === "state" && [401, 403, 404].includes(response.status)) {
 +      return { tasks: [], thread: null, swarms: [], denied: message };
 +    }
-+    throw new Error(message);
++    throw new ChatBoardRequestError(response.status, message);
++  }
++  if (body.action === "state" && (
++    !Array.isArray(result.tasks) || !Array.isArray(result.swarms) ||
++    (result.thread != null &&
++      (typeof result.thread.task?.id !== "string" || !Array.isArray(result.thread.notes)))
++  )) {
++    throw new Error("Factory returned invalid collaboration state.");
 +  }
 +  return result;
 +}
@@ -1875,6 +1983,7 @@ index 0000000..4bbacc6
 +  staging,
 +  replyDrafts,
 +  suspended,
++  replyInput,
 +}: {
 +  thread: NonNullable<BoardState["thread"]>;
 +  tasks: BoardTask[];
@@ -1885,6 +1994,7 @@ index 0000000..4bbacc6
 +  staging: boolean;
 +  replyDrafts: BoardReplyDraftStore;
 +  suspended: boolean;
++  replyInput: Ref<HTMLTextAreaElement>;
 +}) {
 +  const id = useId();
 +  const { task } = thread;
@@ -1905,9 +2015,11 @@ index 0000000..4bbacc6
 +    <section className="min-w-0 space-y-3 rounded-xl border" aria-label="Task thread">
 +      <div className="space-y-1.5 border-b px-3 py-2.5">
 +        <h3 className="break-words text-ui font-medium">{task.title}</h3>
-+        <p className="whitespace-pre-wrap break-words text-ui text-muted-foreground" hidden={suspended}>
-+          {task.description}
-+        </p>
++        {!suspended && (
++          <p className="whitespace-pre-wrap break-words text-ui text-muted-foreground">
++            {task.description}
++          </p>
++        )}
 +        {!suspended && task.claim && (
 +          <p className="break-words text-sm text-muted-foreground">
 +            {task.claim.actor} holds this task until{" "}
@@ -1938,7 +2050,7 @@ index 0000000..4bbacc6
 +        )}
 +      </div>
 +      <ol className="space-y-2 px-3" hidden={suspended}>
-+        {thread.notes
++        {!suspended && thread.notes
 +          .filter((note) => note.kind !== "created")
 +          .map((note) => (
 +            <li key={note.id} className="rounded-lg bg-muted/50 px-2.5 py-2 text-ui">
@@ -1969,6 +2081,7 @@ index 0000000..4bbacc6
 +          Reply to task
 +        </label>
 +        <Textarea
++          ref={replyInput}
 +          id={id}
 +          value={draft.text}
 +          placeholder="Reply to task…"
@@ -2036,6 +2149,7 @@ index 0000000..4bbacc6
 +  const [localForms, setLocalForms] = useState(EMPTY_BOARD_FORMS);
 +  const [localReplies, setLocalReplies] = useState(() => new Map<string, BoardReplyDraft>());
 +  const detailBody = useRef<HTMLDivElement>(null);
++  const replyInput = useRef<HTMLTextAreaElement>(null);
 +  const mobile = useIsMobileViewport();
 +  const boardId = useId();
 +  const createId = boardId + "-new-task";
@@ -2161,9 +2275,17 @@ index 0000000..4bbacc6
 +    enabled: Boolean(selected),
 +    retry: false,
 +  });
++  const denial = thread.data?.denied;
++  const taskReadFailed = thread.isError || !!denial;
++  useLayoutEffect(() => {
++    if (taskReadFailed) interaction.current += 1;
++  }, [selected, taskReadFailed]);
 +  const mutation = useMutation({
 +    mutationFn: (action: Exclude<BoardAction, { action: "state" }>) => {
 +      if (boardIsCurrent && !boardIsCurrent()) throw new Error("Refresh the Factory board before changing a task.");
++      if ("task_id" in action && (action.task_id !== selected || !hasCurrentThread())) {
++        throw new Error("Refresh the task details before changing a task.");
++      }
 +      return boardRequest(chatId, action);
 +    },
 +    onMutate: () => setError(undefined),
@@ -2191,7 +2313,12 @@ index 0000000..4bbacc6
 +  const tasks = board.data?.tasks ?? [];
 +  const swarms = board.data?.swarms ?? [];
 +  const receivedThread = thread.data?.thread;
-+  const selectedThread = !thread.isError && receivedThread?.task.id === selected ? receivedThread : undefined;
++  const transientThreadFailure = thread.error instanceof TypeError ||
++    (thread.error instanceof ChatBoardRequestError && thread.error.status >= 500);
++  // A failed refresh can preserve the editor for this task without preserving its write authority.
++  const selectedThread = !denial && receivedThread?.task.id === selected && (!thread.isError || transientThreadFailure)
++    ? receivedThread : undefined;
++  const detailSuspended = suspended || taskReadFailed;
 +  const selectedTask = selectedThread?.task;
 +  const canPlan =
 +    selectedTask &&
@@ -2215,10 +2342,10 @@ index 0000000..4bbacc6
 +
 +  function hasCurrentThread() {
 +    const result = queryClient.getQueryState<BoardState>(threadKey);
-+    return (boardIsCurrent?.() ?? true) && result?.status === "success" && result.data?.thread?.task.id === selected;
++    return (boardIsCurrent?.() ?? true) && !queryClient.getQueryData<BoardState>(boardKey)?.denied &&
++      result?.status === "success" && result.data?.thread?.task.id === selected;
 +  }
 +
-+  const denial = thread.data?.denied;
 +  const detail = selected && (
 +    <div
 +      ref={detailBody}
@@ -2259,7 +2386,7 @@ index 0000000..4bbacc6
 +            size="sm"
 +            loading={thread.isFetching}
 +            onClick={() => {
-+              detailBody.current?.focus();
++              (replyInput.current ?? detailBody.current)?.focus();
 +              void thread.refetch();
 +            }}
 +          >
@@ -2271,10 +2398,10 @@ index 0000000..4bbacc6
 +      ) : !selectedThread ? (
 +        <p role="status" className="text-sm text-muted-foreground">Task details are unavailable.</p>
 +      ) : null}
-+      {!suspended && selectedThread && error?.taskId === selected && (
++      {!detailSuspended && selectedThread && error?.taskId === selected && (
 +        <p role="alert" className="break-words text-sm text-destructive">{error.message}</p>
 +      )}
-+      {!suspended && selectedTask?.state === "ready" && selectedTask.role && !selectedTask.linked && (
++      {!detailSuspended && selectedTask?.state === "ready" && selectedTask.role && !selectedTask.linked && (
 +        <Button
 +          variant="outline"
 +          disabled={mutation.isPending}
@@ -2299,7 +2426,8 @@ index 0000000..4bbacc6
 +          openPlan={canPlan && onOpenPlan ? openSelectedPlan : undefined}
 +          staging={mutation.isPending && mutation.variables?.action === "stage_task"}
 +          replying={mutation.isPending}
-+          suspended={suspended}
++          suspended={detailSuspended}
++          replyInput={replyInput}
 +          reply={(action, onSuccess) => {
 +            if (hasCurrentThread()) void mutation.mutateAsync(action).then(onSuccess, () => undefined);
 +          }}
@@ -2585,10 +2713,10 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..06d0ebe
+index 0000000..0ac8131
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,434 @@
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -2789,6 +2917,7 @@ index 0000000..06d0ebe
 +        <Textarea
 +          required
 +          id={`${formId}-plan`}
++          data-factory-editor-focus="plan"
 +          rows={6}
 +          className="field-sizing-fixed max-h-[45dvh] min-h-36 resize-y"
 +          value={plan.goal}
@@ -3024,10 +3153,10 @@ index 0000000..06d0ebe
 +}
 diff --git a/web/src/components/factory/FactoryRunAttention.tsx b/web/src/components/factory/FactoryRunAttention.tsx
 new file mode 100644
-index 0000000..09058e1
+index 0000000..28f4724
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,193 @@
 +import { useId, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
@@ -3082,12 +3211,14 @@ index 0000000..09058e1
 +}
 +
 +export function FactoryRunQuestion({
++  runId,
 +  event,
 +  busy,
 +  answer,
 +  onAnswerChange,
 +  onAnswer,
 +}: {
++  runId: string;
 +  event: RunEvent;
 +  busy: boolean;
 +  answer: string;
@@ -3111,6 +3242,7 @@ index 0000000..09058e1
 +      <Checkpoint event={event} />
 +      <Textarea
 +        id={id}
++        data-factory-editor-focus={JSON.stringify([runId, questionId])}
 +        value={answer}
 +        required
 +        maxLength={4000}
@@ -4542,10 +4674,10 @@ diff --git a/web/src/extensions/catalog.ts b/web/src/extensions/catalog.ts
    if (!isCatalogResponse(payload)) throw new Error("Invalid extension catalog response");
 diff --git a/web/src/components/factory/FactoryIntakeForm.tsx b/web/src/components/factory/FactoryIntakeForm.tsx
 new file mode 100644
-index 0000000..a26b109
+index 0000000..eccd84c
 --- /dev/null
 +++ b/web/src/components/factory/FactoryIntakeForm.tsx
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,169 @@
 +import { useId, useRef, useState, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
@@ -4673,6 +4805,7 @@ index 0000000..a26b109
 +            Description
 +            <Textarea
 +              name="description" required rows={3} maxLength={4000} disabled={busy}
++              data-factory-editor-focus="intake-description"
 +              value={draft.description}
 +              onChange={(event) => onDraftChange({ ...draft, description: event.target.value })}
 +            />

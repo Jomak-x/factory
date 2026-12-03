@@ -633,7 +633,7 @@ def check_async_chat_mutations(context, origin, factory_root):
         page.close()
 
 
-def smoke(checkout, output, *, mutations_only=False, work_list_only=False):
+def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -665,8 +665,11 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False):
             "OMNIGENT_FACTORY_API_PASSWORD": factory_password,
         }
         omni_env.pop("OMNIGENT_OIDC_ISSUER", None)
+        fixture_app = ["factory.app:app"]
+        if profile_routing_only:
+            fixture_app = ["--app-dir", str(Path(__file__).parent), "--factory", "smoke_profile_builder:fixture_app"]
         factory = stack.enter_context(service(
-            [sys.executable, "-m", "uvicorn", "factory.app:app", "--host", "127.0.0.1", "--port", str(demo_port)],
+            [sys.executable, "-m", "uvicorn", *fixture_app, "--host", "127.0.0.1", "--port", str(demo_port)],
             cwd=FACTORY_ROOT, env=factory_env, log=output / "factory-chat.log",
         ))
         readiness(f"{factory_url}/healthz", factory)
@@ -686,6 +689,11 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False):
             request = context.request
             auth = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert auth.ok, auth.status
+            if profile_routing_only:
+                from smoke_profile_builder import check_profile_builders
+                check_profile_builders(context, base, output)
+                browser.close()
+                return
             if not mutations_only:
                 check_mobile_work_list(browser, context, base)
             if work_list_only:
@@ -839,6 +847,7 @@ if __name__ == "__main__":
     filters = parser.add_mutually_exclusive_group()
     filters.add_argument("--mutations-only", action="store_true")
     filters.add_argument("--work-list-only", action="store_true")
+    filters.add_argument("--profile-routing-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only,
-          work_list_only=args.work_list_only)
+          work_list_only=args.work_list_only, profile_routing_only=args.profile_routing_only)

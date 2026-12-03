@@ -1,9 +1,9 @@
 diff --git a/web/src/components/factory/FactoryAccountInfo.tsx b/web/src/components/factory/FactoryAccountInfo.tsx
 new file mode 100644
-index 0000000..7f1002d
+index 0000000..cd434b6
 --- /dev/null
 +++ b/web/src/components/factory/FactoryAccountInfo.tsx
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,53 @@
 +import type { FactoryAccounts } from "./factoryChatApi";
 +
 +export function accountResetTime(timestamp: number) {
@@ -15,12 +15,15 @@ index 0000000..7f1002d
 +  });
 +}
 +
-+export function FactoryAccountInfo({ catalog }: { catalog: FactoryAccounts }) {
++export function FactoryAccountInfo({ catalog, hasSavedRouting }: {
++  catalog: FactoryAccounts;
++  hasSavedRouting: boolean;
++}) {
 +  const selected = catalog.accounts.find((route) => route.id === catalog.selected_route);
 +  return (
 +    <details className="border-border border-t pt-3 text-sm">
 +      <summary className="cursor-pointer font-medium text-ui">
-+        Model account{selected ? ` · ${selected.label}` : ""}
++        {hasSavedRouting ? "Model accounts" : `Model account${selected ? ` · ${selected.label}` : ""}`}
 +      </summary>
 +      <div className="space-y-3 pt-2 text-muted-foreground">
 +        {catalog.accounts.length === 0 && <p>Account status unavailable.</p>}
@@ -56,10 +59,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..c6eb097
+index 0000000..a93fea2
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1020 @@
+@@ -0,0 +1,1022 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -939,7 +942,9 @@ index 0000000..c6eb097
 +                New plan
 +              </Button>
 +            )}
-+            {supported.accounts && <FactoryAccountInfo catalog={supported.accounts} />}
++            {supported.accounts && (
++              <FactoryAccountInfo catalog={supported.accounts} hasSavedRouting={!!project?.routing} />
++            )}
 +          </FactoryChatEditorBody>
 +          {error && (
 +            <p role="alert" className="border-border border-t px-4 py-2 text-sm text-destructive wrap-anywhere">

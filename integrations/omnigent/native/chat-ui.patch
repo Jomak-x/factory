@@ -878,11 +878,11 @@ index 0000000..b1f9ccd
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..22556fd
+index 0000000..3bd86ff
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,495 @@
-+import { skipToken, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+@@ -0,0 +1,531 @@
++import { type QueryClient, skipToken, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useEffect, useState } from "react";
 +import {
 +  ArrowUpRightIcon,
@@ -930,43 +930,93 @@ index 0000000..22556fd
 +  stale: "Base changed",
 +};
 +
-+type DraftIssue = "PR changed after verification" | "PR closed" | "PR merged" | "PR marked ready" | undefined;
++type DraftIssue = "PR changed after verification" | "PR closed" | "PR merged" | "PR marked ready" | "PR revision unconfirmed" | undefined;
 +type PrState = "OPEN" | "CLOSED" | "MERGED";
-+type DraftFlag = "DRAFT" | "READY";
-+type ObservedValue = PrState | DraftFlag;
-+type Observation<T extends ObservedValue> = { value: T; at: number };
++type PrField = "state" | "is_draft" | "head_sha" | "base_sha";
++type Field = PrField | "confirm_head" | "confirm_base" | "confirm_state";
++type Observation = { value: string | null; at: number };
++type Observations = Partial<Record<Field, Observation>>;
++const fields: Field[] = ["state", "is_draft", "head_sha", "base_sha", "confirm_head", "confirm_base", "confirm_state"];
 +
 +function prState(value?: string): PrState | undefined {
 +  const state = value?.toUpperCase();
 +  return state === "OPEN" || state === "CLOSED" || state === "MERGED" ? state : undefined;
 +}
 +
-+function newest<T extends ObservedValue>(left?: Observation<T>, right?: Observation<T>) {
-+  if (!left || !right) return left ?? right;
-+  if (left.at !== right.at) return left.at > right.at ? left : right;
-+  const priority = { OPEN: 0, CLOSED: 1, MERGED: 2, DRAFT: 0, READY: 1 };
-+  return priority[left.value] >= priority[right.value] ? left : right;
++function nativePrKeys(chat: string, url: string) {
++  return [
++    pullRequestInfoQueryKey(chat), pullRequestInfoQueryKey(chat, url),
++    ["pr-page-github-info", chat], pullRequestRecordKey("pr-page-github-info", url, sessionRecordOwner(chat)),
++  ];
 +}
 +
-+// Native reads can be overwritten with partial responses on the same key. Preserve
-+// each explicitly observed field independently for just this owner and pull request.
-+function useLastPrObservation<T extends ObservedValue>(
-+  chatId: string | undefined, url: string | undefined, field: "state" | "is_draft",
-+  observed: Observation<T> | undefined,
-+) {
-+  const client = useQueryClient();
-+  const key = ["factory-pr-observation", chatId, url, field];
-+  const retained = useQuery<Observation<T>>({ queryKey: key, queryFn: skipToken }).data;
-+  const value = observed?.value;
-+  const at = observed?.at;
-+  useEffect(() => {
-+    if (!chatId || !url || value === undefined || at === undefined) return;
-+    client.setQueryData<Observation<T>>(["factory-pr-observation", chatId, url, field], (previous) => {
-+      const next = newest(previous, { value, at });
-+      return next === previous ? undefined : next;
-+    });
-+  }, [client, chatId, url, field, value, at]);
-+  return newest(retained, observed)?.value;
++function observationsFrom(data: unknown, at: number, url: string): Observations {
++  const pr = (data as PullRequestInfo | undefined)?.pr;
++  if (!pr || pr.url?.toLowerCase() !== url.toLowerCase()) return {};
++  const result: Observations = {};
++  const state = prState(pr.state);
++  if (state) result.state = { at, value: state };
++  if (typeof pr.is_draft === "boolean") result.is_draft = { at, value: pr.is_draft ? "DRAFT" : "READY" };
++  for (const field of ["head_sha", "base_sha"] as const) {
++    const sha = pr[field];
++    if (typeof sha === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(sha))
++      result[field] = { at, value: sha.toLowerCase() };
++  }
++  return result;
++}
++
++function combine(previous: Observations, incoming: Observations) {
++  let result = previous;
++  for (const field of fields) {
++    const old = previous[field];
++    let next = incoming[field];
++    if (!next || (old && next.at < old.at)) continue;
++    if (old && old.at === next.at) {
++      if (old.value === next.value) continue;
++      if (field === "head_sha" || field === "base_sha") {
++        if (old.value === null) continue;
++        next = { at: next.at, value: null }; // No confirmed revision at this timestamp.
++      } else {
++        const priority = ["OPEN", "DRAFT", "READY", "CLOSED", "MERGED"];
++        if (priority.indexOf(old.value ?? "") >= priority.indexOf(next.value ?? "")) continue;
++      }
++    }
++    if (result === previous) result = { ...previous };
++    result[field] = next;
++  }
++  return result;
++}
++
++function observationKey(chat?: string, url?: string) {
++  return ["factory-pr-observations", chat, url?.toLowerCase()];
++}
++
++function remember(client: QueryClient, chat: string, url: string, incoming: Observations) {
++  const key = observationKey(chat, url);
++  const previous = client.getQueryData<Observations>(key) ?? {};
++  const next = combine(previous, incoming);
++  if (next !== previous) client.setQueryData(key, next);
++  return next;
++}
++
++function draftIssueFor(run: FactoryRun, known: Observations): DraftIssue {
++  const stored = prState(run.pr?.state);
++  if (run.state === "draft") {
++    if (stored === "MERGED" || known.state?.value === "MERGED") return "PR merged";
++    if (stored === "CLOSED" || known.state?.value === "CLOSED") return "PR closed";
++    if (run.pr?.is_draft === false || known.is_draft?.value === "READY") return "PR marked ready";
++  }
++  if ((run.pr && !draftMatchesRun(run)) ||
++      (known.head_sha && run.candidate_sha && known.head_sha.value !== run.candidate_sha.toLowerCase()) ||
++      (known.base_sha && run.base_sha && known.base_sha.value !== run.base_sha.toLowerCase())) {
++    return "PR changed after verification";
++  }
++  if ((known.confirm_head && (!known.head_sha || known.head_sha.at <= known.confirm_head.at)) ||
++      (known.confirm_base && (!known.base_sha || known.base_sha.at <= known.confirm_base.at)) ||
++      (known.confirm_state && (!known.state || known.state.at <= known.confirm_state.at))) {
++    return "PR revision unconfirmed";
++  }
++  return undefined;
 +}
 +
 +export function factoryRunLabel(run: FactoryRun, issue: DraftIssue) {
@@ -975,52 +1025,19 @@ index 0000000..22556fd
 +
 +/** Observe the current chat's native PR reads without making a request of our own. */
 +export function useFactoryDraftIssue(chatId: string | undefined, run: FactoryRun | undefined): DraftIssue {
-+  const originalUrl = run ? githubDraftUrl(run) : undefined;
-+  const url = originalUrl?.toLowerCase();
-+  const queryKeys =
-+    chatId && originalUrl
-+      ? [
-+          pullRequestInfoQueryKey(chatId),
-+          pullRequestInfoQueryKey(chatId, originalUrl),
-+          ["pr-page-github-info", chatId],
-+          pullRequestRecordKey("pr-page-github-info", originalUrl, sessionRecordOwner(chatId)),
-+        ]
-+      : [];
-+  const observations = useQueries({
-+    queries: queryKeys.map((queryKey) => ({ queryKey, enabled: false })),
-+  });
-+  const reads = observations.flatMap(({ data, dataUpdatedAt }) => {
-+    const pr = (data as PullRequestInfo | undefined)?.pr;
-+    return pr && url && pr.url?.toLowerCase() === url ? [{ pr, dataUpdatedAt }] : [];
-+  });
-+  let lifecycle: Observation<PrState> | undefined;
-+  let draftFlag: Observation<DraftFlag> | undefined;
-+  for (const { pr, dataUpdatedAt: at } of reads) {
-+    const state = prState(pr.state);
-+    if (state) lifecycle = newest(lifecycle, { value: state, at });
-+    if (typeof pr.is_draft === "boolean") {
-+      draftFlag = newest(draftFlag, { value: pr.is_draft ? "DRAFT" : "READY", at });
-+    }
-+  }
-+  const cached = useLastPrObservation(chatId, url, "state", lifecycle);
-+  const draft = useLastPrObservation(chatId, url, "is_draft", draftFlag);
-+  if (!run) return undefined;
-+  const stored = prState(run.pr?.state);
-+  if (run.state === "draft") {
-+    if (stored === "MERGED" || cached === "MERGED") return "PR merged";
-+    if (stored === "CLOSED" || cached === "CLOSED") return "PR closed";
-+    if (run.pr?.is_draft === false || draft === "READY") return "PR marked ready";
-+  }
-+  function changed(field: "head_sha" | "base_sha", expected: string | null | undefined) {
-+    if (!expected) return false;
-+    const recorded = reads.filter(({ pr }) => !!pr[field]);
-+    const latest = Math.max(...recorded.map(({ dataUpdatedAt }) => dataUpdatedAt));
-+    // Conflicting reads in the same millisecond cannot establish a matching revision.
-+    return recorded.some(({ pr, dataUpdatedAt }) => dataUpdatedAt === latest && pr[field] !== expected);
-+  }
-+  return (run.pr && !draftMatchesRun(run)) ||
-+    changed("head_sha", run.candidate_sha) || changed("base_sha", run.base_sha)
-+    ? "PR changed after verification" : undefined;
++  const client = useQueryClient();
++  const url = run ? githubDraftUrl(run) : undefined;
++  const keys = chatId && url ? nativePrKeys(chatId, url) : [];
++  const reads = useQueries({ queries: keys.map(queryKey => ({ queryKey, enabled: false })) });
++  const retained = useQuery<Observations>({
++    queryKey: observationKey(chatId, url), queryFn: skipToken,
++  }).data;
++  const current = reads.reduce<Observations>((result, read) =>
++    url ? combine(result, observationsFrom(read.data, read.dataUpdatedAt, url)) : result, {});
++  useEffect(() => {
++    if (chatId && url) remember(client, chatId, url, current);
++  }, [client, chatId, url, current]);
++  return run && draftIssueFor(run, combine(retained ?? {}, current));
 +}
 +
 +export function FactoryRunStatus({ run, chatId }: { run: FactoryRun; chatId: string | undefined }) {
@@ -1073,12 +1090,29 @@ index 0000000..22556fd
 +      if (linked.toLowerCase() !== prUrl.toLowerCase()) {
 +        throw new Error("Omnigent selected a different pull request.");
 +      }
++      const started = Date.now();
 +      const info = await fetchPullRequestInfo(chatId, linked);
 +      const pr = info.pr;
-+      if (!pr || pr.url.toLowerCase() !== prUrl.toLowerCase()) {
++      const identityMatches = pr?.url?.toLowerCase() === prUrl.toLowerCase();
++      // A failed deliberate confirmation is distinct from a routine sparse native read.
++      // Require another observation only for the facts the requested lookup could not supply.
++      let incoming = observationsFrom(info, started, prUrl);
++      const missing = { at: started, value: null };
++      if (!incoming.head_sha) incoming.confirm_head = missing;
++      if (!incoming.base_sha) incoming.confirm_base = missing;
++      if (identityMatches && !incoming.state) incoming.confirm_state = missing;
++      // Incorporate later observations that arrived while the lookup was in flight.
++      for (const key of nativePrKeys(chatId, prUrl)) {
++        const cached = client.getQueryState(key);
++        if (cached) incoming = combine(incoming, observationsFrom(cached.data, cached.dataUpdatedAt, prUrl));
++      }
++      const known = remember(client, chatId, prUrl, incoming);
++      if (!pr || !identityMatches) {
 +        throw new FactoryReviewRevisionError("Omnigent could not confirm this pull request.");
 +      }
-+      client.setQueryData(pullRequestInfoQueryKey(chatId, prUrl), info);
++      const key = pullRequestInfoQueryKey(chatId, prUrl);
++      if ((client.getQueryState(key)?.dataUpdatedAt ?? 0) < started)
++        client.setQueryData(key, info, { updatedAt: started });
 +      const state = prState(pr.state);
 +      if (state !== "OPEN") {
 +        throw new FactoryReviewRevisionError(
@@ -1091,13 +1125,15 @@ index 0000000..22556fd
 +        throw new FactoryReviewRevisionError("The pull request is marked ready for review.");
 +      }
 +      if (!pr.head_sha || (run.base_sha && !pr.base_sha)) {
-+        throw new Error("The connected GitHub host could not confirm the draft commit.");
++        throw new FactoryReviewRevisionError("The connected GitHub host could not confirm the draft commit.");
 +      }
 +      if (pr.head_sha !== run.candidate_sha || (run.base_sha && pr.base_sha !== run.base_sha)) {
 +        throw new FactoryReviewRevisionError(
 +          "The pull request changed. Refresh CI to review current evidence.",
 +        );
 +      }
++      const issue = draftIssueFor(run, known);
++      if (issue) throw new FactoryReviewRevisionError(issue + ". Refresh CI to review current evidence.");
 +      return linked;
 +    },
 +  });

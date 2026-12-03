@@ -2,7 +2,7 @@
 from playwright.sync_api import expect
 
 
-def check_pr_observations(page, source, project, url, head, base):
+def check_pr_observations(page, source, project, url, head, base, other_source):
     path = "/c/" + source
     run = {**project["tasks"][0]["run"], "project_id": project["id"]}
     # A real browser navigation creates a fresh document. Seed the app's actual query client
@@ -13,8 +13,8 @@ def check_pr_observations(page, source, project, url, head, base):
           dispatchEvent(new PopStateEvent("popstate"));
         }""", destination)
 
-    def seed(records):
-        page.evaluate("""({session, url, records}) => {
+    def seed(records, owner=source, clock=None):
+        page.evaluate("""({session, url, records, clock}) => {
           const element = document.querySelector("main") ?? document.querySelector("#root > *");
           const key = Object.keys(element).find(name => name.startsWith("__reactFiber$"));
           let fiber = element[key];
@@ -24,13 +24,13 @@ def check_pr_observations(page, source, project, url, head, base):
           const client = fiber.memoizedProps.client;
           const keys = [["github-info", session], ["pr-page-github-info", session, url],
                         ["github-info", session, url], ["pr-page-github-info", session]];
-          const now = Date.now();
+          const now = clock ?? Date.now();
           keys.forEach((key, index) => {
             const entry = records[index];
             client.setQueryData(key, {pr: entry ? {url, ...entry.pr} : null},
                                 {updatedAt: now + (entry?.time ?? 0)});
           });
-        }""", {"session": source, "url": url, "records": records})
+        }""", {"session": owner, "url": url, "records": records, "clock": clock})
 
     def read(time, **pr):
         return {"time": time, "pr": pr}
@@ -52,7 +52,7 @@ def check_pr_observations(page, source, project, url, head, base):
         ([changed_head, base_only, matched], verified),
         ([changed_base, head_only, matched], verified),
         ([matched, read(4, head_sha="1" * 40)], changed),
-        ([read(1, url=url + "1", head_sha="1" * 40), base_only], verified),
+        ([read(1, url=url + "1", head_sha="1" * 40), base_only, read(3, head_sha=head)], verified),
     ):
         seed(records)
         navigate(path)
@@ -68,6 +68,22 @@ def check_pr_observations(page, source, project, url, head, base):
                 expect(control).to_have_count(0)
             else:
                 expect(control).to_be_visible()
+
+    # Replacing the same key cannot forget a move; older full reads and other identities
+    # cannot repair it. Equal-time disagreements remain ambiguous until a later confirmation.
+    for field, expected_sha in (("head_sha", head), ("base_sha", base)):
+        anchor = page.evaluate("Date.now()")
+        seed([None, None, read(10, **{field: "c" * 40})], clock=anchor)
+        expect(phase).to_have_text(changed)
+        seed([None, None, read(12, state="OPEN", is_draft=True)], clock=anchor)
+        seed([read(8, head_sha=head, base_sha=base)], clock=anchor)
+        seed([read(15, head_sha=head, base_sha=base)], owner=other_source, clock=anchor)
+        seed([read(16, url=url + "1", head_sha=head, base_sha=base)], clock=anchor)
+        expect(phase).to_have_text(changed)
+        seed([None, None, read(10, **{field: expected_sha})], clock=anchor)
+        expect(phase).to_have_text(changed)
+        seed([None, None, read(20, **{field: expected_sha})], clock=anchor)
+        expect(phase).to_have_text(verified)
 
     listing = {**project, "source_session": source}
     state = {"backend": "live", "projects": [listing], "replays": []}
@@ -152,6 +168,35 @@ def check_pr_observations(page, source, project, url, head, base):
                 expect(phase).to_have_text(label)
                 expect(page.get_by_role("tablist", name="Pull request", exact=True)).to_have_count(0)
                 expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+            finally:
+                page.unroute(pr_api)
+        # Direct proof failures close review and discussion, including the fallback link.
+        for replacement, expected in (
+            ({"head_sha": "c" * 40}, changed), ({"base_sha": "d" * 40}, changed),
+            ({"head_sha": None}, "PR revision unconfirmed"), ({"base_sha": None}, "PR revision unconfirmed"),
+            ({"url": url + "1"}, "PR revision unconfirmed"), (None, "PR revision unconfirmed"),
+        ):
+            page.goto(path)
+            expect(phase).to_have_text(verified)
+            def incomplete_read(route):
+                response = route.fetch()
+                assert response.ok
+                info = response.json()
+                info["pr"] = {**info["pr"], **replacement} if replacement is not None else None
+                route.fulfill(response=response, json=info)
+            page.route(pr_api, incomplete_read)
+            try:
+                activity.get_by_role("button", name="Open review", exact=True).click()
+                expect(activity.get_by_role("alert")).to_be_visible(timeout=25_000)
+                expect(phase).to_have_text(expected)
+                seed([None, None, read(3, state="OPEN", is_draft=True)])
+                expect(phase).to_have_text(expected)
+                expect(activity.get_by_role("button", name="Discuss in chat")).to_have_count(0)
+                expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+                expect(page.get_by_role("tablist", name="Pull request", exact=True)).to_have_count(0)
+                seed([read(5, state="OPEN", is_draft=True, head_sha=head, base_sha=base)])
+                expect(phase).to_have_text(verified)
+                expect(activity.get_by_role("button", name="Open review", exact=True)).to_be_visible()
             finally:
                 page.unroute(pr_api)
         # A standalone project can learn the same fact from the controller's GitHub Sync.

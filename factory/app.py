@@ -89,8 +89,9 @@ class ChatAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["state", "stage", "send", "follow_up", "pause", "resume", "takeover",
-                    "sync", "reverify", "stop", "renew", "account_resume", "answer"]
+                    "sync", "reverify", "stop", "renew", "account_resume", "answer", "intake"]
     plan: Project | None = None
+    intake: Intake | None = None
     project_id: RecordId | None = None
     run_id: RecordId | None = None
     revision: int | None = Field(None, ge=1)
@@ -107,6 +108,7 @@ class ChatAction(BaseModel):
             "state": set(),
             "stage": {"plan", "project_id", "revision"} if self.project_id else {"plan"},
             "follow_up": {"plan", "project_id"},
+            "intake": {"project_id", "intake"},
             "send": {"project_id", "revision"},
             "renew": {"project_id", "minutes"},
             "pause": {"project_id"},
@@ -312,6 +314,9 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         if body.action in {"stage", "follow_up"}:
             chat.stage(body.plan.model_dump(), body.project_id, body.revision, body.request_id,
                        follow_up=body.action == "follow_up")
+        elif body.action == "intake":
+            receipt = chat.intake(body.project_id, body.intake.source, body.intake.task.model_dump())
+            return {**chat.state(), "intake_receipt": receipt}
         elif body.action != "state":
             chat.action(body.action, body.project_id, body.revision, body.run_id,
                         route_id=body.route_id, approved_cap_cents=body.approved_cap_cents,

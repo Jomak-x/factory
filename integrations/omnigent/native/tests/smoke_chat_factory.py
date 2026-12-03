@@ -359,6 +359,43 @@ def check_async_chat_mutations(context, origin, factory_root):
         page.goto(f"/c/{source}?project={second_id}&run={run['id']}")
         answer = panel.get_by_role("textbox", name=question)
         answer.fill("Preserve existing non-empty totals.")
+        intake = fill_intake("ticket-after-poll", "Keep the unsent intake task", "poll-draft")
+        intake.get_by_label("Dependency keys").fill("totals")
+        writes = []
+        reject_poll = True
+
+        def fail_owner_poll(route):
+            nonlocal reject_poll
+            action = route.request.post_data_json
+            if action == {"action": "state"} and reject_poll:
+                reject_poll = False
+                route.fulfill(status=503, json={"detail": "Temporary owner poll failure"})
+                return
+            if action != {"action": "state"}:
+                writes.append(action)
+            route.fallback()
+
+        page.route("**" + path, fail_owner_poll)
+        try:
+            expect(panel.get_by_role("alert").filter(has_text="Factory status unconfirmed")).to_be_visible(
+                timeout=18_000,
+            )
+            expect(answer).to_have_count(0)
+            expect(panel.get_by_role("button", name="Send answer")).to_have_count(0)
+            expect(intake).to_have_count(0)
+            expect(panel.get_by_role("button", name="Add intake task")).to_have_count(0)
+            with page.expect_response(state_response) as retried:
+                panel.get_by_role("button", name="Retry refresh").click()
+            assert retried.value.ok and not reject_poll and not writes
+            expect(answer).to_have_value("Preserve existing non-empty totals.")
+            expect(intake.get_by_label("Title", exact=True)).to_have_value("Keep the unsent intake task")
+            expect(intake.get_by_label("Source reference")).to_have_value("ticket-after-poll")
+            expect(intake.get_by_label("Task key")).to_have_value("poll-draft")
+            expect(intake.get_by_label("Description")).to_have_value("Preserve existing orders.")
+            expect(intake.get_by_label("Dependency keys")).to_have_value("totals")
+        finally:
+            page.unroute("**" + path, fail_owner_poll)
+
         hold.update(action="answer", question_id=question_id)
         panel.get_by_role("button", name="Send answer").click()
         expect(answer).to_be_disabled()

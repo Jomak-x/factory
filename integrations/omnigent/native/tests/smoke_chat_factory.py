@@ -97,6 +97,8 @@ def check_replay_actions(context, project, run, output):
         expect(record.get_by_text(run["candidate_sha"], exact=True)).to_be_visible()
         expect(record.get_by_text("Clean control", exact=False)).to_be_visible()
         expect(record.get_by_role("link", name="Open run")).to_have_attribute("href", f"{route}?view=projects&{query}")
+        expect(record.get_by_role("link", name="Source chat", exact=True)).to_have_attribute(
+            "href", f"/c/{project['source_session']}?{query}")
         assert requests == [{"operation": "replay", "body": {"run_id": run["id"]}}]
         screenshot(page, output / "live-candidate-replay.png")
         def is_proposal(response):

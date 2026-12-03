@@ -2671,10 +2671,10 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..4112c03
+index 0000000..385a087
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,542 @@
+@@ -0,0 +1,548 @@
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -2933,6 +2933,11 @@ index 0000000..4112c03
 +      )
 +    );
 +  }
++  function replaySourceLink(provenance: BoardData["replays"][number]["provenance"]) {
++    const origin = runs.find(({ project, run }) =>
++      project.id === provenance?.project_id && run.id === provenance?.run_id);
++    return origin && sourceLink(origin.project, origin.run);
++  }
 +  const run =
 +    board && pickedRun && detail.data?.run.id === pickedRun.id
 +      ? { ...detail.data.run, events: detail.data.events }
@@ -3117,6 +3122,7 @@ index 0000000..4112c03
 +                        Open run
 +                      </Link>
 +                    )}
++                    {replaySourceLink(r.provenance)}
 +                    <Button
 +                      variant="outline"
 +                      disabled={proposal.isPending}

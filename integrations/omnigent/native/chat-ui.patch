@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..ef81df7
+index 0000000..e062de7
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,815 @@
+@@ -0,0 +1,816 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -101,6 +101,7 @@ index 0000000..ef81df7
 +import {
 +  FactoryChatRun,
 +  FactoryReviewLink,
++  FactoryRunStatus,
 +  factoryRunLabel,
 +  isActiveRun,
 +  useFactoryDraftChanged,
@@ -212,7 +213,7 @@ index 0000000..ef81df7
 +                {p.title}
 +                {r && " · " + r.title} ·{" "}
 +                {r
-+                  ? factoryRunLabel(r)
++                  ? <FactoryRunStatus run={r} chatId={demo ? undefined : chatId} />
 +                  : p.approved_revision === null
 +                    ? "Awaiting approval"
 +                    : "Approved"}
@@ -877,10 +878,10 @@ index 0000000..ef81df7
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..d72dd84
+index 0000000..7560b05
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,426 @@
 +import { useMutation, useQueries } from "@tanstack/react-query";
 +import { useState } from "react";
 +import {
@@ -929,7 +930,7 @@ index 0000000..d72dd84
 +  stale: "Base changed",
 +};
 +
-+export function factoryRunLabel(run: FactoryRun, draftChanged = false) {
++export function factoryRunLabel(run: FactoryRun, draftChanged: boolean) {
 +  return draftChanged && run.state !== "stale"
 +    ? "PR changed after verification"
 +    : (RUN_LABELS[run.state] ?? run.state.replaceAll("_", " "));
@@ -965,6 +966,11 @@ index 0000000..d72dd84
 +    return recorded.some(({ pr, dataUpdatedAt }) => dataUpdatedAt === latest && pr[field] !== expected);
 +  }
 +  return changed("head_sha", run.candidate_sha) || changed("base_sha", run.base_sha);
++}
++
++export function FactoryRunStatus({ run, chatId }: { run: FactoryRun; chatId: string | undefined }) {
++  const changed = useFactoryDraftChanged(chatId, run);
++  return factoryRunLabel(run, changed);
 +}
 +
 +export function isActiveRun(run: FactoryRun) {
@@ -2760,7 +2766,7 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..41a80f9
+index 0000000..7121e8d
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
 @@ -0,0 +1,574 @@
@@ -2780,7 +2786,7 @@ index 0000000..41a80f9
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
 +import { FactoryStandaloneControls } from "./FactoryStandaloneControls";
 +import { PlanSummary } from "./FactoryPlanEditor";
-+import { factoryRunLabel, isActiveRun, useFactoryDraftChanged } from "./FactoryChatRuns";
++import { FactoryRunStatus, factoryRunLabel, isActiveRun, useFactoryDraftChanged } from "./FactoryChatRuns";
 +import {
 +  draftMatchesRun,
 +  factoryChatRequest,
@@ -3144,7 +3150,7 @@ index 0000000..41a80f9
 +            {run && (
 +              <div>
 +                <h3 className="font-medium">{run.title}</h3>
-+                <p>{factoryRunLabel(run)}</p>
++                <p>{factoryRunLabel(run, changed)}</p>
 +                {run.error && <p>{run.error}</p>}
 +                {board && canReplay(run) && (
 +                  <Button
@@ -3296,7 +3302,7 @@ index 0000000..41a80f9
 +                          <Link className="min-w-0" to={projectPath(project, run)}>
 +                            {run.title}
 +                            <span className="block text-sm text-muted-foreground">
-+                              <span>{project.title}</span> · {factoryRunLabel(run)}
++                              <span>{project.title}</span> · <FactoryRunStatus run={run} chatId={project.source_session} />
 +                              {project.status === "paused" && " · Project paused"}
 +                              {run.state === "queued" && waitingFor(project, task.depends)}
 +                            </span>

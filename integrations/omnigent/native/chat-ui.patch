@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..eaa13ba
+index 0000000..a364742
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,899 @@
+@@ -0,0 +1,914 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -108,6 +108,7 @@ index 0000000..eaa13ba
 +  isActiveRun,
 +  useFactoryDraftIssue,
 +  type AnswerDraft,
++  type CheckpointDraft,
 +} from "./FactoryChatRuns";
 +import {
 +  editablePlan,
@@ -442,10 +443,12 @@ index 0000000..eaa13ba
 +  const [previousDraftScope, setPreviousDraftScope] = useState(draftScope);
 +  const [intakeDraft, setIntakeDraft] = useState<IntakeDraft | null>(null);
 +  const [answerDrafts, setAnswerDrafts] = useState<Partial<Record<string, AnswerDraft>>>({});
++  const [checkpointDrafts, setCheckpointDrafts] = useState<Partial<Record<string, CheckpointDraft>>>({});
 +  if (previousDraftScope !== draftScope) {
 +    setPreviousDraftScope(draftScope);
 +    setIntakeDraft(null);
 +    setAnswerDrafts({});
++    setCheckpointDrafts({});
 +  }
 +
 +  const newPlan = useCallback(() => {
@@ -774,15 +777,27 @@ index 0000000..eaa13ba
 +                                }),
 +                              });
 +                            }}
-+                            onAccountResume={(routeId, cap) =>
-+                              act({
++                            checkpointDraft={checkpointDrafts[run.id]}
++                            onCheckpointDraftChange={(draft) =>
++                              setCheckpointDrafts((current) => ({ ...current, [run.id]: draft }))
++                            }
++                            onAccountResume={(routeId, cap) => {
++                              const submitted = checkpointDrafts[run.id];
++                              command.mutate({
 +                                action: "account_resume",
 +                                project_id: project.id,
 +                                run_id: run.id,
 +                                ...(routeId ? { route_id: routeId } : {}),
 +                                ...(cap ? { approved_cap_cents: cap } : {}),
-+                              })
-+                            }
++                              }, {
++                                onSuccess: () => setCheckpointDrafts((current) => {
++                                  if (!submitted || current[run.id] !== submitted) return current;
++                                  const remaining = { ...current };
++                                  delete remaining[run.id];
++                                  return remaining;
++                                }),
++                              });
++                            }}
 +                            onSync={() =>
 +                              act({
 +                                action: "sync",
@@ -961,10 +976,10 @@ index 0000000..eaa13ba
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..ce1d55b
+index 0000000..43a6989
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,499 @@
+@@ -0,0 +1,510 @@
 +import { type QueryClient, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
 +import {
@@ -986,7 +1001,7 @@ index 0000000..ce1d55b
 +import { useChatStore } from "@/store/chatStore";
 +
 +import { type Observations, observationKey, observationsFrom, prState, remember } from "./factoryPrObservations";
-+import { FactoryRunAccount, FactoryRunQuestion, runAttention } from "./FactoryRunAttention";
++import { FactoryRunAccount, FactoryRunQuestion, runAttention, type AccountDraft } from "./FactoryRunAttention";
 +import {
 +  type FactoryAccounts,
 +  type FactoryChatState,
@@ -1229,6 +1244,7 @@ index 0000000..ce1d55b
 +}
 +
 +export type AnswerDraft = { questionId: string; answer: string };
++export type CheckpointDraft = { checkpoint: string; draft: AccountDraft };
 +
 +export function FactoryChatRun({
 +  run,
@@ -1242,6 +1258,8 @@ index 0000000..ce1d55b
 +  answerDraft,
 +  onAnswerDraftChange,
 +  onAnswer,
++  checkpointDraft,
++  onCheckpointDraftChange,
 +  onAccountResume,
 +  onSync,
 +  onReverify,
@@ -1256,6 +1274,8 @@ index 0000000..ce1d55b
 +  answerDraft: AnswerDraft | undefined;
 +  onAnswerDraftChange: (questionId: string, answer: string) => void;
 +  onAnswer: (questionId: string, answer: string) => void;
++  checkpointDraft: CheckpointDraft | undefined;
++  onCheckpointDraftChange: (draft: CheckpointDraft) => void;
 +  onAccountResume: (routeId?: string, cap?: number) => void;
 +  onSync: () => void;
 +  onReverify: () => void;
@@ -1265,6 +1285,10 @@ index 0000000..ce1d55b
 +  const draftIssue = useFactoryDraftIssue(demo ? undefined : chatId, run);
 +  const candidate = verificationForCandidate(run);
 +  const attention = runAttention(run);
++  const checkpoint = attention?.kind === "account_pause" ? JSON.stringify([
++    run.attempt, run.round, attention.created_at, attention.data?.stage,
++    attention.data?.workspace_sha, attention.data?.route_id,
++  ]) : undefined;
 +  const workspace =
 +    run.state === "taken_over"
 +      ? run.events?.findLast(({ kind }) => kind === "taken_over")?.data?.workspace
@@ -1317,13 +1341,15 @@ index 0000000..ce1d55b
 +          onAnswer={onAnswer}
 +        />
 +      )}
-+      {attention?.kind === "account_pause" && (
++      {attention?.kind === "account_pause" && checkpoint && (
 +        <FactoryRunAccount
-+          key={attention.created_at}
++          key={checkpoint}
 +          runId={run.id}
 +          event={attention}
 +          catalog={accounts}
 +          busy={busy}
++          draft={checkpointDraft?.checkpoint === checkpoint ? checkpointDraft.draft : undefined}
++          onDraftChange={(draft) => onCheckpointDraftChange({ checkpoint, draft })}
 +          onResume={onAccountResume}
 +        />
 +      )}
@@ -2792,11 +2818,11 @@ index 0000000..06d0ebe
 +}
 diff --git a/web/src/components/factory/FactoryRunAttention.tsx b/web/src/components/factory/FactoryRunAttention.tsx
 new file mode 100644
-index 0000000..af551aa
+index 0000000..9193de1
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
-@@ -0,0 +1,184 @@
-+import { useId, useState, type FormEvent } from "react";
+@@ -0,0 +1,190 @@
++import { useId, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
 +import { Input } from "@/components/ui/input";
@@ -2893,30 +2919,36 @@ index 0000000..af551aa
 +  );
 +}
 +
++export type AccountDraft = { routeId: string | undefined; cap: string };
++
 +export function FactoryRunAccount({
 +  runId,
 +  event,
 +  catalog,
 +  busy,
++  draft,
++  onDraftChange,
 +  onResume,
 +}: {
 +  runId: string;
 +  event: RunEvent;
 +  catalog?: FactoryAccounts | undefined;
 +  busy: boolean;
++  draft: AccountDraft | undefined;
++  onDraftChange: (draft: AccountDraft) => void;
 +  onResume: (routeId?: string, cap?: number) => void;
 +}) {
 +  const id = useId();
 +  const previous = event.data?.route_id;
-+  const [selected, setSelected] = useState(previous);
-+  const [cap, setCap] = useState<number>();
++  const selected = draft?.routeId ?? previous;
++  const cap = draft?.cap ?? "";
 +  const accounts = catalog?.accounts ?? [];
 +  const route = accounts.find(({ id: routeId }) => routeId === selected);
 +  const reset = accounts.find(({ id: routeId }) => routeId === previous)?.resets_at;
 +
 +  function resume(submit: FormEvent<HTMLFormElement>) {
 +    submit.preventDefault();
-+    onResume(selected, route?.kind === "paid" ? cap : undefined);
++    onResume(selected, route?.kind === "paid" && cap ? Number(cap) : undefined);
 +  }
 +
 +  return (
@@ -2943,7 +2975,7 @@ index 0000000..af551aa
 +          <label htmlFor={id} className="text-sm">
 +            Resume using
 +          </label>
-+          <Select value={selected} onValueChange={setSelected}>
++          <Select value={selected} onValueChange={(routeId) => onDraftChange({ routeId, cap })}>
 +            <SelectTrigger id={id} className="w-full">
 +              <SelectValue />
 +            </SelectTrigger>
@@ -2969,8 +3001,8 @@ index 0000000..af551aa
 +            required
 +            type="number"
 +            min={1}
-+            value={cap ?? ""}
-+            onChange={(change) => setCap(change.target.valueAsNumber)}
++            value={cap}
++            onChange={(change) => onDraftChange({ routeId: selected, cap: change.target.value })}
 +          />
 +        </label>
 +      )}

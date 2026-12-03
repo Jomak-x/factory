@@ -3,12 +3,13 @@ import hashlib
 import json
 import logging
 import re
+import shutil
 import sqlite3
 import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -36,6 +37,7 @@ LOGGER = logging.getLogger(__name__)
 STAGE_IDENTITY = ("state", "attempt", "round", "base_branch", "base_sha", "candidate_sha")
 STAGE_APPROVAL = ("approved_revision", "profile", "profile_signature", "approved_checks_sha256",
                   "routing", "chat_snapshot", "required_ci")
+_UNCHECKED_RUNTIME = object()
 
 
 class Conflict(Exception):
@@ -91,12 +93,16 @@ def plan_tasks(tasks, max_tasks):
 
 
 class Controller:
-    def __init__(self, root, live=None, profiles=None):
+    def __init__(self, root, live=None, profiles=None, *, worker_runtime=_UNCHECKED_RUNTIME):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.database = self.root / "factory.sqlite3"
         self.repo = self.root / "repository"
         self.live = live
+        if worker_runtime is not _UNCHECKED_RUNTIME:
+            self.check_worker_runtime(worker_runtime)
+        elif not live and not self.repo.exists():
+            self.check_worker_runtime(None)
         self.accounts = AccountRoutes()
         self.chat_fixture_model = False
         self.profiles = profiles if profiles is not None else Profiles()
@@ -211,7 +217,6 @@ class Controller:
                 if field not in replay_cols:
                     db.execute(f"ALTER TABLE replays ADD COLUMN {field} TEXT")
         if not live and not self.repo.exists():
-            self.check_worker_runtime(None)
             with TemporaryDirectory(dir=self.root) as scratch:
                 seed = Path(scratch)
                 git(seed, "init", "-b", "main")
@@ -2312,23 +2317,51 @@ class Controller:
                     self.event(db, row["id"], "worker_recovered", "Startup confirmed orphan worker termination")
 
     def check_worker_runtime(self, fingerprint):
-        with self.connect() as db:
-            previous = db.execute("SELECT fingerprint, clean FROM worker_runtime WHERE id=1").fetchone()
+        # App startup holds the data-directory flock throughout the check and migrations.
+        database = self.database.resolve()
+        if not database.exists():
+            return
+        journals = [Path(f"{database}{suffix}") for suffix in ("-journal", "-wal")]
+        journals = [path for path in journals if path.exists()]
+        if not journals:
+            self._validate_worker_runtime(database.as_uri() + "?mode=ro&immutable=1", fingerprint)
+            return
+        # Read-only SQLite cannot recover a hot rollback journal. Recover a private
+        # copy instead. SQLite rebuilds its WAL index without the source -shm file.
+        with TemporaryDirectory(prefix="factory-runtime-") as scratch:
+            for source in (database, *journals):
+                shutil.copyfile(source, Path(scratch) / source.name)
+            snapshot = Path(scratch) / database.name
+            self._validate_worker_runtime(snapshot.as_uri() + "?mode=rw", fingerprint)
+
+    @staticmethod
+    def _validate_worker_runtime(uri, fingerprint):
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            runtime_exists = db.execute("""SELECT 1 FROM sqlite_schema
+                WHERE type='table' AND name='worker_runtime'""").fetchone()
+            previous = db.execute(
+                "SELECT fingerprint, clean FROM worker_runtime WHERE id=1"
+            ).fetchone() if runtime_exists else None
             if previous is not None:
+                previous_fingerprint, clean = previous
                 if fingerprint is None:
                     raise RuntimeError("Restore the live configuration or use separate Factory demo data")
-                if previous["fingerprint"] != fingerprint and not previous["clean"]:
+                if previous_fingerprint != fingerprint and not clean:
                     raise RuntimeError(
                         "The worker runtime changed after an unclean shutdown. "
                         "Restore the previous runtime and stop Factory cleanly."
                     )
-            elif fingerprint is not None and db.execute("""
-                SELECT 1 FROM runs WHERE worker_fence IS NOT NULL OR state IN ('build','verify','review','publish','stopping')
-            """).fetchone():
-                raise RuntimeError(
-                    "The previous Factory release has interrupted work. "
-                    "Reconcile it on its original runtime before upgrading."
-                )
+            elif fingerprint is not None:
+                run_columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+                if not run_columns:
+                    return
+                fenced = " OR worker_fence IS NOT NULL" if "worker_fence" in run_columns else ""
+                if db.execute("SELECT 1 FROM runs WHERE state IN ('build','verify','review','publish','stopping')"
+                              + fenced + " LIMIT 1").fetchone():
+                    raise RuntimeError(
+                        "The previous Factory release has interrupted work. "
+                        "Reconcile it on its original runtime before upgrading."
+                    )
 
     def record_worker_runtime(self, fingerprint, *, clean):
         with self.connect(True) as db:

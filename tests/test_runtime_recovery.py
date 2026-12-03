@@ -1,6 +1,10 @@
 """Restart ownership stays tied to the runtime that actually fenced the workers."""
 import asyncio
+import fcntl
+import hashlib
 import os
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -98,6 +102,113 @@ class RuntimeRecoveryTests(TestCase):
         )
         app = make_app(self.root, {"live": {"fixture": True}}, worker=False)
         return app, live
+
+    def persisted_sqlite(self):
+        return {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in self.root.glob("factory.sqlite3*")}
+
+    def reject_startup(self, fingerprint, message):
+        app, live = self.app_with_runtime(fingerprint)
+
+        async def start():
+            async with app.router.lifespan_context(app):
+                self.fail("Unsafe runtime migration reached application readiness")
+
+        before = self.persisted_sqlite()
+        with patch("factory.live.FactoryLive", return_value=live), self.assertRaisesRegex(RuntimeError, message):
+            asyncio.run(start())
+        live.clean_orphan_containers.assert_not_called()
+        self.assertEqual(self.persisted_sqlite(), before)
+
+    def leave_hot_transaction(self, journal_mode):
+        # An abrupt local process exit leaves a real hot journal or WAL, with no close/checkpoint.
+        program = """
+import os
+import sqlite3
+import sys
+
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode=" + sys.argv[2])
+if sys.argv[2] == "wal":
+    db.execute("UPDATE worker_runtime SET clean=0 WHERE id=1")
+    db.commit()
+else:
+    db.execute("CREATE TABLE spill (padding BLOB)")
+    db.execute("INSERT INTO spill VALUES (zeroblob(262144))")
+    db.commit()
+    db.execute("PRAGMA cache_size=2")
+    db.execute("UPDATE worker_runtime SET fingerprint=? WHERE id=1", (sys.argv[3],))
+    db.execute("UPDATE spill SET padding=randomblob(262144)")
+os._exit(0)
+"""
+        subprocess.run([sys.executable, "-c", program, self.controller.database, journal_mode, REPLACEMENT],
+                       check=True, timeout=10)
+
+    def test_rejected_current_startup_preserves_existing_database_and_schema(self):
+        self.controller.record_worker_runtime(ORIGINAL, clean=False)
+        with self.controller.connect() as db:
+            db.execute("ALTER TABLE runs DROP COLUMN repair_attempt")
+            db.execute("PRAGMA journal_mode=DELETE")
+        self.reject_startup(REPLACEMENT, "runtime changed after an unclean shutdown")
+
+    def test_rejected_legacy_startup_preserves_missing_runtime_table_and_fence_column(self):
+        self.set_run("build")
+        with self.controller.connect() as db:
+            db.execute("DROP TABLE worker_runtime")
+            db.execute("ALTER TABLE runs DROP COLUMN worker_fence")
+        self.reject_startup(REPLACEMENT, "previous Factory release has interrupted work")
+
+    def test_queued_legacy_database_migrates_after_check(self):
+        with self.controller.connect() as db:
+            db.execute("DROP TABLE worker_runtime")
+            db.execute("ALTER TABLE runs DROP COLUMN worker_fence")
+        self.recover_on_original_runtime()
+
+    def test_runtime_check_happens_only_after_the_controller_lock_is_held(self):
+        app, live = self.app_with_runtime(ORIGINAL)
+
+        async def start():
+            async with app.router.lifespan_context(app):
+                self.fail("Controller startup bypassed its data-directory lock")
+
+        before = self.persisted_sqlite()
+        with (self.root / "controller.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch("factory.live.FactoryLive", return_value=live), self.assertRaisesRegex(RuntimeError, "already owns"):
+                asyncio.run(start())
+        live.worker_runtime_fingerprint.assert_not_called()
+        self.assertEqual(self.persisted_sqlite(), before)
+
+    def test_hot_rollback_preserves_rejected_source_and_recovers_on_original_runtime(self):
+        self.set_run("needs_you", fence="docker")
+        self.controller.record_worker_runtime(ORIGINAL, clean=False)
+        self.leave_hot_transaction("delete")
+        self.assertIn(REPLACEMENT.encode(), self.controller.database.read_bytes())
+        self.assertGreater((self.root / "factory.sqlite3-journal").stat().st_size, 512)
+        self.reject_startup(REPLACEMENT, "runtime changed after an unclean shutdown")
+        self.recover_on_original_runtime()
+
+    def test_committed_wal_preserves_rejected_source_and_recovers_on_original_runtime(self):
+        self.set_run("needs_you", fence="docker")
+        self.controller.record_worker_runtime(ORIGINAL, clean=True)
+        self.leave_hot_transaction("wal")
+        self.assertGreater((self.root / "factory.sqlite3-wal").stat().st_size, 32)
+        self.reject_startup(REPLACEMENT, "runtime changed after an unclean shutdown")
+        self.recover_on_original_runtime()
+
+    def recover_on_original_runtime(self):
+        cleanup = Mock()
+        app, live = self.app_with_runtime(ORIGINAL, cleanup=cleanup)
+
+        async def start():
+            async with app.router.lifespan_context(app):
+                self.assertIsNone(self.run_fence())
+
+        with patch("factory.live.FactoryLive", return_value=live):
+            asyncio.run(start())
+        self.assertEqual(cleanup.call_count, 2)
+        with self.controller.connect() as db:
+            self.assertEqual(tuple(db.execute("SELECT fingerprint, clean FROM worker_runtime").fetchone()), (ORIGINAL, 1))
 
     def test_legacy_queue_is_safe_but_legacy_active_stage_or_fence_is_unknown(self):
         self.controller.check_worker_runtime(ORIGINAL)

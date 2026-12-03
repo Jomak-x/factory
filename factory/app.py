@@ -172,9 +172,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
             if live_config:
                 from .live import FactoryLive
                 live = FactoryLive(live_config, root / "repository")
-            service = Controller(root, live, profiles=profiles)
             worker_runtime = live.worker_runtime_fingerprint() if live else None
-            service.check_worker_runtime(worker_runtime)
+            service = Controller(root, live, profiles=profiles, worker_runtime=worker_runtime)
             service.chat_fixture_model = fixture_model
             broker_probe = None
             if live and live.omnigent and live.omnigent.subscription_split:

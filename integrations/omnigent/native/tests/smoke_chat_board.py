@@ -276,6 +276,16 @@ def check_source_selection_across_poll(context, origin, source, task_title, outp
         draft = "This reply belongs to the first source chat."
         reply.fill(draft)
 
+        task_only = chat(context.request, origin, "A chat with a collaboration task and no project")
+        task_headers = {"Origin": origin, "X-Omnigent-Factory-Chat": "1"}
+        task_path = f"/v1/extensions/factory-chat/{task_only}"
+        task_title_only = "Task available without a Factory project"
+        created = context.request.post(task_path + "/board", headers=task_headers, data={
+            "action": "create", "title": task_title_only, "description": "Record independent evidence.",
+        })
+        assert created.ok, (created.status, created.text())
+        assert context.request.post(task_path, headers=task_headers, data={"action": "state"}).json()["projects"] == []
+
         newer_title = "Newer project in a separate owned chat"
         newer = chat(context.request, origin, "Second source chat")
         staged = context.request.post(f"/v1/extensions/factory-chat/{newer}",
@@ -297,6 +307,23 @@ def check_source_selection_across_poll(context, origin, source, task_title, outp
         expect(surface.get_by_text("Create the first task for this chat.")).to_be_visible()
         page.reload()
         expect(picker).to_contain_text(newer)
+
+        picker.click()
+        page.get_by_role("option", name=task_only, exact=True).click()
+        expect(page).to_have_url(re.compile(rf"[?&]chat={task_only}$"))
+        task_row = surface.get_by_role("button", name=re.compile(re.escape(task_title_only) + r".*Ready"))
+        expect(task_row).to_be_visible()
+        page.reload()
+        expect(task_row).to_be_visible()
+
+        deleted = context.request.delete(f"/v1/sessions/{task_only}", headers={"Origin": origin})
+        assert deleted.ok, (deleted.status, deleted.text())
+        expect(surface.get_by_role("alert")).to_contain_text("Factory is unavailable for this chat", timeout=12_000)
+        expect(task_row).to_have_count(0)
+        page.goto("/extensions/jomak.factory-board/home")
+        expect(picker).to_contain_text(newer)
+        picker.click()
+        expect(page.get_by_role("option", name=task_only, exact=True)).to_have_count(0)
     finally:
         page.close()
 

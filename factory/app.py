@@ -274,8 +274,12 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         return {"ok": True}
 
     @app.get("/api/state", dependencies=Auth)
-    def state(svc: Controller = Service):
-        return svc.state()
+    def state(request: Request, actor: Annotated[str | None, Header(alias="X-Factory-Actor")] = None,
+              svc: Controller = Service):
+        snapshot = svc.state()
+        if actor is not None:
+            snapshot["source_chats"] = request.app.state.collaboration.task_scopes(actor)
+        return snapshot
 
     @app.get("/api/metrics", dependencies=Auth)
     def metrics(svc: Controller = Service):

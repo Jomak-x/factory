@@ -3,13 +3,12 @@ import hashlib
 import json
 import logging
 import re
-import shutil
 import sqlite3
 import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -24,6 +23,7 @@ from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git
 from .omnigent_runner import FencedBuildFailure
 from .profiles import Profiles, check_applies, select_checks
 from .required_ci import repeated_failed_check
+from .sqlite_snapshot import read_stopped_database
 from .telemetry import Telemetry
 
 WORKING = {"queued", "build", "verify", "review", "publish", "stopping"}
@@ -2318,25 +2318,9 @@ class Controller:
 
     def check_worker_runtime(self, fingerprint):
         # App startup holds the data-directory flock throughout the check and migrations.
-        database = self.database.resolve()
-        if not database.exists():
+        if not self.database.exists():
             return
-        journals = [Path(f"{database}{suffix}") for suffix in ("-journal", "-wal")]
-        journals = [path for path in journals if path.exists()]
-        if not journals:
-            self._validate_worker_runtime(database.as_uri() + "?mode=ro&immutable=1", fingerprint)
-            return
-        # Read-only SQLite cannot recover a hot rollback journal. Recover a private
-        # copy instead. SQLite rebuilds its WAL index without the source -shm file.
-        with TemporaryDirectory(prefix="factory-runtime-") as scratch:
-            for source in (database, *journals):
-                shutil.copyfile(source, Path(scratch) / source.name)
-            snapshot = Path(scratch) / database.name
-            self._validate_worker_runtime(snapshot.as_uri() + "?mode=rw", fingerprint)
-
-    @staticmethod
-    def _validate_worker_runtime(uri, fingerprint):
-        with closing(sqlite3.connect(uri, uri=True)) as db:
+        with read_stopped_database(self.database) as db:
             runtime_exists = db.execute("""SELECT 1 FROM sqlite_schema
                 WHERE type='table' AND name='worker_runtime'""").fetchone()
             previous = db.execute(

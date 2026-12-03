@@ -192,6 +192,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
             if live:
                 live.clean_orphan_containers()
                 service.recover_fences(("docker", "omnigent") if live.omnigent else ("docker",))
+                service.prepare_verification_storage()
                 service.record_worker_runtime(worker_runtime, clean=False)
             app.state.service = service
             app.state.collaboration = collaboration = Collaboration(service)

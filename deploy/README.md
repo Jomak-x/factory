@@ -97,6 +97,8 @@ Trusted checks that spawn Chromium or many subprocesses can set `live.verifier_p
 
 Set `live.parallel_verification` to `true` to let the controller run one offline verification while another run builds. The default is `false`. Plan capacity for the configured verifier and builder limits together. Review, replay, and publication wait for the verifier to exit. A running verification keeps its run reserved through container cleanup, so Factory can report **Stopping** until it can safely hand the workspace back. A cleanup failure fences new work until the original runtime can confirm that its labeled workers stopped. Use one controller for the data directory. [Docker container resource limits](https://docs.docker.com/engine/containers/resource_constraints/)
 
+Parallel mode uses SQLite rollback journaling on runtimes that report a version older than the upstream WAL-reset fix, including distributions whose version strings can hide backports. The journal switches during exclusive startup after the runtime check and worker cleanup. [SQLite WAL-reset advisory](https://sqlite.org/wal.html)
+
 ## Back up and restore
 
 Back up the complete data directory when the controller is stopped. The helper holds the controller lock and checks SQLite and Git integrity before archiving. Store the private archive separately. Back up the operator config and secrets using the account's secure secret backup mechanism. Keep private keys out of the Factory data directory.

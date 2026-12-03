@@ -100,6 +100,13 @@ class Controller:
         self.verification_executor = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="factory-verifier")
                                       if getattr(live, "parallel_verification", False) is True else None)
         self.verification_in_flight = None
+        sqlite_version = sqlite3.sqlite_version_info
+        fixed_wal_reset = (
+            sqlite_version >= (3, 51, 3)
+            or (3, 44, 6) <= sqlite_version < (3, 45, 0)
+            or (3, 50, 7) <= sqlite_version < (3, 51, 0)
+        )
+        self.verification_uses_rollback = self.verification_executor is not None and not fixed_wal_reset
         self.demo_delay = 0.35
         self.next_intake = time.monotonic() + 10
         self.halt = threading.Event()
@@ -108,7 +115,8 @@ class Controller:
         self.last_tick = None
         self.last_worker_error = None
         with self.connect() as db:
-            db.execute("PRAGMA journal_mode=WAL")
+            if not self.verification_uses_rollback:
+                db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL,
@@ -1004,6 +1012,13 @@ class Controller:
     def close_verification(self):
         if self.verification_executor is not None:
             self.verification_executor.shutdown(wait=True)
+
+    def prepare_verification_storage(self):
+        if self.verification_uses_rollback:
+            with self.connect() as db:
+                mode = db.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+                if mode != "delete":
+                    raise RuntimeError("Could not set rollback journaling for parallel verification")
 
     def locked_step(self):
         if self.halt.is_set():

@@ -194,6 +194,25 @@ class ParallelVerificationTests(TestCase):
         gate.release.set()
         self.assertTrue(dispatch.result(timeout=3))
 
+    def test_parallel_startup_switches_old_sqlite_from_wal_without_losing_queued_work(self):
+        self.start()
+        run_id, = self.send(demo.TASKS[0])
+        with patch("factory.engine.sqlite3.sqlite_version_info", (3, 45, 1)):
+            reopened = Controller(self.root, self.live)
+        try:
+            with reopened.connect() as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+            reopened.prepare_verification_storage()
+            with reopened.connect() as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+            self.assertEqual(reopened.detail(run_id)["run"]["state"], "queued")
+            self.assertTrue(reopened.step())
+            self.assertEqual(reopened.detail(run_id)["run"]["state"], "build")
+        finally:
+            reopened.halt.set()
+            reopened.close_verification()
+            reopened.telemetry.close()
+
     def test_stop_and_takeover_wait_for_verifier_teardown(self):
         self.start()
         for action, terminal in (("stop", "cancelled"), ("takeover", "taken_over")):

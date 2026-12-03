@@ -146,7 +146,7 @@ def check_source_keyboard_navigation(context, origin, source, project):
                     panel.get_by_role("button", name="Close Factory plan").press("Enter")
                     expect(panel).to_have_count(0)
 
-            for target in (first["id"], "invalid"):
+            for target in [first["id"]] + ["invalid"] * (8 if mobile else 1):
                 page.goto(f"{path}&run={target}")
                 if target == "invalid":
                     expect(panel.get_by_text("Selected run unavailable", exact=True)).to_be_visible()
@@ -159,6 +159,7 @@ def check_source_keyboard_navigation(context, origin, source, project):
                 expect(row).to_be_focused()
                 if target == "invalid":
                     page.go_back()
+                    expect(page).to_have_url(origin + path + "&run=invalid")
                     expect(panel.get_by_text("Selected run unavailable", exact=True)).to_be_visible()
                     close()
                     expect(work).to_be_focused()

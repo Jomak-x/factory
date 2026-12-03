@@ -19,12 +19,18 @@ def check_standalone_controls(context, root):
         chat_project = controller.create({**plan, "title": "Chat-owned orders"}, "conv_orders")["id"]
         page = context.new_page()
         operations = []
+        fail_renew_poll = False
         routes = {
             "state": ("GET", "/api/state"), "getRun": ("GET", "/api/runs/{id}"),
             "projectAction": ("POST", "/api/projects/{id}/action"), "runAction": ("POST", "/api/runs/{id}/action"),
         }
         def bridge(route):
+            nonlocal fail_renew_poll
             request = route.request.post_data_json
+            if request["operation"] == "state" and fail_renew_poll:
+                fail_renew_poll = False
+                route.fulfill(status=503, json={"detail": "Temporary budget poll failure"})
+                return
             method, path = routes[request["operation"]]
             operations.append(request)
             response = api.request(method, path.format(id=request.get("id")), json=request.get("body"),
@@ -60,7 +66,20 @@ def check_standalone_controls(context, root):
             click("Pause queue")
             click("Resume queue")
             click("Renew budget")
-            page.get_by_label("Minutes from now").fill("19")
+            minutes = page.get_by_label("Minutes from now")
+            minutes.fill("19")
+            previous_minutes = state()["max_minutes"]
+            fail_renew_poll = True
+            expect(page.get_by_role("alert").filter(has_text="Factory status unconfirmed")).to_be_visible(
+                timeout=8_000,
+            )
+            expect(page.get_by_label("Project controls")).to_have_count(0)
+            expect(page.get_by_role("button", name="Confirm renew budget")).to_have_count(0)
+            click("Retry refresh")
+            expect(minutes).to_have_value("19")
+            expect(page.get_by_role("button", name="Confirm renew budget")).to_be_visible()
+            assert not fail_renew_poll and state()["max_minutes"] == previous_minutes
+            assert not any(r.get("body", {}).get("action") == "renew" for r in operations)
             click("Confirm renew budget")
             expect(page.get_by_text("19 min", exact=False).first).to_be_visible()
             assert state()["max_minutes"] == 19

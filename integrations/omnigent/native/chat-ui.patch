@@ -1286,13 +1286,13 @@ index 0000000..e7e44c7
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..2523179
+index 0000000..d152f75
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,747 @@
+@@ -0,0 +1,790 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
-+import { useId, useRef, useState, type FormEvent } from "react";
++import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent } from "react";
 +
 +import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 +import { Button } from "@/components/ui/button";
@@ -1712,6 +1712,14 @@ index 0000000..2523179
 +  );
 +}
 +
++function focusBoardControl(boardId: string, controlId: string | null) {
++  const board = document.getElementById(boardId);
++  if (!board) return;
++  const control = controlId ? document.getElementById(controlId) : null;
++  if (control && board.contains(control)) control.focus();
++  else board.focus();
++}
++
 +export function FactoryCollaborationPanel({
 +  chatId,
 +  baseCommit,
@@ -1728,20 +1736,36 @@ index 0000000..2523179
 +  const [selected, setSelected] = useState<string>();
 +  const [error, setError] = useState<string>();
 +  const mobile = useIsMobileViewport();
-+  // Following a dependency inside the dialog keeps its original board trigger.
-+  const opener = useRef<HTMLButtonElement | null>(null);
-+  const createTrigger = useRef<HTMLButtonElement>(null);
++  const boardId = useId();
++  const createId = boardId + "-new-task";
++  // A row can move between groups while its dialog is open.
++  const openerId = useRef<string | null>(null);
++  const focusedRowId = useRef<string | null>(null);
 +
-+  function openDetail(id: string | undefined, trigger: HTMLButtonElement | null) {
++  function openDetail(id: string | undefined, triggerId: string) {
 +    if (!id) return;
-+    opener.current = trigger;
++    openerId.current = triggerId;
 +    setSelected(id);
 +  }
 +
 +  function restoreDetailFocus() {
-+    const trigger = opener.current;
-+    opener.current = null;
-+    if (trigger?.isConnected) trigger.focus();
++    const id = openerId.current;
++    openerId.current = null;
++    requestAnimationFrame(() => {
++      if (!openerId.current) focusBoardControl(boardId, id);
++    });
++  }
++
++  function rowBlurred(event: FocusEvent<HTMLButtonElement>) {
++    const node = event.currentTarget;
++    if (event.relatedTarget) {
++      focusedRowId.current = null;
++    } else {
++      // Removal can also fire blur. Let the remount restore that row.
++      queueMicrotask(() => {
++        if (node.isConnected && focusedRowId.current === node.id) focusedRowId.current = null;
++      });
++    }
 +  }
 +
 +  const boardKey = ["factory-collaboration", chatId];
@@ -1751,6 +1775,14 @@ index 0000000..2523179
 +    refetchInterval: 3000,
 +    retry: false,
 +  });
++  useLayoutEffect(() => {
++    // A later poll can remount the row after the dialog has returned focus.
++    const id = focusedRowId.current;
++    if (id && document.activeElement === document.body) {
++      focusedRowId.current = null;
++      focusBoardControl(boardId, id);
++    }
++  }, [boardId, board.data?.tasks]);
 +  const thread = useQuery({
 +    queryKey: [...boardKey, selected],
 +    queryFn: ({ signal }) => boardRequest(chatId, { action: "state", task_id: selected }, signal),
@@ -1820,7 +1852,12 @@ index 0000000..2523179
 +    </>
 +  );
 +  return (
-+    <section className="min-w-0 space-y-3" aria-label="Collaboration board">
++    <section
++      id={boardId}
++      tabIndex={-1}
++      className="min-w-0 space-y-3"
++      aria-label="Collaboration board"
++    >
 +      <div className="flex flex-wrap items-center justify-between gap-2">
 +        <h2 className="text-ui font-medium">Board</h2>
 +        <div className="flex flex-wrap gap-1">
@@ -1828,7 +1865,7 @@ index 0000000..2523179
 +            type="button"
 +            variant="ghost"
 +            size="sm"
-+            ref={createTrigger}
++            id={createId}
 +            aria-expanded={form === "task"}
 +            onClick={() => setForm((current) => (current === "task" ? null : "task"))}
 +          >
@@ -1872,7 +1909,7 @@ index 0000000..2523179
 +          submit={(action) =>
 +            mutation.mutate(action, {
 +              onSuccess: (result) => {
-+                openDetail(result.task?.id, createTrigger.current);
++                openDetail(result.task?.id, createId);
 +                setForm(null);
 +              },
 +            })
@@ -1907,14 +1944,19 @@ index 0000000..2523179
 +                  <li key={task.id}>
 +                    <button
 +                      type="button"
++                      id={`${boardId}-task-${task.id}`}
++                      onFocus={(event) => {
++                        focusedRowId.current = event.currentTarget.id;
++                      }}
++                      onBlur={rowBlurred}
 +                      aria-expanded={selected === task.id}
 +                      className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2.5 text-left text-ui hover:bg-muted/60 focus-visible:outline-ring aria-expanded:bg-muted"
 +                      onClick={(event) => {
 +                        if (selected === task.id) {
 +                          setSelected(undefined);
-+                          opener.current = null;
++                          openerId.current = null;
 +                        } else {
-+                          openDetail(task.id, event.currentTarget);
++                          openDetail(task.id, event.currentTarget.id);
 +                        }
 +                      }}
 +                    >
@@ -1943,7 +1985,7 @@ index 0000000..2523179
 +          open={!!selected}
 +          onClose={() => {
 +            setSelected(undefined);
-+            requestAnimationFrame(restoreDetailFocus);
++            restoreDetailFocus();
 +          }}
 +        >
 +          <div className="min-h-0 overflow-y-auto p-4">{detail}</div>
@@ -2005,18 +2047,19 @@ index 0000000..2523179
 +                  </p>
 +                  <Button
 +                    type="button"
++                    id={`${boardId}-finding-${swarm.id}-${finding.id}`}
 +                    variant={finding.approved_task_id ? "ghost" : "outline"}
 +                    size="sm"
 +                    disabled={!finding.approved_task_id && mutation.isPending}
 +                    onClick={(event) => {
-+                      const trigger = event.currentTarget;
++                      const triggerId = event.currentTarget.id;
 +                      if (finding.approved_task_id) {
-+                        openDetail(finding.approved_task_id, trigger);
++                        openDetail(finding.approved_task_id, triggerId);
 +                        return;
 +                      }
 +                      mutation.mutate(
 +                        { action: "approve_finding", swarm_id: swarm.id, finding_id: finding.id },
-+                        { onSuccess: (result) => openDetail(result.task?.id, trigger) },
++                        { onSuccess: (result) => openDetail(result.task?.id, triggerId) },
 +                      );
 +                    }}
 +                  >

@@ -85,6 +85,37 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
         seed([None, None, read(20, **{field: expected_sha})], clock=anchor)
         expect(phase).to_have_text(verified)
 
+    def native_cache(operation):
+        return page.evaluate("""({source, operation}) => {
+          const element = document.querySelector("main") ?? document.querySelector("#root > *");
+          let fiber = element[Object.keys(element).find(name => name.startsWith("__reactFiber$"))];
+          while (fiber && !fiber.memoizedProps?.client?.setQueryData) fiber = fiber.return;
+          const client = fiber.memoizedProps.client;
+          const key = ["github-info", source];
+          if (operation === "refetch-source") {
+            return client.invalidateQueries({queryKey:["factory-chat",source], exact:true});
+          }
+          if (operation === "refetch-pr") {
+            const data = client.getQueryData(key);
+            return client.fetchQuery({queryKey:key, queryFn:async () => data, staleTime:0});
+          }
+          client.setQueryData(key, old => ({...old, pr: {...old.pr, ...operation}}));
+        }""", {"source": source, "operation": operation})
+
+    # Native metadata writes may carry an obsolete full snapshot from their own key.
+    # Changing draft status observes that one field. Only a real later read confirms the SHA.
+    seed([read(1, state="OPEN", is_draft=True, head_sha=head, base_sha=base),
+          read(2, head_sha="e" * 40)])
+    expect(phase).to_have_text(changed)
+    native_cache({"labels": [{"name":"bug"}]})
+    expect(phase).to_have_text(changed)
+    native_cache({"is_draft": False})
+    expect(phase).to_have_text("PR marked ready")
+    native_cache({"is_draft": True})
+    expect(phase).to_have_text(changed)
+    native_cache("refetch-pr")
+    expect(phase).to_have_text(verified)
+
     listing = {**project, "source_session": source}
     state = {"backend": "live", "projects": [listing], "replays": []}
     board_api = "**/v1/extensions/factory-board"
@@ -199,6 +230,31 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
                 expect(activity.get_by_role("button", name="Open review", exact=True)).to_be_visible()
             finally:
                 page.unroute(pr_api)
+        # A successful PR response cannot navigate after the owner's latest verification fails.
+        page.goto(path)
+        expect(phase).to_have_text(verified)
+        pending = []
+        events = project["tasks"][0]["run"]["events"]
+        previous_events = list(events)
+        page.route(pr_api, lambda route: pending.append(route))
+        try:
+            with page.expect_request(lambda request: "/resources/github?" in request.url):
+                activity.get_by_role("button", name="Open review", exact=True).click()
+            assert pending
+            previous = events[-1]
+            events.append({**previous, "data": {**previous["data"], "passed": False}})
+            native_cache("refetch-source")
+            expect(activity.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+            expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
+            for route in pending:
+                response = route.fetch()
+                assert response.ok and response.json()["pr"]["head_sha"] == head
+                route.fulfill(response=response)
+            expect(activity.get_by_text("Factory verification changed.", exact=True)).to_be_visible()
+            expect(page.get_by_role("tablist", name="Pull request", exact=True)).to_have_count(0)
+        finally:
+            events[:] = previous_events
+            page.unroute(pr_api)
         # A standalone project can learn the same fact from the controller's GitHub Sync.
         listing["source_session"] = None
         run["pr"]["is_draft"] = False

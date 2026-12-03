@@ -87,6 +87,10 @@ Factory refreshes open drafts while other approved tasks build or run local chec
 
 In live mode, add an ordered `checks` list to a profile as shown in `live.example.json`. Each entry must match a unique name in the operator's `live.checks` list. Profiles without a `checks` list inherit all live checks. You can configure skills, checks, or both in the same profile. A selected check retains its `task_keys` filter and expected base failure marker. Every task in an execution plan with an explicit selection must have at least one applicable check.
 
+When adding a skill, run `sha256sum` on its `SKILL.md` on the VPS and copy that digest into the profile entry. Run the deployment preflight against the edited config before starting Factory. It checks the skill digests and verifies that every selected check name resolves. [Deployment preflight](deploy/README.md)
+
+Open **Budget and profile** in the native plan editor to inspect the named skills, their roles, and the checks for the plan's task keys. Newly saved and approved plans show the details from their own revision. Earlier approvals retain their recorded check receipts.
+
 Approval pins the profile's skill digests and roles, plus the verifier image and selected check definitions. Factory uses the selected checks on both the base and candidate commits. If the approved configuration changes, start a fresh plan for approval.
 
 | Reference | Pattern used |

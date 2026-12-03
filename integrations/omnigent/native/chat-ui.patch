@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..5213989
+index 0000000..fe6b7ab
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,862 @@
+@@ -0,0 +1,863 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -360,12 +360,12 @@ index 0000000..5213989
 +  const [editing, setEditing] = useState<PlanEdit | null>(null);
 +  if (previousRoute !== route) {
 +    setPreviousRoute(route);
-+    // An intentional selection already updated the panel; a late URL commit must
-+    // preserve both its opener and any keyboard close since the selection.
++    // Explicit selection follows the router. Preserve the existing drawer and
++    // opener for an intentional selection, including a close during navigation.
++    setSelected(target);
++    setRunId(targetRun);
 +    if (intendedRoute.current !== route) {
 +      setOpen(explicit);
-+      setSelected(target);
-+      setRunId(targetRun);
 +      setEditing(null);
 +      setSection("plan");
 +    }
@@ -455,9 +455,10 @@ index 0000000..5213989
 +      if (nextRun) next.set("run", nextRun);
 +      else next.delete("run");
 +      setParams(next);
++    } else if (!writeUrl) {
++      setRunId(nextRun);
++      setSelected(id);
 +    }
-+    setRunId(nextRun);
-+    setSelected(id);
 +    setEditing(null);
 +    command.reset();
 +  }
@@ -1426,10 +1427,10 @@ index 0000000..a0ff86b
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..d152f75
+index 0000000..07ef337
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,790 @@
+@@ -0,0 +1,797 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent } from "react";
@@ -1565,10 +1566,14 @@ index 0000000..d152f75
 +  const result = await response.json().catch(() => null);
 +  if (!response.ok || !result) {
 +    const detail = typeof result?.detail === "string" ? result.detail.slice(0, 512) : null;
-+    throw new Error(detail ?? `Board request failed (${response.status})`);
++    const message = detail ?? `Board request failed (${response.status})`;
++    if ([401, 403, 404].includes(response.status)) throw new ChatBoardUnavailable(message);
++    throw new Error(message);
 +  }
 +  return result;
 +}
++
++class ChatBoardUnavailable extends Error {}
 +
 +/** Retry the same form contents with the same request identity after a network error. */
 +function useBoardRequestKey() {
@@ -1936,6 +1941,9 @@ index 0000000..d152f75
 +    onSuccess: () => void queryClient.invalidateQueries({ queryKey: boardKey }),
 +    onError: (failure) => setError(failure.message),
 +  });
++  if (board.error instanceof ChatBoardUnavailable) {
++    return <p role="alert" className="text-sm text-destructive">{board.error.message}</p>;
++  }
 +  const tasks = board.data?.tasks ?? [];
 +  const swarms = board.data?.swarms ?? [];
 +  const selectedTask = thread.data?.thread?.task;
@@ -2882,10 +2890,10 @@ index 0000000..10647d9
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..1faec04
+index 0000000..9547ca7
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,604 @@
+@@ -0,0 +1,608 @@
 +import { useState } from "react";
 +import { hashKey, useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
@@ -2932,6 +2940,7 @@ index 0000000..1faec04
 +interface BoardData {
 +  backend: "demo" | "live";
 +  projects: Project[];
++  source_chats?: string[];
 +  required_ci?: { name: string; app_id: number }[];
 +  profiles?: { id: string; checks?: string[] | null; skills: { name: string; digest: string; roles: string[] }[] }[];
 +  replays: {
@@ -3121,7 +3130,7 @@ index 0000000..1faec04
 +  const chat = params.get("chat") ?? selected?.source_session ?? (explicit ? undefined : initialSource);
 +  const sources = Array.from(
 +    new Set(
-+      [chat, ...projects.map((p) => p.source_session)].filter(
++      [chat, ...(snapshot.data?.source_chats ?? [])].filter(
 +        (id): id is string => !!id && nativeSessionPath(id) === "/c/" + id,
 +      ),
 +    ),
@@ -3264,11 +3273,14 @@ index 0000000..1faec04
 +                  <SelectValue placeholder="Choose a source chat" />
 +                </SelectTrigger>
 +                <SelectContent>
-+                  {sources.map((id) => (
-+                    <SelectItem key={id} value={id}>
-+                      {projects.find((p) => p.source_session === id)?.title ?? id} · {id}
-+                    </SelectItem>
-+                  ))}
++                  {sources.map((id) => {
++                    const title = projects.find((p) => p.source_session === id)?.title;
++                    return (
++                      <SelectItem key={id} value={id}>
++                        {title ? `${title} · ${id}` : id}
++                      </SelectItem>
++                    );
++                  })}
 +                </SelectContent>
 +              </Select>
 +            </div>

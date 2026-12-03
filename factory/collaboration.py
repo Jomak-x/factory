@@ -177,6 +177,13 @@ class Collaboration:
             "note": report.get("note"),
         }
 
+    def task_scopes(self, owner):
+        owner = identifier(owner, "owner")
+        with self.connect() as db:
+            return [row["scope"] for row in db.execute(
+                "SELECT scope FROM collaboration_tasks WHERE owner=? GROUP BY scope ORDER BY MIN(rowid)", (owner,),
+            )]
+
     def state(self, owner, scope, task_id=None):
         owner, scope = identifier(owner, "owner"), identifier(scope, "board scope")
         if task_id is not None:

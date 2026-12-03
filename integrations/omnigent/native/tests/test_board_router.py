@@ -30,6 +30,7 @@ class RouterTests(unittest.TestCase):
             self.factory = make_app(root=self.data.name, config={}, worker=False)
         controller = TestClient(self.factory)
         self.enterContext(controller)
+        self.owned_chats = {"conv_first", "d" * 32}
         self.client = self.bridge_client(httpx.ASGITransport(app=self.factory))
         self.headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Board": "1"}
         self.client.cookies.set("actor", OWNER)
@@ -38,7 +39,7 @@ class RouterTests(unittest.TestCase):
         bridge = FastAPI()
         bridge.include_router(create_board_router(
             self.settings, AuthFixture(), transport=transport,
-            owns_chat=lambda actor, chat: actor == OWNER and chat in {"conv_first", "d" * 32}
+            owns_chat=lambda actor, chat: actor == OWNER and chat in self.owned_chats
         ), prefix="/v1")
         return self.enterContext(TestClient(bridge))
 
@@ -178,6 +179,50 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(thread.json()["thread"]["notes"][0]["actor"], OWNER)
         isolated = self.client.post(second, headers=headers, json={"action": "state"})
         self.assertEqual(isolated.json()["tasks"], [])
+
+    def test_board_state_discovers_owned_project_and_task_only_chats(self):
+        headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        project_path = "/v1/extensions/factory-chat/conv_first"
+        task_chat = "d" * 32
+        task_path = f"/v1/extensions/factory-chat/{task_chat}"
+        staged = self.client.post(project_path, headers=headers, json={
+            "action": "stage", "plan": {"title": "Approved work", "goal": "Preserve totals", "mode": "plan"},
+        })
+        self.assertEqual(staged.status_code, 200, staged.text)
+        project = staged.json()["projects"][0]
+        sent = self.client.post(project_path, headers=headers, json={
+            "action": "send", "project_id": project["id"], "revision": project["revision"],
+        })
+        self.assertEqual(sent.status_code, 200, sent.text)
+        task = {"action": "create", "title": "Collaboration only", "description": "Record evidence"}
+        added = self.client.post(task_path + "/board", headers=headers, json=task)
+        self.assertEqual(added.status_code, 200, added.text)
+        self.assertEqual(self.client.post(task_path, headers=headers, json={"action": "state"}).json()["projects"], [])
+
+        board = self.factory.state.collaboration
+        board.act(OWNER, "conv_deleted", OWNER, {**task, "title": "Deleted chat task"}, operator=True)
+        self.owned_chats.add("conv_owned_without_work")
+        board.act("foreign", "conv_owned_without_work", "foreign", {**task, "title": "Foreign task"}, operator=True)
+        self.headers["X-Factory-Actor"] = "foreign"
+        listed = self.call("state")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertEqual(listed.json()["source_chats"], ["conv_first", task_chat])
+        work = next(row for row in listed.json()["projects"] if row["id"] == project["id"])
+        self.assertEqual(work["profile"], project["profile"])
+        self.assertIn(work["profile"], [profile["id"] for profile in listed.json()["profiles"]])
+        self.assertEqual(work["source_session"], "conv_first")
+        self.assertNotIn(task["title"], listed.text)
+        self.assertNotIn("Foreign task", listed.text)
+        self.assertNotIn("Deleted chat task", listed.text)
+        self.assertEqual(self.client.post(task_path + "/board", headers=headers, json={
+            "action": "state",
+        }).json()["tasks"][0]["title"], task["title"])
+
+        self.owned_chats.remove(task_chat)
+        self.assertEqual(self.call("state").json()["source_chats"], ["conv_first"])
+        unauthorized = self.client.post(task_path + "/board", headers=headers, json={"action": "state"})
+        self.assertEqual(unauthorized.status_code, 404)
+        self.assertNotIn(task["title"], unauthorized.text)
 
     def test_native_auto_intake_keeps_approval_scope_and_bounds(self):
         headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}

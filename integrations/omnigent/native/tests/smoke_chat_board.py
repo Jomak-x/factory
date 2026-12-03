@@ -14,6 +14,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from factory.engine import Controller
 from factory.gitops import git
+from smoke_mobile_errors import alert_geometry, detail_text
 from smoke_board_source_picker import check_source_picker
 from smoke_standalone_controls import check_standalone_controls
 from smoke_run_poll import check_run_poll
@@ -227,6 +228,8 @@ def check_task_detail_retry(context, origin, width):
     held_replies = []
     writes = []
     hold_reply = False
+    denied_status = 404 if width == 390 else 403
+    denied_message = detail_text("Unavailable", 512) if width == 390 else "Fixture task read 403"
 
     def intercept(route):
         data = route.request.post_data_json
@@ -235,7 +238,8 @@ def check_task_detail_retry(context, origin, width):
             if mode == "hold":
                 held.append(route)
             else:
-                route.fulfill(status=mode, json={"detail": f"Fixture task read {mode}"})
+                message = denied_message if mode == denied_status else f"Fixture task read {mode}"
+                route.fulfill(status=mode, json={"detail": message})
         else:
             if data["action"] != "state":
                 writes.append(data)
@@ -341,8 +345,11 @@ def check_task_detail_retry(context, origin, width):
 
         rows[0].press("Enter")
         expect(reply).to_have_value("first second")
-        modes[first["id"]] = 403
-        expect(alert).to_contain_text("Fixture task read 403", timeout=12_000)
+        modes[first["id"]] = denied_status
+        expect(alert).to_have_text(denied_message, timeout=12_000)
+        if width == 390:
+            bounds = alert_geometry(alert, denied_message)
+            assert bounds["wraps"] and bounds["fits"], bounds
         unavailable()
         with page.expect_response(lambda response: response.url.endswith(path) and response.status == 503,
                                   timeout=12_000):

@@ -15,6 +15,7 @@ from playwright.sync_api import expect, sync_playwright
 from factory.engine import Controller
 from factory.gitops import git
 from smoke_mobile_errors import alert_geometry, detail_text
+from smoke_board_health import check_board_health
 from smoke_board_source_picker import check_source_picker
 from smoke_standalone_controls import check_standalone_controls
 from smoke_run_poll import check_run_poll
@@ -1139,6 +1140,8 @@ def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task
             request = context.request
             sign_in = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert sign_in.ok, sign_in.status
+            if not (task_detail_only or poll_draft_only or form_draft_only):
+                check_board_health(context)
             if task_detail_only or not (poll_draft_only or form_draft_only):
                 for width in (390, 1540):
                     check_task_detail_wrapping(context, origin, width)

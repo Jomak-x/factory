@@ -3335,10 +3335,10 @@ index 0000000..834bd6c
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..1eeda7c
+index 0000000..57a9647
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,735 @@
+@@ -0,0 +1,745 @@
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
 +import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
@@ -3687,6 +3687,7 @@ index 0000000..1eeda7c
 +        checks: { receipts: number };
 +      },
 +    enabled: board && view === "health",
++    retry: false,
 +    refetchInterval: 5000,
 +  });
 +  const runs = projects.flatMap((project) =>
@@ -3697,8 +3698,7 @@ index 0000000..1eeda7c
 +    proposal.error ??
 +    snapshot.error ??
 +    sessions.error ??
-+    detail.error ??
-+    health.error;
++    detail.error;
 +  function projectPath(p: Project, run?: FactoryRun) {
 +    const query = new URLSearchParams({ view: "projects", project: p.id });
 +    if (run) query.set("run", run.id);
@@ -3917,12 +3917,22 @@ index 0000000..1eeda7c
 +            )}
 +          </section>
 +        )}
-+        {view === "health" && health.data && (
++        {board && view === "health" && (
 +          <section>
 +            <h2 className="font-medium">Worker health</h2>
-+            <p>{health.data.worker.active ? "Executing a stage" : "Idle"}</p>
-+            <p>{health.data.checks.receipts} verification receipts</p>
-+            {health.data.worker.last_error}
++            {health.isError ? (
++              <>
++                <p role="alert">Worker health unavailable. {health.error.message}</p>
++                <Button type="button" size="sm" variant="outline"
++                  onClick={() => void health.refetch({ cancelRefetch: false })}>Retry health</Button>
++              </>
++            ) : health.isSuccess ? (
++              <>
++                <p>{health.data.worker.active ? "Executing a stage" : "Idle"}</p>
++                <p>{health.data.checks.receipts} verification receipts</p>
++                {health.data.worker.last_error}
++              </>
++            ) : <p role="status">Loading worker health…</p>}
 +          </section>
 +        )}
 +        {board && view === "replay" && (

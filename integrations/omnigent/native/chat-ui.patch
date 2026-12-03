@@ -843,10 +843,10 @@ index 0000000..fdf8410
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..0a8a76c
+index 0000000..9e8dfcb
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,422 @@
 +import { useMutation, useQueries } from "@tanstack/react-query";
 +import { useState } from "react";
 +import {
@@ -873,6 +873,7 @@ index 0000000..0a8a76c
 +import {
 +  type FactoryAccounts,
 +  type FactoryRun,
++  draftMatchesRun,
 +  githubDraftUrl,
 +  nativeSessionPath,
 +  verificationForCandidate,
@@ -915,8 +916,9 @@ index 0000000..0a8a76c
 +  const observations = useQueries({
 +    queries: queryKeys.map((queryKey) => ({ queryKey, enabled: false })),
 +  });
-+  if (!run || !url) return false;
-+  if (run.pr?.ci === "stale") return true;
++  if (!run) return false;
++  if (run.pr && !draftMatchesRun(run)) return true;
++  if (!url) return false;
 +  const known = observations
 +    .map(({ data, dataUpdatedAt }) => ({
 +      pr: (data as PullRequestInfo | undefined)?.pr,
@@ -965,10 +967,7 @@ index 0000000..0a8a76c
 +  const prUrl = githubDraftUrl(run);
 +  const reviewable =
 +    !draftChanged &&
-+    !!run.candidate_sha &&
 +    (run.state === "draft" || run.state === "merged") &&
-+    run.pr?.commit === run.candidate_sha &&
-+    run.pr.ci !== "stale" &&
 +    verificationForCandidate(run)?.data?.passed === true;
 +  const review = useMutation({
 +    mutationKey: ["factory-native-review", chatId, run.id, run.candidate_sha, run.base_sha],
@@ -2728,10 +2727,10 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..e50ed6c
+index 0000000..d1383ff
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,548 @@
+@@ -0,0 +1,552 @@
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -2747,8 +2746,9 @@ index 0000000..e50ed6c
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
 +import { FactoryStandaloneControls } from "./FactoryStandaloneControls";
 +import { PlanSummary } from "./FactoryPlanEditor";
-+import { factoryRunLabel, isActiveRun } from "./FactoryChatRuns";
++import { factoryRunLabel, isActiveRun, useFactoryDraftChanged } from "./FactoryChatRuns";
 +import {
++  draftMatchesRun,
 +  factoryChatRequest,
 +  nativeSessionPath,
 +  verificationForCandidate,
@@ -2819,6 +2819,12 @@ index 0000000..e50ed6c
 +  return new Set(versions).size > 1;
 +}
 +
++function sameDraft(left: FactoryRun, right: FactoryRun) {
++  return !!(draftMatchesRun(left) && draftMatchesRun(right) &&
++    left.base_sha === right.base_sha && left.candidate_sha === right.candidate_sha &&
++    left.pr?.number === right.pr?.number && left.pr?.url === right.pr?.url);
++}
++
 +function DraftReceipt({ project, run }: { project: Project; run: FactoryRun }) {
 +  const source = project.source_session;
 +  const receipt = useQuery({
@@ -2844,14 +2850,12 @@ index 0000000..e50ed6c
 +    : detail?.run?.project_id === project.id && detail.run.id === run.id
 +      ? { ...detail.run, events: detail.events }
 +      : undefined;
++  const changed = useFactoryDraftChanged(source, current ?? undefined);
 +  const evidence = current && verificationForCandidate(current)?.data;
 +  if (
 +    (source ? receipt.isError : standalone.isError) ||
 +    !current || current.state !== "draft" ||
-+    !run.base_sha || !run.candidate_sha || run.pr?.commit !== run.candidate_sha || run.pr.ci === "stale" ||
-+    current.base_sha !== run.base_sha || current.candidate_sha !== run.candidate_sha ||
-+    current.pr?.commit !== run.candidate_sha || current.pr.ci === "stale" ||
-+    current.pr.number !== run.pr.number || current.pr.url !== run.pr.url ||
++    changed || !run.pr || !current.pr || !sameDraft(run, current) ||
 +    evidence?.passed !== true || evidence.base_sha !== run.base_sha
 +  )
 +    return null;
@@ -2999,11 +3003,10 @@ index 0000000..e50ed6c
 +    board && pickedRun && detail.data?.run.id === pickedRun.id
 +      ? { ...detail.data.run, events: detail.data.events }
 +      : pickedRun;
-+  const evidence =
-+    run &&
-+    run.pr?.ci !== "stale" &&
-+    (!run.pr || run.pr.commit === run.candidate_sha) &&
-+    verificationForCandidate(run);
++  const changed = useFactoryDraftChanged(selected?.source_session, run ?? undefined);
++  const evidence = run && pickedRun && !changed &&
++    run.base_sha === pickedRun.base_sha && run.candidate_sha === pickedRun.candidate_sha &&
++    (!(run.pr || pickedRun.pr) || sameDraft(run, pickedRun)) && verificationForCandidate(run);
 +  return (
 +    <main
 +      data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
@@ -3282,10 +3285,10 @@ index 0000000..e50ed6c
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..22e66e3
+index 0000000..07f3f02
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,231 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -3362,6 +3365,8 @@ index 0000000..22e66e3
 +  };
 +  pr?: {
 +    number?: number;
++    base_sha?: string;
++    state?: string;
 +    url?: string;
 +    commit?: string;
 +    review_session_id?: string;
@@ -3471,7 +3476,17 @@ index 0000000..22e66e3
 +  return id ? `/c/${id}` : null;
 +}
 +
++export function draftMatchesRun(run: FactoryRun): boolean {
++  const pr = run.pr;
++  return !!(
++    run.base_sha && run.candidate_sha && pr && pr.commit === run.candidate_sha &&
++    (!pr.base_sha || pr.base_sha === run.base_sha) && pr.state !== "closed" && pr.ci !== "stale"
++  );
++}
++
 +export function verificationForCandidate(run: FactoryRun): RunEvent | undefined {
++  if ((run.pr || run.state === "draft" || run.state === "merged") && !draftMatchesRun(run))
++    return undefined;
 +  if (!run.base_sha || !run.candidate_sha) return undefined;
 +  const latest = run.events?.findLast((event) => event.kind === "verification");
 +  return latest?.data?.base_sha === run.base_sha && latest.data.candidate_sha === run.candidate_sha
@@ -3490,8 +3505,7 @@ index 0000000..22e66e3
 +  const evidence = verificationForCandidate(run);
 +  if (
 +    !["draft", "merged"].includes(run.state) ||
-+    evidence?.data?.passed !== true ||
-+    run.pr?.ci === "stale" || run.pr?.commit !== run.candidate_sha
++    evidence?.data?.passed !== true
 +  )
 +    return null;
 +

@@ -19,6 +19,7 @@ from unittest.mock import patch
 import httpx
 from playwright.sync_api import expect, sync_playwright
 
+from smoke_pr_observations import check_pr_observations
 from smoke_real_omnigent import free_port, readiness, service
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -350,6 +351,7 @@ def smoke(checkout, output):
                     expect(page.get_by_text("return 0", exact=True)).to_be_visible()
                     page.screenshot(path=output / "omnigent-native-pr-changes.png")
 
+                    check_pr_observations(page, source_id, projects[source_id][0], PR_URL, HEAD_SHA, BASE_SHA)
                     check_source_targets(page, source_id, projects, session_id)
 
                     # The latest observation governs, including when an older green record

@@ -892,10 +892,10 @@ index 0000000..241a7fd
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..c582b87
+index 0000000..e8e5256
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,422 @@
 +import { useMutation, useQueries } from "@tanstack/react-query";
 +import { useState } from "react";
 +import {
@@ -970,19 +970,18 @@ index 0000000..c582b87
 +  if (!run) return false;
 +  if (run.pr && !draftMatchesRun(run)) return true;
 +  if (!url) return false;
-+  const known = observations
-+    .map(({ data, dataUpdatedAt }) => ({
-+      pr: (data as PullRequestInfo | undefined)?.pr,
-+      dataUpdatedAt,
-+    }))
-+    .filter(
-+      ({ pr }) => pr && pr.url?.toLowerCase() === url.toLowerCase() && (pr.head_sha || pr.base_sha),
-+    )
-+    .sort((left, right) => right.dataUpdatedAt - left.dataUpdatedAt)[0]?.pr;
-+  return !!(
-+    (known?.head_sha && run.candidate_sha && known.head_sha !== run.candidate_sha) ||
-+    (known?.base_sha && run.base_sha && known.base_sha !== run.base_sha)
-+  );
++  const reads = observations.flatMap(({ data, dataUpdatedAt }) => {
++    const pr = (data as PullRequestInfo | undefined)?.pr;
++    return pr?.url?.toLowerCase() === url.toLowerCase() ? [{ pr, dataUpdatedAt }] : [];
++  });
++  function changed(field: "head_sha" | "base_sha", expected: string | null | undefined) {
++    if (!expected) return false;
++    const recorded = reads.filter(({ pr }) => !!pr[field]);
++    const latest = Math.max(...recorded.map(({ dataUpdatedAt }) => dataUpdatedAt));
++    // Conflicting reads in the same millisecond cannot establish a matching revision.
++    return recorded.some(({ pr, dataUpdatedAt }) => dataUpdatedAt === latest && pr[field] !== expected);
++  }
++  return changed("head_sha", run.candidate_sha) || changed("base_sha", run.base_sha);
 +}
 +
 +export function isActiveRun(run: FactoryRun) {

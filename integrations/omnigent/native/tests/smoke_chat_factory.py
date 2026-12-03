@@ -172,7 +172,23 @@ def smoke(checkout, output):
             expect(phone.get_by_test_id("factory-chat-phase")).to_have_text(
                 re.compile(r"Draft ready · Verified [0-9a-f]{12}"),
             )
-            trigger = phone.get_by_role("button", name="Run details")
+            cockpit = phone.get_by_test_id("factory-chat-cockpit")
+            title = cockpit.get_by_text(state["title"], exact=True)
+            phase = cockpit.get_by_test_id("factory-chat-phase")
+            discuss = cockpit.get_by_role("button", name="Discuss in chat")
+            trigger = cockpit.get_by_role("button", name="Run details")
+            for text in (title, phase):
+                expect(text).to_be_visible()
+                assert text.evaluate("node => node.scrollWidth <= node.clientWidth + 1"), (
+                    "The mobile receipt must show its entire title and phase"
+                )
+            phase_box = phase.bounding_box()
+            assert phase_box
+            for action in (discuss, trigger):
+                expect(action).to_be_visible()
+                action_box = action.bounding_box()
+                assert action_box and action_box["y"] >= phase_box["y"] + phase_box["height"]
+            screenshot(phone, output / "chat-mobile-collapsed-receipt.png")
             trigger.focus()
             trigger.press("Enter")
             drawer = phone.get_by_test_id("factory-chat-drawer")

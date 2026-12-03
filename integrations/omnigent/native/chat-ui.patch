@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..18f37a5
+index 0000000..31a5e4c
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,759 @@
+@@ -0,0 +1,763 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -180,7 +180,8 @@ index 0000000..18f37a5
 +      {activity.projects.length > 0 && (
 +        <details className="max-h-40 overflow-y-auto text-sm">
 +          <summary className="cursor-pointer py-2">
-+            Factory work · {activity.projects.length} projects
++            Factory work · {activity.projects.length}{" "}
++            {activity.projects.length === 1 ? "project" : "projects"}
 +          </summary>
 +          {activity.projects
 +            .flatMap((p) => {
@@ -238,11 +239,14 @@ index 0000000..18f37a5
 +          className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-border bg-card px-2.5 py-1.5"
 +          aria-label="Factory activity"
 +        >
-+          <div className="min-w-0 flex-1" role="status">
-+            <p className="truncate font-medium text-ui" title={project.title}>
++          <div className="min-w-0 basis-full md:flex-1" role="status">
++            <p className="break-words font-medium text-ui md:truncate" title={project.title}>
 +              {project.title}
 +            </p>
-+            <p className="truncate text-sm text-muted-foreground" data-testid="factory-chat-phase">
++            <p
++              className="break-words text-sm text-muted-foreground md:truncate"
++              data-testid="factory-chat-phase"
++            >
 +              {phase}
 +              {!draftChanged &&
 +                evidence?.data?.passed &&

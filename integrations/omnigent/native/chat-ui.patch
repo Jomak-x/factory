@@ -2671,10 +2671,10 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..324c1af
+index 0000000..4112c03
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,542 @@
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -2794,13 +2794,22 @@ index 0000000..324c1af
 +    !run.base_sha || !run.candidate_sha || run.pr?.commit !== run.candidate_sha || run.pr.ci === "stale" ||
 +    current.base_sha !== run.base_sha || current.candidate_sha !== run.candidate_sha ||
 +    current.pr?.commit !== run.candidate_sha || current.pr.ci === "stale" ||
-+    !evidence?.passed || evidence.base_sha !== run.base_sha
++    current.pr.number !== run.pr.number || current.pr.url !== run.pr.url ||
++    evidence?.passed !== true || evidence.base_sha !== run.base_sha
 +  )
 +    return null;
++  const ciLabel = (ci: NonNullable<FactoryRun["pr"]>["ci"]) =>
++    typeof ci === "string" ? ci : ci?.conclusion ?? ci?.status;
++  const listed = ciLabel(run.pr.ci);
++  const observed = ciLabel(current.pr.ci);
++  // A previously green read cannot mask a failure reported for this same commit.
++  const ci = listed === observed ? listed :
++    [listed, observed].some(value => value === "failed" || value === "failure") ? "failed" : "refreshing";
 +  return (
-+    <p className="w-full text-sm text-muted-foreground">
-+      Verified commit <code className="select-all break-all">{current.candidate_sha}</code>
-+    </p>
++    <div className="w-full text-sm text-muted-foreground">
++      <p>Verified commit <code className="select-all break-all">{current.candidate_sha}</code></p>
++      {ci && ci !== "Demo publisher" && <p>GitHub CI · {ci.replaceAll("_", " ")}</p>}
++    </div>
 +  );
 +}
 +

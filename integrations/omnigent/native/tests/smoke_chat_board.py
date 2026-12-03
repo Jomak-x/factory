@@ -97,8 +97,14 @@ def check_standalone_draft_receipts(context, origin, factory_root):
         for row in rows:
             expect(row.get_by_text("Verified commit " + candidate, exact=True)).to_be_visible()
 
-        # A fresh PR head can reach the list/detail before the controller marks the run stale.
         controller = Controller(factory_root)
+        with controller.connect(True) as db:
+            db.execute("UPDATE runs SET pr=json_set(pr,'$.ci','failed') WHERE id=?", (run["id"],))
+        for row in rows:
+            expect(row.get_by_text("GitHub CI · failed", exact=True)).to_be_visible(timeout=15_000)
+            expect(row.get_by_text("Verified commit " + candidate, exact=True)).to_be_visible()
+
+        # A fresh PR head can reach the list/detail before the controller marks the run stale.
         with controller.connect(True) as db:
             db.execute("UPDATE runs SET pr=json_set(pr,'$.commit',?) WHERE id=?", ("f" * 40, run["id"]))
         for row in rows:
@@ -111,6 +117,46 @@ def check_standalone_draft_receipts(context, origin, factory_root):
             page.reload()
             expect(row).to_be_visible()
             expect(row.get_by_text(re.compile("^Verified commit"))).to_have_count(0)
+    finally:
+        for page in pages:
+            page.close()
+
+
+def check_lagging_chat_receipt(context, origin, source, factory_root):
+    project = receipt(context.request, origin, source)
+    run = project["tasks"][0]["run"]
+    controller = Controller(factory_root)
+    with controller.connect(True) as db:
+        db.execute("UPDATE runs SET pr=json_set(pr,'$.ci','passed') WHERE id=?", (run["id"],))
+    url = f"/v1/extensions/factory-chat/{source}"
+    response = context.request.post(url, data={"action": "state"},
+        headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"})
+    assert response.ok, response.status
+    # Freeze a real, previously green response while the board continues to poll the controller.
+    earlier = response.json()
+    with controller.connect(True) as db:
+        db.execute("UPDATE runs SET pr=json_set(pr,'$.ci','failed') WHERE id=?", (run["id"],))
+    link = f'/extensions/jomak.factory-board/home?view=projects&project={project["id"]}&run={run["id"]}'
+    pages, rows = [], []
+    try:
+        for destination in ("jomak.factory", "jomak.factory-board"):
+            page = context.new_page()
+            pages.append(page)
+            page.route("**" + url, lambda route: route.fulfill(json=earlier))
+            page.goto(f"/extensions/{destination}/home")
+            row = page.locator(f'a[href="{link}"]').locator("..")
+            rows.append(row)
+            expect(row.get_by_text("Verified commit " + run["candidate_sha"], exact=True)).to_be_visible()
+            expect(row.get_by_text("GitHub CI · failed", exact=True)).to_be_visible()
+        alternate = next(event["data"]["candidate_sha"] for event in controller.detail(run["id"])["events"]
+                         if event["kind"] == "verification" and event["data"]["candidate_sha"] != run["candidate_sha"])
+        with controller.connect(True) as db:
+            db.execute("UPDATE runs SET candidate_sha=?,pr=json_set(pr,'$.commit',?) WHERE id=?",
+                       (alternate, alternate, run["id"]))
+        for row in rows:
+            expect(row.get_by_text(re.compile("^Verified commit"))).to_have_count(0, timeout=15_000)
+            expect(row.get_by_text(re.compile("^GitHub CI"))).to_have_count(0)
+            expect(row).to_be_visible()
     finally:
         for page in pages:
             page.close()
@@ -256,6 +302,7 @@ def smoke(checkout, output):
             expect(task_dialog).to_have_count(0)
             expect(row).to_be_focused()
             check_standalone_draft_receipts(context, origin, root / "factory")
+            check_lagging_chat_receipt(context, origin, source, root / "factory")
             browser.close()
     print("Verified actual Omnigent board, approval, exact candidate handoffs, pinned scan, and phone layout.")
 

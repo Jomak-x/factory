@@ -233,6 +233,78 @@ def manual_auto_intake(request, origin, page, panel):
     expect(panel.get_by_role("heading", name="Clean order names", exact=True)).to_be_visible()
 
 
+def check_editor_focus_after_poll(context, origin):
+    for width, outcome in ((1540, "restore"), (390, "restore"), (1540, "leave"), (390, "denied")):
+        session = chat(context.request, origin, f"Plan keyboard recovery {width} {outcome}")
+        endpoint = f"/v1/extensions/factory-chat/{session}"
+        page = context.new_page()
+        page.set_viewport_size({"width": width, "height": 1000 if width == 1540 else 844})
+        surface = page.get_by_test_id("factory-chat-side-panel" if width == 1540 else "factory-chat-drawer")
+        draft = "Preserve the selected words in this unsent plan."
+        writes = []
+        reject = True
+
+        def poll(route):
+            nonlocal reject
+            action = route.request.post_data_json
+            if action != {"action": "state"}:
+                writes.append(action)
+                route.abort()
+            elif reject:
+                reject = False
+                route.fulfill(status=503, json={"detail": "Temporary owner poll failure"})
+            elif outcome == "denied":
+                route.fulfill(status=403, json={"detail": "Owner authorization lost"})
+            else:
+                route.continue_()
+
+        def state_response(response):
+            return response.url.endswith(endpoint) and response.request.post_data_json == {"action": "state"}
+
+        try:
+            page.goto(f"/c/{session}")
+            page.get_by_role("button", name="Plan work", exact=True).press("Enter", timeout=18_000)
+            plan = surface.get_by_label("Plan", exact=True)
+            plan.fill(draft)
+            for _ in range(6):
+                plan.press("ArrowLeft")
+            for _ in range(5):
+                plan.press("Shift+ArrowLeft")
+            selection = plan.evaluate("(el) => [el.selectionStart, el.selectionEnd, el.selectionDirection]")
+            assert selection[0] < selection[1]
+            expect(plan).to_be_focused()
+            page.route("**" + endpoint, poll)
+            expect(surface.get_by_role("alert").filter(has_text="Factory status unconfirmed")).to_be_visible(
+                timeout=18_000,
+            )
+            expect(surface).to_be_visible()
+            expect(plan).to_have_count(0)
+            expect(surface.get_by_role("button", name="Save plan")).to_have_count(0)
+            retry = surface.get_by_role("button", name="Retry refresh")
+            expect(retry).to_be_focused()
+            if outcome == "leave":
+                tab = surface.get_by_role("button", name="Plan and runs")
+                tab.click()
+                expect(tab).to_be_focused()
+            with page.expect_response(state_response) as refreshed:
+                retry.press("Enter")
+            assert not reject and not writes
+            if outcome == "denied":
+                assert refreshed.value.status == 403
+                expect(surface).to_have_count(0)
+                expect(plan).to_have_count(0)
+                continue
+            assert refreshed.value.ok
+            expect(plan).to_have_value(draft)
+            if outcome == "restore":
+                expect(plan).to_be_focused()
+                assert plan.evaluate("(el) => [el.selectionStart, el.selectionEnd, el.selectionDirection]") == selection
+            else:
+                expect(plan).not_to_be_focused()
+        finally:
+            page.close()
+
+
 def check_async_chat_mutations(context, origin, factory_root):
     if str(FACTORY_ROOT) not in sys.path:
         sys.path.insert(0, str(FACTORY_ROOT))
@@ -361,6 +433,9 @@ def check_async_chat_mutations(context, origin, factory_root):
         answer.fill("Preserve existing non-empty totals.")
         intake = fill_intake("ticket-after-poll", "Keep the unsent intake task", "poll-draft")
         intake.get_by_label("Dependency keys").fill("totals")
+        answer.press("End")
+        answer.press("Shift+ArrowLeft")
+        answer_selection = answer.evaluate("(el) => [el.selectionStart, el.selectionEnd]")
         writes = []
         reject_poll = True
 
@@ -384,10 +459,14 @@ def check_async_chat_mutations(context, origin, factory_root):
             expect(panel.get_by_role("button", name="Send answer")).to_have_count(0)
             expect(intake).to_have_count(0)
             expect(panel.get_by_role("button", name="Add intake task")).to_have_count(0)
+            retry = panel.get_by_role("button", name="Retry refresh")
+            expect(retry).to_be_focused()
             with page.expect_response(state_response) as retried:
-                panel.get_by_role("button", name="Retry refresh").click()
+                retry.press("Enter")
             assert retried.value.ok and not reject_poll and not writes
             expect(answer).to_have_value("Preserve existing non-empty totals.")
+            expect(answer).to_be_focused()
+            assert answer.evaluate("(el) => [el.selectionStart, el.selectionEnd]") == answer_selection
             expect(intake.get_by_label("Title", exact=True)).to_have_value("Keep the unsent intake task")
             expect(intake.get_by_label("Source reference")).to_have_value("ticket-after-poll")
             expect(intake.get_by_label("Task key")).to_have_value("poll-draft")
@@ -527,6 +606,7 @@ def smoke(checkout, output, *, mutations_only=False):
             request = context.request
             auth = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert auth.ok, auth.status
+            check_editor_focus_after_poll(context, base)
             check_async_chat_mutations(context, base, root / "factory")
             if mutations_only:
                 browser.close()

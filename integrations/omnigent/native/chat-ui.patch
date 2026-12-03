@@ -1428,10 +1428,10 @@ index 0000000..4b4aee1
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..0fca9d0
+index 0000000..a052dfc
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,826 @@
+@@ -0,0 +1,846 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent } from "react";
@@ -1519,6 +1519,7 @@ index 0000000..0fca9d0
 +  tasks: BoardTask[];
 +  thread: { task: BoardTask; notes: BoardNote[] } | null;
 +  swarms: Investigation[];
++  denied?: string;
 +}
 +
 +type BoardAction =
@@ -1569,14 +1570,14 @@ index 0000000..0fca9d0
 +  const result = await response.json().catch(() => null);
 +  if (!response.ok || !result) {
 +    const detail = typeof result?.detail === "string" ? result.detail.slice(0, 512) : null;
-+    const message = detail ?? `Board request failed (${response.status})`;
-+    if ([401, 403, 404].includes(response.status)) throw new ChatBoardUnavailable(message);
++    const message = detail || `Board request failed (${response.status})`;
++    if (body.action === "state" && [401, 403, 404].includes(response.status)) {
++      return { tasks: [], thread: null, swarms: [], denied: message };
++    }
 +    throw new Error(message);
 +  }
 +  return result;
 +}
-+
-+class ChatBoardUnavailable extends Error {}
 +
 +/** Retry the same form contents with the same request identity after a network error. */
 +function useBoardRequestKey() {
@@ -1744,6 +1745,14 @@ index 0000000..0fca9d0
 +  );
 +}
 +
++export type BoardReplyDraft = Readonly<{ text: string; requestId: string }>;
++export const EMPTY_BOARD_REPLY_DRAFT: BoardReplyDraft = { text: "", requestId: "" };
++type UpdateReplyDraft = (draft: BoardReplyDraft) => BoardReplyDraft;
++export interface BoardReplyDraftStore {
++  read: (taskId: string) => BoardReplyDraft;
++  update: (taskId: string, update: UpdateReplyDraft) => void;
++}
++
 +function BoardThread({
 +  thread,
 +  tasks,
@@ -1752,6 +1761,7 @@ index 0000000..0fca9d0
 +  openTask,
 +  openPlan,
 +  staging,
++  replyDrafts,
 +}: {
 +  thread: NonNullable<BoardState["thread"]>;
 +  tasks: BoardTask[];
@@ -1760,18 +1770,22 @@ index 0000000..0fca9d0
 +  openTask: (id: string) => void;
 +  openPlan?: () => void;
 +  staging: boolean;
++  replyDrafts?: BoardReplyDraftStore | undefined;
 +}) {
-+  const [draft, setDraft] = useState({ text: "", revision: 0 });
++  const [localDraft, setLocalDraft] = useState(EMPTY_BOARD_REPLY_DRAFT);
 +  const id = useId();
-+  const requestKey = useBoardRequestKey();
 +  const { task } = thread;
++  const draft = replyDrafts?.read(task.id) ?? localDraft;
++  function setDraft(update: UpdateReplyDraft) {
++    if (replyDrafts) replyDrafts.update(task.id, update);
++    else setLocalDraft(update);
++  }
 +  function submit(event: FormEvent<HTMLFormElement>) {
 +    event.preventDefault();
 +    const body = { task_id: task.id, message: draft.text.trim() };
 +    if (!body.message) return;
-+    const requestId = requestKey({ ...body, revision: draft.revision });
-+    reply({ action: "reply", ...body, request_id: requestId }, () => {
-+      setDraft((current) => current === draft ? { text: "", revision: current.revision + 1 } : current);
++    reply({ action: "reply", ...body, request_id: draft.requestId }, () => {
++      setDraft((current) => current === draft ? EMPTY_BOARD_REPLY_DRAFT : current);
 +    });
 +  }
 +
@@ -1849,7 +1863,8 @@ index 0000000..0fca9d0
 +          maxLength={4000}
 +          onChange={(event) => {
 +            const text = event.target.value;
-+            setDraft((current) => ({ text, revision: current.revision + 1 }));
++            const next = { text, requestId: crypto.randomUUID() };
++            setDraft(() => text ? next : EMPTY_BOARD_REPLY_DRAFT);
 +          }}
 +        />
 +        <Button
@@ -1879,11 +1894,13 @@ index 0000000..0fca9d0
 +  baseCommit,
 +  drawer = false,
 +  onOpenPlan,
++  replyDrafts,
 +}: {
 +  chatId: string;
 +  baseCommit?: string;
 +  drawer?: boolean;
 +  onOpenPlan?: (projectId: string) => void;
++  replyDrafts?: BoardReplyDraftStore | undefined;
 +}) {
 +  const queryClient = useQueryClient();
 +  const [form, setForm] = useState<"task" | "investigation" | null>(null);
@@ -1972,12 +1989,13 @@ index 0000000..0fca9d0
 +    onSuccess: () => void queryClient.invalidateQueries({ queryKey: boardKey }),
 +    onError: (failure) => setError(failure.message),
 +  });
-+  if (board.error instanceof ChatBoardUnavailable) {
-+    return <p role="alert" className="text-sm text-destructive">{board.error.message}</p>;
++  if (board.data?.denied) {
++    return <p role="alert" className="text-sm text-destructive">{board.data.denied}</p>;
 +  }
 +  const tasks = board.data?.tasks ?? [];
 +  const swarms = board.data?.swarms ?? [];
-+  const selectedTask = thread.data?.thread?.task;
++  const selectedThread = thread.data?.thread;
++  const selectedTask = selectedThread?.task;
 +  const canPlan =
 +    selectedTask &&
 +    (selectedTask.linked ||
@@ -2000,6 +2018,7 @@ index 0000000..0fca9d0
 +
 +  const detail = (
 +    <>
++      {thread.data?.denied && <p role="alert" className="text-sm text-destructive">{thread.data.denied}</p>}
 +      {selectedTask?.state === "ready" && selectedTask.role && !selectedTask.linked && (
 +        <Button
 +          variant="outline"
@@ -2016,16 +2035,17 @@ index 0000000..0fca9d0
 +          Claim task
 +        </Button>
 +      )}
-+      {selected && thread.data?.thread && (
++      {selected && selectedThread && (
 +        <BoardThread
 +          key={selected}
-+          thread={thread.data.thread}
++          thread={selectedThread}
 +          tasks={tasks}
 +          openTask={selectTask}
 +          openPlan={canPlan && onOpenPlan ? openSelectedPlan : undefined}
 +          staging={mutation.isPending && mutation.variables?.action === "stage_task"}
 +          replying={mutation.isPending}
-+          reply={(action, onSuccess) => mutation.mutate(action, { onSuccess })}
++          reply={(action, onSuccess) => void mutation.mutateAsync(action).then(onSuccess, () => undefined)}
++          replyDrafts={replyDrafts}
 +        />
 +      )}
 +    </>
@@ -2921,13 +2941,13 @@ index 0000000..593f309
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..71862ca
+index 0000000..1bea473
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,600 @@
-+import { useState } from "react";
+@@ -0,0 +1,639 @@
++import { useLayoutEffect, useState } from "react";
 +import { hashKey, useMutation, useQuery } from "@tanstack/react-query";
-+import { factoryBoard } from "@/extensions/services/factoryBoard";
++import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
 +  Select,
 +  SelectContent,
@@ -2938,7 +2958,12 @@ index 0000000..71862ca
 +import { Button } from "@/components/ui/button";
 +import { Link, useNavigate, useSearchParams } from "@/lib/routing";
 +import type { ExtensionSessionPage } from "@/extensions/types";
-+import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
++import {
++  EMPTY_BOARD_REPLY_DRAFT,
++  FactoryCollaborationPanel,
++  type BoardReplyDraft,
++  type BoardReplyDraftStore,
++} from "./FactoryCollaborationPanel";
 +import { FactoryStandaloneControls } from "./FactoryStandaloneControls";
 +import { PlanSummary } from "./FactoryPlanEditor";
 +import { FactoryRunStatus, factoryRunLabel, isActiveRun, useFactoryDraftIssue } from "./FactoryChatRuns";
@@ -2971,6 +2996,7 @@ index 0000000..71862ca
 +  backend: "demo" | "live";
 +  projects: Project[];
 +  source_chats?: string[];
++  denied?: string;
 +  profiles?: { id: string; skills: { name: string; digest: string; roles: string[] }[] }[];
 +  replays: {
 +    id: string;
@@ -3109,15 +3135,34 @@ index 0000000..71862ca
 +      const input = { operation: "state" };
 +      // This built-in monitor reads the same owner-checked snapshot as the board.
 +      // No Factory capability is exposed to the monitor's extension bundle.
-+      return (
-+        board
-+          ? await methods["factory.board"](input, signal)
-+          : await factoryBoard(input, signal, new Set())
-+      ) as BoardData;
++      try {
++        const data = (
++          board
++            ? await methods["factory.board"](input, signal)
++            : await factoryBoard(input, signal, new Set())
++        ) as BoardData;
++        if (!Array.isArray(data?.projects) || !Array.isArray(data.replays)) {
++          throw new Error("Factory returned an invalid snapshot.");
++        }
++        return data;
++      } catch (error) {
++        if (error instanceof FactoryBoardRequestError && [401, 403, 404].includes(error.status)) {
++          return { backend: "demo", projects: [], replays: [], denied: error.message } satisfies BoardData;
++        }
++        throw error;
++      }
 +    },
 +    retry: false,
 +    refetchInterval: 5000,
 +  });
++  const denial = snapshot.data?.denied;
++  const denied = denial !== undefined;
++  const snapshotFailed = snapshot.isError || denied;
++  const snapshotError = snapshot.error?.message || denial || "Could not refresh the Factory snapshot.";
++  const [replyDrafts, setReplyDrafts] = useState(() => new Map<string, BoardReplyDraft>());
++  useLayoutEffect(() => {
++    if (denied) setReplyDrafts((drafts) => drafts.size ? new Map() : drafts);
++  }, [denied]);
 +  const replay = useMutation({
 +    mutationFn: async (target?: { project: string; run: string }) =>
 +      methods["factory.board"](
@@ -3151,6 +3196,19 @@ index 0000000..71862ca
 +      ? "Selected chat unavailable" : undefined;
 +  const [initialSource, setInitialSource] = useState<string>();
 +  const chat = params.get("chat") ?? selected?.source_session ?? (explicit ? undefined : initialSource);
++  const draftStore: BoardReplyDraftStore = {
++    read: (taskId) => replyDrafts.get(`${chat}/${taskId}`) ?? EMPTY_BOARD_REPLY_DRAFT,
++    update: (taskId, update) => setReplyDrafts((drafts) => {
++      const key = `${chat}/${taskId}`;
++      const previous = drafts.get(key) ?? EMPTY_BOARD_REPLY_DRAFT;
++      const next = update(previous);
++      if (previous === next) return drafts;
++      const copy = new Map(drafts);
++      if (next.text) copy.set(key, next);
++      else copy.delete(key);
++      return copy;
++    }),
++  };
 +  const sources = Array.from(
 +    new Set(
 +      [chat, ...(snapshot.data?.source_chats ?? [])].filter(
@@ -3227,16 +3285,16 @@ index 0000000..71862ca
 +  const run = enriched ?? pickedRun;
 +  const changed = useFactoryDraftIssue(selected?.source_session, run ?? undefined);
 +  const evidence = enriched && !changed && verificationForCandidate(enriched);
-+  if (unavailable || snapshot.isError) {
++  if (unavailable || snapshotFailed) {
 +    return (
 +      <main data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
 +        className="mx-auto max-w-4xl space-y-3 px-4 pt-16">
 +        <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
-+        {snapshot.isError ? (
++        {snapshotFailed ? (
 +          <>
-+            {selected && <p>{selected.title}</p>}
-+            {pickedRun && <h2>{pickedRun.title}</h2>}
-+            <p role="alert">Factory status unconfirmed. {snapshot.error.message}</p>
++            {!denied && selected && <p>{selected.title}</p>}
++            {!denied && pickedRun && <h2>{pickedRun.title}</h2>}
++            <p role="alert">Factory status unconfirmed. {snapshotError}</p>
 +            <Button type="button" size="sm" variant="outline" onClick={() => void snapshot.refetch()}>Retry refresh</Button>
 +          </>
 +        ) : <p role="status">{snapshot.isPending ? "Loading Factory work…" : unavailable}</p>}
@@ -3312,6 +3370,7 @@ index 0000000..71862ca
 +                drawer
 +                key={chat}
 +                chatId={chat}
++                replyDrafts={draftStore}
 +                onOpenPlan={(id) => navigate(chatTarget(chat, id))}
 +              />
 +            )}

@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..46f0b54
+index 0000000..dab556d
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,847 @@
+@@ -0,0 +1,848 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -358,12 +358,12 @@ index 0000000..46f0b54
 +  const [editing, setEditing] = useState<PlanEdit | null>(null);
 +  if (previousRoute !== route) {
 +    setPreviousRoute(route);
-+    // An intentional selection already updated the panel; a late URL commit must
-+    // preserve both its opener and any keyboard close since the selection.
++    // Explicit selection follows the router. Preserve the existing drawer and
++    // opener for an intentional selection, including a close during navigation.
++    setSelected(target);
++    setRunId(targetRun);
 +    if (intendedRoute.current !== route) {
 +      setOpen(explicit);
-+      setSelected(target);
-+      setRunId(targetRun);
 +      setEditing(null);
 +      setSection("plan");
 +    }
@@ -453,9 +453,10 @@ index 0000000..46f0b54
 +      if (nextRun) next.set("run", nextRun);
 +      else next.delete("run");
 +      setParams(next);
++    } else if (!writeUrl) {
++      setRunId(nextRun);
++      setSelected(id);
 +    }
-+    setRunId(nextRun);
-+    setSelected(id);
 +    setEditing(null);
 +    command.reset();
 +  }

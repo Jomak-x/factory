@@ -957,6 +957,22 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(len(self.build_prompts), 1)
         self.assertEqual(self.thread()["task"]["state"], "completed")
 
+    def test_pending_check_replaces_the_failed_receipt_before_repair_dispatch(self):
+        self.approve()
+        self.fail_ci()
+        self.sync()
+        failed = self.run_row()
+        self.assertEqual((failed["state"], failed["pr"]["ci_checks"][0]["run_id"]), ("build", 42))
+        self.forge.report = lambda commit: [check_run(commit, id=43, status="in_progress", conclusion=None)]
+
+        self.advance("awaiting_ci")
+        current = self.run_row()
+        self.assertEqual(current["pr"]["commit"], failed["candidate_sha"])
+        self.assertEqual(current["pr"]["ci"], "pending")
+        self.assertEqual(current["pr"]["ci_checks"], [{**RULE, "run_id": 43, "state": "pending"}])
+        self.assertEqual(len(self.build_prompts), 1)
+        self.assertEqual(self.forge.writes, ["POST"])
+
     def test_failed_ci_exhausts_approved_rounds(self):
         with self.controller.connect(True) as db:
             db.execute("UPDATE projects SET max_rounds=1 WHERE id=?", (self.project_id,))

@@ -1242,8 +1242,11 @@ class Controller:
                                         attempt=run["attempt"], check_runs=repeated)
                             return
                     if receipt != run["pr"] or receipt["ci"] != "failed":
-                        recorded = self.update(run, "ci_wait", "Required CI changed before repair dispatch", fields={
-                            "state": "awaiting_ci"}, ci_required=True, candidate_sha=run["candidate_sha"])
+                        fields = {"state": "awaiting_ci"}
+                        if receipt["ci"] in ("pending", "missing", "blocked", "infra"):
+                            fields["pr"] = json_dump(receipt)
+                        recorded = self.update(run, "ci_wait", "Required CI changed before repair dispatch",
+                                               fields=fields, ci_required=True, candidate_sha=run["candidate_sha"])
                         if recorded:
                             self.github_wakeup.set()
                         return

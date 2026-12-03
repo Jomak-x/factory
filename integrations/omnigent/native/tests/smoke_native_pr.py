@@ -150,6 +150,66 @@ def source_receipt(fallback_id, candidate=HEAD_SHA):
     }
 
 
+def check_pinned_run_on_poll(page, source, projects):
+    original = projects[source]
+    project = {**original[0], "title": "Pinned run selection"}
+    task = project["tasks"][0]
+    first = {**task["run"], "title": "Build order totals", "state": "build",
+             "candidate_sha": None, "pr": None, "events": []}
+    second = {**first, "id": "2" * 12, "title": "Check order tags"}
+    project["tasks"] = [{**task, "run": first}, {**task, "key": "tags", "run": second}]
+    projects[source] = [project]
+    cockpit = page.get_by_test_id("factory-chat-cockpit")
+    phase = cockpit.get_by_test_id("factory-chat-phase")
+    details = cockpit.get_by_role("button", name="Run details", exact=True)
+    row = cockpit.locator(f'#factory-work-{source}-{project["id"]}-{second["id"]}')
+    path = f"/c/{source}?project={project['id']}&run="
+    viewport = page.viewport_size
+    try:
+        for mobile in (False, True):
+            second["state"] = "queued"
+            page.set_viewport_size({"width": 390 if mobile else 1500, "height": 900})
+            page.goto(f"/c/{source}")
+            expect(phase).to_have_text("Building")
+            details.press("Enter")
+            panel = page.get_by_test_id("factory-chat-drawer" if mobile else "factory-chat-side-panel")
+            expect(panel.get_by_role("heading", name=first["title"], exact=True)).to_be_visible()
+            second["state"] = "needs_you"
+            # Seeing this change on the work row proves a genuine owner-state poll completed.
+            expect(row).to_contain_text("Needs your input", timeout=12_000)
+            expect(phase).to_have_text("Building")
+            expect(panel.get_by_role("heading", name=second["title"], exact=True)).to_have_count(0)
+            expect(page).to_have_url(re.compile(re.escape(path + first["id"]) + "$"))
+
+            def close():
+                if mobile:
+                    page.keyboard.press("Escape")
+                    expect(panel).to_have_attribute("data-state", "closed")
+                else:
+                    panel.get_by_role("button", name="Close Factory plan").press("Enter")
+                    expect(panel).to_have_count(0)
+
+            close()
+            expect(details).to_be_focused()
+            expect(phase).to_have_text("Building")
+            page.reload()
+            expect(panel.get_by_role("heading", name=first["title"], exact=True)).to_be_visible()
+            close()
+            cockpit.locator("summary").press("Enter")
+            row.press("Enter")
+            expect(phase).to_have_text("Needs your input")
+            expect(panel.get_by_role("heading", name=second["title"], exact=True)).to_be_visible()
+            expect(page).to_have_url(re.compile(re.escape(path + second["id"]) + "$"))
+            close()
+            expect(row).to_be_focused()
+            page.goto(f"/c/{source}")
+            expect(phase).to_have_text("Needs your input")
+    finally:
+        projects[source] = original
+        if viewport:
+            page.set_viewport_size(viewport)
+
+
 def check_source_targets(page, source, projects, fallback_id):
     project = projects[source][0]
     first = project["tasks"][0]["run"]
@@ -354,6 +414,7 @@ def smoke(checkout, output):
                     page.screenshot(path=output / "omnigent-native-pr-changes.png")
 
                     check_pr_observations(page, observed_source, projects[observed_source][0], PR_URL, HEAD_SHA, BASE_SHA, source_id)
+                    check_pinned_run_on_poll(page, source_id, projects)
                     check_source_targets(page, source_id, projects, session_id)
 
                     # The latest observation governs, including when an older green record

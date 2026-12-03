@@ -2671,10 +2671,10 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..209d3ee
+index 0000000..37365e4
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,505 @@
+@@ -0,0 +1,519 @@
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -2688,6 +2688,7 @@ index 0000000..209d3ee
 +import { Link, useNavigate, useSearchParams } from "@/lib/routing";
 +import type { ExtensionSessionPage } from "@/extensions/types";
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
++import { FactoryStandaloneControls } from "./FactoryStandaloneControls";
 +import { PlanSummary } from "./FactoryPlanEditor";
 +import { factoryRunLabel, isActiveRun } from "./FactoryChatRuns";
 +import {
@@ -2710,6 +2711,7 @@ index 0000000..209d3ee
 +interface BoardData {
 +  backend: "demo" | "live";
 +  projects: Project[];
++  profiles?: { id: string; skills: { name: string; digest: string; roles: string[] }[] }[];
 +  replays: {
 +    id: string;
 +    case_name: string;
@@ -2990,6 +2992,12 @@ index 0000000..209d3ee
 +            <PlanSummary project={selected} />
 +            <p className="text-sm">Project · {selected.status}</p>
 +            {sourceLink(selected, run ?? undefined)}
++            {board && !selected.source_session && (
++              <FactoryStandaloneControls key={`${selected.id}:${selected.revision}:${selected.status}`}
++                project={selected} demo={snapshot.data?.backend === "demo"}
++                skills={snapshot.data?.profiles?.find(profile => profile.id === selected.profile)?.skills}
++                boardRequest={methods["factory.board"]} refresh={() => snapshot.refetch()} />
++            )}
 +            {run && (
 +              <div>
 +                <h3 className="font-medium">{run.title}</h3>
@@ -3003,6 +3011,12 @@ index 0000000..209d3ee
 +                  >
 +                    Replay candidates
 +                  </Button>
++                )}
++                {board && !selected.source_session && detail.data?.run.id === run.id && (
++                  <FactoryStandaloneControls
++                    key={JSON.stringify([run.id, run.attempt, run.state, run.round, run.base_sha, run.candidate_sha, run.worker_fence, selected.status])}
++                    project={selected} run={run} demo={snapshot.data?.backend === "demo"}
++                    boardRequest={methods["factory.board"]} refresh={() => Promise.all([snapshot.refetch(), detail.refetch()])} />
 +                )}
 +                {evidence && (
 +                  <p>
@@ -3182,10 +3196,10 @@ index 0000000..209d3ee
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..29dcb4d
+index 0000000..c5a2fc6
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,219 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -3248,6 +3262,7 @@ index 0000000..29dcb4d
 +  title: string;
 +  state: string;
 +  round: number;
++  attempt?: number;
 +  base_sha?: string | null;
 +  candidate_sha?: string | null;
 +  error?: string | null;
@@ -3847,6 +3862,310 @@ index 0000000..f076848
 +            : `Queued ${receipt.task_key}.`}
 +        </p>
 +      )}
++    </section>
++  );
++}
+diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
+new file mode 100644
+index 0000000..3855a52
+--- /dev/null
++++ b/web/src/components/factory/FactoryStandaloneControls.tsx
+@@ -0,0 +1,298 @@
++import { useState } from "react";
++import { useMutation } from "@tanstack/react-query";
++import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
++import {
++  githubDraftUrl,
++  type ChatProject,
++  type FactoryRun,
++} from "./factoryChatApi";
++
++type Project = ChatProject & { issue_intake?: boolean };
++type Action =
++  | "approve"
++  | "pause"
++  | "resume"
++  | "renew"
++  | "stop"
++  | "takeover"
++  | "cancel"
++  | "retry"
++  | "reverify"
++  | "sync"
++  | "merge";
++const labels: Record<Action, string> = {
++  approve: "Review approval",
++  pause: "Pause queue",
++  resume: "Resume queue",
++  renew: "Renew budget",
++  stop: "Stop project",
++  takeover: "Take over",
++  cancel: "Cancel run",
++  retry: "Retry run",
++  reverify: "Verify edited workspace",
++  sync: "Sync GitHub",
++  merge: "Demo merge",
++};
++const notices: Partial<Record<Action, string>> = {
++  stop: "Stop intake and cancel the project's queued and running tasks.",
++  takeover: "Stop the worker and retain its workspace for your edits.",
++  cancel: "Stop this run attempt.",
++  retry: "Start a new attempt of this task under the approved project.",
++  reverify: "Submit the retained workspace for independent verification.",
++  merge: "Merge the verified draft into the local fixture branch.",
++};
++
++function runActions(
++  project: Project,
++  run: FactoryRun,
++  demo: boolean,
++  workspace?: string,
++) {
++  const actions: Action[] = [];
++  if (run.state === "draft" && run.pr) actions.push(demo ? "merge" : "sync");
++  if (project.status === "complete" || run.worker_fence) return actions;
++  if (
++    ["queued", "build", "verify", "review", "needs_you"].includes(run.state)
++  ) {
++    if (run.base_sha) actions.push("takeover");
++    actions.push("cancel");
++  }
++  const account = run.events?.findLast(
++    (event) =>
++      ["account_pause", "account_resume"].includes(event.kind) &&
++      (event.data as { attempt?: number } | undefined)?.attempt === run.attempt,
++  );
++  if (
++    ["needs_you", "taken_over", "cancelled"].includes(run.state) &&
++    account?.kind !== "account_pause"
++  ) {
++    actions.push("retry");
++  }
++  if (run.state === "taken_over" && workspace) actions.push("reverify");
++  return actions;
++}
++
++export function FactoryStandaloneControls({
++  project,
++  run,
++  demo,
++  boardRequest,
++  refresh,
++  skills,
++}: {
++  project: Project;
++  run?: FactoryRun;
++  demo: boolean;
++  boardRequest: (
++    params: unknown,
++    signal: AbortSignal,
++  ) => unknown | Promise<unknown>;
++  refresh: () => Promise<unknown>;
++  skills?: { name: string; digest: string; roles: string[] }[];
++}) {
++  const [confirm, setConfirm] = useState<Action | null>(null);
++  const [minutes, setMinutes] = useState(String(project.max_minutes));
++  const workspace =
++    run?.state === "taken_over"
++      ? run.events?.findLast((event) => event.kind === "taken_over")?.data
++          ?.workspace
++      : undefined;
++  const draft = run && githubDraftUrl(run);
++  const projectActions: Action[] = [];
++  if (project.status === "planning" && project.approved_revision === null)
++    projectActions.push("approve");
++  if (["active", "paused"].includes(project.status)) {
++    projectActions.push(
++      project.status === "active" ? "pause" : "resume",
++      "renew",
++      "stop",
++    );
++  }
++  const actions = run
++    ? runActions(project, run, demo, workspace ?? undefined)
++    : projectActions;
++  const mutation = useMutation({
++    mutationFn: async (action: Action) => {
++      if (!actions.includes(action))
++        throw new Error("This action is no longer available.");
++      const signal = new AbortController().signal;
++      if (run) {
++        const observed = (await boardRequest(
++          { operation: "getRun", id: run.id },
++          signal,
++        )) as { run: FactoryRun };
++        if (
++          observed.run.id !== run.id ||
++          observed.run.attempt !== run.attempt ||
++          observed.run.state !== run.state ||
++          observed.run.worker_fence !== run.worker_fence ||
++          observed.run.base_sha !== run.base_sha ||
++          observed.run.candidate_sha !== run.candidate_sha ||
++          observed.run.pr?.commit !== run.pr?.commit
++        ) {
++          throw new Error(
++            "The run changed. Review the current attempt before continuing.",
++          );
++        }
++        return boardRequest(
++          { operation: "runAction", id: run.id, body: { action } },
++          signal,
++        );
++      }
++      const body =
++        action === "approve"
++          ? { action, revision: project.revision }
++          : action === "renew"
++            ? { action, minutes: Number(minutes) }
++            : { action };
++      return boardRequest(
++        { operation: "projectAction", id: project.id, body },
++        signal,
++      );
++    },
++    onSuccess: () => setConfirm(null),
++    onSettled: async () => {
++      await refresh();
++    },
++  });
++  if (!actions.length && !run?.pr && !workspace) return null;
++  return (
++    <section
++      className="space-y-2"
++      aria-label={run ? "Run controls" : "Project controls"}
++    >
++      {workspace && (
++        <p className="text-sm">
++          Retained workspace ·{" "}
++          <code className="break-all select-all">{workspace}</code>
++        </p>
++      )}
++      {run?.pr && (
++        <details>
++          <summary className="cursor-pointer py-2 text-sm">
++            {demo ? "Fixture draft receipt" : "Draft receipt"}
++          </summary>
++          <p className="break-all text-sm">
++            Published commit · <code>{run.pr.commit}</code>
++          </p>
++          {typeof run.pr.ci === "string" && (
++            <p className="text-sm">CI · {run.pr.ci}</p>
++          )}
++        </details>
++      )}
++      {draft && (
++        <a
++          className="inline-flex min-h-10 items-center underline"
++          href={draft}
++          target="_blank"
++          rel="noopener noreferrer"
++        >
++          Open GitHub pull request
++        </a>
++      )}
++      <div className="flex flex-wrap gap-2">
++        {actions.map((action) => (
++          <Button
++            key={action}
++            type="button"
++            size="sm"
++            className="min-h-10"
++            variant="outline"
++            disabled={mutation.isPending}
++            onClick={() => {
++              mutation.reset();
++              if (["pause", "resume", "sync"].includes(action)) {
++                setConfirm(null);
++                mutation.mutate(action);
++              } else setConfirm(action);
++            }}
++          >
++            {labels[action]}
++          </Button>
++        ))}
++      </div>
++      {confirm && actions.includes(confirm) && (
++        <form
++          className="space-y-3 rounded-lg border p-3 text-sm"
++          onSubmit={(event) => {
++            event.preventDefault();
++            if (!mutation.isPending) mutation.mutate(confirm);
++          }}
++        >
++          {confirm === "approve" ? (
++            <>
++              <p>
++                Review revision {project.revision}.{" "}
++                {project.mode === "plan"
++                  ? "Save this planning revision."
++                  : `Authorize up to ${project.max_tasks} tasks, ${project.max_rounds} review rounds, and ${project.max_minutes} minutes.`}
++              </p>
++              <p>Execution profile · {project.profile}</p>
++              {skills?.map((skill) => (
++                <p key={skill.name}>
++                  {skill.name} · {skill.roles.join(", ")} ·{" "}
++                  <code className="break-all">{skill.digest}</code>
++                </p>
++              ))}
++              {project.mode === "auto" && (
++                <p>
++                  Labeled issue intake ·{" "}
++                  {project.issue_intake ? "Enabled" : "Disabled"}
++                </p>
++              )}
++              {project.tasks.map((task) => (
++                <div key={task.key}>
++                  <p className="font-medium">{task.title}</p>
++                  <p className="whitespace-pre-wrap">{task.description}</p>
++                  {!!task.depends.length && (
++                    <p>Depends on {task.depends.join(", ")}</p>
++                  )}
++                </div>
++              ))}
++            </>
++          ) : confirm === "renew" ? (
++            <label className="block">
++              Minutes from now
++              <Input
++                type="number"
++                required
++                min={1}
++                max={1440}
++                value={minutes}
++                onChange={(event) => setMinutes(event.target.value)}
++              />
++            </label>
++          ) : (
++            <p>{notices[confirm]}</p>
++          )}
++          <div className="flex flex-wrap gap-2">
++            <Button
++              type="submit"
++              size="sm"
++              className="min-h-10"
++              loading={mutation.isPending}
++            >
++              {confirm === "approve"
++                ? project.mode === "plan"
++                  ? "Approve revision"
++                  : "Approve and start"
++                : `Confirm ${labels[confirm].toLowerCase()}`}
++            </Button>
++            <Button
++              type="button"
++              size="sm"
++              className="min-h-10"
++              variant="ghost"
++              disabled={mutation.isPending}
++              onClick={() => setConfirm(null)}
++            >
++              Back
++            </Button>
++          </div>
++        </form>
++      )}
++      {mutation.error && <p role="alert">{mutation.error.message}</p>}
 +    </section>
 +  );
 +}

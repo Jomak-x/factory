@@ -1270,10 +1270,10 @@ index 0000000..cff3747
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..7b34c8b
+index 0000000..2523179
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,735 @@
+@@ -0,0 +1,747 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useId, useRef, useState, type FormEvent } from "react";
@@ -1712,7 +1712,22 @@ index 0000000..7b34c8b
 +  const [selected, setSelected] = useState<string>();
 +  const [error, setError] = useState<string>();
 +  const mobile = useIsMobileViewport();
++  // Following a dependency inside the dialog keeps its original board trigger.
 +  const opener = useRef<HTMLButtonElement | null>(null);
++  const createTrigger = useRef<HTMLButtonElement>(null);
++
++  function openDetail(id: string | undefined, trigger: HTMLButtonElement | null) {
++    if (!id) return;
++    opener.current = trigger;
++    setSelected(id);
++  }
++
++  function restoreDetailFocus() {
++    const trigger = opener.current;
++    opener.current = null;
++    if (trigger?.isConnected) trigger.focus();
++  }
++
 +  const boardKey = ["factory-collaboration", chatId];
 +  const board = useQuery({
 +    queryKey: boardKey,
@@ -1797,6 +1812,7 @@ index 0000000..7b34c8b
 +            type="button"
 +            variant="ghost"
 +            size="sm"
++            ref={createTrigger}
 +            aria-expanded={form === "task"}
 +            onClick={() => setForm((current) => (current === "task" ? null : "task"))}
 +          >
@@ -1840,7 +1856,7 @@ index 0000000..7b34c8b
 +          submit={(action) =>
 +            mutation.mutate(action, {
 +              onSuccess: (result) => {
-+                setSelected(result.task?.id);
++                openDetail(result.task?.id, createTrigger.current);
 +                setForm(null);
 +              },
 +            })
@@ -1878,8 +1894,12 @@ index 0000000..7b34c8b
 +                      aria-expanded={selected === task.id}
 +                      className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2.5 text-left text-ui hover:bg-muted/60 focus-visible:outline-ring aria-expanded:bg-muted"
 +                      onClick={(event) => {
-+                        opener.current = event.currentTarget;
-+                        setSelected((current) => (current === task.id ? undefined : task.id));
++                        if (selected === task.id) {
++                          setSelected(undefined);
++                          opener.current = null;
++                        } else {
++                          openDetail(task.id, event.currentTarget);
++                        }
 +                      }}
 +                    >
 +                      <span className="min-w-0 break-words">
@@ -1907,12 +1927,10 @@ index 0000000..7b34c8b
 +          open={!!selected}
 +          onClose={() => {
 +            setSelected(undefined);
-+            requestAnimationFrame(() => opener.current?.focus());
++            requestAnimationFrame(restoreDetailFocus);
 +          }}
 +        >
-+          <div className="min-h-0 overflow-y-auto p-4">
-+            {detail}
-+          </div>
++          <div className="min-h-0 overflow-y-auto p-4">{detail}</div>
 +        </FactoryMobileDrawer>
 +      ) : drawer ? (
 +        <Dialog
@@ -1926,7 +1944,7 @@ index 0000000..7b34c8b
 +            className="max-h-[85vh] overflow-y-auto sm:max-w-xl"
 +            onCloseAutoFocus={(event) => {
 +              event.preventDefault();
-+              opener.current?.focus();
++              restoreDetailFocus();
 +            }}
 +          >
 +            <DialogTitle>Task detail</DialogTitle>
@@ -1969,37 +1987,31 @@ index 0000000..7b34c8b
 +                    <span className="font-sans">Line SHA-256 </span>
 +                    {finding.line_sha256}
 +                  </p>
-+                  {finding.approved_task_id ? (
-+                    <Button
-+                      type="button"
-+                      variant="ghost"
-+                      size="sm"
-+                      onClick={() => setSelected(finding.approved_task_id ?? undefined)}
-+                    >
-+                      Open task <ChevronRightIcon className="size-3.5" aria-hidden />
-+                    </Button>
-+                  ) : (
-+                    <Button
-+                      type="button"
-+                      variant="outline"
-+                      size="sm"
-+                      disabled={mutation.isPending}
-+                      onClick={() =>
-+                        mutation.mutate(
-+                          {
-+                            action: "approve_finding",
-+                            swarm_id: swarm.id,
-+                            finding_id: finding.id,
-+                          },
-+                          {
-+                            onSuccess: (result) => setSelected(result.task?.id),
-+                          },
-+                        )
++                  <Button
++                    type="button"
++                    variant={finding.approved_task_id ? "ghost" : "outline"}
++                    size="sm"
++                    disabled={!finding.approved_task_id && mutation.isPending}
++                    onClick={(event) => {
++                      const trigger = event.currentTarget;
++                      if (finding.approved_task_id) {
++                        openDetail(finding.approved_task_id, trigger);
++                        return;
 +                      }
-+                    >
-+                      Approve as task
-+                    </Button>
-+                  )}
++                      mutation.mutate(
++                        { action: "approve_finding", swarm_id: swarm.id, finding_id: finding.id },
++                        { onSuccess: (result) => openDetail(result.task?.id, trigger) },
++                      );
++                    }}
++                  >
++                    {finding.approved_task_id ? (
++                      <>
++                        Open task <ChevronRightIcon className="size-3.5" aria-hidden />
++                      </>
++                    ) : (
++                      "Approve as task"
++                    )}
++                  </Button>
 +                </article>
 +              ))}
 +            </details>

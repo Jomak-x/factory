@@ -63,6 +63,107 @@ def settled_mobile_drawer(page, drawer):
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
 
 
+def check_replay_actions(context, project, run, output):
+    page = context.new_page()
+    requests = []
+
+    def live_snapshot(route):
+        payload = route.request.post_data_json
+        if payload["operation"] == "state":
+            response = route.fetch()
+            assert response.ok
+            snapshot = response.json()
+            snapshot["backend"] = "live"
+            route.fulfill(response=response, json=snapshot)
+        else:
+            if payload["operation"] in ("replay", "proposal"):
+                requests.append(payload)
+            route.continue_()
+
+    try:
+        # Keep the real owner bridge, stored verification events and replay writes.
+        # Only the presentation mode changes, so a live click cannot pass via the demo fallback.
+        page.route("**/v1/extensions/factory-board", live_snapshot)
+        query = f"project={project['id']}&run={run['id']}"
+        route = "/extensions/jomak.factory-board/home"
+        page.goto(f"{route}?view=projects&{query}")
+        surface = page.get_by_test_id("factory-board-surface")
+        replay = surface.get_by_role("button", name="Replay candidates", exact=True)
+        expect(replay).to_be_visible()
+        surface.get_by_role("button", name=re.compile("^replay$", re.I)).click()
+        expect(surface.get_by_role("button", name="Run demo replay")).to_have_count(0)
+        replay.click()
+        record = surface.get_by_role("article").filter(has=page.get_by_role("heading", name=run["title"]))
+        expect(record.get_by_text(run["candidate_sha"], exact=True)).to_be_visible()
+        expect(record.get_by_text("Clean control", exact=False)).to_be_visible()
+        expect(record.get_by_role("link", name="Open run")).to_have_attribute("href", f"{route}?view=projects&{query}")
+        assert requests == [{"operation": "replay", "body": {"run_id": run["id"]}}]
+        screenshot(page, output / "live-candidate-replay.png")
+        def is_proposal(response):
+            return (response.url.endswith("/v1/extensions/factory-board") and
+                    response.request.post_data_json.get("operation") == "proposal")
+
+        with page.expect_response(is_proposal) as created:
+            record.get_by_role("button", name="Draft improvement plan").click()
+        assert created.value.ok
+        plan_id = created.value.json()["id"]
+        assert requests[1]["operation"] == "proposal" and requests[1]["id"]
+        expect(page).to_have_url(re.compile(rf"view=projects&project={plan_id}$"))
+        expect(surface.get_by_role("heading", name="Preserve the verified improvement", level=3)).to_be_visible()
+
+        page.unroute("**/v1/extensions/factory-board", live_snapshot)
+        page.goto(f"{route}?view=replay")
+        with page.expect_request(lambda request: request.url.endswith("/v1/extensions/factory-board")
+                                 and request.post_data_json.get("operation") == "replay") as demo:
+            surface.get_by_role("button", name="Run demo replay", exact=True).click()
+        assert demo.value.post_data_json == {"operation": "replay", "body": {}}
+        expect(surface.get_by_role("heading", name="Preserve non-empty order totals")).to_be_visible()
+    finally:
+        page.close()
+
+
+def manual_auto_intake(request, origin, page, panel):
+    source = chat(request, origin, "Manual task intake")
+    staged = request.post(
+        f"/v1/extensions/factory-chat/{source}",
+        headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"},
+        data={"action": "stage", "plan": {
+            "title": "Manual task intake", "goal": "Maintain order processing", "mode": "auto", "max_tasks": 2,
+            "tasks": [{"key": "totals", "title": "Fix totals", "description": "Keep non-empty totals."}],
+        }},
+    )
+    assert staged.ok, (staged.status, staged.text())
+    project_id = staged.json()["projects"][0]["id"]
+    page.goto(f"/c/{source}?project={project_id}")
+    expect(panel).to_be_visible()
+    add = panel.get_by_role("button", name="Add intake task")
+    expect(add).to_have_count(0)
+    panel.get_by_role("button", name="Send off").click()
+    expect(add).to_be_visible()
+
+    add.click()
+    form = panel.get_by_role("form", name="Add intake task")
+    form.get_by_label("Source reference").fill("issue-42")
+    form.get_by_role("button", name="Cancel").click()
+    expect(form).to_have_count(0)
+    assert len(receipt(request, origin, source)["tasks"]) == 1
+
+    add.click()
+    form.get_by_label("Source reference").fill("issue-42")
+    form.get_by_label("Task key").fill("names")
+    form.get_by_label("Title", exact=True).fill("Clean order names")
+    form.get_by_label("Description").fill("Normalize names while preserving existing orders.")
+    form.get_by_label("Dependency keys").fill("totals")
+    form.get_by_role("button", name="Queue task").click()
+    expect(panel.get_by_text("Queued names.", exact=True)).to_be_visible()
+    expect(add).to_have_count(0)
+    project = receipt(request, origin, source)
+    first, added = project["tasks"]
+    assert first["key"] == "totals" and added["key"] == "names"
+    assert added["depends"] == ["totals"] and added["run"]["state"] == "queued"
+    assert project["approved_revision"] == 1
+
+
 def smoke(checkout, output):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
@@ -162,6 +263,7 @@ def smoke(checkout, output):
             project_surface = project_page.get_by_test_id("factory-board-surface")
             expect(project_surface.get_by_role("heading", name=state["title"], exact=True)).to_be_visible()
             project_page.close()
+            check_replay_actions(context, state, run, output)
 
             mobile = browser.new_context(
                 base_url=base, storage_state=context.storage_state(),
@@ -226,6 +328,8 @@ def smoke(checkout, output):
                 assert plans["tags"]["pr"]["base"] == plans["totals"]["pr"]["head"]
                 assert plans["tags"]["base_sha"] == plans["totals"]["candidate_sha"]
 
+            manual_auto_intake(request, base, page, side)
+
             collaboration = chat(request, base, "Investigate order changes")
             page.goto(f"/c/{collaboration}")
             page.get_by_role("button", name="Plan work").click()
@@ -242,7 +346,8 @@ def smoke(checkout, output):
             expect(thread.get_by_text("Use the independent verifier for each example.")).to_be_visible()
             screenshot(page, output / "chat-desktop-board.png")
             browser.close()
-    print("Actual Omnigent passed same-chat handoff and discussion draft, exact-commit evidence, all four modes, mobile, and board collaboration.")
+    print("Actual Omnigent passed same-chat handoff and discussion draft, exact-commit evidence, "
+          "all four modes, manual Auto intake, mobile, and board collaboration.")
 
 
 if __name__ == "__main__":

@@ -179,6 +179,67 @@ class RouterTests(unittest.TestCase):
         isolated = self.client.post(second, headers=headers, json={"action": "state"})
         self.assertEqual(isolated.json()["tasks"], [])
 
+    def test_native_auto_intake_keeps_approval_scope_and_bounds(self):
+        headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        path = "/v1/extensions/factory-chat/conv_first"
+        other = "/v1/extensions/factory-chat/" + "d" * 32
+
+        def submit(action, *, endpoint=path, request_headers=headers, **fields):
+            return self.client.post(endpoint, headers=request_headers, json={"action": action, **fields})
+
+        staged = submit("stage", plan={
+            "title": "Bounded Auto", "goal": "Preserve order totals", "mode": "auto", "max_tasks": 2,
+            "tasks": [{"key": "totals", "title": "Fix totals", "description": "Preserve order totals"}],
+        })
+        self.assertEqual(staged.status_code, 200, staged.text)
+        project = staged.json()["projects"][0]
+        project_id = project["id"]
+        task = {"key": "names", "title": "Clean order names", "description": "Preserve existing totals",
+                "depends": ["totals"]}
+        intake = {"source": "issue-42", "task": task}
+
+        self.assertEqual(submit("intake", project_id=project_id, intake=intake).status_code, 409)
+        approved = submit("send", project_id=project_id, revision=project["revision"])
+        self.assertEqual(approved.status_code, 200, approved.text)
+        self.assertEqual(submit("intake", project_id=project_id, intake=intake, endpoint=other).status_code, 404)
+        self.assertEqual(submit("intake", project_id=project_id, intake=intake, request_headers={
+            **headers, "Origin": "https://untrusted.example",
+        }).status_code, 403)
+        self.assertEqual(submit("intake", project_id=project_id, intake=intake, run_id=project_id).status_code, 422)
+        for invalid in (
+            {"source": "github:42", "task": task},
+            {**intake, "task": {**task, "key": "Invalid"}},
+            {**intake, "task": {**task, "depends": ["missing"]}},
+        ):
+            self.assertEqual(submit("intake", project_id=project_id, intake=invalid).status_code, 422)
+
+        with self.factory.state.service.connect(True) as db:
+            db.execute("UPDATE projects SET approved_at=0 WHERE id=?", (project_id,))
+        self.assertEqual(submit("intake", project_id=project_id, intake=intake).status_code, 409)
+        self.assertEqual(submit("renew", project_id=project_id, minutes=30).status_code, 200)
+        self.assertEqual(submit("pause", project_id=project_id).status_code, 200)
+        queued = submit("intake", project_id=project_id, intake=intake)
+        self.assertEqual(queued.status_code, 200, queued.text)
+        payload = queued.json()
+        self.assertEqual(payload["intake_receipt"], {"task_key": "names", "duplicate": False})
+        self.assertEqual(payload["projects"][0]["status"], "paused")
+        self.assertEqual(payload["projects"][0]["approved_revision"], project["revision"])
+        original, added = payload["projects"][0]["tasks"]
+        self.assertEqual((original["key"], added["key"], added["depends"]), ("totals", "names", ["totals"]))
+        self.assertEqual(added["run"]["state"], "queued")
+        self.assertFalse(self.factory.state.service.step())
+
+        duplicate = submit("intake", project_id=project_id, intake=intake)
+        self.assertEqual(duplicate.status_code, 200, duplicate.text)
+        self.assertEqual(duplicate.json()["intake_receipt"], {"task_key": "names", "duplicate": True})
+        self.assertEqual(duplicate.json()["projects"][0]["tasks"], [original, added])
+        overflow = submit("intake", project_id=project_id, intake={"source": "issue-43", "task": {
+            **task, "key": "tags",
+        }})
+        self.assertEqual(overflow.status_code, 422, overflow.text)
+        self.assertEqual(submit("stop", project_id=project_id).status_code, 200)
+        self.assertEqual(submit("intake", project_id=project_id, intake=intake).status_code, 409)
+
     def test_external_factory_origins_are_rejected(self):
         for uri in ("http://example.com:3700", "http://127.0.0.1:3700/path", "https://name@127.0.0.1:3700"):
             with self.subTest(uri=uri), self.assertRaises(ValueError):

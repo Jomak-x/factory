@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..0708425
+index 0000000..a63a615
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,776 @@
+@@ -0,0 +1,794 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -97,6 +97,7 @@ index 0000000..0708425
 +
 +import { FactoryAccountInfo } from "./FactoryAccountInfo";
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
++import { FactoryIntakeForm } from "./FactoryIntakeForm";
 +import { runAttention } from "./FactoryRunAttention";
 +import {
 +  FactoryChatRun,
@@ -574,6 +575,23 @@ index 0000000..0708425
 +            ) : project ? (
 +              <>
 +                <PlanSummary project={project} />
++                {project.mode === "auto" && project.approved_revision !== null && (
++                  <FactoryIntakeForm
++                    key={project.id}
++                    project={project}
++                    busy={command.isPending}
++                    onReset={command.reset}
++                    onQueue={async (intake) => {
++                      const next = await command.mutateAsync({
++                        action: "intake",
++                        project_id: project.id,
++                        intake,
++                      });
++                      if (next?.intake_receipt) setRunId(undefined);
++                      return next?.intake_receipt;
++                    }}
++                  />
++                )}
 +                {project.routing && (
 +                  <section aria-label="Approved models" className="space-y-1 text-sm">
 +                    <h2 className="font-medium">Codex subscription models</h2>
@@ -2669,10 +2687,10 @@ index 0000000..10647d9
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..3528bfa
+index 0000000..f653aa0
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,522 @@
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -2686,10 +2704,12 @@ index 0000000..3528bfa
 +import { Link, useNavigate, useSearchParams } from "@/lib/routing";
 +import type { ExtensionSessionPage } from "@/extensions/types";
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
++import { FactoryStandaloneControls } from "./FactoryStandaloneControls";
 +import { PlanSummary } from "./FactoryPlanEditor";
 +import { factoryRunLabel, isActiveRun } from "./FactoryChatRuns";
 +import {
 +  factoryChatRequest,
++  hasVerifiedDraft,
 +  nativeSessionPath,
 +  verificationForCandidate,
 +  type FactoryRun,
@@ -2699,15 +2719,25 @@ index 0000000..3528bfa
 +
 +type Method = (params: unknown, signal: AbortSignal) => unknown | Promise<unknown>;
 +type Project = ChatProject & { source_session?: string };
++interface ReplayResult {
++  passed?: number;
++  total?: number;
++  candidate_sha?: string;
++}
++
 +interface BoardData {
 +  backend: "demo" | "live";
 +  projects: Project[];
++  required_ci?: { name: string; app_id: number }[];
++  profiles?: { id: string; checks?: string[] | null; skills: { name: string; digest: string; roles: string[] }[] }[];
 +  replays: {
 +    id: string;
 +    case_name: string;
 +    created_at: string;
-+    baseline: { passed?: number; total?: number };
-+    proposed: { passed?: number; total?: number };
++    baseline: ReplayResult;
++    proposed: ReplayResult;
++    control?: { status?: string; passed?: number; total?: number };
++    provenance?: { project_id?: string; run_id?: string };
 +  }[];
 +}
 +
@@ -2720,7 +2750,7 @@ index 0000000..3528bfa
 +function group(run: FactoryRun) {
 +  if (["needs_you", "quota_paused", "stale"].includes(run.state)) return "Blocked decisions";
 +  if (run.state === "queued") return "Queued";
-+  if (isActiveRun(run)) return "Active";
++  if (isActiveRun(run) || run.state === "awaiting_ci") return "Active";
 +  if (run.state === "draft") return "Draft receipts";
 +  return "History";
 +}
@@ -2738,6 +2768,16 @@ index 0000000..3528bfa
 +  if (drafts.length === 2) required.push(`one of ${drafts.join(" or ")} to merge`);
 +  if (drafts.length > 2) required.push(`all but one of ${drafts.join(", ")} to merge`);
 +  return required.length ? " · Waiting for " + required.join(", ") : "";
++}
++
++function canReplay(run: FactoryRun) {
++  if (!["draft", "merged", "needs_you"].includes(run.state) || !run.base_sha || !run.candidate_sha)
++    return false;
++  const versions = (run.events ?? [])
++    .filter((event) => event.kind === "verification" && event.data?.base_sha === run.base_sha)
++    .map((event) => event.data?.candidate_sha)
++    .filter((sha): sha is string => !!sha);
++  return versions.at(-1) === run.candidate_sha && new Set(versions).size > 1;
 +}
 +
 +function DraftReceipt({ project, run }: { project: Project; run: FactoryRun }) {
@@ -2758,7 +2798,7 @@ index 0000000..3528bfa
 +    !current.candidate_sha ||
 +    current.pr?.commit !== current.candidate_sha ||
 +    current.pr.ci === "stale" ||
-+    !verificationForCandidate(current)?.data?.passed
++    !hasVerifiedDraft(current)
 +  )
 +    return null;
 +  return (
@@ -2801,9 +2841,26 @@ index 0000000..3528bfa
 +    refetchInterval: 5000,
 +  });
 +  const replay = useMutation({
-+    mutationFn: async () =>
-+      methods["factory.board"]({ operation: "replay", body: {} }, new AbortController().signal),
-+    onSuccess: () => snapshot.refetch(),
++    mutationFn: async (target?: { project: string; run: string }) =>
++      methods["factory.board"](
++        { operation: "replay", body: target ? { run_id: target.run } : {} },
++        new AbortController().signal,
++      ),
++    onSuccess: async (_, target) => {
++      await snapshot.refetch();
++      setParams({ view: "replay", ...target });
++    },
++  });
++  const proposal = useMutation({
++    mutationFn: async (id: string) =>
++      (await methods["factory.board"](
++        { operation: "proposal", id, body: {} },
++        new AbortController().signal,
++      )) as { id: string },
++    onSuccess: async (result) => {
++      await snapshot.refetch();
++      setParams({ view: "projects", project: result.id });
++    },
 +  });
 +  const projects = snapshot.data?.projects ?? [];
 +  const projectId = params.get("project");
@@ -2811,6 +2868,7 @@ index 0000000..3528bfa
 +  const selected = projectId
 +    ? projects.find((p) => p.id === projectId)
 +    : projects.find((p) => runId && p.tasks.some((task) => task.run?.id === runId));
++  const profile = snapshot.data?.profiles?.find((item) => item.id === selected?.profile);
 +  const chat =
 +    params.get("chat") ??
 +    selected?.source_session ??
@@ -2846,7 +2904,13 @@ index 0000000..3528bfa
 +  const runs = projects.flatMap((project) =>
 +    project.tasks.flatMap((task) => (task.run ? [{ project, task, run: task.run }] : [])),
 +  );
-+  const error = replay.error ?? snapshot.error ?? sessions.error ?? detail.error ?? health.error;
++  const error =
++    replay.error ??
++    proposal.error ??
++    snapshot.error ??
++    sessions.error ??
++    detail.error ??
++    health.error;
 +  function projectPath(p: Project, run?: FactoryRun) {
 +    const query = new URLSearchParams({ view: "projects", project: p.id });
 +    if (run) query.set("run", run.id);
@@ -2947,11 +3011,32 @@ index 0000000..3528bfa
 +            <PlanSummary project={selected} />
 +            <p className="text-sm">Project · {selected.status}</p>
 +            {sourceLink(selected, run ?? undefined)}
++            {board && !selected.source_session && (
++              <FactoryStandaloneControls key={`${selected.id}:${selected.revision}:${selected.status}`}
++                project={selected} demo={snapshot.data?.backend === "demo"}
++                skills={profile?.skills} checks={profile?.checks} requiredCI={snapshot.data?.required_ci}
++                boardRequest={methods["factory.board"]} refresh={() => snapshot.refetch()} />
++            )}
 +            {run && (
 +              <div>
 +                <h3 className="font-medium">{run.title}</h3>
 +                <p>{factoryRunLabel(run)}</p>
 +                {run.error && <p>{run.error}</p>}
++                {board && canReplay(run) && (
++                  <Button
++                    variant="outline"
++                    disabled={replay.isPending}
++                    onClick={() => replay.mutate({ project: selected.id, run: run.id })}
++                  >
++                    Replay candidates
++                  </Button>
++                )}
++                {board && !selected.source_session && detail.data?.run.id === run.id && (
++                  <FactoryStandaloneControls
++                    key={JSON.stringify([run.id, run.attempt, run.state, run.round, run.base_sha, run.candidate_sha, run.worker_fence, selected.status])}
++                    project={selected} run={run} demo={snapshot.data?.backend === "demo"}
++                    boardRequest={methods["factory.board"]} refresh={() => Promise.all([snapshot.refetch(), detail.refetch()])} />
++                )}
 +                {evidence && (
 +                  <p>
 +                    {evidence.data?.passed ? "Independent checks passed" : "Checks failed"} ·{" "}
@@ -2980,23 +3065,63 @@ index 0000000..3528bfa
 +            {health.data.worker.last_error}
 +          </section>
 +        )}
-+        {view === "replay" && (
++        {board && view === "replay" && (
 +          <section>
 +            <h2 className="font-medium">Replay history</h2>
 +            {snapshot.data?.backend === "demo" && (
-+              <Button disabled={replay.isPending} onClick={() => replay.mutate()}>
++              <Button disabled={replay.isPending} onClick={() => replay.mutate(undefined)}>
 +                Run demo replay
 +              </Button>
 +            )}
++            {snapshot.data?.backend === "live" && !pickedRun && (
++              <Link className="inline-flex min-h-9 items-center underline" to="?view=runs">
++                Choose a run
++              </Link>
++            )}
 +            {snapshot.data?.replays.length ? (
 +              snapshot.data.replays.map((r) => (
-+                <p key={r.id}>
-+                  {r.case_name} · {r.created_at}
-+                  <span className="block text-sm">
-+                    Baseline {r.baseline.passed}/{r.baseline.total} · Proposed {r.proposed.passed}/
-+                    {r.proposed.total}
-+                  </span>
-+                </p>
++                <article key={r.id} className="space-y-1 border-b py-3">
++                  <h3 className="font-medium">{r.case_name}</h3>
++                  <p className="text-sm text-muted-foreground">{r.created_at}</p>
++                  {Object.entries({ Baseline: r.baseline, Proposed: r.proposed }).map(
++                    ([label, result]) => (
++                      <p key={label} className="text-sm">
++                        {label} · {result.passed}/{result.total} passed
++                        {result.candidate_sha && (
++                          <code className="ml-2 break-all">{result.candidate_sha}</code>
++                        )}
++                      </p>
++                    ),
++                  )}
++                  <p className="text-sm">
++                    Clean control · {r.control?.status ?? "unavailable"}
++                    {r.control?.total != null && ` · ${r.control.passed}/${r.control.total} passed`}
++                  </p>
++                  <div className="flex flex-wrap items-center gap-3">
++                    {r.provenance?.project_id && r.provenance.run_id && (
++                      <Link
++                        className="inline-flex min-h-9 items-center underline"
++                        to={
++                          "?" +
++                          new URLSearchParams({
++                            view: "projects",
++                            project: r.provenance.project_id,
++                            run: r.provenance.run_id,
++                          })
++                        }
++                      >
++                        Open run
++                      </Link>
++                    )}
++                    <Button
++                      variant="outline"
++                      disabled={proposal.isPending}
++                      onClick={() => proposal.mutate(r.id)}
++                    >
++                      Draft improvement plan
++                    </Button>
++                  </div>
++                </article>
 +              ))
 +            ) : (
 +              <p>No recorded replays.</p>
@@ -3090,10 +3215,10 @@ index 0000000..3528bfa
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..edd9488
+index 0000000..a4b8fe1
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,232 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -3102,6 +3227,16 @@ index 0000000..edd9488
 +  title: string;
 +  description: string;
 +  depends: string[];
++}
++
++export interface TaskIntake {
++  source: string;
++  task: PlanTask;
++}
++
++export interface IntakeReceipt {
++  task_key: string;
++  duplicate: boolean;
 +}
 +
 +export interface PlanDraft {
@@ -3121,6 +3256,7 @@ index 0000000..edd9488
 +  message: string;
 +  created_at?: string;
 +  data?: {
++    base_sha?: string;
 +    candidate_sha?: string;
 +    passed?: boolean;
 +    url?: string;
@@ -3148,6 +3284,7 @@ index 0000000..edd9488
 +  title: string;
 +  state: string;
 +  round: number;
++  attempt?: number;
 +  base_sha?: string | null;
 +  candidate_sha?: string | null;
 +  error?: string | null;
@@ -3214,6 +3351,7 @@ index 0000000..edd9488
 +  repository?: ChatProject["chat_snapshot"];
 +  profiles?: { id: string; title: string }[];
 +  accounts?: FactoryAccounts;
++  intake_receipt?: IntakeReceipt;
 +}
 +
 +export type FactoryAction =
@@ -3227,6 +3365,7 @@ index 0000000..edd9488
 +    }
 +  | { action: "send"; project_id: string; revision: number }
 +  | { action: "follow_up"; project_id: string; plan: PlanDraft; request_id?: string }
++  | { action: "intake"; project_id: string; intake: TaskIntake }
 +  | { action: "pause" | "resume"; project_id: string }
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
 +  | { action: "renew"; project_id: string; minutes: number }
@@ -3286,18 +3425,19 @@ index 0000000..edd9488
 +    : undefined;
 +}
 +
++export function hasVerifiedDraft(run: FactoryRun) {
++  return ["draft", "merged"].includes(run.state) && !!run.candidate_sha &&
++    run.pr?.commit === run.candidate_sha && run.pr.ci !== "stale" &&
++    (!run.pr.ci_required || (run.pr.ci === "passed" && !!run.pr.ci_checks?.length && !!run.base_sha)) &&
++    verificationForCandidate(run)?.data?.passed === true;
++}
++
 +export function factoryDiscussionReceipt(project: ChatProject, run: FactoryRun, fixture: boolean) {
++  if (!hasVerifiedDraft(run)) return null;
 +  const evidence = verificationForCandidate(run);
-+  if (
-+    !["draft", "merged"].includes(run.state) ||
-+    !evidence?.data?.passed ||
-+    (run.pr?.ci_required && (run.pr.ci !== "passed" || !run.pr.ci_checks?.length || !run.base_sha)) ||
-+    run.pr?.commit !== run.candidate_sha
-+  )
-+    return null;
 +
 +  const goal = project.goal.length > 600 ? `${project.goal.slice(0, 599)}…` : project.goal;
-+  const checks = evidence.data.candidate?.map((check) => check.name).join(", ");
++  const checks = evidence?.data?.candidate?.map((check) => check.name).join(", ");
 +  const url = fixture ? undefined : githubDraftUrl(run);
 +  return [
 +    `Factory receipt · ${project.title} · approved revision ${project.approved_revision}`,
@@ -3617,3 +3757,464 @@ diff --git a/web/src/extensions/catalog.ts b/web/src/extensions/catalog.ts
    if (!response.ok) throw new Error(`Failed to load extensions (${response.status})`);
    const payload: unknown = await response.json();
    if (!isCatalogResponse(payload)) throw new Error("Invalid extension catalog response");
+diff --git a/web/src/components/factory/FactoryIntakeForm.tsx b/web/src/components/factory/FactoryIntakeForm.tsx
+new file mode 100644
+index 0000000..f076848
+--- /dev/null
++++ b/web/src/components/factory/FactoryIntakeForm.tsx
+@@ -0,0 +1,134 @@
++import { useId, useRef, useState, type FormEvent } from "react";
++
++import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
++import { Textarea } from "@/components/ui/textarea";
++
++import type { ChatProject, IntakeReceipt, TaskIntake } from "./factoryChatApi";
++
++export function FactoryIntakeForm({
++  project,
++  busy,
++  onReset,
++  onQueue,
++}: {
++  project: ChatProject;
++  busy: boolean;
++  onReset: () => void;
++  onQueue: (intake: TaskIntake) => Promise<IntakeReceipt | undefined>;
++}) {
++  const formId = useId();
++  const trigger = useRef<HTMLButtonElement>(null);
++  const [open, setOpen] = useState(false);
++  const [receipt, setReceipt] = useState<IntakeReceipt>();
++  const canQueue =
++    (project.status === "active" || project.status === "paused") &&
++    !project.time_window_expired &&
++    project.tasks.length < project.max_tasks;
++
++  function close() {
++    setOpen(false);
++    trigger.current?.focus();
++  }
++
++  async function submit(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    if (!canQueue || busy) return;
++    const values = new FormData(event.currentTarget);
++    const field = (name: string) => String(values.get(name) ?? "").trim();
++    try {
++      const queued = await onQueue({
++        source: field("source"),
++        task: {
++          key: field("key"),
++          title: field("title"),
++          description: field("description"),
++          depends: field("depends").split(",").map((key) => key.trim()).filter(Boolean),
++        },
++      });
++      if (queued) {
++        setReceipt(queued);
++        close();
++      }
++    } catch {
++      // The chat shows the controller error and keeps the form available for corrections.
++    }
++  }
++
++  if (!canQueue && !receipt) return null;
++  return (
++    <section aria-label="Auto task intake" className="space-y-2">
++      {canQueue && (
++        <Button
++          ref={trigger}
++          type="button"
++          size="sm"
++          variant="outline"
++          aria-expanded={open}
++          aria-controls={open ? formId : undefined}
++          disabled={busy}
++          onClick={() => {
++            onReset();
++            setOpen(!open);
++            setReceipt(undefined);
++          }}
++        >
++          Add intake task
++        </Button>
++      )}
++      {canQueue && open && (
++        <form
++          id={formId}
++          aria-label="Add intake task"
++          className="space-y-2 rounded-lg border border-border p-3"
++          onSubmit={submit}
++        >
++          <label className="block space-y-1 text-sm">
++            Source reference
++            <Input name="source" required maxLength={100} placeholder="issue-42" disabled={busy} />
++          </label>
++          <label className="block space-y-1 text-sm">
++            Task key
++            <Input name="key" required pattern="[a-z](?:[a-z0-9]|-){0,31}" maxLength={32} disabled={busy} />
++          </label>
++          <label className="block space-y-1 text-sm">
++            Title
++            <Input name="title" required maxLength={100} disabled={busy} />
++          </label>
++          <label className="block space-y-1 text-sm">
++            Description
++            <Textarea name="description" required rows={3} maxLength={4000} disabled={busy} />
++          </label>
++          <label className="block space-y-1 text-sm">
++            Dependency keys
++            <Input name="depends" placeholder="Comma-separated task keys" disabled={busy} />
++          </label>
++          <div className="flex flex-wrap gap-2">
++            <Button type="submit" size="sm" loading={busy}>
++              Queue task
++            </Button>
++            <Button
++              type="button"
++              size="sm"
++              variant="ghost"
++              disabled={busy}
++              onClick={() => {
++                close();
++                onReset();
++              }}
++            >
++              Cancel
++            </Button>
++          </div>
++        </form>
++      )}
++      {receipt && (
++        <p role="status" className="break-words text-sm text-muted-foreground">
++          {receipt.duplicate
++            ? `Already received as ${receipt.task_key}.`
++            : `Queued ${receipt.task_key}.`}
++        </p>
++      )}
++    </section>
++  );
++}
+diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
+new file mode 100644
+index 0000000..d2dfdc7
+--- /dev/null
++++ b/web/src/components/factory/FactoryStandaloneControls.tsx
+@@ -0,0 +1,315 @@
++import { useState } from "react";
++import { useMutation } from "@tanstack/react-query";
++import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
++import {
++  githubDraftUrl,
++  type ChatProject,
++  type FactoryRun,
++} from "./factoryChatApi";
++
++type Project = ChatProject & { issue_intake?: boolean };
++type Action =
++  | "approve"
++  | "pause"
++  | "resume"
++  | "renew"
++  | "stop"
++  | "takeover"
++  | "cancel"
++  | "retry"
++  | "reverify"
++  | "sync"
++  | "merge";
++const labels: Record<Action, string> = {
++  approve: "Review approval",
++  pause: "Pause queue",
++  resume: "Resume queue",
++  renew: "Renew budget",
++  stop: "Stop project",
++  takeover: "Take over",
++  cancel: "Cancel run",
++  retry: "Retry run",
++  reverify: "Verify edited workspace",
++  sync: "Sync GitHub",
++  merge: "Demo merge",
++};
++const notices: Partial<Record<Action, string>> = {
++  stop: "Stop intake and cancel the project's queued and running tasks.",
++  takeover: "Stop the worker and retain its workspace for your edits.",
++  cancel: "Stop this run attempt.",
++  retry: "Start a new attempt of this task under the approved project.",
++  reverify: "Submit the retained workspace for independent verification.",
++  merge: "Merge the verified draft into the local fixture branch.",
++};
++
++function runActions(
++  project: Project,
++  run: FactoryRun,
++  demo: boolean,
++  workspace?: string,
++) {
++  const actions: Action[] = [];
++  if (run.state === "draft" && run.pr) actions.push(demo ? "merge" : "sync");
++  if (run.state === "awaiting_ci" && run.pr && !demo) actions.push("sync");
++  if (project.status === "complete" || run.worker_fence) return actions;
++  if (
++    ["queued", "build", "verify", "review", "needs_you"].includes(run.state)
++  ) {
++    if (run.base_sha) actions.push("takeover");
++    actions.push("cancel");
++  }
++  const account = run.events?.findLast(
++    (event) =>
++      ["account_pause", "account_resume"].includes(event.kind) &&
++      (event.data as { attempt?: number } | undefined)?.attempt === run.attempt,
++  );
++  if (
++    ["needs_you", "taken_over", "cancelled"].includes(run.state) &&
++    account?.kind !== "account_pause"
++  ) {
++    actions.push("retry");
++  }
++  if (run.state === "taken_over" && workspace) actions.push("reverify");
++  return actions;
++}
++
++export function FactoryStandaloneControls({
++  project,
++  run,
++  demo,
++  boardRequest,
++  refresh,
++  skills,
++  checks,
++  requiredCI,
++}: {
++  project: Project;
++  run?: FactoryRun;
++  demo: boolean;
++  boardRequest: (
++    params: unknown,
++    signal: AbortSignal,
++  ) => unknown | Promise<unknown>;
++  refresh: () => Promise<unknown>;
++  skills?: { name: string; digest: string; roles: string[] }[] | undefined;
++  checks?: string[] | null | undefined;
++  requiredCI?: { name: string; app_id: number }[] | undefined;
++}) {
++  const [confirm, setConfirm] = useState<Action | null>(null);
++  const [minutes, setMinutes] = useState(String(project.max_minutes));
++  const workspace =
++    run?.state === "taken_over"
++      ? run.events?.findLast((event) => event.kind === "taken_over")?.data
++          ?.workspace
++      : undefined;
++  const draft = run && githubDraftUrl(run);
++  const projectActions: Action[] = [];
++  if (project.status === "planning" && project.approved_revision === null)
++    projectActions.push("approve");
++  if (["active", "paused"].includes(project.status)) {
++    projectActions.push(
++      project.status === "active" ? "pause" : "resume",
++      "renew",
++      "stop",
++    );
++  }
++  const actions = run
++    ? runActions(project, run, demo, workspace ?? undefined)
++    : projectActions;
++  const mutation = useMutation({
++    mutationFn: async (action: Action) => {
++      if (!actions.includes(action))
++        throw new Error("This action is no longer available.");
++      const signal = new AbortController().signal;
++      if (run) {
++        const observed = (await boardRequest(
++          { operation: "getRun", id: run.id },
++          signal,
++        )) as { run: FactoryRun };
++        if (
++          observed.run.id !== run.id ||
++          observed.run.attempt !== run.attempt ||
++          observed.run.state !== run.state ||
++          observed.run.worker_fence !== run.worker_fence ||
++          observed.run.base_sha !== run.base_sha ||
++          observed.run.candidate_sha !== run.candidate_sha ||
++          observed.run.pr?.commit !== run.pr?.commit
++        ) {
++          throw new Error(
++            "The run changed. Review the current attempt before continuing.",
++          );
++        }
++        return boardRequest(
++          { operation: "runAction", id: run.id, body: { action } },
++          signal,
++        );
++      }
++      const body =
++        action === "approve"
++          ? { action, revision: project.revision }
++          : action === "renew"
++            ? { action, minutes: Number(minutes) }
++            : { action };
++      return boardRequest(
++        { operation: "projectAction", id: project.id, body },
++        signal,
++      );
++    },
++    onSuccess: () => setConfirm(null),
++    onSettled: async () => {
++      await refresh();
++    },
++  });
++  if (!actions.length && !run?.pr && !workspace) return null;
++  return (
++    <section
++      className="space-y-2"
++      aria-label={run ? "Run controls" : "Project controls"}
++    >
++      {workspace && (
++        <p className="text-sm">
++          Retained workspace ·{" "}
++          <code className="break-all select-all">{workspace}</code>
++        </p>
++      )}
++      {run?.pr && (
++        <details>
++          <summary className="cursor-pointer py-2 text-sm">
++            {demo ? "Fixture draft receipt" : "Draft receipt"}
++          </summary>
++          <p className="break-all text-sm">
++            Published commit · <code>{run.pr.commit}</code>
++          </p>
++          {typeof run.pr.ci === "string" && (
++            <p className="text-sm">CI · {run.pr.ci}</p>
++          )}
++        </details>
++      )}
++      {draft && (
++        <a
++          className="inline-flex min-h-10 items-center underline"
++          href={draft}
++          target="_blank"
++          rel="noopener noreferrer"
++        >
++          Open GitHub pull request
++        </a>
++      )}
++      <div className="flex flex-wrap gap-2">
++        {actions.map((action) => (
++          <Button
++            key={action}
++            type="button"
++            size="sm"
++            className="min-h-10"
++            variant="outline"
++            disabled={mutation.isPending}
++            onClick={() => {
++              mutation.reset();
++              if (["pause", "resume", "sync"].includes(action)) {
++                setConfirm(null);
++                mutation.mutate(action);
++              } else setConfirm(action);
++            }}
++          >
++            {labels[action]}
++          </Button>
++        ))}
++      </div>
++      {confirm && actions.includes(confirm) && (
++        <form
++          className="space-y-3 rounded-lg border p-3 text-sm"
++          onSubmit={(event) => {
++            event.preventDefault();
++            if (!mutation.isPending) mutation.mutate(confirm);
++          }}
++        >
++          {confirm === "approve" ? (
++            <>
++              <p>
++                Review revision {project.revision}.{" "}
++                {project.mode === "plan"
++                  ? "Save this planning revision."
++                  : `Authorize up to ${project.max_tasks} tasks, ${project.max_rounds} review rounds, and ${project.max_minutes} minutes.`}
++              </p>
++              <p>Execution profile · {project.profile}</p>
++              {!!checks?.length && <p>Local checks · {checks.join(", ")}</p>}
++              {!!requiredCI?.length && (
++                <p>Required GitHub checks · {requiredCI.map(rule => `${rule.name} (App ${rule.app_id})`).join(", ")}</p>
++              )}
++              {project.routing && (
++                <section aria-label="Approved subscription models">
++                  <h3 className="font-medium">Codex subscription models</h3>
++                  {Object.entries(project.routing.roles).map(([role, choice]) => (
++                    <p key={role}>{role === "repair" ? "One repair round" : role} · {choice.model} ({choice.route})</p>
++                  ))}
++                </section>
++              )}
++              {skills?.map((skill) => (
++                <p key={skill.name}>
++                  {skill.name} · {skill.roles.join(", ")} ·{" "}
++                  <code className="break-all">{skill.digest}</code>
++                </p>
++              ))}
++              {project.mode === "auto" && (
++                <p>
++                  Labeled issue intake ·{" "}
++                  {project.issue_intake ? "Enabled" : "Disabled"}
++                </p>
++              )}
++              {project.tasks.map((task) => (
++                <div key={task.key}>
++                  <p className="font-medium">{task.title}</p>
++                  <p className="whitespace-pre-wrap">{task.description}</p>
++                  {!!task.depends.length && (
++                    <p>Depends on {task.depends.join(", ")}</p>
++                  )}
++                </div>
++              ))}
++            </>
++          ) : confirm === "renew" ? (
++            <label className="block">
++              Minutes from now
++              <Input
++                type="number"
++                required
++                min={1}
++                max={1440}
++                value={minutes}
++                onChange={(event) => setMinutes(event.target.value)}
++              />
++            </label>
++          ) : (
++            <p>{notices[confirm]}</p>
++          )}
++          <div className="flex flex-wrap gap-2">
++            <Button
++              type="submit"
++              size="sm"
++              className="min-h-10"
++              loading={mutation.isPending}
++            >
++              {confirm === "approve"
++                ? project.mode === "plan"
++                  ? "Approve revision"
++                  : "Approve and start"
++                : `Confirm ${labels[confirm].toLowerCase()}`}
++            </Button>
++            <Button
++              type="button"
++              size="sm"
++              className="min-h-10"
++              variant="ghost"
++              disabled={mutation.isPending}
++              onClick={() => setConfirm(null)}
++            >
++              Back
++            </Button>
++          </div>
++        </form>
++      )}
++      {mutation.error && <p role="alert">{mutation.error.message}</p>}
++    </section>
++  );
++}

@@ -76,6 +76,10 @@ class ChatFactory:
             self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
                             request_id=request_id)
 
+    def intake(self, project_id, source, task):
+        self.project(project_id)
+        return self.svc.receive(project_id, source, task)
+
     def action(self, action, project_id, revision=None, run_id=None, **options):
         project = self.project(project_id, run_id)
         if action == "send":

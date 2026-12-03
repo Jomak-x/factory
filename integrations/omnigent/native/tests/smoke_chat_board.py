@@ -162,6 +162,67 @@ def check_lagging_chat_receipt(context, origin, source, factory_root):
             page.close()
 
 
+def check_moving_task_focus(page, request, origin, source, title, output, viewport):
+    row = page.locator("li button").filter(has_text=title)
+    dialog = page.get_by_role("dialog", name="Task detail")
+    board = page.get_by_role("region", name="Collaboration board")
+    url = f"/v1/extensions/factory-chat/{source}/board"
+    headers = {"Origin": origin, "X-Omnigent-Factory-Chat": "1"}
+
+    expect(row).to_contain_text("Ready")
+    row.press("Enter")
+    dialog.get_by_role("button", name="Claim task", exact=True).press("Enter")
+    expect(row).to_contain_text("Claimed")
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    expect(row).to_be_focused()
+    screenshot(page, output / f"claimed-row-focus-{viewport}.png")
+
+    row.press("Enter")
+    expect(dialog.get_by_text(re.compile("holds this task until"))).to_be_visible()
+    state = request.post(url, headers=headers, data={"action": "state"})
+    assert state.ok
+    task = next(t for t in state.json()["tasks"] if t["title"] == title)
+    released = request.post(url, headers=headers, data={
+        "action": "release", "task_id": task["id"], "fence": task["claim"]["fence"],
+    })
+    assert released.ok
+    expect(row).to_contain_text("Ready", timeout=12_000)
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    expect(row).to_be_focused()
+
+    # The same row can move again on a poll after focus was restored.
+    reclaimed = request.post(url, headers=headers, data={
+        "action": "claim", "task_id": task["id"], "role": task["role"],
+    })
+    assert reclaimed.ok
+    expect(row).to_contain_text("Claimed", timeout=12_000)
+    expect(row).to_be_focused()
+
+    # A later snapshot can also omit the task altogether.
+    row.press("Enter")
+    expect(dialog.get_by_role("heading", name=title, exact=True)).to_be_visible()
+
+    def without_row(route):
+        if route.request.post_data_json != {"action": "state"}:
+            route.continue_()
+            return
+        response = route.fetch()
+        data = response.json()
+        data["tasks"] = [t for t in data["tasks"] if t["id"] != task["id"]]
+        route.fulfill(response=response, json=data)
+
+    page.route("**" + url, without_row)
+    try:
+        expect(row).to_have_count(0, timeout=12_000)
+        page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        expect(board).to_be_focused()
+    finally:
+        page.unroute("**" + url, without_row)
+
+
 def smoke(checkout, output):
     output.mkdir(parents=True, exist_ok=True)
     factory_port, host_port = free_port(), free_port()
@@ -336,6 +397,7 @@ def smoke(checkout, output):
                 board_page.keyboard.press("Escape")
                 expect(dialog).to_have_count(0)
                 expect(new_task).to_be_focused()
+                check_moving_task_focus(board_page, request, origin, source, name, output, viewport)
             check_standalone_draft_receipts(context, origin, root / "factory")
             check_lagging_chat_receipt(context, origin, source, root / "factory")
             browser.close()

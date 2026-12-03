@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..a63a615
+index 0000000..3882673
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,794 @@
+@@ -0,0 +1,796 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -116,6 +116,7 @@ index 0000000..a63a615
 +import {
 +  factoryChatRequest,
 +  factoryDiscussionReceipt,
++  hasVerifiedDraft,
 +  nativeSessionPath,
 +  verificationForCandidate,
 +  type ChatProject,
@@ -250,7 +251,8 @@ index 0000000..a63a615
 +            >
 +              {phase}
 +              {!draftChanged &&
-+                evidence?.data?.passed &&
++                evidence?.data?.passed === true &&
++                (!run?.pr?.ci_required || hasVerifiedDraft(run)) &&
 +                ` · Verified ${run?.candidate_sha?.slice(0, 12)}`}
 +            </p>
 +            {attention && (
@@ -856,10 +858,10 @@ index 0000000..a63a615
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..e7e44c7
+index 0000000..f9d07c7
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,421 @@
 +import { useMutation, useQueries } from "@tanstack/react-query";
 +import { useState } from "react";
 +import {
@@ -887,6 +889,7 @@ index 0000000..e7e44c7
 +  type FactoryAccounts,
 +  type FactoryRun,
 +  githubDraftUrl,
++  hasVerifiedDraft,
 +  nativeSessionPath,
 +  verificationForCandidate,
 +} from "./factoryChatApi";
@@ -977,13 +980,7 @@ index 0000000..e7e44c7
 +  const attach = useAttachSessionPullRequest(chatId);
 +  const reviewPath = nativeSessionPath(run.review_session_id ?? run.pr?.review_session_id);
 +  const prUrl = githubDraftUrl(run);
-+  const reviewable =
-+    !draftChanged &&
-+    !!run.candidate_sha &&
-+    (run.state === "draft" || run.state === "merged") &&
-+    run.pr?.commit === run.candidate_sha &&
-+    run.pr.ci !== "stale" && (!run.pr.ci_required || run.pr.ci === "passed") &&
-+    verificationForCandidate(run)?.data?.passed === true;
++  const reviewable = !draftChanged && hasVerifiedDraft(run);
 +  const review = useMutation({
 +    mutationKey: ["factory-native-review", chatId, run.id, run.candidate_sha, run.base_sha],
 +    mutationFn: async () => {
@@ -1110,7 +1107,9 @@ index 0000000..e7e44c7
 +  const worker = nativeSessionPath(run.session_url);
 +  const reviewEvents =
 +    run.events?.filter(({ kind }) => ["challenge", "review", "rebuttal"].includes(kind)) ?? [];
-+  const latestReview = reviewEvents.at(-1);
++  const latestReview = candidate && run.events?.slice(run.events.indexOf(candidate) + 1).findLast(
++    (event) => reviewEvents.includes(event) && event.data?.candidate_sha === run.candidate_sha,
++  );
 +  const checks = candidate?.data?.candidate ?? [];
 +  const merged = run.state === "merged";
 +  const ci = run.pr?.ci;
@@ -1179,7 +1178,7 @@ index 0000000..e7e44c7
 +          )}
 +        </div>
 +      )}
-+      {reviewEvents.length > 1 && (
++      {(reviewEvents.length > 1 || (reviewEvents.length > 0 && !latestReview)) && (
 +        <details className="text-sm text-muted-foreground">
 +          <summary className="w-fit cursor-pointer">Review history</summary>
 +          <ol className="mt-2 space-y-2 border-border border-l pl-3">
@@ -2742,7 +2741,7 @@ index 0000000..10647d9
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..84d2ece
+index 0000000..a6dac7a
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
 @@ -0,0 +1,555 @@
@@ -2826,13 +2825,13 @@ index 0000000..84d2ece
 +}
 +
 +function canReplay(run: FactoryRun) {
-+  if (!["draft", "merged", "needs_you"].includes(run.state) || !run.base_sha || !run.candidate_sha)
++  if (!["draft", "merged", "needs_you"].includes(run.state) || !verificationForCandidate(run))
 +    return false;
 +  const versions = (run.events ?? [])
 +    .filter((event) => event.kind === "verification" && event.data?.base_sha === run.base_sha)
 +    .map((event) => event.data?.candidate_sha)
 +    .filter((sha): sha is string => !!sha);
-+  return versions.at(-1) === run.candidate_sha && new Set(versions).size > 1;
++  return new Set(versions).size > 1;
 +}
 +
 +function DraftReceipt({ project, run }: { project: Project; run: FactoryRun }) {
@@ -3303,10 +3302,10 @@ index 0000000..84d2ece
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..a4b8fe1
+index 0000000..205deb9
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,233 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -3500,10 +3499,11 @@ index 0000000..a4b8fe1
 +}
 +
 +export function verificationForCandidate(run: FactoryRun): RunEvent | undefined {
-+  if (!run.candidate_sha) return undefined;
-+  return run.events?.findLast(
-+    (event) => event.kind === "verification" && event.data?.candidate_sha === run.candidate_sha,
-+  );
++  if (!run.base_sha || !run.candidate_sha) return undefined;
++  const latest = run.events?.findLast((event) => event.kind === "verification");
++  return latest?.data?.base_sha === run.base_sha && latest.data.candidate_sha === run.candidate_sha
++    ? latest
++    : undefined;
 +}
 +
 +export function githubDraftUrl(run: FactoryRun): string | undefined {

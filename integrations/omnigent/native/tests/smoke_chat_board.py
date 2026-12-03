@@ -17,6 +17,7 @@ from factory.gitops import git
 from smoke_mobile_errors import alert_geometry, detail_text
 from smoke_board_source_picker import check_source_picker
 from smoke_standalone_controls import check_standalone_controls
+from smoke_collaboration_list_status import check_collaboration_list_status
 from smoke_run_poll import check_run_poll
 from smoke_snapshot_error_layout import check_snapshot_error_layout
 from smoke_chat_factory import chat, receipt, screenshot, settled_mobile_drawer
@@ -1281,6 +1282,7 @@ def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task
                 check_moving_task_focus(board_page, request, origin, source, name, output, viewport)
             check_standalone_draft_receipts(context, origin, root / "factory")
             check_surface_targets(context, origin, source, root / "factory")
+            check_collaboration_list_status(context, origin, pinned)
             check_lagging_chat_receipt(context, origin, source, root / "factory")
             check_snapshot_error_layout(context, origin)
             browser.close()

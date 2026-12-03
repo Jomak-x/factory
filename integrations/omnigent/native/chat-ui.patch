@@ -1584,10 +1584,10 @@ index 0000000..3066b32
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..6f05f5c
+index 0000000..22115f0
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,1071 @@
+@@ -0,0 +1,1085 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent, type Ref } from "react";
@@ -2249,7 +2249,7 @@ index 0000000..6f05f5c
 +      focusedRowId.current = null;
 +      focusBoardControl(boardId, id);
 +    }
-+  }, [boardId, board.data?.tasks]);
++  }, [boardId, board.data?.tasks, board.isError]);
 +  const threadKey = [...boardKey, selected];
 +  const thread = useQuery({
 +    queryKey: threadKey,
@@ -2294,7 +2294,13 @@ index 0000000..6f05f5c
 +    return <p role="alert" className="text-sm text-destructive">{board.data.denied}</p>;
 +  }
 +  const tasks = board.data?.tasks ?? [];
-+  const swarms = board.data?.swarms ?? [];
++  const taskGroups = board.isError
++    ? [{ key: "unconfirmed", label: "Last seen tasks", group: tasks }]
++    : Object.entries(taskState).map(([key, label]) => {
++        const group = tasks.filter((task) => task.state === key);
++        return { key, label: `${label} · ${group.length}`, group };
++      });
++  const swarms = board.isError ? [] : (board.data?.swarms ?? []);
 +  const receivedThread = thread.data?.thread;
 +  const transientThreadFailure = thread.error instanceof TypeError ||
 +    (thread.error instanceof ChatBoardRequestError && thread.error.status >= 500);
@@ -2329,6 +2335,26 @@ index 0000000..6f05f5c
 +      result?.status === "success" && result.data?.thread?.task.id === selected;
 +  }
 +
++  const listStatus = board.error && (
++    <p role="alert" className="wrap-anywhere text-ui text-destructive">
++      Task list status unconfirmed. {board.error.message}
++      <Button
++        type="button"
++        variant="ghost"
++        size="sm"
++        onClick={() => {
++          const target = drawer && selected
++            ? (replyInput.current ?? detailBody.current)
++            : document.getElementById(boardId);
++          target?.focus();
++          void board.refetch({ cancelRefetch: false });
++        }}
++      >
++        Retry board list
++      </Button>
++    </p>
++  );
++
 +  const detail = selected && (
 +    <div
 +      ref={detailBody}
@@ -2337,6 +2363,7 @@ index 0000000..6f05f5c
 +      aria-label="Selected task details"
 +      className="space-y-2"
 +    >
++      {drawer && !suspension && listStatus}
 +      {suspension && (
 +        <div className="space-y-2">
 +          <p role="alert" className="break-words text-sm text-destructive">
@@ -2456,19 +2483,7 @@ index 0000000..6f05f5c
 +          {error.message}
 +        </p>
 +      )}
-+      {board.error && (
-+        <p role="alert" className="break-words text-ui text-destructive">
-+          {board.error.message}
-+          <Button
-+            type="button"
-+            variant="ghost"
-+            size="sm"
-+            onClick={() => void queryClient.invalidateQueries({ queryKey: boardKey })}
-+          >
-+            Retry
-+          </Button>
-+        </p>
-+      )}
++      {!(drawer && selected) && listStatus}
 +      {form === "task" && (
 +        <BoardTaskForm
 +          tasks={tasks}
@@ -2507,16 +2522,15 @@ index 0000000..6f05f5c
 +          Loading board…
 +        </p>
 +      )}
-+      {board.data && !tasks.length && form !== "task" && (
++      {board.isSuccess && !tasks.length && form !== "task" && (
 +        <p className="text-ui text-muted-foreground">Create the first task for this chat.</p>
 +      )}
-+      {Object.entries(taskState).map(([state, label]) => {
-+        const group = tasks.filter((task) => task.state === state);
++      {taskGroups.map(({ key, label, group }) => {
 +        return (
 +          group.length > 0 && (
-+            <section key={state}>
++            <section key={key}>
 +              <h3 className="mb-1 text-sm font-medium">
-+                {label} · {group.length}
++                {label}
 +              </h3>
 +              <ul className="divide-y overflow-hidden rounded-xl border">
 +                {group.map((task) => (
@@ -2542,8 +2556,8 @@ index 0000000..6f05f5c
 +                      <span className="min-w-0 break-words">
 +                        {task.title}
 +                        <span className="block text-sm text-muted-foreground">
-+                          {task.role ? `${roleLabel[task.role]} · ` : ""}
-+                          {taskState[task.state]}
++                          {board.isError ? "Status unconfirmed" :
++                            `${task.role ? `${roleLabel[task.role]} · ` : ""}${taskState[task.state]}`}
 +                        </span>
 +                      </span>
 +                      <ChevronRightIcon

@@ -3441,10 +3441,10 @@ index 0000000..2ade060
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..d7b8211
+index 0000000..b415599
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,265 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -3686,22 +3686,28 @@ index 0000000..d7b8211
 +}
 +
 +export function factoryDiscussionReceipt(project: ChatProject, run: FactoryRun, fixture: boolean) {
-+  if (!hasVerifiedDraft(run)) return null;
-+  const evidence = verificationForCandidate(run);
++  const evidence = verificationForCandidate(run)?.data;
++  if (!evidence || !hasVerifiedDraft(run)) return null;
 +
 +  const goal = project.goal.length > 600 ? `${project.goal.slice(0, 599)}…` : project.goal;
-+  const checks = evidence?.data?.candidate?.map((check) => check.name).join(", ");
++  const checks = evidence.candidate?.map((check) => check.name).join(", ");
 +  const url = fixture ? undefined : githubDraftUrl(run);
++  const prLabel = run.state === "merged" ? "Merged PR" : "Draft PR";
++  const ci = fixture ? undefined : run.pr?.ci;
++  const ciLabel = typeof ci === "string" ? ci : ci?.conclusion ?? ci?.status;
 +  return [
 +    `Factory receipt · ${project.title} · approved revision ${project.approved_revision}`,
++    `Project ID: ${project.id}`,
++    `Run ID: ${run.id}`,
 +    goal,
-+    `Verified commit ${run.candidate_sha}`,
++    `Verified base ${evidence.base_sha}`,
++    `Verified commit ${evidence.candidate_sha}`,
 +    checks ? `Independent checks passed: ${checks}` : "Independent checks passed.",
 +    ...(run.pr?.ci_required && run.pr.ci === "passed" ? [
-+      `Verified base ${run.base_sha}`,
 +      `Required GitHub checks passed: ${run.pr.ci_checks?.map(check => `${check.name} (App ${check.app_id}, run ${check.run_id})`).join(", ")}`,
 +    ] : []),
-+    url ? `Draft PR: ${url}` : fixture ? "Fixture draft." : "Draft receipt in Factory.",
++    url ? `${prLabel}: ${url}` : `${fixture ? "Fixture " : ""}${prLabel} receipt in Factory.`,
++    ...(ciLabel ? [`GitHub CI: ${ciLabel.replaceAll("_", " ")}`] : []),
 +  ].join("\n");
 +}
 diff --git a/web/src/extensions/ExtensionViewHost.tsx b/web/src/extensions/ExtensionViewHost.tsx

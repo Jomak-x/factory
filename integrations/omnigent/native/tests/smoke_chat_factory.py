@@ -124,6 +124,67 @@ def check_replay_actions(context, project, run, output):
         page.close()
 
 
+def check_source_keyboard_navigation(context, origin, source, project):
+    first, second = [task["run"] for task in project["tasks"][:2]]
+    path = f"/c/{source}?project={project['id']}"
+    for mobile in (False, True):
+        page = context.new_page()
+        try:
+            if mobile:
+                page.set_viewport_size({"width": 390, "height": 844})
+            panel = page.get_by_test_id("factory-chat-drawer" if mobile else "factory-chat-side-panel")
+            cockpit = page.get_by_test_id("factory-chat-cockpit")
+            work = cockpit.locator("summary")
+            row = cockpit.get_by_role("button", name=re.compile(re.escape(second["title"])))
+
+            def close():
+                if mobile:
+                    settled_mobile_drawer(page, panel)
+                    page.keyboard.press("Escape")
+                    expect(panel).to_have_attribute("data-state", "closed")
+                else:
+                    panel.get_by_role("button", name="Close Factory plan").press("Enter")
+                    expect(panel).to_have_count(0)
+
+            for target in (first["id"], "invalid"):
+                page.goto(f"{path}&run={target}")
+                if target == "invalid":
+                    expect(panel.get_by_text("Selected run unavailable", exact=True)).to_be_visible()
+                close()
+                work.press("Enter")
+                row.press("Enter")
+                expect(page).to_have_url(origin + path + "&run=" + second["id"])
+                expect(panel.get_by_role("heading", name=second["title"], exact=True)).to_be_visible()
+                close()
+                expect(row).to_be_focused()
+                if target == "invalid":
+                    page.go_back()
+                    expect(panel.get_by_text("Selected run unavailable", exact=True)).to_be_visible()
+                    close()
+                    expect(work).to_be_focused()
+                    expect(cockpit.get_by_role("button", name="Open review")).to_have_count(0)
+        finally:
+            page.close()
+
+    page = context.new_page()
+    try:
+        page.goto(path + "&run=" + first["id"])
+        panel = page.get_by_test_id("factory-chat-side-panel")
+        panel.get_by_role("button", name="Plan follow-up").click()
+        panel.get_by_label("Title", exact=True).fill("Follow-up from explicit run")
+        panel.get_by_role("button", name="Save plan").click()
+        heading = panel.get_by_role("heading", name="Follow-up from explicit run", exact=True)
+        expect(heading).to_be_visible()
+        staged = receipt(context.request, origin, source)
+        assert staged["id"] != project["id"] and staged["approved_revision"] is None
+        expect(page).to_have_url(f"{origin}/c/{source}?project={staged['id']}")
+        page.reload()
+        expect(heading).to_be_visible()
+        expect(panel.get_by_role("button", name="Send off")).to_be_visible()
+    finally:
+        page.close()
+
+
 def manual_auto_intake(request, origin, page, panel):
     source = chat(request, origin, "Manual task intake")
     staged = request.post(
@@ -142,6 +203,8 @@ def manual_auto_intake(request, origin, page, panel):
     expect(add).to_have_count(0)
     panel.get_by_role("button", name="Send off").click()
     expect(add).to_be_visible()
+    current_run = receipt(request, origin, source)["tasks"][0]["run"]
+    page.goto(f"/c/{source}?project={project_id}&run={current_run['id']}")
 
     add.click()
     form = panel.get_by_role("form", name="Add intake task")
@@ -164,6 +227,9 @@ def manual_auto_intake(request, origin, page, panel):
     assert first["key"] == "totals" and added["key"] == "names"
     assert added["depends"] == ["totals"] and added["run"]["state"] == "queued"
     assert project["approved_revision"] == 1
+    expect(page).to_have_url(f"{origin}/c/{source}?project={project_id}")
+    page.reload()
+    expect(panel.get_by_role("heading", name="Clean order names", exact=True)).to_be_visible()
 
 
 def smoke(checkout, output):
@@ -329,6 +395,8 @@ def smoke(checkout, output):
                 plans = {task["key"]: task["run"] for task in project["tasks"]}
                 assert plans["tags"]["pr"]["base"] == plans["totals"]["pr"]["head"]
                 assert plans["tags"]["base_sha"] == plans["totals"]["candidate_sha"]
+                if mode == "Stacked draft PRs":
+                    check_source_keyboard_navigation(context, base, source_id, project)
 
             manual_auto_intake(request, base, page, side)
 

@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..137f5d7
+index 0000000..ef81df7
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,803 @@
+@@ -0,0 +1,815 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -74,7 +74,6 @@ index 0000000..137f5d7
 +  useCallback,
 +  useContext,
 +  useRef,
-+  useMemo,
 +  useState,
 +  type FormEvent,
 +  type ReactNode,
@@ -130,10 +129,10 @@ index 0000000..137f5d7
 +  chatId: string;
 +  demo: boolean;
 +  open: boolean;
-+  show: () => void;
++  show: (openerId: string) => void;
 +  project?: ChatProject;
 +  projects: ChatProject[];
-+  select: (project: string, run?: string) => void;
++  select: (project: string, run: string | undefined, openerId: string) => void;
 +  run?: FactoryRun;
 +  unavailable?: string;
 +}
@@ -182,7 +181,7 @@ index 0000000..137f5d7
 +    >
 +      {activity.projects.length > 0 && (
 +        <details className="max-h-40 overflow-y-auto text-sm">
-+          <summary className="cursor-pointer py-2">
++          <summary id={`factory-work-${chatId}`} className="cursor-pointer py-2">
 +            Factory work · {activity.projects.length}{" "}
 +            {activity.projects.length === 1 ? "project" : "projects"}
 +          </summary>
@@ -206,8 +205,9 @@ index 0000000..137f5d7
 +            .map(({ p, r }) => (
 +              <button
 +                key={r?.id ?? p.id}
++                id={`factory-work-${chatId}-${p.id}-${r?.id ?? "plan"}`}
 +                className="block min-h-10 w-full border-t py-1 text-left hover:bg-muted"
-+                onClick={() => activity.select(p.id, r?.id)}
++                onClick={(event) => activity.select(p.id, r?.id, event.currentTarget.id)}
 +              >
 +                {p.title}
 +                {r && " · " + r.title} ·{" "}
@@ -234,7 +234,8 @@ index 0000000..137f5d7
 +          size="sm"
 +          variant="ghost"
 +          aria-expanded={open}
-+          onClick={show}
++          id={`factory-open-${chatId}`}
++          onClick={(event) => show(event.currentTarget.id)}
 +          className="mb-1 min-h-9 text-muted-foreground md:min-h-0"
 +        >
 +          <FileTextIcon className="size-3.5" /> Plan work
@@ -294,7 +295,8 @@ index 0000000..137f5d7
 +            size="sm"
 +            variant="ghost"
 +            aria-expanded={open}
-+            onClick={show}
++            id={`factory-open-${chatId}`}
++            onClick={(event) => show(event.currentTarget.id)}
 +            className="min-h-9 md:min-h-0"
 +          >
 +            {run ? "Run details" : "Open plan"}
@@ -318,24 +320,45 @@ index 0000000..137f5d7
 +  const [open, setOpen] = useState(explicit);
 +  const [selected, setSelected] = useState<string | undefined>(target);
 +  const [runId, setRunId] = useState<string | undefined>(targetRun);
-+  const trigger = useRef<HTMLElement | null>(null);
-+  const rememberFocus = () => {
-+    if (document.activeElement instanceof HTMLElement) trigger.current = document.activeElement;
-+  };
++  const openerId = useRef<string | undefined>(undefined);
++  const intendedRoute = useRef<string | undefined>(undefined);
++  const activeRoute = useRef(route);
++  const focusFrame = useRef(0);
 +  const close = () => {
++    if (activeRoute.current !== route) return;
++    const destination = intendedRoute.current;
++    const trigger = openerId.current;
++    const focused = document.activeElement;
++    openerId.current = undefined;
 +    setOpen(false);
-+    requestAnimationFrame(() => trigger.current?.focus());
++    cancelAnimationFrame(focusFrame.current);
++    focusFrame.current = requestAnimationFrame(() => {
++      if (activeRoute.current !== route && activeRoute.current !== destination) return;
++      if (document.activeElement !== document.body && document.activeElement !== focused) return;
++      const opener = trigger ? document.getElementById(trigger) : null;
++      const group = opener?.closest("details");
++      if (group) group.open = true;
++      const fallback = document.getElementById(`factory-open-${chatId}`) ??
++        document.getElementById(`factory-work-${chatId}`);
++      (opener ?? fallback)?.focus();
++    });
 +  };
 +  const [section, setSection] = useState<"plan" | "board">("plan");
 +  const [editing, setEditing] = useState<PlanEdit | null>(null);
 +  if (previousRoute !== route) {
 +    setPreviousRoute(route);
-+    trigger.current = null;
-+    setOpen(explicit);
-+    setSelected(target);
-+    setRunId(targetRun);
-+    setEditing(null);
-+    setSection("plan");
++    activeRoute.current = route;
++    // An intentional selection already updated the panel; a late URL commit must
++    // preserve both its opener and any keyboard close since the selection.
++    if (intendedRoute.current !== route) {
++      openerId.current = undefined;
++      setOpen(explicit);
++      setSelected(target);
++      setRunId(targetRun);
++      setEditing(null);
++      setSection("plan");
++    }
++    intendedRoute.current = undefined;
 +  }
 +
 +  const state = useQuery({
@@ -388,8 +411,9 @@ index 0000000..137f5d7
 +    setEditing({ plan: { ...EMPTY_PLAN }, requestId: crypto.randomUUID() });
 +  }, []);
 +
-+  const show = useCallback(() => {
-+    rememberFocus();
++  const show = useCallback((id: string) => {
++    cancelAnimationFrame(focusFrame.current);
++    openerId.current = id;
 +    setOpen(true);
 +    setSection("plan");
 +    if (!latest && !editing && !unavailable) newPlan();
@@ -397,7 +421,10 @@ index 0000000..137f5d7
 +  }, [editing, latest, project, newPlan, unavailable]);
 +
 +  function chooseProject(id: string, nextRun?: string) {
-+    if (explicit) {
++    if (activeRoute.current !== route) return;
++    const destination = JSON.stringify([chatId, id, nextRun]);
++    if (explicit && destination !== route) {
++      intendedRoute.current = destination;
 +      const next = new URLSearchParams(params);
 +      next.set("project", id);
 +      if (nextRun) next.set("run", nextRun);
@@ -470,9 +497,7 @@ index 0000000..137f5d7
 +          !followUp && projectId
 +            ? next?.projects.find(({ id }) => id === projectId)
 +            : next?.projects[0];
-+        setSelected(nextProject?.id);
-+        setRunId(undefined);
-+        setEditing(null);
++        if (nextProject) chooseProject(nextProject.id);
 +      },
 +    });
 +  }
@@ -482,7 +507,7 @@ index 0000000..137f5d7
 +      { action: "send", project_id: current.id, revision: current.revision },
 +      {
 +        onSuccess: () => {
-+          if (mobile) setOpen(false);
++          if (mobile) close();
 +        },
 +      },
 +    );
@@ -605,7 +630,7 @@ index 0000000..137f5d7
 +                        project_id: project.id,
 +                        intake,
 +                      });
-+                      if (next?.intake_receipt) setRunId(undefined);
++                      if (next?.intake_receipt) chooseProject(project.id);
 +                      return next?.intake_receipt;
 +                    }}
 +                  />
@@ -690,7 +715,7 @@ index 0000000..137f5d7
 +                              })
 +                            }
 +                            onReview={() => {
-+                              if (mobile) setOpen(false);
++                              if (mobile) close();
 +                            }}
 +                            onTakeover={() =>
 +                              act({
@@ -805,26 +830,13 @@ index 0000000..137f5d7
 +    </div>
 +  );
 +
-+  const activity = useMemo(
-+    () =>
-+      supported && chatId
-+        ? {
-+            chatId,
-+            demo,
-+            open,
-+            show,
-+            project,
-+            projects: supported.projects,
-+            run,
-+            unavailable,
-+            select: (id: string, nextRun?: string) => {
-+              show();
-+              chooseProject(id, nextRun);
-+            },
-+          }
-+        : null,
-+    [supported, chatId, demo, open, show, project, run, unavailable],
-+  );
++  const activity: ChatActivity | null = supported && chatId ? {
++    chatId, demo, open, show, project, projects: supported.projects, run, unavailable,
++    select: (id, nextRun, trigger) => {
++      show(trigger);
++      chooseProject(id, nextRun);
++    },
++  } : null;
 +  return (
 +    <ChatActivityContext.Provider value={activity}>
 +      {children}

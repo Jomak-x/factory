@@ -91,6 +91,7 @@ class Controller:
         self.git_guard = threading.RLock()
         self.execution_guard = threading.Lock()
         self.publish_guard = threading.Lock()
+        self.sync_guard = threading.Lock()
         self.demo_delay = 0.35
         self.next_intake = time.monotonic() + 10
         self.halt = threading.Event()
@@ -1498,12 +1499,15 @@ class Controller:
             # An incomplete observation cannot authorize work or preserve a previous green result.
             return {**run["pr"], "ci": "infra", "ci_checks": [], "ci_required": True}
 
-    def sync_required_ci(self, run, project, receipt):
+    def sync_required_ci(self, run, project, receipt, *, active_only=False):
         if receipt["ci"] == "passed":
             receipt = self.native_review(receipt, run["pr"])
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
-            project = self.row(db, "projects", run["project_id"])
+            current_project = self.row(db, "projects", run["project_id"])
+            if active_only and (self.halt.is_set() or current_project != project):
+                return
+            project = current_project
             if any(current[key] != run[key] for key in ("state", "attempt", "candidate_sha", "base_sha", "pr")):
                 raise Conflict("Draft changed during CI observation")
             previous = run["pr"]
@@ -1549,50 +1553,81 @@ class Controller:
                        round=changes.get("round", run["round"]), attempt=run["attempt"])
         self.wakeup.set()
 
+    def draft_status(self, run, project):
+        if project["required_ci"]:
+            return self.observe_ci(run, project)
+        return self.live.status(run["pr"])
+
+    def sync_stale_draft(self, run, project, receipt, message, error, *, active_only=False):
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
+                return
+            if active_only and (self.halt.is_set() or current != run
+                                or self.row(db, "projects", run["project_id"]) != project):
+                return
+            db.execute("""UPDATE runs SET state='needs_you',error=?,pr=?,infra_retries=0,retry_after=NULL
+                WHERE id=?""", (error, json_dump({**receipt, "ci": "stale"}), run["id"]))
+            self.event(db, run["id"], "stale", message)
+            self.invalidate_children(db, project, run["task_key"])
+
     def merge_or_sync(self, run_id, action, *, active_only=False):
+        # Order observations before either global guard so a slow background read
+        # cannot hold up publication or let a manual sync apply out of order.
+        with self.sync_guard:
+            if not active_only:
+                return self.reconcile_draft(run_id, action)
+            with self.connect() as db:
+                run = self.row(db, "runs", run_id)
+                project = self.row(db, "projects", run["project_id"])
+            if (self.halt.is_set() or project["status"] != "active"
+                    or run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]):
+                return {"id": run_id}
+            receipt = self.draft_status(run, project)
+            if self.halt.is_set():
+                return {"id": run_id}
+            return self.reconcile_draft(run_id, action, observation=(run, project, receipt))
+
+    def reconcile_draft(self, run_id, action, *, observation=None):
         with self.publish_guard, self.git_guard:
             with self.connect() as db:
                 run = self.row(db, "runs", run_id)
                 project = self.row(db, "projects", run["project_id"])
-            if active_only and (self.halt.is_set() or project["status"] != "active"):
-                return {"id": run_id}
+            active_only = observation is not None
+            if active_only:
+                observed_run, observed_project, receipt = observation
+                if self.halt.is_set() or run != observed_run or project != observed_project:
+                    return {"id": run_id}
             if run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]:
                 raise Conflict("This task has no draft to review")
             if self.live:
                 if action != "sync":
                     raise Conflict("Merge in GitHub, then sync the draft here")
+                if not active_only:
+                    receipt = self.draft_status(run, project)
                 if project["required_ci"]:
-                    receipt = self.observe_ci(run, project)
                     if receipt["state"] != "merged" or receipt["ci"] == "stale" or receipt.get("commit") != run["candidate_sha"]:
-                        self.sync_required_ci(run, project, receipt)
+                        self.sync_required_ci(run, project, receipt, active_only=active_only)
                         return {"id": run_id}
                     # An external merge is recorded independently of CI. Retain prior proof only for this exact head.
                     if run["state"] == "draft" and run["pr"]["ci"] == "passed":
                         receipt.update(ci="passed", ci_checks=run["pr"]["ci_checks"])
-                else:
-                    receipt = self.live.status(run["pr"])
                 merged = receipt["state"] == "merged"
                 if (
                     receipt.get("commit") and receipt["commit"] != run["candidate_sha"]
                     or receipt["state"] == "closed"
                 ):
-                    stale_receipt = {**run["pr"], "ci": "stale"}
-                    self.update(run, "stale", "GitHub draft head changed outside Factory", fields={
-                        "state": "needs_you", "error": "Draft closed or GitHub head changed outside Factory",
-                        "pr": json_dump(stale_receipt),
-                    })
-                    with self.connect(True) as db:
-                        self.invalidate_children(db, project, run["task_key"])
+                    self.sync_stale_draft(
+                        run, project, run["pr"], "GitHub draft head changed outside Factory",
+                        "Draft closed or GitHub head changed outside Factory", active_only=active_only,
+                    )
                     return {"id": run_id}
                 if receipt["state"] == "open" and (
                     receipt["base"] != run["base_branch"] or receipt["base_sha"] != run["base_sha"]
                 ):
-                    stale_receipt = {**receipt, "ci": "stale"}
-                    self.update(run, "stale", STALE_BASE_ERROR, fields={
-                        "state": "needs_you", "error": STALE_BASE_ERROR, "pr": json_dump(stale_receipt),
-                    })
-                    with self.connect(True) as db:
-                        self.invalidate_children(db, project, run["task_key"])
+                    self.sync_stale_draft(
+                        run, project, receipt, STALE_BASE_ERROR, STALE_BASE_ERROR, active_only=active_only,
+                    )
                     return {"id": run_id}
                 if not project["required_ci"]:
                     receipt = self.native_review(receipt, run["pr"])
@@ -1624,6 +1659,9 @@ class Controller:
                 merged = True
             with self.connect(True) as db:
                 current = self.row(db, "runs", run_id)
+                if active_only and (self.halt.is_set() or current != run
+                                    or self.row(db, "projects", run["project_id"]) != project):
+                    return {"id": run_id}
                 if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
                     raise Conflict("Draft state changed. Refresh and try again.")
                 db.execute("UPDATE runs SET state=?,pr=? WHERE id=?",

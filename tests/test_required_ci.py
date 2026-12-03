@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import threading
@@ -226,7 +227,7 @@ class RequiredCILifecycleTests(TestCase):
         self.controller.project_action(second["id"], "approve", 1)
         second_task, = self.controller.state()["projects"][0]["tasks"]
         second_run_id = second_task["run"]["id"]
-        build_started, release_build, proof_ready = threading.Event(), threading.Event(), threading.Event()
+        read_started, release_read, build_started, release_build, proof_ready = [threading.Event() for _ in range(5)]
 
         def build(*args, **kwargs):
             build_started.set()
@@ -234,8 +235,17 @@ class RequiredCILifecycleTests(TestCase):
             raise Interrupted()
 
         def report(commit):
-            pending = {"status": "queued", "conclusion": None} if not build_started.is_set() else {}
-            return [check_run(commit, **pending)]
+            read_started.set()
+            release_read.wait(10)
+            return [check_run(commit)]
+
+        next_run = self.controller.next_run
+
+        def next_run_after_observer():
+            item = next_run()
+            if item and item[0]["id"] == second_run_id:
+                read_started.wait(5)
+            return item
 
         sync = self.controller.merge_or_sync
 
@@ -256,12 +266,15 @@ class RequiredCILifecycleTests(TestCase):
             patch("factory.engine.GITHUB_SYNC_INTERVAL", 0.05),
             patch.object(self.live, "worker_runtime_fingerprint", return_value="fixture-runtime"),
             patch.object(self.live, "clean_orphan_containers"),
+            patch.object(self.controller, "next_run", side_effect=next_run_after_observer),
             patch.object(self.controller, "merge_or_sync", side_effect=record_sync),
         ):
             app = make_app(self.controller.root, config={"live": {"fixture": True}}, fixture_model=True)
             with TestClient(app) as client:
                 try:
-                    self.assertTrue(build_started.wait(5), "The other project never started building")
+                    self.assertTrue(read_started.wait(5), "The CI observer never started reading")
+                    self.assertTrue(build_started.wait(3), "The other project waited for the GitHub read")
+                    release_read.set()
                     self.assertTrue(proof_ready.wait(3), "The first draft waited for the other build to finish")
                     response = client.get(f"/api/runs/{first['id']}", auth=("factory", password))
                     self.assertEqual(response.status_code, 200)
@@ -270,7 +283,69 @@ class RequiredCILifecycleTests(TestCase):
                     self.assertEqual(self.controller.detail(second_run_id)["run"]["state"], "build")
                     self.assertEqual(self.forge.writes, ["POST"])
                 finally:
+                    release_read.set()
                     release_build.set()
+
+    def test_stop_discards_an_inflight_background_observation(self):
+        self.approve()
+        run_id = self.run_row()["id"]
+        read_started, release_read = threading.Event(), threading.Event()
+
+        def finish_read():
+            read_started.set()
+            release_read.wait(5)
+
+        self.forge.after_read = finish_read
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            observe = threads.submit(self.controller.merge_or_sync, run_id, "sync", active_only=True)
+            try:
+                self.assertTrue(read_started.wait(3), "The CI observer never started reading")
+                stop = threads.submit(self.controller.project_action, self.project_id, "stop")
+                self.assertEqual(stop.result(timeout=2), {"id": self.project_id})
+            finally:
+                release_read.set()
+            observe.result(timeout=3)
+
+        detail = self.controller.detail(run_id)
+        self.assertEqual(detail["run"]["state"], "awaiting_ci")
+        self.assertEqual(detail["run"]["pr"]["ci"], "pending")
+        self.assertNotIn("ci_ready", [event["kind"] for event in detail["events"]])
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_manual_sync_cannot_overtake_an_inflight_background_observation(self):
+        self.approve()
+        run_id = self.run_row()["id"]
+        pending = {"status": "queued", "conclusion": None}
+        self.forge.report = lambda commit: [check_run(commit, **pending)]
+        self.sync()
+        read_started, release_read, manual_started = [threading.Event() for _ in range(3)]
+
+        def finish_read():
+            read_started.set()
+            release_read.wait(5)
+
+        def manual_sync():
+            manual_started.set()
+            return self.controller.merge_or_sync(run_id, "sync")
+
+        self.forge.report = lambda commit: [check_run(commit, **(pending if read_started.is_set() else {}))]
+        self.forge.after_read = finish_read
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            observe = threads.submit(self.controller.merge_or_sync, run_id, "sync", active_only=True)
+            try:
+                self.assertTrue(read_started.wait(3), "The CI observer never started reading")
+                manual = threads.submit(manual_sync)
+                self.assertTrue(manual_started.wait(3), "Manual sync never started")
+                with self.assertRaises(TimeoutError):
+                    manual.result(timeout=0.2)
+            finally:
+                release_read.set()
+            observe.result(timeout=3)
+            manual.result(timeout=3)
+
+        detail = self.controller.detail(run_id)
+        self.assertEqual(detail["run"]["pr"]["ci"], "pending")
+        self.assertEqual([event["kind"] for event in detail["events"]][-2:], ["ci_ready", "ci"])
 
     def configure_independent_subscriptions(self, *, pin_roles=False):
         used = {"codex-primary": 20, "codex-backup": 20}

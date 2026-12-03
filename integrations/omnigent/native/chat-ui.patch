@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..11cdd7d
+index 0000000..c22f1e3
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,817 @@
+@@ -0,0 +1,818 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -118,6 +118,7 @@ index 0000000..11cdd7d
 +  factoryDiscussionReceipt,
 +  factoryTargetId,
 +  hasVerifiedDraft,
++  needsRunDecision,
 +  nativeSessionPath,
 +  verificationForCandidate,
 +  type ChatProject,
@@ -151,7 +152,7 @@ index 0000000..11cdd7d
 +function latestRun(project: ChatProject | undefined) {
 +  const runs = project?.tasks.flatMap((task) => (task.run ? [task.run] : [])) ?? [];
 +  return (
-+    runs.find((run) => ["needs_you", "quota_paused"].includes(run.state)) ??
++    runs.find(needsRunDecision) ??
 +    runs.find((run) => run.state !== "queued" && isActiveRun(run)) ??
 +    runs.find(isActiveRun) ??
 +    runs.at(-1)
@@ -193,7 +194,7 @@ index 0000000..11cdd7d
 +                p,
 +                r,
 +                priority:
-+                  r && ["needs_you", "stale", "quota_paused"].includes(r.state)
++                  r && needsRunDecision(r)
 +                    ? 0
 +                    : p.approved_revision === null
 +                      ? 1
@@ -368,7 +369,7 @@ index 0000000..11cdd7d
 +  const supported = state.data;
 +  const projects = supported?.projects ?? [];
 +  const latest =
-+    projects.find((p) => p.tasks.some((t) => t.run && ["needs_you", "stale", "quota_paused"].includes(t.run.state))) ??
++    projects.find((p) => p.tasks.some((t) => t.run && needsRunDecision(t.run))) ??
 +    projects.find((p) => p.approved_revision === null) ??
 +    projects[0];
 +  const project = selected !== undefined
@@ -879,7 +880,7 @@ index 0000000..11cdd7d
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..471424d
+index 0000000..c582b87
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
 @@ -0,0 +1,423 @@
@@ -934,7 +935,7 @@ index 0000000..471424d
 +};
 +
 +export function factoryRunLabel(run: FactoryRun, draftChanged = false) {
-+  return draftChanged
++  return draftChanged && run.state !== "stale"
 +    ? "PR changed after verification"
 +    : (RUN_LABELS[run.state] ?? run.state.replaceAll("_", " "));
 +}
@@ -2764,10 +2765,10 @@ index 0000000..10647d9
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..dce86d1
+index 0000000..4ce0296
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,580 @@
+@@ -0,0 +1,581 @@
 +import { useState } from "react";
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
@@ -2790,6 +2791,7 @@ index 0000000..dce86d1
 +  factoryChatRequest,
 +  factoryTargetId,
 +  hasVerifiedDraft,
++  needsRunDecision,
 +  nativeSessionPath,
 +  verificationForCandidate,
 +  type FactoryRun,
@@ -2828,7 +2830,7 @@ index 0000000..dce86d1
 +}
 +
 +function group(run: FactoryRun) {
-+  if (["needs_you", "quota_paused", "stale"].includes(run.state)) return "Blocked decisions";
++  if (needsRunDecision(run)) return "Blocked decisions";
 +  if (run.state === "queued") return "Queued";
 +  if (isActiveRun(run) || run.state === "awaiting_ci") return "Active";
 +  if (run.state === "draft") return "Draft receipts";
@@ -3350,10 +3352,10 @@ index 0000000..dce86d1
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..a433c0c
+index 0000000..597b76f
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,257 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -3563,7 +3565,12 @@ index 0000000..a433c0c
 +  );
 +}
 +
++export function needsRunDecision(run: FactoryRun) {
++  return ["needs_you", "quota_paused", "stale"].includes(run.state);
++}
++
 +export function verificationForCandidate(run: FactoryRun): RunEvent | undefined {
++  if (run.state === "stale") return undefined;
 +  if ((run.pr || run.state === "draft" || run.state === "merged") && !draftMatchesRun(run))
 +    return undefined;
 +  if (!run.base_sha || !run.candidate_sha) return undefined;

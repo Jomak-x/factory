@@ -137,6 +137,14 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
             raise HTTPException(403, "Factory board requires a same-origin Omnigent request")
         return actor
 
+    def owned_sources(data, actor):
+        if owns_chat is None:
+            return []
+        candidates = [project.get("source_session") for project in data.get("projects", [])]
+        candidates.extend(data.get("source_chats", []))
+        sources = dict.fromkeys(source for source in candidates if isinstance(source, str) and CHAT_ID.fullmatch(source))
+        return [source for source in sources if owns_chat(actor, source)]
+
     async def forward(method, path, body=None, *, timeout=12, actor=None):
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if actor is not None:
@@ -180,18 +188,21 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
             if isinstance(detail, str) and status in {404, 409, 422}:
                 raise HTTPException(status, detail[:512])
             raise HTTPException(status, "Factory API rejected this request")
+        if path == "/api/state" and actor is not None and isinstance(data, dict):
+            data["source_chats"] = await asyncio.to_thread(owned_sources, data, actor)
         return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
 
     @router.post("/extensions/factory-board", include_in_schema=False)
     async def factory_board(request: Request):
-        require_actor(request, "x-omnigent-factory-board")
+        actor = require_actor(request, "x-omnigent-factory-board")
         try:
             envelope = Envelope.model_validate_json(await _read_json(request))
         except ValidationError as exc:
             raise HTTPException(422, "Invalid Factory board operation") from exc
         method, path = envelope.target()
         timeout = 300.0 if envelope.operation in {"suggest", "replay"} else 12.0
-        return await forward(method, path, envelope.body, timeout=timeout)
+        return await forward(method, path, envelope.body, timeout=timeout,
+                             actor=actor if envelope.operation == "state" else None)
 
     async def chat_request(request, chat_id, *, board=False):
         actor = require_actor(request, "x-omnigent-factory-chat")

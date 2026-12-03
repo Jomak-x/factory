@@ -63,7 +63,577 @@ def settled_mobile_drawer(page, drawer):
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
 
 
-def smoke(checkout, output):
+def check_mobile_work_list(browser, context, origin):
+    source = chat(context.request, origin, "Mobile Factory work list")
+    project_title, task_title = "P" * 100, "T" * 100
+    path = f"/v1/extensions/factory-chat/{source}"
+    headers = {"Origin": origin, "X-Omnigent-Factory-Chat": "1"}
+    other = context.request.post(path, headers=headers, data={"action": "stage", "plan": {
+        "title": "Another project", "goal": "Check the project picker", "mode": "plan",
+    }})
+    assert other.ok, (other.status, other.text())
+    staged = context.request.post(path, headers=headers, data={"action": "stage", "plan": {
+        "title": project_title, "goal": "Check a long project and task title", "mode": "pr",
+        "tasks": [{"key": "totals", "title": task_title, "description": "Preserve existing totals."}],
+    }})
+    assert staged.ok, (staged.status, staged.text())
+    project = staged.json()["projects"][0]
+    sent = context.request.post(path, headers=headers, data={
+        "action": "send", "project_id": project["id"], "revision": project["revision"],
+    })
+    assert sent.ok, (sent.status, sent.text())
+
+    for width in (390, 320):
+        for theme in ("light", "dark"):
+            mobile = browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                         viewport={"width": width, "height": 844}, is_mobile=True,
+                                         has_touch=True, color_scheme=theme)
+            try:
+                mobile.add_init_script(f"localStorage.setItem('omnigent:theme', '{theme}')")
+                page = mobile.new_page()
+                page.goto(f"/c/{source}")
+                page.wait_for_function("dark => document.documentElement.classList.contains('dark') === dark",
+                                       arg=theme == "dark")
+                cockpit = page.get_by_test_id("factory-chat-cockpit")
+                work = cockpit.locator("details")
+                work.locator("summary").press("Enter")
+                row = work.get_by_role("button", name=re.compile(project_title))
+                expect(row).to_contain_text(task_title)
+
+                def fits(label, locator):
+                    expect(locator).to_be_visible()
+                    scroll, client = locator.evaluate("node => [node.scrollWidth, node.clientWidth]")
+                    assert scroll <= client, f"{label} in {theme} at {width}px: {scroll}px content / {client}px box"
+
+                fits("expanded work list", work)
+                fits("work row", row)
+                row.press("Enter")
+                drawer = page.get_by_test_id("factory-chat-drawer")
+                settled_mobile_drawer(page, drawer)
+                heading = drawer.get_by_role("heading", name=project_title, exact=True)
+                fits("drawer project title", heading)
+                picker = drawer.get_by_role("combobox", name="Project in this chat")
+                fits("drawer project picker", picker)
+                picker.click()
+                option = page.get_by_role("option", name=project_title, exact=True)
+                fits("project option", option)
+                menu = page.get_by_role("listbox")
+                fits("open project picker", menu)
+                menu_box = menu.bounding_box()
+                assert menu_box and menu_box["x"] >= 0 and menu_box["x"] + menu_box["width"] <= width
+                page.keyboard.press("Escape")
+                fits("drawer task title", drawer.locator("ol > li").filter(has_text=task_title))
+                run_heading = drawer.get_by_role("heading", name=task_title, exact=True)
+                fits("drawer run title", run_heading)
+                fits("drawer run header", run_heading.locator(".."))
+                fits("scrolling drawer body", heading.locator("xpath=ancestor::div[contains(@class,'overflow-y-auto')][1]"))
+                if width == 390:
+                    page.route("**" + path, lambda route: route.fulfill(status=503, json={"detail": "Unavailable"}))
+                    expect(drawer.get_by_role("alert")).to_contain_text("Factory status unconfirmed", timeout=18_000)
+                    fits("unconfirmed project title", drawer.get_by_text(project_title, exact=True))
+                    fits("unconfirmed run title", drawer.get_by_role("heading", name=task_title, exact=True))
+                    page.unroute("**" + path)
+                    drawer.get_by_role("button", name="Retry refresh").click()
+                    expect(heading).to_be_visible()
+                page.keyboard.press("Escape")
+                expect(row).to_be_focused()
+                fits("receipt title", cockpit.get_by_text(project_title, exact=True))
+                fits("receipt status", cockpit.get_by_test_id("factory-chat-phase"))
+            finally:
+                mobile.close()
+
+
+def check_replay_actions(context, project, run, output):
+    page = context.new_page()
+    requests = []
+
+    def live_snapshot(route):
+        payload = route.request.post_data_json
+        if payload["operation"] == "state":
+            response = route.fetch()
+            assert response.ok
+            snapshot = response.json()
+            snapshot["backend"] = "live"
+            route.fulfill(response=response, json=snapshot)
+        else:
+            if payload["operation"] in ("replay", "proposal"):
+                requests.append(payload)
+            route.continue_()
+
+    try:
+        # Keep the real owner bridge, stored verification events and replay writes.
+        # Only the presentation mode changes, so a live click cannot pass via the demo fallback.
+        page.route("**/v1/extensions/factory-board", live_snapshot)
+        query = f"project={project['id']}&run={run['id']}"
+        route = "/extensions/jomak.factory-board/home"
+        page.goto(f"{route}?view=projects&{query}")
+        surface = page.get_by_test_id("factory-board-surface")
+        replay = surface.get_by_role("button", name="Replay candidates", exact=True)
+        expect(replay).to_be_visible()
+        surface.get_by_role("button", name=re.compile("^replay$", re.I)).click()
+        expect(surface.get_by_role("button", name="Run demo replay")).to_have_count(0)
+        replay.click()
+        record = surface.get_by_role("article").filter(has=page.get_by_role("heading", name=run["title"]))
+        expect(record.get_by_text(run["candidate_sha"], exact=True)).to_be_visible()
+        expect(record.get_by_text("Clean control", exact=False)).to_be_visible()
+        expect(record.get_by_role("link", name="Open run")).to_have_attribute("href", f"{route}?view=projects&{query}")
+        expect(record.get_by_role("link", name="Source chat", exact=True)).to_have_attribute(
+            "href", f"/c/{project['source_session']}?{query}")
+        assert requests == [{"operation": "replay", "body": {"run_id": run["id"]}}]
+        screenshot(page, output / "live-candidate-replay.png")
+        def is_proposal(response):
+            return (response.url.endswith("/v1/extensions/factory-board") and
+                    response.request.post_data_json.get("operation") == "proposal")
+
+        with page.expect_response(is_proposal) as created:
+            record.get_by_role("button", name="Draft improvement plan").click()
+        assert created.value.ok
+        plan_id = created.value.json()["id"]
+        assert requests[1]["operation"] == "proposal" and requests[1]["id"]
+        expect(page).to_have_url(re.compile(rf"view=projects&project={plan_id}$"))
+        expect(surface.get_by_role("heading", name="Preserve the verified improvement", level=3)).to_be_visible()
+
+        page.unroute("**/v1/extensions/factory-board", live_snapshot)
+        page.goto(f"{route}?view=replay")
+        with page.expect_request(lambda request: request.url.endswith("/v1/extensions/factory-board")
+                                 and request.post_data_json.get("operation") == "replay") as demo:
+            surface.get_by_role("button", name="Run demo replay", exact=True).click()
+        assert demo.value.post_data_json == {"operation": "replay", "body": {}}
+        expect(surface.get_by_role("heading", name="Preserve non-empty order totals")).to_be_visible()
+    finally:
+        page.close()
+
+
+def check_source_keyboard_navigation(context, origin, source, project):
+    first, second = [task["run"] for task in project["tasks"][:2]]
+    path = f"/c/{source}?project={project['id']}"
+    for mobile in (False, True):
+        page = context.new_page()
+        try:
+            if mobile:
+                page.set_viewport_size({"width": 390, "height": 844})
+            panel = page.get_by_test_id("factory-chat-drawer" if mobile else "factory-chat-side-panel")
+            cockpit = page.get_by_test_id("factory-chat-cockpit")
+            work = cockpit.locator("summary")
+            row = cockpit.get_by_role("button", name=re.compile(re.escape(second["title"])))
+
+            def close():
+                if mobile:
+                    settled_mobile_drawer(page, panel)
+                    page.keyboard.press("Escape")
+                    expect(panel).to_have_attribute("data-state", "closed")
+                else:
+                    panel.get_by_role("button", name="Close Factory plan").press("Enter")
+                    expect(panel).to_have_count(0)
+
+            for target in [first["id"]] + ["invalid"] * (8 if mobile else 1):
+                page.goto(f"{path}&run={target}")
+                if target == "invalid":
+                    expect(panel.get_by_text("Selected run unavailable", exact=True)).to_be_visible()
+                close()
+                work.press("Enter")
+                row.press("Enter")
+                expect(page).to_have_url(origin + path + "&run=" + second["id"])
+                expect(panel.get_by_role("heading", name=second["title"], exact=True)).to_be_visible()
+                close()
+                expect(row).to_be_focused()
+                if target == "invalid":
+                    page.go_back()
+                    expect(page).to_have_url(origin + path + "&run=invalid")
+                    expect(panel.get_by_text("Selected run unavailable", exact=True)).to_be_visible()
+                    close()
+                    expect(work).to_be_focused()
+                    expect(cockpit.get_by_role("button", name="Open review")).to_have_count(0)
+        finally:
+            page.close()
+
+    page = context.new_page()
+    try:
+        page.goto(path + "&run=" + first["id"])
+        panel = page.get_by_test_id("factory-chat-side-panel")
+        panel.get_by_role("button", name="Plan follow-up").click()
+        panel.get_by_label("Title", exact=True).fill("Follow-up from explicit run")
+        panel.get_by_role("button", name="Save plan").click()
+        heading = panel.get_by_role("heading", name="Follow-up from explicit run", exact=True)
+        expect(heading).to_be_visible()
+        staged = receipt(context.request, origin, source)
+        assert staged["id"] != project["id"] and staged["approved_revision"] is None
+        expect(page).to_have_url(f"{origin}/c/{source}?project={staged['id']}")
+        page.reload()
+        expect(heading).to_be_visible()
+        expect(panel.get_by_role("button", name="Send off")).to_be_visible()
+    finally:
+        page.close()
+
+
+def manual_auto_intake(request, origin, page, panel):
+    source = chat(request, origin, "Manual task intake")
+    staged = request.post(
+        f"/v1/extensions/factory-chat/{source}",
+        headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"},
+        data={"action": "stage", "plan": {
+            "title": "Manual task intake", "goal": "Maintain order processing", "mode": "auto", "max_tasks": 2,
+            "tasks": [{"key": "totals", "title": "Fix totals", "description": "Keep non-empty totals."}],
+        }},
+    )
+    assert staged.ok, (staged.status, staged.text())
+    project_id = staged.json()["projects"][0]["id"]
+    page.goto(f"/c/{source}?project={project_id}")
+    expect(panel).to_be_visible()
+    add = panel.get_by_role("button", name="Add intake task")
+    expect(add).to_have_count(0)
+    panel.get_by_role("button", name="Send off").click()
+    expect(add).to_be_visible()
+    current_run = receipt(request, origin, source)["tasks"][0]["run"]
+    page.goto(f"/c/{source}?project={project_id}&run={current_run['id']}")
+
+    add.click()
+    form = panel.get_by_role("form", name="Add intake task")
+    form.get_by_label("Source reference").fill("issue-42")
+    form.get_by_role("button", name="Cancel").click()
+    expect(form).to_have_count(0)
+    assert len(receipt(request, origin, source)["tasks"]) == 1
+
+    add.click()
+    form.get_by_label("Source reference").fill("issue-42")
+    form.get_by_label("Task key").fill("names")
+    form.get_by_label("Title", exact=True).fill("Clean order names")
+    form.get_by_label("Description").fill("Normalize names while preserving existing orders.")
+    form.get_by_label("Dependency keys").fill("totals")
+    form.get_by_role("button", name="Queue task").click()
+    expect(panel.get_by_text("Queued names.", exact=True)).to_be_visible()
+    expect(add).to_have_count(0)
+    project = receipt(request, origin, source)
+    first, added = project["tasks"]
+    assert first["key"] == "totals" and added["key"] == "names"
+    assert added["depends"] == ["totals"] and added["run"]["state"] == "queued"
+    assert project["approved_revision"] == 1
+    expect(page).to_have_url(f"{origin}/c/{source}?project={project_id}")
+    page.reload()
+    expect(panel.get_by_role("heading", name="Clean order names", exact=True)).to_be_visible()
+
+
+def check_editor_focus_after_poll(context, origin):
+    for width, outcome in ((1540, "restore"), (390, "restore"), (1540, "leave"), (390, "denied")):
+        session = chat(context.request, origin, f"Plan keyboard recovery {width} {outcome}")
+        endpoint = f"/v1/extensions/factory-chat/{session}"
+        page = context.new_page()
+        page.set_viewport_size({"width": width, "height": 1000 if width == 1540 else 844})
+        surface = page.get_by_test_id("factory-chat-side-panel" if width == 1540 else "factory-chat-drawer")
+        draft = "Preserve the selected words in this unsent plan."
+        writes = []
+        reject = True
+
+        def poll(route):
+            nonlocal reject
+            action = route.request.post_data_json
+            if action != {"action": "state"}:
+                writes.append(action)
+                route.abort()
+            elif reject:
+                reject = False
+                route.fulfill(status=503, json={"detail": "Temporary owner poll failure"})
+            elif outcome == "denied":
+                route.fulfill(status=403, json={"detail": "Owner authorization lost"})
+            else:
+                route.continue_()
+
+        def state_response(response):
+            return response.url.endswith(endpoint) and response.request.post_data_json == {"action": "state"}
+
+        try:
+            page.goto(f"/c/{session}")
+            page.get_by_role("button", name="Plan work", exact=True).press("Enter", timeout=18_000)
+            plan = surface.get_by_label("Plan", exact=True)
+            plan.fill(draft)
+            for _ in range(6):
+                plan.press("ArrowLeft")
+            for _ in range(5):
+                plan.press("Shift+ArrowLeft")
+            selection = plan.evaluate("(el) => [el.selectionStart, el.selectionEnd, el.selectionDirection]")
+            assert selection[0] < selection[1]
+            expect(plan).to_be_focused()
+            page.route("**" + endpoint, poll)
+            expect(surface.get_by_role("alert").filter(has_text="Factory status unconfirmed")).to_be_visible(
+                timeout=18_000,
+            )
+            expect(surface).to_be_visible()
+            expect(plan).to_have_count(0)
+            expect(surface.get_by_role("button", name="Save plan")).to_have_count(0)
+            retry = surface.get_by_role("button", name="Retry refresh")
+            expect(retry).to_be_focused()
+            if outcome == "leave":
+                tab = surface.get_by_role("button", name="Plan and runs")
+                tab.click()
+                expect(tab).to_be_focused()
+            with page.expect_response(state_response) as refreshed:
+                retry.press("Enter")
+            assert not reject and not writes
+            if outcome == "denied":
+                assert refreshed.value.status == 403
+                expect(surface).to_have_count(0)
+                expect(plan).to_have_count(0)
+                continue
+            assert refreshed.value.ok
+            expect(plan).to_have_value(draft)
+            if outcome == "restore":
+                expect(plan).to_be_focused()
+                assert plan.evaluate("(el) => [el.selectionStart, el.selectionEnd, el.selectionDirection]") == selection
+            else:
+                expect(plan).not_to_be_focused()
+        finally:
+            page.close()
+
+
+def check_async_chat_mutations(context, origin, factory_root):
+    if str(FACTORY_ROOT) not in sys.path:
+        sys.path.insert(0, str(FACTORY_ROOT))
+    from factory.engine import Controller, QUESTION_ERROR
+    from factory.gitops import git
+
+    request = context.request
+    headers = {"Origin": origin, "X-Omnigent-Factory-Chat": "1"}
+    source = chat(request, origin, "Chat mutation scope")
+    path = f"/v1/extensions/factory-chat/{source}"
+    page = context.new_page()
+    panel = page.get_by_test_id("factory-chat-side-panel")
+
+    def submit(action, **fields):
+        response = request.post(path, headers=headers, data={"action": action, **fields})
+        assert response.ok, (response.status, response.text())
+        return response.json()
+
+    def approve(title, mode):
+        project = submit("stage", plan={
+            "title": title, "goal": "Preserve order totals", "mode": mode, "tasks": [
+                {"key": "totals", "title": "Fix totals", "description": "Keep non-empty totals."},
+            ],
+        })["projects"][0]
+        submit("send", project_id=project["id"], revision=project["revision"])
+        if mode != "plan":
+            submit("pause", project_id=project["id"])
+        return project["id"]
+
+    def fill_intake(source_ref, title, key):
+        panel.get_by_role("button", name="Add intake task").click()
+        form = panel.get_by_role("form", name="Add intake task")
+        form.get_by_label("Source reference").fill(source_ref)
+        form.get_by_label("Task key").fill(key)
+        form.get_by_label("Title", exact=True).fill(title)
+        form.get_by_label("Description").fill("Preserve existing orders.")
+        return form
+
+    try:
+        first, second = "First approved Auto", "Second approved Auto"
+        first_id, second_id = approve(first, "auto"), approve(second, "auto")
+        approve("Approved Plan only", "plan")
+        page.goto(f"/c/{source}")
+        page.get_by_role("button", name="Open plan", exact=True).click(timeout=15_000)
+        picker = panel.get_by_role("combobox", name="Project in this chat")
+
+        def pick(title):
+            picker.click()
+            page.get_by_role("option", name=title, exact=True).click()
+
+        held = []
+        hold = {}
+
+        def hold_response(route):
+            action = route.request.post_data_json
+            if hold and all(action.get(key) == value for key, value in hold.items()):
+                held.append((route, route.fetch() if action["action"] != "answer" else None))
+            else:
+                route.continue_()
+
+        def release(status):
+            assert len(held) == 1 and held[0][1].status == status
+            route, response = held.pop()
+            hold.clear()
+            route.fulfill(response=response)
+
+        def state_response(response):
+            return response.url.endswith(path) and response.request.post_data_json == {"action": "state"}
+
+        page.route("**" + path, hold_response)
+        hold.update(action="intake", project_id=first_id)
+        pick(first)
+        intake = fill_intake("ticket-a", "A accepted task", "names")
+        intake.get_by_role("button", name="Queue task").click()
+        expect(intake.get_by_label("Title", exact=True)).to_be_disabled()
+        pick(second)
+        draft = fill_intake("ticket-b", "B typed while A waits", "names")
+        with page.expect_response(state_response):
+            release(200)
+        expect(panel.get_by_role("heading", name="B typed while A waits")).to_have_count(0)
+        expect(draft.get_by_label("Title", exact=True)).to_have_value("B typed while A waits")
+        expect(picker).to_contain_text(second)
+        draft.get_by_role("button", name="Queue task").click()
+        expect(panel.get_by_role("heading", name="B typed while A waits")).to_be_visible()
+
+        # An older successful response cannot replace the newer snapshot from another project.
+        hold.update(action="intake", project_id=first_id)
+        pick(first)
+        old = fill_intake("ticket-a2", "A second task", "tags")
+        old.get_by_role("button", name="Queue task").click()
+        expect(old.get_by_label("Title", exact=True)).to_be_disabled()
+        pick(second)
+        newer = fill_intake("ticket-b2", "B newer successful task", "tags")
+        newer.get_by_role("button", name="Queue task").click()
+        new_heading = panel.get_by_role("heading", name="B newer successful task")
+        expect(new_heading).to_be_visible()
+        with page.expect_response(state_response):
+            release(200)
+        expect(new_heading).to_be_visible()
+        expect(picker).to_contain_text(second)
+
+        hold.update(action="intake", project_id=first_id)
+        pick(first)
+        failed = fill_intake("github:42", "Rejected source scope", "tags")
+        failed.get_by_role("button", name="Queue task").click()
+        expect(failed.get_by_label("Title", exact=True)).to_be_disabled()
+        pick(second)
+        next_draft = fill_intake("ticket-b3", "B retains its draft after A fails", "tags")
+        release(422)
+        expect(next_draft.get_by_label("Title", exact=True)).to_have_value("B retains its draft after A fails")
+        expect(panel.get_by_role("alert")).to_have_count(0)
+
+        # Put the second project into the same durable question state a live worker records.
+        controller = Controller(factory_root)
+        question = "Which order totals should be preserved?"
+        question_id = "87" * 6
+        with controller.connect(True) as db:
+            run = db.execute("SELECT * FROM runs WHERE project_id=? AND task_key='totals'", (second_id,)).fetchone()
+            base = git(controller.repo, "rev-parse", "demo-base")
+            db.execute("UPDATE runs SET state='needs_you',base_sha=?,error=? WHERE id=?",
+                       (base, QUESTION_ERROR, run["id"]))
+            controller.event(db, run["id"], "question", QUESTION_ERROR, question=question, question_id=question_id,
+                             workspace_sha=base, attempt=run["attempt"], round=run["round"])
+        page.goto(f"/c/{source}?project={second_id}&run={run['id']}")
+        answer = panel.get_by_role("textbox", name=question)
+        answer.fill("Preserve existing non-empty totals.")
+        intake = fill_intake("ticket-after-poll", "Keep the unsent intake task", "poll-draft")
+        intake.get_by_label("Dependency keys").fill("totals")
+        answer.press("End")
+        answer.press("Shift+ArrowLeft")
+        answer_selection = answer.evaluate("(el) => [el.selectionStart, el.selectionEnd]")
+        writes = []
+        reject_poll = True
+
+        def fail_owner_poll(route):
+            nonlocal reject_poll
+            action = route.request.post_data_json
+            if action == {"action": "state"} and reject_poll:
+                reject_poll = False
+                route.fulfill(status=503, json={"detail": "Temporary owner poll failure"})
+                return
+            if action != {"action": "state"}:
+                writes.append(action)
+            route.fallback()
+
+        page.route("**" + path, fail_owner_poll)
+        try:
+            expect(panel.get_by_role("alert").filter(has_text="Factory status unconfirmed")).to_be_visible(
+                timeout=18_000,
+            )
+            expect(answer).to_have_count(0)
+            expect(panel.get_by_role("button", name="Send answer")).to_have_count(0)
+            expect(intake).to_have_count(0)
+            expect(panel.get_by_role("button", name="Add intake task")).to_have_count(0)
+            retry = panel.get_by_role("button", name="Retry refresh")
+            expect(retry).to_be_focused()
+            with page.expect_response(state_response) as retried:
+                retry.press("Enter")
+            assert retried.value.ok and not reject_poll and not writes
+            expect(answer).to_have_value("Preserve existing non-empty totals.")
+            expect(answer).to_be_focused()
+            assert answer.evaluate("(el) => [el.selectionStart, el.selectionEnd]") == answer_selection
+            expect(intake.get_by_label("Title", exact=True)).to_have_value("Keep the unsent intake task")
+            expect(intake.get_by_label("Source reference")).to_have_value("ticket-after-poll")
+            expect(intake.get_by_label("Task key")).to_have_value("poll-draft")
+            expect(intake.get_by_label("Description")).to_have_value("Preserve existing orders.")
+            expect(intake.get_by_label("Dependency keys")).to_have_value("totals")
+        finally:
+            page.unroute("**" + path, fail_owner_poll)
+
+        hold.update(action="answer", question_id=question_id)
+        panel.get_by_role("button", name="Send answer").click()
+        expect(answer).to_be_disabled()
+        pick(first)
+        pick(second)
+        expect(answer).to_be_disabled()
+        assert len(held) == 1 and held[0][1] is None
+        held.pop()[0].continue_()
+        hold.clear()
+        expect(answer).to_have_count(0)
+        accepted = controller.detail(run["id"])
+        assert any(event["kind"] == "answer" and
+                   event["data"]["answer"] == "Preserve existing non-empty totals." for event in accepted["events"])
+
+        # Use the real owner-scoped bridge with a synthetic account catalog. No provider is called.
+        with controller.connect(True) as db:
+            current = controller.row(db, "runs", run["id"])
+            db.execute("UPDATE runs SET state='needs_you',error=? WHERE id=?",
+                       ("Synthetic subscription limit", run["id"]))
+            controller.event(db, run["id"], "account_pause", "Synthetic subscription limit",
+                             route_id="included", attempt=current["attempt"], round=current["round"],
+                             workspace_sha=base, stage="build")
+        reject_account_poll = False
+        account_writes = []
+
+        def checkpoint_state(route):
+            nonlocal reject_account_poll
+            action = route.request.post_data_json
+            if action.get("action") == "account_resume":
+                account_writes.append(action)
+                route.abort()
+                return
+            if action != {"action": "state"}:
+                route.fallback()
+                return
+            if reject_account_poll:
+                reject_account_poll = False
+                route.fulfill(status=503, json={"detail": "Temporary checkpoint poll failure"})
+                return
+            response = route.fetch()
+            assert response.ok
+            payload = response.json()
+            payload["accounts"] = {"accounts": [
+                {"id": "included", "label": "Fixture subscription", "kind": "subscription",
+                 "status": "connected", "limit_status": "reported", "limits": []},
+                {"id": "synthetic-paid", "label": "Fixture paid route", "kind": "paid",
+                 "status": "available", "limit_status": "reported", "limits": []},
+            ]}
+            route.fulfill(response=response, json=payload)
+
+        page.route("**" + path, checkpoint_state)
+        try:
+            page.goto(f"/c/{source}?project={second_id}&run={run['id']}")
+            account_picker = panel.get_by_role("combobox", name="Resume using")
+            account_picker.click()
+            page.get_by_role("option", name="Fixture paid route · Billed", exact=True).click()
+            budget = panel.get_by_role("spinbutton", name="Approved spend cap (USD cents)")
+            budget.fill("137")
+            reject_account_poll = True
+            expect(panel.get_by_role("alert").filter(has_text="Factory status unconfirmed")).to_be_visible(
+                timeout=18_000,
+            )
+            expect(account_picker).to_have_count(0)
+            expect(budget).to_have_count(0)
+            expect(panel.get_by_role("button", name="Approve cap and resume")).to_have_count(0)
+            with page.expect_response(state_response) as retried:
+                panel.get_by_role("button", name="Retry refresh").click()
+            assert retried.value.ok and not reject_account_poll and not account_writes
+            expect(account_picker).to_contain_text("Fixture paid route")
+            expect(budget).to_have_value("137")
+            expect(panel.get_by_role("button", name="Approve cap and resume")).to_be_visible()
+            assert not account_writes
+        finally:
+            page.unroute("**" + path, checkpoint_state)
+    finally:
+        page.close()
+
+
+def smoke(checkout, output, *, mutations_only=False, work_list_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -116,6 +686,17 @@ def smoke(checkout, output):
             request = context.request
             auth = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert auth.ok, auth.status
+            if not mutations_only:
+                check_mobile_work_list(browser, context, base)
+            if work_list_only:
+                browser.close()
+                return
+            check_editor_focus_after_poll(context, base)
+            check_async_chat_mutations(context, base, root / "factory")
+            if mutations_only:
+                browser.close()
+                print("Verified held native intake responses and a pending worker answer.")
+                return
             source = chat(request, base, "Fix empty order totals")
             page = context.new_page()
             page.goto(f"/c/{source}")
@@ -157,6 +738,13 @@ def smoke(checkout, output):
             assert request.get(items_path).json()["data"] == items_before
             screenshot(page, output / "chat-desktop-discuss.png")
 
+            project_page = context.new_page()
+            project_page.goto(f"/extensions/jomak.factory-board/home?project={state['id']}")
+            project_surface = project_page.get_by_test_id("factory-board-surface")
+            expect(project_surface.get_by_role("heading", name=state["title"], exact=True)).to_be_visible()
+            project_page.close()
+            check_replay_actions(context, state, run, output)
+
             mobile = browser.new_context(
                 base_url=base, storage_state=context.storage_state(),
                 viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True,
@@ -166,13 +754,38 @@ def smoke(checkout, output):
             expect(phone.get_by_test_id("factory-chat-phase")).to_have_text(
                 re.compile(r"Draft ready · Verified [0-9a-f]{12}"),
             )
-            phone.get_by_role("button", name="Run details").click()
+            cockpit = phone.get_by_test_id("factory-chat-cockpit")
+            title = cockpit.get_by_text(state["title"], exact=True)
+            phase = cockpit.get_by_test_id("factory-chat-phase")
+            discuss = cockpit.get_by_role("button", name="Discuss in chat")
+            trigger = cockpit.get_by_role("button", name="Run details")
+            for text in (title, phase):
+                expect(text).to_be_visible()
+                assert text.evaluate("node => node.scrollWidth <= node.clientWidth + 1"), (
+                    "The mobile receipt must show its entire title and phase"
+                )
+            phase_box = phase.bounding_box()
+            assert phase_box
+            for action in (discuss, trigger):
+                expect(action).to_be_visible()
+                action_box = action.bounding_box()
+                assert action_box and action_box["y"] >= phase_box["y"] + phase_box["height"]
+            screenshot(phone, output / "chat-mobile-collapsed-receipt.png")
+            trigger.focus()
+            trigger.press("Enter")
             drawer = phone.get_by_test_id("factory-chat-drawer")
             settled_mobile_drawer(phone, drawer)
             expect(drawer.get_by_text("Independent checks passed", exact=False)).to_be_visible()
             screenshot(phone, output / "chat-mobile-receipt.png")
-            drawer.get_by_role("button", name="Close", exact=True).click()
+            close_button = drawer.get_by_role("button", name="Close", exact=True)
+            expect(close_button).to_be_focused()
+            phone.keyboard.press("Shift+Tab")
+            assert drawer.evaluate("panel => panel.contains(document.activeElement)")
+            phone.keyboard.press("Tab")
+            expect(close_button).to_be_focused()
+            phone.keyboard.press("Escape")
             expect(drawer).to_have_attribute("data-state", "closed")
+            expect(trigger).to_be_focused()
 
             plan_only = chat(request, base, "Plan-only order change")
             phone.goto(f"/c/{plan_only}")
@@ -194,6 +807,10 @@ def smoke(checkout, output):
                 plans = {task["key"]: task["run"] for task in project["tasks"]}
                 assert plans["tags"]["pr"]["base"] == plans["totals"]["pr"]["head"]
                 assert plans["tags"]["base_sha"] == plans["totals"]["candidate_sha"]
+                if mode == "Stacked draft PRs":
+                    check_source_keyboard_navigation(context, base, source_id, project)
+
+            manual_auto_intake(request, base, page, side)
 
             collaboration = chat(request, base, "Investigate order changes")
             page.goto(f"/c/{collaboration}")
@@ -211,12 +828,17 @@ def smoke(checkout, output):
             expect(thread.get_by_text("Use the independent verifier for each example.")).to_be_visible()
             screenshot(page, output / "chat-desktop-board.png")
             browser.close()
-    print("Actual Omnigent passed same-chat handoff and discussion draft, exact-commit evidence, all four modes, mobile, and board collaboration.")
+    print("Actual Omnigent passed same-chat handoff and discussion draft, exact-commit evidence, "
+          "all four modes, manual Auto intake, mobile, and board collaboration.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    filters = parser.add_mutually_exclusive_group()
+    filters.add_argument("--mutations-only", action="store_true")
+    filters.add_argument("--work-list-only", action="store_true")
     args = parser.parse_args()
-    smoke(args.checkout.resolve(), args.output.resolve())
+    smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only,
+          work_list_only=args.work_list_only)

@@ -19,6 +19,8 @@ from unittest.mock import patch
 import httpx
 from playwright.sync_api import expect, sync_playwright
 
+from smoke_mobile_errors import check_source_errors
+from smoke_pr_observations import check_pr_observations
 from smoke_real_omnigent import free_port, readiness, service
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -139,14 +141,149 @@ def source_receipt(fallback_id, candidate=HEAD_SHA):
             "run": {
                 "id": "d" * 12, "title": FACTORY_TITLE, "state": "draft", "round": 0,
                 "candidate_sha": candidate, "base_sha": BASE_SHA,
-                "pr": {"number": 42, "url": PR_URL, "review_session_id": fallback_id,
+                "pr": {"number": 42, "url": PR_URL, "is_draft": True, "review_session_id": fallback_id,
                        "commit": candidate, "ci": "passed"},
                 "events": [{"kind": "verification", "message": "Independent checks recorded",
-                            "data": {"candidate_sha": candidate, "passed": True,
+                            "data": {"base_sha": BASE_SHA, "candidate_sha": candidate, "passed": True,
                                      "candidate": [{"name": "Fixture orders check", "code": 0}]}}],
             },
         }],
     }
+
+
+def check_pinned_run_on_poll(page, source, projects):
+    original = projects[source]
+    project = {**original[0], "title": "Pinned run selection"}
+    task = project["tasks"][0]
+    first = {**task["run"], "title": "Build order totals", "state": "build",
+             "candidate_sha": None, "pr": None, "events": []}
+    second = {**first, "id": "2" * 12, "title": "Check order tags"}
+    project["tasks"] = [{**task, "run": first}, {**task, "key": "tags", "run": second}]
+    projects[source] = [project]
+    cockpit = page.get_by_test_id("factory-chat-cockpit")
+    phase = cockpit.get_by_test_id("factory-chat-phase")
+    details = cockpit.get_by_role("button", name="Run details", exact=True)
+    row = cockpit.locator(f'#factory-work-{source}-{project["id"]}-{second["id"]}')
+    path = f"/c/{source}?project={project['id']}&run="
+    viewport = page.viewport_size
+    try:
+        for mobile in (False, True):
+            second["state"] = "queued"
+            page.set_viewport_size({"width": 390 if mobile else 1500, "height": 900})
+            page.goto(f"/c/{source}")
+            expect(phase).to_have_text("Building")
+            details.press("Enter")
+            panel = page.get_by_test_id("factory-chat-drawer" if mobile else "factory-chat-side-panel")
+            expect(panel.get_by_role("heading", name=first["title"], exact=True)).to_be_visible()
+            second["state"] = "needs_you"
+            # Seeing this change on the work row proves a genuine owner-state poll completed.
+            expect(row).to_contain_text("Needs your input", timeout=12_000)
+            expect(phase).to_have_text("Building")
+            expect(panel.get_by_role("heading", name=second["title"], exact=True)).to_have_count(0)
+            expect(page).to_have_url(re.compile(re.escape(path + first["id"]) + "$"))
+
+            def close():
+                if mobile:
+                    page.keyboard.press("Escape")
+                    expect(panel).to_have_attribute("data-state", "closed")
+                else:
+                    panel.get_by_role("button", name="Close Factory plan").press("Enter")
+                    expect(panel).to_have_count(0)
+
+            close()
+            expect(details).to_be_focused()
+            expect(phase).to_have_text("Building")
+            page.reload()
+            expect(panel.get_by_role("heading", name=first["title"], exact=True)).to_be_visible()
+            close()
+            cockpit.locator("summary").press("Enter")
+            row.press("Enter")
+            expect(phase).to_have_text("Needs your input")
+            expect(panel.get_by_role("heading", name=second["title"], exact=True)).to_be_visible()
+            expect(page).to_have_url(re.compile(re.escape(path + second["id"]) + "$"))
+            close()
+            expect(row).to_be_focused()
+            if mobile:
+                for target in (first, second) * 6:
+                    trigger = cockpit.locator(f'#factory-work-{source}-{project["id"]}-{target["id"]}')
+                    trigger.press("Enter")
+                    expect(panel.get_by_role("heading", name=target["title"], exact=True)).to_be_visible()
+                    expect(page).to_have_url(re.compile(re.escape(path + target["id"]) + "$"))
+                    close()
+                    expect(trigger).to_be_focused()
+            page.goto(f"/c/{source}")
+            expect(phase).to_have_text("Needs your input")
+    finally:
+        projects[source] = original
+        if viewport:
+            page.set_viewport_size(viewport)
+
+
+def check_source_targets(page, source, projects, fallback_id):
+    project = projects[source][0]
+    first = project["tasks"][0]["run"]
+    sibling = source_receipt(fallback_id, "2" * 40)["tasks"][0]
+    sibling["key"] = "sibling"
+    sibling["run"].update(id="2" * 12, title="Verified sibling")
+    other = source_receipt(fallback_id, "3" * 40)
+    other.update(id="3" * 12, title="Other verified project")
+    other["tasks"][0]["run"].update(id="4" * 12, title="Other verified run")
+    project["tasks"].append(sibling)
+    projects[source].append(other)
+    cockpit = page.get_by_test_id("factory-chat-cockpit")
+    panel = page.get_by_test_id("factory-chat-side-panel")
+    try:
+        for query, message in (
+            (f"project={project['id']}&run={'0' * 12}", "Selected run unavailable"),
+            (f"project={project['id']}&run={other['tasks'][0]['run']['id']}", "Selected run unavailable"),
+            (f"project={project['id']}&run=", "Selected run unavailable"),
+            (f"project={project['id']}&run=invalid", "Selected run unavailable"),
+            (f"project={project['id']}&run={first['id']}&run={sibling['run']['id']}", "Selected run unavailable"),
+            ("project=bad", "Selected project unavailable"),
+            (f"project=&run={first['id']}", "Selected project unavailable"),
+            (f"project={'0' * 12}", "Selected project unavailable"),
+            (f"run={'0' * 12}", "Selected run unavailable"),
+        ):
+            page.goto(f"/c/{source}?{query}")
+            expect(panel.get_by_text(message, exact=True)).to_be_visible()
+            expect(panel.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+            expect(panel.get_by_text("Independent checks passed", exact=False)).to_have_count(0)
+            panel.get_by_role("button", name="Close Factory plan").click()
+            expect(cockpit.get_by_text(message, exact=True)).to_be_visible()
+            for label in ("Open review", "Discuss in chat", "Run details"):
+                expect(cockpit.get_by_role("button", name=label, exact=True)).to_have_count(0)
+            expect(cockpit.get_by_test_id("factory-chat-phase")).to_have_count(0)
+            expect(cockpit.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+
+        for query, run in (
+            (f"?project={project['id']}&run={first['id']}", first),
+            (f"?run={other['tasks'][0]['run']['id']}", other["tasks"][0]["run"]),
+            (f"?project={project['id']}", sibling["run"]),
+            ("", sibling["run"]),
+        ):
+            page.goto(f"/c/{source}{query}")
+            if query:
+                expect(panel.get_by_role("heading", name=run["title"], exact=True).last).to_be_visible()
+                panel.get_by_role("button", name="Close Factory plan").click()
+            expect(cockpit.get_by_test_id("factory-chat-phase")).to_have_text(
+                "Draft ready · Verified " + run["candidate_sha"][:12])
+            expect(cockpit.get_by_role("button", name="Open review", exact=True)).to_be_visible()
+            expect(cockpit.get_by_role("button", name="Discuss in chat", exact=True)).to_be_visible()
+        # An older blocked run outranks a later verified draft in the compact default.
+        first["state"] = "stale"
+        page.goto(f"/c/{source}")
+        expect(cockpit.get_by_test_id("factory-chat-phase")).to_have_text("Base changed")
+        expect(cockpit.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+        expect(cockpit.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
+        page.goto(f"/c/{source}?project={project['id']}&run={sibling['run']['id']}")
+        panel.get_by_role("button", name="Close Factory plan").click()
+        expect(cockpit.get_by_test_id("factory-chat-phase")).to_have_text(
+            "Draft ready · Verified " + sibling["run"]["candidate_sha"][:12])
+        expect(cockpit.get_by_role("button", name="Open review", exact=True)).to_be_visible()
+    finally:
+        first["state"] = "draft"
+        project["tasks"].remove(sibling)
+        projects[source].remove(other)
 
 
 def wait_host(client, process):
@@ -247,6 +384,8 @@ def smoke(checkout, output):
             session_id = create_chat("Factory native PR review")
             source_id = create_chat("Original Factory planning chat")
             stale_id = create_chat("Original control with stale PR evidence")
+            observed_source = create_chat("Factory draft with changing forge state")
+            projects[observed_source] = [source_receipt(session_id)]
             projects[source_id] = [source_receipt(session_id)]
             projects[stale_id] = [source_receipt(session_id, "e" * 40)]
             spool = data / "spool"
@@ -282,6 +421,52 @@ def smoke(checkout, output):
                     expect(page.get_by_text("orders.py", exact=True).first).to_be_visible(timeout=20_000)
                     expect(page.get_by_text("return 0", exact=True)).to_be_visible()
                     page.screenshot(path=output / "omnigent-native-pr-changes.png")
+
+                    check_source_errors(context, observed_source)
+                    check_pr_observations(page, observed_source, projects[observed_source][0], PR_URL, HEAD_SHA, BASE_SHA, source_id)
+                    check_pinned_run_on_poll(page, source_id, projects)
+                    check_source_targets(page, source_id, projects, session_id)
+
+                    # The latest observation governs, including when an older green record
+                    # already exists for the current pair and only the base has changed.
+                    run = projects[source_id][0]["tasks"][0]["run"]
+                    exact = run["events"][0]
+                    old_base = {**exact, "data": {**exact["data"], "base_sha": "9" * 40}}
+                    run["events"] = [exact, old_base]
+                    page.goto(f"/c/{source_id}")
+                    activity = page.locator('[aria-label="Factory activity"]')
+                    expect(activity.get_by_test_id("factory-chat-phase")).to_have_text("Draft ready")
+                    expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
+                    expect(activity.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+                    expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+                    activity.get_by_role("button", name="Run details", exact=True).click()
+                    details = page.get_by_test_id("factory-chat-side-panel")
+                    expect(details.get_by_text("Independent checks passed", exact=False)).to_have_count(0)
+                    expect(details.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+                    run["events"].append({**exact, "data": {**exact["data"], "passed": False}})
+                    page.reload()
+                    expect(activity.get_by_test_id("factory-chat-phase")).to_have_text("Draft ready")
+                    expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
+                    run["events"].append(exact)
+                    page.reload()
+                    expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_be_visible()
+
+                    # A fresh chat also sees branch movement already recorded by Factory,
+                    # without requiring the operator to open a native GitHub tab first.
+                    pr = run["pr"]
+                    for moved in ({"commit": "8" * 40}, {"base_sha": "9" * 40}):
+                        run["pr"] = {**pr, **moved, "ci": "pending"}
+                        page.reload()
+                        expect(activity.get_by_test_id("factory-chat-phase")).to_have_text(
+                            "PR changed after verification"
+                        )
+                        for label in ("Open review", "Discuss in chat"):
+                            expect(activity.get_by_role("button", name=label, exact=True)).to_have_count(0)
+                        expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+                        activity.get_by_role("button", name="Run details", exact=True).click()
+                        expect(details.get_by_text("Independent checks passed", exact=False)).to_have_count(0)
+                        expect(details.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+                    run["pr"] = pr
 
                     # The preconfigured review chat must not preempt the source
                     # chat's owner-authenticated native review.

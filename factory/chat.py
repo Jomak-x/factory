@@ -9,7 +9,7 @@ RUN_FIELDS = (
     "session_url", "attempt", "created_at", "worker_fence",
 )
 PR_FIELDS = (
-    "url", "number", "title", "state", "base", "base_sha", "head", "commit", "ci",
+    "url", "number", "title", "state", "is_draft", "base", "base_sha", "head", "commit", "ci",
     "review_session_id", "review_session_url", "review_error",
 )
 EVENT_FIELDS = (
@@ -76,6 +76,10 @@ class ChatFactory:
             self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
                             request_id=request_id)
 
+    def intake(self, project_id, source, task):
+        self.project(project_id)
+        return self.svc.receive(project_id, source, task)
+
     def action(self, action, project_id, revision=None, run_id=None, **options):
         project = self.project(project_id, run_id)
         if action == "send":
@@ -123,7 +127,7 @@ class ChatFactory:
         now = time.time()
         with self.svc.connect() as db:
             rows = db.execute("""SELECT * FROM projects WHERE source_session=?
-                ORDER BY rowid DESC LIMIT 8""", (self.chat_id,))
+                ORDER BY rowid DESC""", (self.chat_id,))
             for row in rows:
                 project = decode(row, "tasks", "chat_snapshot")
                 expires = deadline(project)

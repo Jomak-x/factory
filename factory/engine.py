@@ -792,7 +792,9 @@ class Controller:
                     raise Conflict("Create a new plan to restart a completed project")
                 if run["pr"] and project["required_ci"] and run["candidate_sha"] == run["pr"]["commit"]:
                     reservation = self.ci_repair_reservation(db, run, project)
-                    if reservation and reservation["reservation_only"]:
+                    if reservation:
+                        if not reservation["reservation_only"]:
+                            raise Conflict("The legacy CI repair outcome is unknown. Approve a follow-up plan to retry.")
                         dispatch_id = self.last_ci_repair_dispatch(db, run, reservation["idx"])
                         if not self.can_continue_ci_repair(db, run, dispatch_id):
                             raise Conflict("The CI repair outcome is unknown. Approve a follow-up plan to retry.")
@@ -1219,59 +1221,14 @@ class Controller:
                             profile=project["profile"], profile_signature=project["profile_signature"],
                             checks_sha256=project["approved_checks_sha256"] or (snapshot or {}).get("checks_sha256"))
         elif stage == "build":
-            reservation_id = last_dispatch = None
-            may_dispatch = True
+            reservation_id = None
             if project["required_ci"] and run["pr"] and run["pr"].get("ci") == "failed" and (
                 run["candidate_sha"] == run["pr"]["commit"]
             ):
                 with self.publish_guard:
-                    if self.interrupted(run):
-                        raise Interrupted()
-                    with self.connect() as db:
-                        reservation = self.ci_repair_reservation(db, run, project)
-                        if reservation and reservation["reservation_only"]:
-                            reservation_id = reservation["idx"]
-                            last_dispatch = self.last_ci_repair_dispatch(db, run, reservation_id)
-                            may_dispatch = self.can_continue_ci_repair(db, run, last_dispatch)
-                    if reservation is None:
-                        message = "Missing the required CI repair receipt for this attempt and commit"
-                        self.update(run, "ci_blocked", message, fields={"state": "needs_you", "error": message},
-                                    stage_project=project)
-                        return
-                    receipt = self.observe_ci(run, project)
-                    if self.interrupted(run):
-                        raise Interrupted()
-                    if (project["routing"] and run["repair_round"] is None
-                            and (reservation_id is None or may_dispatch)):
-                        repeated = repeated_failed_check(run["pr"], receipt)
-                        if repeated:
-                            self.update(run, "ci_model_repair", "Two required check runs failed on the same candidate",
-                                        fields={"pr": json_dump(receipt), "repair_round": run["round"],
-                                                "repair_attempt": run["attempt"]},
-                                        candidate_sha=run["candidate_sha"], round=run["round"],
-                                        attempt=run["attempt"], check_runs=repeated, stage_project=project)
-                            return
-                    if receipt != run["pr"] or receipt["ci"] != "failed":
-                        fields = {"state": "awaiting_ci"}
-                        if receipt["ci"] in ("pending", "missing", "blocked", "infra"):
-                            fields["pr"] = json_dump(receipt)
-                        retired = {}
-                        if reservation_id is not None and last_dispatch is None:
-                            fields["round"] = run["round"] - 1
-                            if run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"]:
-                                fields.update(repair_round=None, repair_attempt=None)
-                            retired["retired_reservation_id"] = reservation_id
-                        recorded = self.update(run, "ci_wait", "Required CI changed before repair dispatch",
-                                               fields=fields, ci_required=True, candidate_sha=run["candidate_sha"],
-                                               stage_project=project, **retired)
-                        if recorded:
-                            self.github_wakeup.set()
-                        return
-                    if reservation_id is not None and not may_dispatch:
-                        message = "A required CI repair already started without a confirmed outcome"
-                        self.update(run, "ci_blocked", message, fields={"state": "needs_you", "error": message},
-                                    stage_project=project, ci_required=True, candidate_sha=run["candidate_sha"])
-                        return
+                    reservation_id = self.recheck_ci_repair(run, project)
+                if reservation_id is None:
+                    return
             route = self.parallel_builder_route(run, project)
             if route is not None and self.interrupted(run, stage_project=project):
                 raise Interrupted()
@@ -1426,7 +1383,10 @@ class Controller:
                     if managed:
                         options["capture_interrupted"] = lambda: self.takeover_requested(run)
                     if ci_repair_reservation is not None:
-                        ci_repair_dispatch = self.record_ci_repair_dispatch(run, project, ci_repair_reservation)
+                        with self.publish_guard:
+                            if self.recheck_ci_repair(run, project) != ci_repair_reservation:
+                                return
+                            ci_repair_dispatch = self.record_ci_repair_dispatch(run, project, ci_repair_reservation)
                     result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
                     if stage_project is not None and cancel():
@@ -1753,11 +1713,63 @@ class Controller:
         return db.execute("""SELECT 1 FROM events WHERE run_id=? AND idx>?
             AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
             AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha')=?
-            AND (kind='answer' OR (kind='account_resume' AND json_extract(data,'$.stage')='build')
-                OR (kind='ci_repair_interrupted' AND json_extract(data,'$.dispatch_id')=?))
+            AND (kind='answer' OR (kind='account_resume' AND json_extract(data,'$.stage')='build'))
             LIMIT 1""", (
-            run["id"], dispatch_id, run["attempt"], run["round"], run["base_sha"], run["candidate_sha"], dispatch_id,
+            run["id"], dispatch_id, run["attempt"], run["round"], run["base_sha"], run["candidate_sha"],
         )).fetchone() is not None
+
+    def recheck_ci_repair(self, run, project):
+        if self.interrupted(run):
+            raise Interrupted()
+        with self.connect() as db:
+            reservation = self.ci_repair_reservation(db, run, project)
+            tracked = reservation is not None and reservation["reservation_only"]
+            dispatch_id = self.last_ci_repair_dispatch(db, run, reservation["idx"]) if tracked else None
+            may_dispatch = tracked and self.can_continue_ci_repair(db, run, dispatch_id)
+        if reservation is None:
+            message = "Missing the required CI repair receipt for this attempt and commit"
+            self.update(run, "ci_blocked", message, fields={"state": "needs_you", "error": message},
+                        stage_project=project)
+            return None
+
+        receipt = self.observe_ci(run, project)
+        if self.interrupted(run):
+            raise Interrupted()
+        if may_dispatch and (repeated := repeated_failed_check(run["pr"], receipt)):
+            if dispatch_id is not None:
+                self.update(run, "ci_repair_refreshed", "Refreshed the failed check for the approved repair",
+                            fields={"pr": json_dump(receipt)}, candidate_sha=run["candidate_sha"],
+                            round=run["round"], attempt=run["attempt"], check_runs=repeated, stage_project=project)
+                return None
+            if project["routing"] and run["repair_round"] is None:
+                self.update(run, "ci_model_repair", "Two required check runs failed on the same candidate",
+                            fields={"pr": json_dump(receipt), "repair_round": run["round"],
+                                    "repair_attempt": run["attempt"]},
+                            candidate_sha=run["candidate_sha"], round=run["round"],
+                            attempt=run["attempt"], check_runs=repeated, stage_project=project)
+                return None
+        if receipt != run["pr"] or receipt["ci"] != "failed":
+            fields = {"state": "awaiting_ci"}
+            if receipt["ci"] in ("pending", "missing", "blocked", "infra"):
+                fields["pr"] = json_dump(receipt)
+            retired = {}
+            if tracked and dispatch_id is None:
+                fields["round"] = run["round"] - 1
+                if run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"]:
+                    fields.update(repair_round=None, repair_attempt=None)
+                retired["retired_reservation_id"] = reservation["idx"]
+            if self.update(run, "ci_wait", "Required CI changed before repair dispatch",
+                           fields=fields, ci_required=True, candidate_sha=run["candidate_sha"],
+                           stage_project=project, **retired):
+                self.github_wakeup.set()
+            return None
+        if not may_dispatch:
+            message = ("A required CI repair already started without a confirmed outcome. Approve a follow-up plan."
+                       if tracked else "The legacy CI repair outcome is unknown. Approve a follow-up plan.")
+            self.update(run, "ci_blocked", message, fields={"state": "needs_you", "error": message},
+                        stage_project=project, ci_required=True, candidate_sha=run["candidate_sha"])
+            return None
+        return reservation["idx"]
 
     def record_ci_repair_dispatch(self, run, project, reservation_id):
         with self.connect(True) as db:
@@ -1766,7 +1778,7 @@ class Controller:
                 raise Interrupted()
             reservation = self.ci_repair_reservation(db, current, project)
             dispatch_id = self.last_ci_repair_dispatch(db, run, reservation_id)
-            if (reservation is None or reservation["idx"] != reservation_id
+            if (reservation is None or not reservation["reservation_only"] or reservation["idx"] != reservation_id
                     or not self.can_continue_ci_repair(db, run, dispatch_id)):
                 raise Conflict("A required CI repair already started without a confirmed outcome")
             self.event(db, run["id"], "ci_repair_dispatched", "Admitted the required CI repair to the builder",

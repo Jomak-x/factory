@@ -1,19 +1,23 @@
 import json
 from pathlib import Path
+import threading
 import time
 import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from fastapi.testclient import TestClient
+
 from factory.accounts import AccountPause, AccountRoutes
+from factory.app import make_app
 from factory.board_workflow import BoardWorkflow
 from factory.chat import ChatFactory
 from factory.collaboration import Collaboration
 from factory import demo
 from factory.engine import Conflict, Controller
-from factory.gitops import execute, git
+from factory.gitops import Interrupted, execute, git
 from factory.live import FactoryLive, GitHubApp, GitHubError
 from factory.profiles import Profiles
 from factory.required_ci import check_receipt, combined_state, repeated_failed_check, required_checks
@@ -197,6 +201,62 @@ class RequiredCILifecycleTests(TestCase):
 
     def fail_ci(self):
         self.forge.report = lambda commit: [check_run(commit, conclusion="failure")]
+
+    def test_first_draft_proof_refreshes_during_another_projects_build(self):
+        self.approve()
+        first = self.run_row()
+        second = self.controller.create({
+            "title": "A separate approved plan", "goal": "Normalize tags", "mode": "pr",
+            "tasks": [{**demo.TASKS[2], "depends": []}],
+        })
+        self.controller.project_action(second["id"], "approve", 1)
+        second_task, = self.controller.state()["projects"][0]["tasks"]
+        second_run_id = second_task["run"]["id"]
+        build_started, release_build, proof_ready = threading.Event(), threading.Event(), threading.Event()
+
+        def build(*args, **kwargs):
+            build_started.set()
+            release_build.wait(10)
+            raise Interrupted()
+
+        def report(commit):
+            pending = {"status": "queued", "conclusion": None} if not build_started.is_set() else {}
+            return [check_run(commit, **pending)]
+
+        sync = self.controller.merge_or_sync
+
+        def record_sync(run_id, action, **kwargs):
+            result = sync(run_id, action, **kwargs)
+            if run_id == first["id"] and self.controller.detail(run_id)["run"]["state"] == "draft":
+                proof_ready.set()
+            return result
+
+        self.live.build = build
+        self.forge.report = report
+        self.controller.record_worker_runtime("fixture-runtime", clean=True)
+        password = "local-fixture-owner-password"
+        with (
+            patch.dict("os.environ", FACTORY_USER="factory", FACTORY_PASSWORD=password, FACTORY_STAGE_TOKEN=""),
+            patch("factory.app.Controller", return_value=self.controller),
+            patch("factory.live.FactoryLive", return_value=self.live),
+            patch("factory.engine.GITHUB_SYNC_INTERVAL", 0.05),
+            patch.object(self.live, "worker_runtime_fingerprint", return_value="fixture-runtime"),
+            patch.object(self.live, "clean_orphan_containers"),
+            patch.object(self.controller, "merge_or_sync", side_effect=record_sync),
+        ):
+            app = make_app(self.controller.root, config={"live": {"fixture": True}}, fixture_model=True)
+            with TestClient(app) as client:
+                try:
+                    self.assertTrue(build_started.wait(5), "The other project never started building")
+                    self.assertTrue(proof_ready.wait(3), "The first draft waited for the other build to finish")
+                    response = client.get(f"/api/runs/{first['id']}", auth=("factory", password))
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json()["run"]["pr"]["commit"], first["candidate_sha"])
+                    self.assertEqual(response.json()["run"]["pr"]["ci"], "passed")
+                    self.assertEqual(self.controller.detail(second_run_id)["run"]["state"], "build")
+                    self.assertEqual(self.forge.writes, ["POST"])
+                finally:
+                    release_build.set()
 
     def configure_independent_subscriptions(self, *, pin_roles=False):
         used = {"codex-primary": 20, "codex-backup": 20}

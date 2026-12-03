@@ -208,19 +208,24 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                         LOGGER.exception("Factory investigation worker could not advance")
                     service.halt.wait(1)
 
-            thread = threading.Thread(target=service.loop, daemon=True, name="factory-worker")
-            scout = threading.Thread(target=investigations, daemon=True, name="factory-investigations")
+            threads = [
+                threading.Thread(target=service.loop, daemon=True, name="factory-worker"),
+                threading.Thread(target=investigations, daemon=True, name="factory-investigations"),
+            ]
+            if live:
+                threads.append(threading.Thread(target=service.github_loop, daemon=True, name="factory-github"))
             if worker:
-                thread.start()
-                scout.start()
+                for thread in threads:
+                    thread.start()
             try:
                 yield
             finally:
                 service.halt.set()
                 service.wakeup.set()
+                service.github_wakeup.set()
                 if worker:
-                    await asyncio.to_thread(thread.join)
-                    await asyncio.to_thread(scout.join)
+                    for thread in threads:
+                        await asyncio.to_thread(thread.join)
                 await asyncio.to_thread(service.accounts.close)
                 await asyncio.to_thread(service.telemetry.close)
                 if live:

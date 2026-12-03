@@ -1,0 +1,211 @@
+"""Exercise scheduling with real Git and SQLite and synthetic account routes."""
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from factory import demo
+from factory.accounts import AccountRoutes
+from factory.engine import Conflict, Controller
+from factory.gitops import WorkerFenceError, git
+from factory.profiles import Profiles
+from test_parallel_verification import OfflineLive
+
+
+class BuilderGate:
+    def __init__(self, error=None):
+        self.error = error
+        self.started = Event()
+        self.release = Event()
+        self.cancel = None
+        self.route = None
+
+
+class BuildLive(OfflineLive):
+    def __init__(self, repo, *, enabled=True):
+        super().__init__(repo, parallel=True)
+        self.parallel_builds = enabled
+        self.gates = {}
+
+    def build(self, work, task, prompt, interrupted, *, account=None, on_session=None, **options):
+        gate = self.gates.get(task["key"])
+        if gate:
+            gate.cancel = interrupted
+            gate.route = account.route.id if account else None
+            gate.started.set()
+            if not gate.release.wait(10):
+                raise RuntimeError("Fixture builder release did not arrive")
+            if gate.error:
+                raise gate.error
+        return super().build(work, task, prompt, interrupted, **options)
+
+
+class ParallelBuildTests(TestCase):
+    def start(self, *, enabled=True):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        seed = Controller(root)
+        seed.telemetry.close()
+        self.live = BuildLive(seed.repo, enabled=enabled)
+        profiles = Profiles({"profiles": {"primary": {}, "backup": {}, "unbound": {}}})
+        self.controller = Controller(root, self.live, profiles=profiles)
+        self.controller.prepare_verification_storage()
+        self.callers = ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(self.shutdown)
+        routes = [
+            {
+                "id": route, "label": route, "kind": "subscription", "agent_id": "shared-split-agent",
+                "user_id": f"user-{route}", "workspace_id": f"workspace-{route}",
+                "codex_broker": {
+                    "credential_directory": str(root / f"credentials-{route}"),
+                    "image": "sha256:" + "a" * 64, "network": f"fixture-{route}",
+                    "egress_proxy": f"http://10.213.{index}.2:3128", "overage_disabled": True,
+                },
+            }
+            for index, route in enumerate(("primary", "backup"), start=77)
+        ]
+        self.controller.accounts = AccountRoutes(
+            {"default": "primary", "routes": routes}, broker_probe=lambda *_: None,
+        )
+        self.controller.routing_receipt = lambda profile: (
+            None if profile == "unbound" else {"roles": {"builder": {"route": profile}}}
+        )
+
+        def bind(run):
+            with self.controller.connect() as db:
+                project = self.controller.row(db, "projects", run["project_id"])
+            routing = project["routing"]
+            if routing:
+                route_id = routing["roles"]["builder"]["route"]
+                return SimpleNamespace(route=self.controller.accounts.routes[route_id])
+            return None
+
+        self.controller.account_binding = bind
+
+    def shutdown(self):
+        self.controller.halt.set()
+        for gate in self.live.gates.values():
+            gate.release.set()
+        self.callers.shutdown(wait=True)
+        self.controller.close_verification()
+        self.controller.telemetry.close()
+
+    def approve(self, index, profile):
+        tasks = [{**demo.TASKS[index], "depends": []}]
+        project = self.controller.create(
+            {"title": "Fixture plan", "goal": "Exercise the approved route", "mode": "pr",
+             "profile": profile, "tasks": tasks},
+            source_session="shared-source-chat",
+        )
+        self.controller.project_action(project["id"], "approve", 1)
+        with self.controller.connect() as db:
+            return db.execute("SELECT id FROM runs WHERE project_id=?", (project["id"],)).fetchone()[0]
+
+    def row(self, run_id):
+        return self.controller.detail(run_id)["run"]
+
+    def started_side(self, *, error=None):
+        gate = self.live.gates["totals"] = BuilderGate(error)
+        first = self.approve(0, "primary")
+        self.assertTrue(self.controller.step())  # Pin.
+        dispatch = self.callers.submit(self.controller.step)
+        self.assertTrue(gate.started.wait(3))
+        self.assertTrue(dispatch.result(timeout=3))
+        self.assertEqual(gate.route, "primary")
+        return first, gate, self.controller.side_stage.future
+
+    def started_primary(self):
+        gate = self.live.gates["names"] = BuilderGate()
+        second = self.approve(1, "backup")
+        self.assertTrue(self.controller.step())  # Pin.
+        dispatch = self.callers.submit(self.controller.step)
+        self.assertTrue(gate.started.wait(3))
+        self.assertEqual(gate.route, "backup")
+        return second, gate, dispatch
+
+    def test_two_approved_builds_overlap_on_distinct_routes_in_the_same_chat(self):
+        self.start()
+        first, side_gate, side = self.started_side()
+        rejected = self.approve(2, "unbound")
+        second, primary_gate, primary = self.started_primary()
+        self.assertFalse(self.controller.step())
+        primary_gate.release.set()
+        self.assertTrue(primary.result(timeout=3))
+        self.assertEqual(self.row(second)["state"], "verify")
+        self.assertFalse(self.controller.step())  # Side build owns the verification slot.
+        self.assertEqual(self.row(rejected)["state"], "queued")
+        with self.assertRaisesRegex(Conflict, "active build"):
+            self.controller.replay(second)
+        with self.assertRaisesRegex(Conflict, "active build"):
+            self.controller.suggest({"profile": "backup"})
+        self.assertEqual(self.live.checked, [])
+        self.assertEqual(self.live.published, [])
+        side_gate.release.set()
+        side.result(timeout=3)
+        self.assertEqual(self.row(first)["state"], "verify")
+
+    def test_shared_user_workspace_or_credentials_cannot_open_a_second_slot(self):
+        self.start()
+        _, gate, side = self.started_side()
+        second = self.approve(1, "backup")
+        routes = self.controller.accounts.routes
+        primary, backup = routes["primary"], routes["backup"]
+        for alias in (
+            replace(backup, user_id=primary.user_id),
+            replace(backup, workspace_id=primary.workspace_id),
+            replace(backup, broker=replace(backup.broker, credential_directory=primary.broker.credential_directory)),
+        ):
+            with self.subTest(alias=alias):
+                routes["backup"] = alias
+                self.assertFalse(self.controller.step())
+                self.assertEqual(self.row(second)["state"], "queued")
+        gate.release.set()
+        side.result(timeout=3)
+
+    def test_stop_waits_for_side_builder_and_shutdown_joins_it(self):
+        self.start()
+        first, gate, side = self.started_side()
+        self.controller.project_action(self.row(first)["project_id"], "stop")
+        self.assertTrue(gate.cancel())
+        self.assertFalse(self.controller.step())
+        self.assertEqual(self.row(first)["state"], "stopping")
+        close = self.callers.submit(self.controller.close_verification)
+        with self.assertRaises(TimeoutError):
+            close.result(timeout=0.2)
+        gate.release.set()
+        close.result(timeout=3)
+        side.result(timeout=3)
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.row(first)["state"], "cancelled")
+        self.assertIsNone(self.row(first)["candidate_sha"])
+
+    def test_known_side_fence_blocks_already_active_primary_before_durable_recording(self):
+        self.start()
+        first, side_gate, side = self.started_side(error=WorkerFenceError("fixture teardown was not confirmed"))
+        second, primary_gate, primary = self.started_primary()
+        recording = Event()
+        connect = self.controller.connect
+
+        def observe_fence_write(*args):
+            if args == (True,) and self.controller.fence_recording.locked():
+                recording.set()
+            return connect(*args)
+
+        with connect(True), patch.object(self.controller, "connect", observe_fence_write):
+            side_gate.release.set()
+            self.assertTrue(recording.wait(3))
+            self.assertTrue(primary_gate.cancel())
+            primary_gate.release.set()
+        side.result(timeout=3)
+        self.assertTrue(primary.result(timeout=3))
+        self.assertEqual(self.row(first)["worker_fence"], "docker")
+        self.assertEqual(self.row(second)["state"], "build")
+        self.assertIsNone(self.row(second)["candidate_sha"])
+        self.assertEqual(git(self.controller.repo, "for-each-ref", f"refs/heads/evidence/{second}"), "")
+        self.assertFalse(self.controller.step())
+        self.assertEqual(self.live.published, [])

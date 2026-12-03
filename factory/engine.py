@@ -7,8 +7,9 @@ import sqlite3
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -16,7 +17,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from . import demo
-from .accounts import AccountPause, AccountRoutes, reported_usage
+from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git
 from .omnigent_runner import FencedBuildFailure
 from .profiles import Profiles, check_applies, select_checks
@@ -32,12 +33,20 @@ STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
 GITHUB_SYNC_INTERVAL = 60
 LOGGER = logging.getLogger(__name__)
 STAGE_IDENTITY = ("state", "attempt", "round", "base_branch", "base_sha", "candidate_sha")
-VERIFY_APPROVAL = ("approved_revision", "profile", "profile_signature", "approved_checks_sha256",
-                   "routing", "chat_snapshot", "required_ci")
+STAGE_APPROVAL = ("approved_revision", "profile", "profile_signature", "approved_checks_sha256",
+                  "routing", "chat_snapshot", "required_ci")
 
 
 class Conflict(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class SideStage:
+    run_id: str
+    project_id: str
+    route: Route | None
+    future: Future
 
 
 def iso():
@@ -97,16 +106,18 @@ class Controller:
         self.publish_guard = threading.Lock()
         self.sync_guard = threading.Lock()
         self.fence_recording = threading.Lock()
-        self.verification_executor = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="factory-verifier")
-                                      if getattr(live, "parallel_verification", False) is True else None)
-        self.verification_in_flight = None
+        self.parallel_verification = getattr(live, "parallel_verification", False) is True
+        self.parallel_builds = getattr(live, "parallel_builds", False) is True
+        self.side_executor = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="factory-side-stage")
+                              if self.parallel_verification or self.parallel_builds else None)
+        self.side_stage = None
         sqlite_version = sqlite3.sqlite_version_info
         fixed_wal_reset = (
             sqlite_version >= (3, 51, 3)
             or (3, 44, 6) <= sqlite_version < (3, 45, 0)
             or (3, 50, 7) <= sqlite_version < (3, 51, 0)
         )
-        self.verification_uses_rollback = self.verification_executor is not None and not fixed_wal_reset
+        self.side_uses_rollback = self.side_executor is not None and not fixed_wal_reset
         self.demo_delay = 0.35
         self.next_intake = time.monotonic() + 10
         self.halt = threading.Event()
@@ -115,7 +126,7 @@ class Controller:
         self.last_tick = None
         self.last_worker_error = None
         with self.connect() as db:
-            if not self.verification_uses_rollback:
+            if not self.side_uses_rollback:
                 db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS projects (
@@ -524,10 +535,10 @@ class Controller:
                 FROM (SELECT * FROM stage_samples ORDER BY id DESC LIMIT 10000)
                 GROUP BY stage ORDER BY stage""")]
             quarantined = self.worker_fenced(db)
-            verification = self.verification_in_flight
+            side = self.side_stage
             return {
                 **grouped, "checks": dict(check_rows.fetchone()), "stages": stages,
-                "worker": {"active": self.execution_guard.locked() or bool(verification and not verification[1].done()),
+                "worker": {"active": self.execution_guard.locked() or bool(side and not side.future.done()),
                            "last_tick": self.last_tick,
                            "last_error": ("A worker is quarantined until termination is confirmed"
                                           if quarantined else self.last_worker_error)},
@@ -541,7 +552,9 @@ class Controller:
         if not self.execution_guard.acquire(blocking=False):
             raise Conflict("Wait for the active job before requesting a plan")
         try:
-            self.active_verification()
+            side = self.active_side_stage()
+            if side is not None and side.route is not None:
+                raise Conflict("Wait for the active build before requesting a plan")
             if self.model_work_interrupted():
                 raise Conflict("Factory is stopping or waiting for worker termination")
             with TemporaryDirectory(dir=self.root) as scratch:
@@ -673,10 +686,12 @@ class Controller:
         ):
             self.telemetry.record_model(account.route.id, usage)
 
-    def pause_account(self, run, error):
+    def pause_account(self, run, error, *, stage_project=None):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
             if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
+                return
+            if stage_project is not None and self.stage_obsolete(db, run, current, stage_project):
                 return
             # Stop queued siblings at the same project boundary while preserving the current stage.
             paused = db.execute("UPDATE projects SET status='paused' WHERE id=? AND status='active'",
@@ -844,12 +859,40 @@ class Controller:
     def model_work_interrupted(self):
         if self.halt.is_set():
             return True
-        if self.verification_executor is not None:
+        if self.side_executor is not None:
             with self.connect() as db:
                 return self.worker_fenced(db)
         return False
 
-    def next_run(self, verifying=None):
+    def parallel_builder_route(self, run, project):
+        if (not self.parallel_builds or project["status"] != "active"
+                or run["state"] not in {"queued", "build"} or run["round"] != 0
+                or (run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"])):
+            return None
+        previous = run["pr"]
+        if (previous and previous.get("ci") == "failed" and previous.get("commit") == run["candidate_sha"]):
+            return None
+        routing = project["routing"]
+        if not routing or routing != self.routing_receipt(project["profile"]):
+            return None
+        route_id = routing.get("roles", {}).get("builder", {}).get("route")
+        route = self.accounts.routes.get(route_id)
+        if route and route.kind == "subscription" and route.broker and route.user_id and route.workspace_id:
+            return route
+        return None
+
+    @staticmethod
+    def different_brokers(first, second):
+        if first.id == second.id or first.user_id == second.user_id or first.workspace_id == second.workspace_id:
+            return False
+        try:
+            first_home = first.broker.credential_directory.resolve()
+            second_home = second.broker.credential_directory.resolve()
+        except (OSError, RuntimeError):
+            return False
+        return not (first_home.is_relative_to(second_home) or second_home.is_relative_to(first_home))
+
+    def next_run(self, side=None):
         with self.connect(True) as db:
             if self.worker_fenced(db):
                 return None
@@ -857,7 +900,7 @@ class Controller:
                 WHERE runs.state IN ('queued','build','verify','review','publish','stopping')
                 ORDER BY (runs.state='stopping') DESC, (runs.state!='queued') DESC, runs.rowid"""):
                 run = decode(row, "pr")
-                if verifying is not None and (run["id"] == verifying or run["state"] in {"verify", "review", "publish"}):
+                if side is not None and (run["id"] == side.run_id or run["state"] in {"verify", "review", "publish"}):
                     continue
                 project = self.row(db, "projects", run["project_id"])
                 if run["state"] == "stopping":
@@ -865,9 +908,14 @@ class Controller:
                 if project["status"] != "active" and (
                     project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]
                     or (run["pr"] or {}).get("ci_required")
-                    or (run["state"] == "verify" and self.verification_executor is not None)
+                    or (run["state"] == "verify" and self.parallel_verification)
                 ):
                     continue
+                if side is not None and side.route is not None:
+                    route = self.parallel_builder_route(run, project)
+                    if (project["id"] == side.project_id or route is None
+                            or not self.different_brokers(side.route, route)):
+                        continue
                 task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
                 if time.time() >= deadline(project):
                     return run, project, task, None
@@ -878,22 +926,24 @@ class Controller:
                     return run, project, task, dep
         return None
 
-    def update(self, run, kind, message, *, fields=None, require_expired=False, verification_project=None, **data):
+    def stage_obsolete(self, db, run, current, approved_project):
+        project = self.row(db, "projects", run["project_id"])
+        return (
+            self.halt.is_set() or time.time() >= deadline(project)
+            or any(current[key] != run[key] for key in STAGE_IDENTITY)
+            or any(project[key] != approved_project[key] for key in STAGE_APPROVAL)
+            or (self.side_executor is not None and self.worker_fenced(db))
+            or ((run["state"] == "build" or self.parallel_verification or (run["pr"] or {}).get("ci_required"))
+                and project["status"] != "active")
+        )
+
+    def update(self, run, kind, message, *, fields=None, require_expired=False, stage_project=None, **data):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
             if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
                 return False
-            if verification_project is not None:
-                project = self.row(db, "projects", run["project_id"])
-                if (
-                    self.halt.is_set() or time.time() >= deadline(project)
-                    or any(current[key] != run[key] for key in STAGE_IDENTITY)
-                    or any(project[key] != verification_project[key] for key in VERIFY_APPROVAL)
-                    or (self.verification_executor is not None
-                        and (project["status"] != "active" or self.worker_fenced(db)))
-                    or (bool((run["pr"] or {}).get("ci_required")) and project["status"] != "active")
-                ):
-                    return False
+            if stage_project is not None and self.stage_obsolete(db, run, current, stage_project):
+                return False
             if require_expired and time.time() < deadline(self.row(db, "projects", run["project_id"])):
                 return False
             if fields:
@@ -904,18 +954,20 @@ class Controller:
             self.event(db, run["id"], kind, message, **data)
             return True
 
-    def interrupted(self, run):
+    def interrupted(self, run, *, stage_project=None):
         if self.halt.is_set():
             return True
         with self.connect() as db:
             current = self.row(db, "runs", run["id"])
+            if stage_project is not None:
+                return self.stage_obsolete(db, run, current, stage_project)
             project = self.row(db, "projects", run["project_id"])
             return (
                 current["state"] != run["state"] or current["attempt"] != run["attempt"]
                 or time.time() >= deadline(project)
                 or (bool((run["pr"] or {}).get("ci_required")) and project["status"] != "active")
-                or (self.verification_executor is not None and self.worker_fenced(db))
-                or (self.verification_executor is not None and run["state"] == "verify" and project["status"] != "active")
+                or (self.side_executor is not None and self.worker_fenced(db))
+                or (self.parallel_verification and run["state"] == "verify" and project["status"] != "active")
             )
 
     def takeover_path(self, run_id, attempt=0):
@@ -1000,40 +1052,41 @@ class Controller:
         finally:
             self.execution_guard.release()
 
-    def active_verification(self):
+    def active_side_stage(self):
         # Admission and retirement share execution_guard with the primary worker.
-        verification = self.verification_in_flight
-        if verification is not None and verification[1].done():
-            self.verification_in_flight = None
+        side = self.side_stage
+        if side is not None and side.future.done():
+            self.side_stage = None
             try:
-                verification[1].result()
+                side.future.result()
             except Exception:
-                LOGGER.exception("The offline verification worker could not finish recording its stage")
+                LOGGER.exception("The parallel worker could not finish recording its stage")
             return None
-        return verification[0] if verification is not None else None
+        return side
 
     def close_verification(self):
-        if self.verification_executor is not None:
-            self.verification_executor.shutdown(wait=True)
+        if self.side_executor is not None:
+            self.side_executor.shutdown(wait=True)
 
     def prepare_verification_storage(self):
-        if self.verification_uses_rollback:
+        if self.side_uses_rollback:
             with self.connect() as db:
                 mode = db.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
                 if mode != "delete":
-                    raise RuntimeError("Could not set rollback journaling for parallel verification")
+                    raise RuntimeError("Could not set rollback journaling for parallel stages")
 
     def locked_step(self):
         if self.halt.is_set():
             return False
-        verifying = self.active_verification()
-        item = self.next_run() if verifying is None else self.next_run(verifying=verifying)
+        side = self.active_side_stage()
+        item = self.next_run() if side is None else self.next_run(side=side)
         if not item:
             return False
-        run = item[0]
-        if self.verification_executor is not None and run["state"] == "verify":
-            future = self.verification_executor.submit(self.run_stage, item)
-            self.verification_in_flight = (run["id"], future)
+        run, project, _, _ = item
+        route = self.parallel_builder_route(run, project) if side is None and run["state"] == "build" else None
+        if side is None and (route is not None or (run["state"] == "verify" and self.parallel_verification)):
+            future = self.side_executor.submit(self.run_stage, item)
+            self.side_stage = SideStage(run["id"], project["id"], route, future)
             future.add_done_callback(lambda _: self.wakeup.set())
         else:
             self.run_stage(item)
@@ -1041,7 +1094,7 @@ class Controller:
 
     def run_stage(self, item):
         run, project, task, dep = item
-        verification_project = project if run["state"] == "verify" else None
+        stage_project = project if run["state"] == "verify" or self.parallel_builder_route(run, project) else None
         started = time.monotonic()
         try:
             with self.telemetry.stage(run, project) as span:
@@ -1051,7 +1104,7 @@ class Controller:
                     outcome = "interrupted"
                 except AccountPause as exc:
                     outcome = "account_paused"
-                    self.pause_account(run, exc)
+                    self.pause_account(run, exc, stage_project=stage_project)
                 except WorkerFenceError as exc:
                     outcome = "quarantined"
                     self.quarantine_worker(run, exc)
@@ -1068,13 +1121,13 @@ class Controller:
                         outcome = "retry"
                         self.update(run, "infra_retry", f"Temporary service failure. Retrying in {delay} seconds",
                                     fields={"infra_retries": count, "retry_after": time.time() + delay},
-                                    verification_project=verification_project,
+                                    stage_project=stage_project,
                                     reason=str(exc)[:500], retry=count, stage=run["state"])
                     else:
                         outcome = "needs_you"
                         self.update(run, "error", "Stage stopped for operator review",
                                     fields={"state": "needs_you", "error": str(exc)[:1500]},
-                                    verification_project=verification_project)
+                                    stage_project=stage_project)
                 else:
                     outcome = "recorded"
                 if span and span.is_recording():
@@ -1092,7 +1145,7 @@ class Controller:
             try:
                 with self.connect(True) as db:
                     current = self.row(db, "runs", run["id"])
-                    if (self.verification_executor is None
+                    if (self.side_executor is None
                             or all(current[key] == run[key] for key in STAGE_IDENTITY)):
                         db.execute("""UPDATE runs SET state='needs_you',worker_fence=?,error=?
                             WHERE id=?""", (error.fence_scope, str(error)[:1500], run["id"]))
@@ -1112,7 +1165,7 @@ class Controller:
 
     def advance(self, run, project, task, dep):
         stage = run["state"]
-        if self.verification_executor is not None and self.model_work_interrupted():
+        if self.side_executor is not None and self.model_work_interrupted():
             raise Interrupted()
         if stage == "stopping":
             self.stop_run(run)
@@ -1190,7 +1243,13 @@ class Controller:
                         if recorded:
                             self.github_wakeup.set()
                         return
-            self.build(run, project, task, self.account_binding(run))
+            route = self.parallel_builder_route(run, project)
+            if route is not None and self.interrupted(run, stage_project=project):
+                raise Interrupted()
+            account = self.account_binding(run)
+            if route is not None and (account is None or account.route != route):
+                raise Conflict("The model route no longer matches this project's approved builder")
+            self.build(run, project, task, account)
         elif stage == "verify":
             self.verify(run, project, task)
         elif stage == "review":
@@ -1254,7 +1313,8 @@ class Controller:
         git(work, "commit", "-m", "Retain partial Factory workspace")
         commit = git(work, "rev-parse", "HEAD")
         ref = f"refs/heads/evidence/{run['id']}/{name}-{commit}"
-        git(work, "push", str(self.repo), f"HEAD:{ref}")
+        with self.git_guard:
+            git(work, "push", str(self.repo), f"HEAD:{ref}")
         return commit
 
     def takeover_requested(self, run):
@@ -1277,6 +1337,8 @@ class Controller:
 
     def build(self, run, project, task, account=None):
         managed = getattr(self.live, "omnigent", None)
+        stage_project = project if self.parallel_builder_route(run, project) else None
+        cancel = partial(self.interrupted, run, stage_project=stage_project)
         with TemporaryDirectory(dir=self.root) as scratch:
             work = Path(scratch) / "builder"
             previous = run["candidate_sha"] if self.live else None
@@ -1326,15 +1388,18 @@ class Controller:
                 def on_session(url):
                     self.update(run, "session", "Opened a native Omnigent worker session",
                                 fields={"session_url": url}, url=url,
-                                round=run["round"], attempt=run["attempt"])
+                                round=run["round"], attempt=run["attempt"], stage_project=stage_project)
 
                 try:
                     options = {"account": account} if account else {}
                     if managed:
                         options["capture_interrupted"] = lambda: self.takeover_requested(run)
-                    result = self.live.build(work, task, prompt, lambda: self.interrupted(run),
-                                             on_session=on_session, **options)
+                    result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
+                    if stage_project is not None and cancel():
+                        if managed:
+                            self.capture_takeover(work, run)
+                        raise Interrupted() from None
                     error.workspace_sha = self.save_checkpoint(work, run, "checkpoint")
                     if managed:
                         self.capture_takeover(work, run, checkpoint=error.workspace_sha)
@@ -1344,7 +1409,7 @@ class Controller:
                         self.capture_takeover(work, run)
                     raise
                 except FencedBuildFailure as error:
-                    if self.interrupted(run):
+                    if cancel():
                         self.capture_takeover(work, run)
                         raise Interrupted() from None
                     checkpoint = self.save_checkpoint(work, run, "worker-failure")
@@ -1353,6 +1418,7 @@ class Controller:
                     message = f"{error} Partial changes were saved. Choose Take over to recover them."
                     if not self.update(run, "error", message, fields={"state": "needs_you", "error": message},
                                        workspace_sha=checkpoint, stage="build", attempt=run["attempt"],
+                                       stage_project=stage_project,
                                        round=run["round"], base_sha=run["base_sha"], candidate_sha=previous):
                         self.capture_takeover(work, run, checkpoint=checkpoint)
                     return
@@ -1360,7 +1426,7 @@ class Controller:
             else:
                 demo.apply_patch(work, task["key"], run["round"])
                 result = {}
-            if self.interrupted(run):
+            if cancel():
                 if managed:
                     self.capture_takeover(work, run)
                 raise Interrupted()
@@ -1369,12 +1435,14 @@ class Controller:
             if project.get("source_session") and isinstance(question, str) and question.strip():
                 if len(questions) >= 6:
                     self.update(run, "needs_you", "The worker used its three questions for this review round",
-                                fields={"state": "needs_you", "error": "Worker question limit reached"})
+                                fields={"state": "needs_you", "error": "Worker question limit reached"},
+                                stage_project=stage_project)
                     return
                 saved = self.save_checkpoint(work, run, "question") or git(work, "rev-parse", "HEAD")
                 recorded = self.update(run, "question", QUESTION_ERROR, fields={"state": "needs_you", "error": QUESTION_ERROR},
                                        question=question.strip()[:500], question_id=uuid4().hex[:12],
-                                       workspace_sha=saved, round=run["round"], attempt=run["attempt"])
+                                       workspace_sha=saved, round=run["round"], attempt=run["attempt"],
+                                       stage_project=stage_project)
                 if not recorded and managed:
                     self.capture_takeover(work, run, checkpoint=saved)
                 return
@@ -1382,7 +1450,8 @@ class Controller:
             if previous and checkpoint in {None, previous} and not git(work, "status", "--porcelain") and result.get("rebuttal"):
                 self.update(run, "rebuttal", "Builder contested a finding with the candidate unchanged",
                             fields={"state": "verify"}, candidate_sha=previous,
-                            rebuttal=result["rebuttal"], round=run["round"], attempt=run["attempt"])
+                            rebuttal=result["rebuttal"], round=run["round"], attempt=run["attempt"],
+                            stage_project=stage_project)
                 return
             if previous or (checkpoint and checkpoint != run["base_sha"]):
                 git(work, "reset", "--soft", run["base_sha"])
@@ -1390,10 +1459,15 @@ class Controller:
             sha = git(work, "rev-parse", "HEAD")
             # A killed worker may have pushed an object before recording the candidate.
             ref = f"refs/heads/evidence/{run['id']}/{run['attempt']}-{run['round']}-{sha[:12]}"
-            git(work, "push", str(self.repo), f"HEAD:{ref}")
+            with self.git_guard:
+                if stage_project is not None and cancel():
+                    if managed:
+                        self.capture_takeover(work, run)
+                    raise Interrupted()
+                git(work, "push", str(self.repo), f"HEAD:{ref}")
             recorded = self.update(run, "candidate", "Builder produced a candidate commit", fields={
                 "candidate_sha": sha, "session_url": result.get("session_url"), "state": "verify"},
-                candidate_sha=sha, round=run["round"], attempt=run["attempt"])
+                candidate_sha=sha, round=run["round"], attempt=run["attempt"], stage_project=stage_project)
             if not recorded and managed:
                 self.capture_takeover(work, run, checkpoint=sha)
 
@@ -1431,7 +1505,7 @@ class Controller:
         if absent:
             fields = {"state": "needs_you", "error": "Base did not fail as specified: " + ", ".join(absent)}
         if not self.update(run, "verification", "Independent verification recorded", fields=fields,
-                           verification_project=project,
+                           stage_project=project,
                            base_sha=run["base_sha"], candidate_sha=run["candidate_sha"], base=baseline,
                            candidate=observed, passed=passed, missing_regressions=absent,
                            round=run["round"], attempt=run["attempt"]):
@@ -1817,8 +1891,10 @@ class Controller:
         if not self.execution_guard.acquire(blocking=False):
             raise Conflict("Wait for the active stage before starting a replay")
         try:
-            if self.active_verification() is not None:
-                raise Conflict("Wait for the active verification before starting a replay")
+            side = self.active_side_stage()
+            if side is not None:
+                stage = "build" if side.route is not None else "verification"
+                raise Conflict(f"Wait for the active {stage} before starting a replay")
             if self.model_work_interrupted():
                 raise Conflict("Factory is stopping or waiting for worker termination")
             return self.record_replay(run_id)

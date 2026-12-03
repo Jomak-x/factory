@@ -297,6 +297,9 @@ class FactoryLive:
         self.parallel_verification = config.get("parallel_verification", False)
         if type(self.parallel_verification) is not bool:
             raise ValueError("parallel_verification must be a boolean")
+        self.parallel_builds = config.get("parallel_builds", False)
+        if type(self.parallel_builds) is not bool:
+            raise ValueError("parallel_builds must be a boolean")
         self.goose_image = None
         if not split_subscription:
             self.goose_image = self.pinned_image(config["goose_image"])

@@ -99,7 +99,9 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
             const data = client.getQueryData(key);
             return client.fetchQuery({queryKey:key, queryFn:async () => data, staleTime:0});
           }
-          client.setQueryData(key, old => ({...old, pr: {...old.pr, ...operation}}));
+          const retainedTime = operation.preserveTime
+            ? {updatedAt:client.getQueryState(key).dataUpdatedAt} : undefined;
+          client.setQueryData(key, old => ({...old, pr: {...old.pr, ...operation}}), retainedTime);
         }""", {"source": source, "operation": operation})
 
     # Native metadata writes may carry an obsolete full snapshot from their own key.
@@ -112,6 +114,8 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
     native_cache({"is_draft": False})
     expect(phase).to_have_text("PR marked ready")
     native_cache({"is_draft": True})
+    expect(phase).to_have_text(changed)
+    native_cache({"labels": [], "preserveTime": True})
     expect(phase).to_have_text(changed)
     native_cache("refetch-pr")
     expect(phase).to_have_text(verified)
@@ -236,11 +240,14 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
         pending = []
         events = project["tasks"][0]["run"]["events"]
         previous_events = list(events)
-        page.route(pr_api, lambda route: pending.append(route))
+        def hold_review(route):
+            pending.append(route)
+            page.evaluate("window.factoryPendingReview = true")
+        page.route(pr_api, hold_review)
         try:
             with page.expect_request(lambda request: "/resources/github?" in request.url):
                 activity.get_by_role("button", name="Open review", exact=True).click()
-            assert pending
+            page.wait_for_function("window.factoryPendingReview === true")
             previous = events[-1]
             events.append({**previous, "data": {**previous["data"], "passed": False}})
             native_cache("refetch-source")

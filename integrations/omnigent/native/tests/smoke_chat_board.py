@@ -13,6 +13,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from factory.engine import Controller
 from factory.gitops import git
+from smoke_standalone_controls import check_standalone_controls
 from smoke_chat_factory import chat, receipt, screenshot, settled_mobile_drawer
 from smoke_real_omnigent import FACTORY_ROOT, free_port, readiness, service
 
@@ -124,6 +125,7 @@ def smoke(checkout, output):
             sign_in = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert sign_in.ok, sign_in.status
             check_queue_dependencies(context, root / "queue-cases", output)
+            check_standalone_controls(context, root / "standalone-cases")
             source = chat(request, origin, "Order totals collaboration")
             page = context.new_page()
             page.goto(f"/c/{source}")

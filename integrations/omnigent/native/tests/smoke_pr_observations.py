@@ -4,7 +4,7 @@ from playwright.sync_api import expect
 
 def check_pr_observations(page, source, project, url, head, base):
     path = "/c/" + source
-    run = project["tasks"][0]["run"]
+    run = {**project["tasks"][0]["run"], "project_id": project["id"]}
     # A real browser navigation creates a fresh document. Seed the app's actual query client
     # on another route, then navigate within the app so the source chat sees existing reads.
     def navigate(destination):

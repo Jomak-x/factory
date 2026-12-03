@@ -353,7 +353,7 @@ def smoke(checkout, output):
                     expect(page.get_by_text("return 0", exact=True)).to_be_visible()
                     page.screenshot(path=output / "omnigent-native-pr-changes.png")
 
-                    check_pr_observations(page, observed_source, projects[observed_source][0], PR_URL, HEAD_SHA, BASE_SHA)
+                    check_pr_observations(page, observed_source, projects[observed_source][0], PR_URL, HEAD_SHA, BASE_SHA, source_id)
                     check_source_targets(page, source_id, projects, session_id)
 
                     # The latest observation governs, including when an older green record

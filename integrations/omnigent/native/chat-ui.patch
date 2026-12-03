@@ -1492,13 +1492,13 @@ index 0000000..43a6989
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..4bbacc6
+index 0000000..17efade
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,1032 @@
+@@ -0,0 +1,1068 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
-+import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent } from "react";
++import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent, type Ref } from "react";
 +
 +import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 +import { Button } from "@/components/ui/button";
@@ -1608,6 +1608,15 @@ index 0000000..4bbacc6
 +
 +type BoardWriteResult = { task?: BoardTask; swarm?: Investigation; project_id?: string };
 +
++class ChatBoardRequestError extends Error {
++  readonly status: number;
++
++  constructor(status: number, message: string) {
++    super(message);
++    this.status = status;
++  }
++}
++
 +async function boardRequest(
 +  chatId: string,
 +  body: { action: "state"; task_id?: string },
@@ -1638,7 +1647,14 @@ index 0000000..4bbacc6
 +    if (body.action === "state" && [401, 403, 404].includes(response.status)) {
 +      return { tasks: [], thread: null, swarms: [], denied: message };
 +    }
-+    throw new Error(message);
++    throw new ChatBoardRequestError(response.status, message);
++  }
++  if (body.action === "state" && (
++    !Array.isArray(result.tasks) || !Array.isArray(result.swarms) ||
++    (result.thread != null &&
++      (typeof result.thread.task?.id !== "string" || !Array.isArray(result.thread.notes)))
++  )) {
++    throw new Error("Factory returned invalid collaboration state.");
 +  }
 +  return result;
 +}
@@ -1855,6 +1871,7 @@ index 0000000..4bbacc6
 +  staging,
 +  replyDrafts,
 +  suspended,
++  replyInput,
 +}: {
 +  thread: NonNullable<BoardState["thread"]>;
 +  tasks: BoardTask[];
@@ -1865,6 +1882,7 @@ index 0000000..4bbacc6
 +  staging: boolean;
 +  replyDrafts: BoardReplyDraftStore;
 +  suspended: boolean;
++  replyInput: Ref<HTMLTextAreaElement>;
 +}) {
 +  const id = useId();
 +  const { task } = thread;
@@ -1885,9 +1903,11 @@ index 0000000..4bbacc6
 +    <section className="min-w-0 space-y-3 rounded-xl border" aria-label="Task thread">
 +      <div className="space-y-1.5 border-b px-3 py-2.5">
 +        <h3 className="break-words text-ui font-medium">{task.title}</h3>
-+        <p className="whitespace-pre-wrap break-words text-ui text-muted-foreground" hidden={suspended}>
-+          {task.description}
-+        </p>
++        {!suspended && (
++          <p className="whitespace-pre-wrap break-words text-ui text-muted-foreground">
++            {task.description}
++          </p>
++        )}
 +        {!suspended && task.claim && (
 +          <p className="break-words text-sm text-muted-foreground">
 +            {task.claim.actor} holds this task until{" "}
@@ -1918,7 +1938,7 @@ index 0000000..4bbacc6
 +        )}
 +      </div>
 +      <ol className="space-y-2 px-3" hidden={suspended}>
-+        {thread.notes
++        {!suspended && thread.notes
 +          .filter((note) => note.kind !== "created")
 +          .map((note) => (
 +            <li key={note.id} className="rounded-lg bg-muted/50 px-2.5 py-2 text-ui">
@@ -1949,6 +1969,7 @@ index 0000000..4bbacc6
 +          Reply to task
 +        </label>
 +        <Textarea
++          ref={replyInput}
 +          id={id}
 +          value={draft.text}
 +          placeholder="Reply to task…"
@@ -2016,6 +2037,7 @@ index 0000000..4bbacc6
 +  const [localForms, setLocalForms] = useState(EMPTY_BOARD_FORMS);
 +  const [localReplies, setLocalReplies] = useState(() => new Map<string, BoardReplyDraft>());
 +  const detailBody = useRef<HTMLDivElement>(null);
++  const replyInput = useRef<HTMLTextAreaElement>(null);
 +  const mobile = useIsMobileViewport();
 +  const boardId = useId();
 +  const createId = boardId + "-new-task";
@@ -2141,9 +2163,17 @@ index 0000000..4bbacc6
 +    enabled: Boolean(selected),
 +    retry: false,
 +  });
++  const denial = thread.data?.denied;
++  const taskReadFailed = thread.isError || !!denial;
++  useLayoutEffect(() => {
++    if (taskReadFailed) interaction.current += 1;
++  }, [selected, taskReadFailed]);
 +  const mutation = useMutation({
 +    mutationFn: (action: Exclude<BoardAction, { action: "state" }>) => {
 +      if (boardIsCurrent && !boardIsCurrent()) throw new Error("Refresh the Factory board before changing a task.");
++      if ("task_id" in action && (action.task_id !== selected || !hasCurrentThread())) {
++        throw new Error("Refresh the task details before changing a task.");
++      }
 +      return boardRequest(chatId, action);
 +    },
 +    onMutate: () => setError(undefined),
@@ -2171,7 +2201,12 @@ index 0000000..4bbacc6
 +  const tasks = board.data?.tasks ?? [];
 +  const swarms = board.data?.swarms ?? [];
 +  const receivedThread = thread.data?.thread;
-+  const selectedThread = !thread.isError && receivedThread?.task.id === selected ? receivedThread : undefined;
++  const transientThreadFailure = thread.error instanceof TypeError ||
++    (thread.error instanceof ChatBoardRequestError && thread.error.status >= 500);
++  // A failed refresh can preserve the editor for this task without preserving its write authority.
++  const selectedThread = !denial && receivedThread?.task.id === selected && (!thread.isError || transientThreadFailure)
++    ? receivedThread : undefined;
++  const detailSuspended = suspended || taskReadFailed;
 +  const selectedTask = selectedThread?.task;
 +  const canPlan =
 +    selectedTask &&
@@ -2195,10 +2230,10 @@ index 0000000..4bbacc6
 +
 +  function hasCurrentThread() {
 +    const result = queryClient.getQueryState<BoardState>(threadKey);
-+    return (boardIsCurrent?.() ?? true) && result?.status === "success" && result.data?.thread?.task.id === selected;
++    return (boardIsCurrent?.() ?? true) && !queryClient.getQueryData<BoardState>(boardKey)?.denied &&
++      result?.status === "success" && result.data?.thread?.task.id === selected;
 +  }
 +
-+  const denial = thread.data?.denied;
 +  const detail = selected && (
 +    <div
 +      ref={detailBody}
@@ -2239,7 +2274,7 @@ index 0000000..4bbacc6
 +            size="sm"
 +            loading={thread.isFetching}
 +            onClick={() => {
-+              detailBody.current?.focus();
++              (replyInput.current ?? detailBody.current)?.focus();
 +              void thread.refetch();
 +            }}
 +          >
@@ -2251,10 +2286,10 @@ index 0000000..4bbacc6
 +      ) : !selectedThread ? (
 +        <p role="status" className="text-sm text-muted-foreground">Task details are unavailable.</p>
 +      ) : null}
-+      {!suspended && selectedThread && error?.taskId === selected && (
++      {!detailSuspended && selectedThread && error?.taskId === selected && (
 +        <p role="alert" className="break-words text-sm text-destructive">{error.message}</p>
 +      )}
-+      {!suspended && selectedTask?.state === "ready" && selectedTask.role && !selectedTask.linked && (
++      {!detailSuspended && selectedTask?.state === "ready" && selectedTask.role && !selectedTask.linked && (
 +        <Button
 +          variant="outline"
 +          disabled={mutation.isPending}
@@ -2279,7 +2314,8 @@ index 0000000..4bbacc6
 +          openPlan={canPlan && onOpenPlan ? openSelectedPlan : undefined}
 +          staging={mutation.isPending && mutation.variables?.action === "stage_task"}
 +          replying={mutation.isPending}
-+          suspended={suspended}
++          suspended={detailSuspended}
++          replyInput={replyInput}
 +          reply={(action, onSuccess) => {
 +            if (hasCurrentThread()) void mutation.mutateAsync(action).then(onSuccess, () => undefined);
 +          }}

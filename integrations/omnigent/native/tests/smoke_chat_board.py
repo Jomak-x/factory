@@ -224,6 +224,7 @@ def check_task_detail_retry(context, origin, width):
     modes = {first["id"]: 503}
     held = []
     held_replies = []
+    writes = []
     hold_reply = False
 
     def intercept(route):
@@ -234,9 +235,12 @@ def check_task_detail_retry(context, origin, width):
                 held.append(route)
             else:
                 route.fulfill(status=mode, json={"detail": f"Fixture task read {mode}"})
-        elif data["action"] == "reply" and hold_reply:
-            held_replies.append(route)
         else:
+            if data["action"] != "state":
+                writes.append(data)
+            if data["action"] == "reply" and hold_reply:
+                held_replies.append(route)
+                return
             route.continue_()
 
     try:
@@ -250,11 +254,16 @@ def check_task_detail_retry(context, origin, width):
         task_details = dialog.get_by_role("region", name="Selected task details")
         reply = dialog.get_by_role("textbox", name="Reply to task")
 
-        def unavailable():
+        def unavailable(retain_editor=False):
             expect(dialog.get_by_text(original_note, exact=True)).to_have_count(0)
+            expect(dialog.get_by_text(first["description"], exact=True)).to_have_count(0)
             expect(dialog.get_by_role("button", name="Plan in this chat", exact=True)).to_have_count(0)
             expect(dialog.get_by_role("button", name="Claim task", exact=True)).to_have_count(0)
-            expect(reply).to_have_count(0)
+            if retain_editor:
+                expect(reply).to_have_attribute("data-continuity-fixture", "same editor")
+                expect(dialog.get_by_role("button", name="Reply", exact=True)).to_be_disabled()
+            else:
+                expect(reply).to_have_count(0)
 
         def keyboard_retry():
             for _ in range(6):
@@ -273,14 +282,25 @@ def check_task_detail_retry(context, origin, width):
         expect(dialog.get_by_role("heading", name=first["title"], exact=True)).to_be_visible()
         expect(task_details).to_be_focused()
 
-        reply.fill("Keep my unsent reply during the failed refresh")
+        expect(dialog.get_by_role("button", name="Plan in this chat", exact=True)).to_be_enabled()
+        expect(dialog.get_by_role("button", name="Claim task", exact=True)).to_be_enabled()
+        reply.fill("first")
+        reply.evaluate("(node) => node.dataset.continuityFixture = 'same editor'")
         modes[first["id"]] = 503
         expect(alert).to_contain_text("Fixture task read 503", timeout=12_000)
-        unavailable()
+        unavailable(retain_editor=True)
+        expect(reply).to_be_focused()
+        expect(reply).to_have_value("first")
+        assert reply.evaluate("(node) => [node.selectionStart, node.selectionEnd]") == [5, 5]
+        reply.evaluate("(node) => node.form.requestSubmit()")
         del modes[first["id"]]
         retry.press("Enter")
-        expect(reply).to_have_value("Keep my unsent reply during the failed refresh")
         expect(dialog.get_by_text(original_note, exact=True)).to_be_visible()
+        expect(reply).to_have_attribute("data-continuity-fixture", "same editor")
+        expect(reply).to_be_focused()
+        page.keyboard.type(" second")
+        expect(reply).to_have_value("first second")
+        assert not writes
 
         hold_reply = True
         dialog.get_by_role("button", name="Reply", exact=True).click()
@@ -289,10 +309,17 @@ def check_task_detail_retry(context, origin, width):
         held_replies.pop().fulfill(status=409, json={"detail": "This task's reply could not be saved"})
         expect(alert).to_have_text("This task's reply could not be saved")
         expect(page.get_by_text("This task's reply could not be saved", exact=True)).to_have_count(1)
-        expect(reply).to_have_value("Keep my unsent reply during the failed refresh")
+        expect(reply).to_have_value("first second")
+        modes[first["id"]] = 503
+        expect(alert).to_contain_text("Fixture task read 503", timeout=12_000)
+        unavailable(retain_editor=True)
+        del modes[first["id"]]
+        retry.click()
+        expect(reply).to_be_focused()
         dialog.get_by_role("button", name="Reply", exact=True).click()
         expect(dialog.get_by_role("button", name="Loading Reply", exact=True)).to_be_disabled()
         assert len(held_replies) == 1
+        assert writes[-2]["request_id"] == writes[-1]["request_id"]
         page.keyboard.press("Escape")
         expect(rows[0]).to_be_focused()
         modes[second["id"]] = "hold"
@@ -312,7 +339,7 @@ def check_task_detail_retry(context, origin, width):
         expect(rows[1]).to_be_focused()
 
         rows[0].press("Enter")
-        expect(reply).to_have_value("Keep my unsent reply during the failed refresh")
+        expect(reply).to_have_value("first second")
         modes[first["id"]] = 403
         expect(alert).to_contain_text("Fixture task read 403", timeout=12_000)
         unavailable()

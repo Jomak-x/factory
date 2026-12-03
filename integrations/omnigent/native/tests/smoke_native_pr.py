@@ -140,7 +140,7 @@ def source_receipt(fallback_id, candidate=HEAD_SHA):
             "run": {
                 "id": "d" * 12, "title": FACTORY_TITLE, "state": "draft", "round": 0,
                 "candidate_sha": candidate, "base_sha": BASE_SHA,
-                "pr": {"number": 42, "url": PR_URL, "review_session_id": fallback_id,
+                "pr": {"number": 42, "url": PR_URL, "is_draft": True, "review_session_id": fallback_id,
                        "commit": candidate, "ci": "passed"},
                 "events": [{"kind": "verification", "message": "Independent checks recorded",
                             "data": {"base_sha": BASE_SHA, "candidate_sha": candidate, "passed": True,

@@ -122,6 +122,20 @@ class LivePublishTest(TestCase):
             "Sample draft", "Demo body", "run-1", base_sha=self.base, previous_sha=previous_sha, **options,
         )
 
+    def test_sync_preserves_only_explicit_github_draft_flags(self):
+        receipt = self.publish()
+        self.assertIs(receipt["is_draft"], True)
+        remote = self.remote.entries[0]
+        remote["draft"] = False
+        self.assertIs(self.live.status(receipt)["is_draft"], False)
+        remote["draft"] = True
+        self.assertIs(self.live.status(receipt)["is_draft"], True)
+        for invalid in (None, "false", 0):
+            remote["draft"] = invalid
+            self.assertNotIn("is_draft", self.live.status(receipt))
+        del remote["draft"]
+        self.assertNotIn("is_draft", self.live.status(receipt))
+
     def test_reconcile_when_github_saves_before_losing_response(self):
         self.remote.lose_response = True
         first = self.publish()

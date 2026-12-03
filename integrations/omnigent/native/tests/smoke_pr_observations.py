@@ -105,10 +105,15 @@ def check_pr_observations(page, source, project, url, head, base):
         # The owner observes closure independently of revisions, even when another read
         # supplies the exact verified SHAs or overwrites the original key without a state.
         navigate(path)
-        for terminal, label in (("CLOSED", "PR closed"), ("MERGED", "PR merged")):
-            seed([read(1, state=terminal), matched])
+        statuses = (
+            ("CLOSED", False, "PR closed", "The pull request is closed."),
+            ("MERGED", False, "PR merged", "The pull request is merged."),
+            ("OPEN", False, "PR marked ready", "The pull request is marked ready for review."),
+        )
+        for state_value, draft, label, _ in statuses:
+            seed([read(1, state=state_value, is_draft=draft), matched])
             expect(phase).to_have_text(label)
-            seed([read(2, head_sha=head), read(3, base_sha=base), read(4, state="OPEN", url=url+"1")])
+            seed([read(2, head_sha=head), read(3, base_sha=base), read(4, state="OPEN", is_draft=True, url=url+"1")])
             expect(phase).to_have_text(label)
             expect(picker_row).to_contain_text(label)
             for action in ("Open review", "Discuss in chat"):
@@ -122,13 +127,15 @@ def check_pr_observations(page, source, project, url, head, base):
                 expect(link.locator("..").get_by_text("Verified commit " + head)).to_have_count(0)
             navigate(path)
             seed([read(4, state="OPEN", head_sha=head, base_sha=base)])
+            expect(phase).to_have_text("PR marked ready")
+            seed([read(5, is_draft=True, head_sha=head, base_sha=base)])
             expect(phase).to_have_text(verified)
             expect(activity.get_by_role("button", name="Open review", exact=True)).to_be_visible()
 
         # The review fetch itself can be the first observation of closure. Preserve the
         # authenticated host response and replace only the forge lifecycle in this fixture.
         pr_api = f"**/v1/sessions/{source}/resources/github?*"
-        for terminal, label in (("CLOSED", "PR closed"), ("MERGED", "PR merged")):
+        for state_value, draft, label, message in statuses:
             page.goto(path)
             expect(phase).to_have_text(verified)
             def terminal_read(route):
@@ -136,17 +143,30 @@ def check_pr_observations(page, source, project, url, head, base):
                 assert response.ok
                 info = response.json()
                 assert info["pr"]["head_sha"] == head and info["pr"]["base_sha"] == base
-                info["pr"]["state"] = terminal
+                info["pr"].update(state=state_value, is_draft=draft)
                 route.fulfill(response=response, json=info)
             page.route(pr_api, terminal_read)
             try:
                 activity.get_by_role("button", name="Open review", exact=True).click()
-                expect(activity.get_by_text(f"The pull request is {terminal.lower()}.")).to_be_visible(timeout=25_000)
+                expect(activity.get_by_text(message, exact=True)).to_be_visible(timeout=25_000)
                 expect(phase).to_have_text(label)
                 expect(page.get_by_role("tablist", name="Pull request", exact=True)).to_have_count(0)
                 expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
             finally:
                 page.unroute(pr_api)
+        # A standalone project can learn the same fact from the controller's GitHub Sync.
+        listing["source_session"] = None
+        run["pr"]["is_draft"] = False
+        try:
+            for extension in ("jomak.factory", "jomak.factory-board"):
+                page.goto(f'/extensions/{extension}/home?project={project["id"]}&run={run["id"]}')
+                selected = page.get_by_role("heading", name=run["title"], exact=True).last.locator("..")
+                expect(selected.get_by_text("PR marked ready", exact=True)).to_be_visible()
+                expect(link).to_contain_text("PR marked ready")
+                expect(link.locator("..").get_by_text("Verified commit " + head)).to_have_count(0)
+        finally:
+            listing["source_session"] = source
+            run["pr"]["is_draft"] = True
         # A merged run is history. A later read of the same PR may legitimately see a new base.
         source_run = project["tasks"][0]["run"]
         original_pr = source_run["pr"]

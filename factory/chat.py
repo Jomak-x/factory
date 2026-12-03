@@ -9,7 +9,7 @@ RUN_FIELDS = (
     "session_url", "attempt", "created_at", "worker_fence",
 )
 PR_FIELDS = (
-    "url", "number", "title", "state", "base", "base_sha", "head", "commit", "ci",
+    "url", "number", "title", "state", "is_draft", "base", "base_sha", "head", "commit", "ci",
     "review_session_id", "review_session_url", "review_error",
 )
 EVENT_FIELDS = (

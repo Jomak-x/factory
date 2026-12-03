@@ -43,6 +43,33 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
     changed = "PR changed after verification"
     phase = page.get_by_test_id("factory-chat-phase")
     activity = page.locator('[aria-label="Factory activity"]')
+    def check_discussion(pr_label, ci):
+        # A discussion appends evidence to the operator's own unsent composer text.
+        composer = page.locator("[data-composer-input]:visible").first
+        original = "Question I edited before discussing " + pr_label
+        composer.fill(original)
+        items_path = f"/v1/sessions/{source}/items"
+        before = page.request.get(items_path)
+        assert before.ok
+        activity.get_by_role("button", name="Discuss in chat", exact=True).click()
+        expected_lines = [
+            original, f"Project ID: {project['id']}", f"Run ID: {run['id']}",
+            f"Verified base {base}", f"Verified commit {head}",
+            "Independent checks passed: Fixture orders check",
+            f"{pr_label}: {url}", f"GitHub CI: {ci}",
+        ]
+        page.wait_for_function("""lines => {
+            const box = document.querySelector('[data-composer-input]');
+            const text = box?.value ?? box?.innerText ?? "";
+            return lines.every(line => text.split(/\\r?\\n/).includes(line));
+        }""", arg=expected_lines)
+        after = page.request.get(items_path)
+        assert after.ok and after.json()["data"] == before.json()["data"]
+
+    navigate(path)
+    expect(phase).to_have_text(verified)
+    check_discussion("Draft PR", "passed")
+
     for records, expected in (
         ([changed_head, base_only], changed),
         ([base_only, changed_head], changed),
@@ -280,7 +307,8 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
         original_pr = source_run["pr"]
         try:
             for entry in (source_run, run):
-                entry.update(state="merged", pr={**original_pr, "state": "merged"})
+                entry.update(state="merged", pr={**original_pr, "state": "merged",
+                                                    "ci": {"status": "completed", "conclusion": "failure"}})
             page.goto(path)
             expect(phase).to_contain_text("Merged")
             seed([changed_base, head_only])
@@ -299,7 +327,9 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
                 for scope in (activity, panel):
                     expect(scope.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
                     expect(scope.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+            check_discussion("Merged PR", "failure")
             seed([changed_base, head_only])
+            expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
             for extension in ("jomak.factory", "jomak.factory-board"):
                 navigate(f'/extensions/{extension}/home?project={project["id"]}&run={run["id"]}')
                 selected = page.get_by_role("heading", name=run["title"], exact=True).last.locator("..")

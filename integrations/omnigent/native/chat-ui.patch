@@ -3415,10 +3415,10 @@ index 0000000..10add03
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..8494184
+index 0000000..9a6cfe4
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,252 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -3656,12 +3656,19 @@ index 0000000..8494184
 +  const goal = project.goal.length > 600 ? `${project.goal.slice(0, 599)}…` : project.goal;
 +  const checks = evidence.data.candidate?.map((check) => check.name).join(", ");
 +  const url = fixture ? undefined : githubDraftUrl(run);
++  const prLabel = run.state === "merged" ? "Merged PR" : "Draft PR";
++  const ci = fixture ? undefined : run.pr?.ci;
++  const ciLabel = typeof ci === "string" ? ci : ci?.conclusion ?? ci?.status;
 +  return [
 +    `Factory receipt · ${project.title} · approved revision ${project.approved_revision}`,
++    `Project ID: ${project.id}`,
++    `Run ID: ${run.id}`,
 +    goal,
-+    `Verified commit ${run.candidate_sha}`,
++    `Verified base ${evidence.data.base_sha}`,
++    `Verified commit ${evidence.data.candidate_sha}`,
 +    checks ? `Independent checks passed: ${checks}` : "Independent checks passed.",
-+    url ? `Draft PR: ${url}` : fixture ? "Fixture draft." : "Draft receipt in Factory.",
++    url ? `${prLabel}: ${url}` : `${fixture ? "Fixture " : ""}${prLabel} receipt in Factory.`,
++    ...(ciLabel ? [`GitHub CI: ${ciLabel.replaceAll("_", " ")}`] : []),
 +  ].join("\n");
 +}
 diff --git a/web/src/extensions/ExtensionViewHost.tsx b/web/src/extensions/ExtensionViewHost.tsx

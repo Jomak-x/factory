@@ -2687,10 +2687,10 @@ index 0000000..10647d9
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..5bc4284
+index 0000000..84d2ece
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,555 @@
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -2808,17 +2808,30 @@ index 0000000..5bc4284
 +  const evidence = current && verificationForCandidate(current)?.data;
 +  if (
 +    (source ? receipt.isError : standalone.isError) ||
-+    !current || current.state !== "draft" || !hasVerifiedDraft(current) ||
++    !current || current.state !== "draft" ||
 +    !run.base_sha || !run.candidate_sha || run.pr?.commit !== run.candidate_sha || run.pr.ci === "stale" ||
-+    (run.pr.ci_required && run.pr.ci !== "passed") ||
 +    current.base_sha !== run.base_sha || current.candidate_sha !== run.candidate_sha ||
-+    evidence?.base_sha !== run.base_sha
++    current.pr?.commit !== run.candidate_sha || current.pr.ci === "stale" ||
++    current.pr.number !== run.pr.number || current.pr.url !== run.pr.url ||
++    evidence?.passed !== true || evidence.base_sha !== run.base_sha
 +  )
 +    return null;
++  const ciLabel = (ci: NonNullable<FactoryRun["pr"]>["ci"]) =>
++    typeof ci === "string" ? ci : ci?.conclusion ?? ci?.status;
++  const listed = ciLabel(run.pr.ci);
++  const observed = ciLabel(current.pr.ci);
++  // A previously green read cannot mask a failure reported for this same commit.
++  const ci = listed === observed ? listed :
++    [listed, observed].some(value => value === "failed" || value === "failure") ? "failed" : "refreshing";
++  const required = run.pr.ci_required || current.pr.ci_required;
++  const verified = hasVerifiedDraft(current) && (!required || (
++    !!current.pr.ci_required && !!run.pr.ci_required && run.pr.ci === "passed" && !!run.pr.ci_checks?.length
++  ));
 +  return (
-+    <p className="w-full text-sm text-muted-foreground">
-+      Verified commit <code className="select-all break-all">{current.candidate_sha}</code>
-+    </p>
++    <div className="w-full text-sm text-muted-foreground">
++      {verified && <p>Verified commit <code className="select-all break-all">{current.candidate_sha}</code></p>}
++      {ci && ci !== "Demo publisher" && <p>GitHub CI · {ci.replaceAll("_", " ")}</p>}
++    </div>
 +  );
 +}
 +
@@ -2942,6 +2955,11 @@ index 0000000..5bc4284
 +        </Link>
 +      )
 +    );
++  }
++  function replaySourceLink(provenance: BoardData["replays"][number]["provenance"]) {
++    const origin = runs.find(({ project, run }) =>
++      project.id === provenance?.project_id && run.id === provenance?.run_id);
++    return origin && sourceLink(origin.project, origin.run);
 +  }
 +  const run =
 +    board && pickedRun && detail.data?.run.id === pickedRun.id
@@ -3127,6 +3145,7 @@ index 0000000..5bc4284
 +                        Open run
 +                      </Link>
 +                    )}
++                    {replaySourceLink(r.provenance)}
 +                    <Button
 +                      variant="outline"
 +                      disabled={proposal.isPending}

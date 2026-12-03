@@ -3369,10 +3369,10 @@ index 0000000..28f4724
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..9918535
+index 0000000..658a3ab
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,760 @@
+@@ -0,0 +1,804 @@
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
 +import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
@@ -3384,7 +3384,8 @@ index 0000000..9918535
 +  SelectValue,
 +} from "@/components/ui/select";
 +import { Button } from "@/components/ui/button";
-+import { Link, useNavigate, useSearchParams } from "@/lib/routing";
++import { Input } from "@/components/ui/input";
++import { Link, useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 +import type { ExtensionSessionPage } from "@/extensions/types";
 +import {
 +  EMPTY_BOARD_FORMS,
@@ -3556,12 +3557,17 @@ index 0000000..9918535
 +  methods: Readonly<Record<string, Method>>;
 +}) {
 +  const [params, setParams] = useSearchParams();
++  const replaceParams = useReplaceSearchParams();
++  const filterInput = useRef<HTMLInputElement>(null);
++  const [filterText, setFilterText] = useState(() => params.get("runFilter") ?? "");
 +  const navigate = useNavigate();
 +  const queryClient = useQueryClient();
 +  const projectId = factoryTargetId(params, "project");
 +  const runId = factoryTargetId(params, "run");
 +  const explicit = projectId !== undefined || runId !== undefined;
 +  const view = params.get("view") ?? (explicit ? "projects" : "overview");
++  const canFilterRuns = !board && !explicit && (view === "overview" || view === "runs");
++  const runFilter = canFilterRuns ? filterText : "";
 +  const sessions = useQuery({
 +    queryKey: ["factory-recent-sessions"],
 +    queryFn: async ({ signal }) =>
@@ -3735,6 +3741,22 @@ index 0000000..9918535
 +  const runs = projects.flatMap((project) =>
 +    project.tasks.flatMap((task) => (task.run ? [{ project, task, run: task.run }] : [])),
 +  );
++  function sourceTitle(source: string | undefined) {
++    return source && sessions.isSuccess ? recent.find((s) => s.id === source)?.title?.trim() : undefined;
++  }
++  const terms = runFilter.trim().toLowerCase().split(/\s+/).filter(Boolean);
++  const matches = terms.length ? runs.filter(({ project, run }) => {
++    const source = project.source_session;
++    const text = [project.title, project.id, run.title, run.id, source, sourceTitle(source)].join(" ").toLowerCase();
++    return terms.every((term) => text.includes(term));
++  }) : runs;
++  function setRunFilter(value: string) {
++    setFilterText(value);
++    const next = new URLSearchParams(params);
++    if (value) next.set("runFilter", value);
++    else next.delete("runFilter");
++    replaceParams(next);
++  }
 +  const error =
 +    replay.error ??
 +    proposal.error ??
@@ -3751,7 +3773,7 @@ index 0000000..9918535
 +    if (!source || !nativeSessionPath(source)) return null;
 +    const label = ["Source chat"];
 +    if (!board && run) {
-+      const title = sessions.isSuccess ? recent.find((s) => s.id === source)?.title?.trim() : undefined;
++      const title = sourceTitle(source);
 +      if (title) label.push(title);
 +      if (!title || recent.some((s) => s.id !== source && s.title?.trim() === title)) {
 +        label.push(source);
@@ -4071,8 +4093,30 @@ index 0000000..9918535
 +                )}
 +              </section>
 +            )}
++            {canFilterRuns && (runs.length > 0 || !!runFilter) && (
++              <div className="space-y-1">
++                <label htmlFor="factory-monitor-run-filter" className="text-sm font-medium">Filter runs</label>
++                <div className="flex items-center gap-2">
++                  <Input
++                    id="factory-monitor-run-filter" ref={filterInput} type="search"
++                    className="[&::-webkit-search-cancel-button]:hidden"
++                    value={runFilter} onChange={(event) => setRunFilter(event.target.value)}
++                    placeholder="Project, run, or source chat"
++                  />
++                  {runFilter && (
++                    <Button type="button" variant="ghost" size="sm" aria-label="Clear run filter"
++                      onClick={() => { setRunFilter(""); filterInput.current?.focus(); }}>
++                      Clear
++                    </Button>
++                  )}
++                </div>
++                {terms.length > 0 && <p role="status" className="text-sm text-muted-foreground">
++                  {matches.length ? `${matches.length} matching ${matches.length === 1 ? "run" : "runs"}` : "No matching runs."}
++                </p>}
++              </div>
++            )}
 +            {["Blocked decisions", "Active", "Queued", "Draft receipts", "History"].map((label) => {
-+              const rows = runs.filter(
++              const rows = matches.filter(
 +                (r) =>
 +                  group(r.run) === label &&
 +                  (view !== "queue" || label === "Queued") &&

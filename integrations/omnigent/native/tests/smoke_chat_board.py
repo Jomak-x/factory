@@ -8,6 +8,7 @@ import secrets
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -61,6 +62,58 @@ def check_queue_dependencies(context, root, output):
         screenshot(page, output / "queue-dependencies.png")
     finally:
         page.close()
+
+
+def check_standalone_draft_receipts(context, origin, factory_root):
+    """Read the same controller-owned standalone draft on each authenticated native route."""
+    def board(operation, **params):
+        response = context.request.post(f"{origin}/v1/extensions/factory-board",
+            headers={"Origin": origin, "X-Omnigent-Factory-Board": "1"},
+            data={"operation": operation, **params})
+        assert response.ok, (operation, response.status)
+        return response.json()
+
+    title = "Standalone receipt regression"
+    project = board("createProject", body={"title": title, "goal": "Fix empty orders", "mode": "pr"})
+    board("projectAction", id=project["id"], body={"action": "approve", "revision": project["revision"]})
+    pages = []
+    rows = []
+    try:
+        for destination in ("jomak.factory", "jomak.factory-board"):
+            page = context.new_page()
+            pages.append(page)
+            page.goto(f"/extensions/{destination}/home")
+            row = page.get_by_role("link", name=re.compile(r"^Handle empty order totals.*" + title)).locator("..")
+            rows.append(row)
+            expect(row.get_by_text(re.compile(r"^Verified commit [0-9a-f]{40}$"))).to_be_visible(timeout=45_000)
+
+        record = next(p for p in board("state")["projects"] if p["id"] == project["id"])
+        run = record["tasks"][0]["run"]
+        assert record["source_session"] is None and run["state"] == "draft"
+        candidate = run["candidate_sha"]
+        detail = board("getRun", id=run["id"])
+        proof = next(event["data"] for event in reversed(detail["events"]) if event["kind"] == "verification")
+        assert candidate == run["pr"]["commit"] == proof["candidate_sha"] and proof["passed"] is True
+        for row in rows:
+            expect(row.get_by_text("Verified commit " + candidate, exact=True)).to_be_visible()
+
+        # A fresh PR head can reach the list/detail before the controller marks the run stale.
+        controller = Controller(factory_root)
+        with controller.connect(True) as db:
+            db.execute("UPDATE runs SET pr=json_set(pr,'$.commit',?) WHERE id=?", ("f" * 40, run["id"]))
+        for row in rows:
+            expect(row.get_by_text(re.compile("^Verified commit"))).to_have_count(0, timeout=15_000)
+            expect(row).to_be_visible()
+        controller.live = SimpleNamespace(status=lambda pr: pr)
+        controller.merge_or_sync(run["id"], "sync")
+        assert board("getRun", id=run["id"])["run"]["pr"]["ci"] == "stale"
+        for page, row in zip(pages, rows):
+            page.reload()
+            expect(row).to_be_visible()
+            expect(row.get_by_text(re.compile("^Verified commit"))).to_have_count(0)
+    finally:
+        for page in pages:
+            page.close()
 
 
 def smoke(checkout, output):
@@ -202,6 +255,7 @@ def smoke(checkout, output):
             phone.keyboard.press("Escape")
             expect(task_dialog).to_have_count(0)
             expect(row).to_be_focused()
+            check_standalone_draft_receipts(context, origin, root / "factory")
             browser.close()
     print("Verified actual Omnigent board, approval, exact candidate handoffs, pinned scan, and phone layout.")
 

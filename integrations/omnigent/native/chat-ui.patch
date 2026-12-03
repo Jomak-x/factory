@@ -2671,10 +2671,10 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..37365e4
+index 0000000..324c1af
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,533 @@
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -2771,16 +2771,30 @@ index 0000000..37365e4
 +    enabled: !!source,
 +    refetchInterval: 5000,
 +  });
-+  const current = receipt.data?.projects
-+    .find((p) => p.id === project.id)
-+    ?.tasks.find((t) => t.run?.id === run.id)?.run;
++  const standalone = useQuery({
++    queryKey: ["factory-board-run", project.id, run.id],
++    queryFn: async ({ signal }) =>
++      (await factoryBoard({ operation: "getRun", id: run.id }, signal, new Set())) as {
++        run: FactoryRun & { project_id: string };
++        events: RunEvent[];
++      },
++    enabled: !source,
++    refetchInterval: 5000,
++  });
++  const detail = standalone.data;
++  const current = source
++    ? receipt.data?.projects.find((p) => p.id === project.id)?.tasks.find((t) => t.run?.id === run.id)?.run
++    : detail?.run?.project_id === project.id && detail.run.id === run.id
++      ? { ...detail.run, events: detail.events }
++      : undefined;
++  const evidence = current && verificationForCandidate(current)?.data;
 +  if (
-+    !current ||
-+    current.state !== "draft" ||
-+    !current.candidate_sha ||
-+    current.pr?.commit !== current.candidate_sha ||
-+    current.pr.ci === "stale" ||
-+    !verificationForCandidate(current)?.data?.passed
++    (source ? receipt.isError : standalone.isError) ||
++    !current || current.state !== "draft" ||
++    !run.base_sha || !run.candidate_sha || run.pr?.commit !== run.candidate_sha || run.pr.ci === "stale" ||
++    current.base_sha !== run.base_sha || current.candidate_sha !== run.candidate_sha ||
++    current.pr?.commit !== run.candidate_sha || current.pr.ci === "stale" ||
++    !evidence?.passed || evidence.base_sha !== run.base_sha
 +  )
 +    return null;
 +  return (

@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..fdf8410
+index 0000000..d484679
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,781 @@
+@@ -0,0 +1,802 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -116,10 +116,12 @@ index 0000000..fdf8410
 +import {
 +  factoryChatRequest,
 +  factoryDiscussionReceipt,
++  factoryTargetId,
 +  nativeSessionPath,
 +  verificationForCandidate,
 +  type ChatProject,
 +  type FactoryAction,
++  type FactoryRun,
 +  type PlanDraft,
 +} from "./factoryChatApi";
 +
@@ -131,7 +133,8 @@ index 0000000..fdf8410
 +  project?: ChatProject;
 +  projects: ChatProject[];
 +  select: (project: string, run?: string) => void;
-+  runId?: string;
++  run?: FactoryRun;
++  unavailable?: string;
 +}
 +
 +interface PlanEdit {
@@ -157,9 +160,7 @@ index 0000000..fdf8410
 +/** A compact, live receipt inside the source chat, above its native composer. */
 +export function FactoryChatActivity({ onDiscuss }: { onDiscuss: (receipt: string) => boolean }) {
 +  const activity = useContext(ChatActivityContext);
-+  const run =
-+    activity?.project?.tasks.find((t) => t.run && t.run.id === activity.runId)?.run ??
-+    latestRun(activity?.project);
++  const run = activity?.run;
 +  const draftChanged = useFactoryDraftChanged(activity?.demo ? undefined : activity?.chatId, run);
 +  if (!activity) return null;
 +  const { project, show, chatId, demo, open } = activity;
@@ -224,7 +225,9 @@ index 0000000..fdf8410
 +          </Link>
 +        </details>
 +      )}
-+      {!project ? (
++      {activity.unavailable ? (
++        <p className="py-2 text-sm text-muted-foreground" role="status">{activity.unavailable}</p>
++      ) : !project ? (
 +        <Button
 +          type="button"
 +          size="sm"
@@ -305,12 +308,13 @@ index 0000000..fdf8410
 +  const mobile = useIsMobileViewport();
 +  const queryClient = useQueryClient();
 +  const queryKey = ["factory-chat", chatId];
-+  const [params] = useSearchParams();
-+  const target = params.get("project")?.match(/^[0-9a-f]{12}$/)?.[0];
-+  const targetRun = target ? params.get("run")?.match(/^[0-9a-f]{12}$/)?.[0] : undefined;
-+  const route = [chatId, target, targetRun].join("/");
++  const [params, setParams] = useSearchParams();
++  const target = factoryTargetId(params, "project");
++  const targetRun = factoryTargetId(params, "run");
++  const explicit = target !== undefined || targetRun !== undefined;
++  const route = JSON.stringify([chatId, target, targetRun]);
 +  const [previousRoute, setPreviousRoute] = useState(route);
-+  const [open, setOpen] = useState(!!target);
++  const [open, setOpen] = useState(explicit);
 +  const [selected, setSelected] = useState<string | undefined>(target);
 +  const [runId, setRunId] = useState<string | undefined>(targetRun);
 +  const trigger = useRef<HTMLElement | null>(null);
@@ -326,7 +330,7 @@ index 0000000..fdf8410
 +  if (previousRoute !== route) {
 +    setPreviousRoute(route);
 +    trigger.current = null;
-+    setOpen(!!target);
++    setOpen(explicit);
 +    setSelected(target);
 +    setRunId(targetRun);
 +    setEditing(null);
@@ -365,8 +369,15 @@ index 0000000..fdf8410
 +    projects.find((p) => p.tasks.some((t) => t.run && ["needs_you", "stale", "quota_paused"].includes(t.run.state))) ??
 +    projects.find((p) => p.approved_revision === null) ??
 +    projects[0];
-+  const project = selected ? projects.find((entry) => entry.id === selected) : latest;
++  const project = selected !== undefined
++    ? projects.find((entry) => entry.id === selected)
++    : runId !== undefined
++      ? projects.find((entry) => entry.tasks.some((task) => task.run?.id === runId))
++      : latest;
 +  const runs = project?.tasks.flatMap((task) => (task.run ? [task.run] : [])) ?? [];
++  const run = runId !== undefined ? runs.find((entry) => entry.id === runId) : latestRun(project);
++  const unavailable = selected !== undefined && !project ? "Selected project unavailable" :
++    runId !== undefined && !run ? "Selected run unavailable" : undefined;
 +  const draft = project?.approved_revision === null;
 +  const demo = supported?.backend === "demo";
 +  const repository = project?.chat_snapshot ?? supported?.repository;
@@ -380,11 +391,18 @@ index 0000000..fdf8410
 +    rememberFocus();
 +    setOpen(true);
 +    setSection("plan");
-+    if (!latest && !editing) newPlan();
++    if (!latest && !editing && !unavailable) newPlan();
 +    if (project) setSelected(project.id);
-+  }, [editing, latest, project, newPlan]);
++  }, [editing, latest, project, newPlan, unavailable]);
 +
 +  function chooseProject(id: string, nextRun?: string) {
++    if (explicit) {
++      const next = new URLSearchParams(params);
++      next.set("project", id);
++      if (nextRun) next.set("run", nextRun);
++      else next.delete("run");
++      setParams(next);
++    }
 +    setRunId(nextRun);
 +    setSelected(id);
 +    setEditing(null);
@@ -569,6 +587,8 @@ index 0000000..fdf8410
 +                  profiles={supported.profiles ?? []}
 +                />
 +              </form>
++            ) : unavailable ? (
++              <p role="status">{unavailable}</p>
 +            ) : project ? (
 +              <>
 +                <PlanSummary project={project} />
@@ -627,7 +647,7 @@ index 0000000..fdf8410
 +                    </h2>
 +                    <ul>
 +                      {runs
-+                        .filter((run) => !runId || run.id === runId)
++                        .filter((run) => runId === undefined || run.id === runId)
 +                        .map((run) => (
 +                          <FactoryChatRun
 +                            key={run.id}
@@ -696,7 +716,7 @@ index 0000000..fdf8410
 +              {error.message}
 +            </p>
 +          )}
-+          {(editing || project) && (
++          {(editing || (project && !unavailable)) && (
 +            <footer className="flex shrink-0 flex-wrap items-center gap-2 border-border border-t bg-card px-4 py-3">
 +              {editing ? (
 +                <>
@@ -794,14 +814,15 @@ index 0000000..fdf8410
 +            show,
 +            project,
 +            projects: supported.projects,
-+            runId,
++            run,
++            unavailable,
 +            select: (id: string, nextRun?: string) => {
 +              show();
 +              chooseProject(id, nextRun);
 +            },
 +          }
 +        : null,
-+    [supported, chatId, demo, open, show, project, runId],
++    [supported, chatId, demo, open, show, project, run, unavailable],
 +  );
 +  return (
 +    <ChatActivityContext.Provider value={activity}>
@@ -2727,10 +2748,10 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..0976988
+index 0000000..0496b91
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,573 @@
 +import { useState } from "react";
 +import { useMutation, useQuery } from "@tanstack/react-query";
 +import { factoryBoard } from "@/extensions/services/factoryBoard";
@@ -2751,6 +2772,7 @@ index 0000000..0976988
 +import {
 +  draftMatchesRun,
 +  factoryChatRequest,
++  factoryTargetId,
 +  nativeSessionPath,
 +  verificationForCandidate,
 +  type FactoryRun,
@@ -2884,7 +2906,10 @@ index 0000000..0976988
 +}) {
 +  const [params, setParams] = useSearchParams();
 +  const navigate = useNavigate();
-+  const view = params.get("view") ?? (board && params.has("project") ? "projects" : "overview");
++  const projectId = factoryTargetId(params, "project");
++  const runId = factoryTargetId(params, "run");
++  const explicit = projectId !== undefined || runId !== undefined;
++  const view = params.get("view") ?? (explicit ? "projects" : "overview");
 +  const sessions = useQuery({
 +    queryKey: ["factory-recent-sessions"],
 +    queryFn: async ({ signal }) =>
@@ -2930,13 +2955,16 @@ index 0000000..0976988
 +    },
 +  });
 +  const projects = snapshot.data?.projects ?? [];
-+  const projectId = params.get("project");
-+  const runId = params.get("run");
-+  const selected = projectId
++  const selected = projectId !== undefined
 +    ? projects.find((p) => p.id === projectId)
 +    : projects.find((p) => runId && p.tasks.some((task) => task.run?.id === runId));
++  const pickedRun = selected?.tasks.find((t) => t.run && t.run.id === runId)?.run;
++  const unavailable = projectId !== undefined && !selected ? "Selected project unavailable" :
++    runId !== undefined && !pickedRun ? "Selected run unavailable" :
++    selected && params.has("chat") && params.get("chat") !== selected.source_session
++      ? "Selected chat unavailable" : undefined;
 +  const [initialSource, setInitialSource] = useState<string>();
-+  const chat = params.get("chat") ?? selected?.source_session ?? initialSource;
++  const chat = params.get("chat") ?? selected?.source_session ?? (explicit ? undefined : initialSource);
 +  const sources = Array.from(
 +    new Set(
 +      [chat, ...projects.map((p) => p.source_session)].filter(
@@ -2945,10 +2973,9 @@ index 0000000..0976988
 +    ),
 +  );
 +  // Pin the first usable board source before mounting its editable task thread.
-+  if (board && view === "overview" && chat == null && sources.length > 0) {
++  if (!explicit && board && view === "overview" && chat == null && sources.length > 0) {
 +    setInitialSource(sources[0]);
 +  }
-+  const pickedRun = selected?.tasks.find((t) => t.run?.id === params.get("run"))?.run;
 +  const detail = useQuery({
 +    queryKey: ["factory-board-run", selected?.id, pickedRun?.id],
 +    queryFn: async ({ signal }) =>
@@ -3010,6 +3037,18 @@ index 0000000..0976988
 +  const evidence = run && pickedRun && !changed &&
 +    run.base_sha === pickedRun.base_sha && run.candidate_sha === pickedRun.candidate_sha &&
 +    (!(run.pr || pickedRun.pr) || sameDraft(run, pickedRun)) && verificationForCandidate(run);
++  if (unavailable) {
++    return (
++      <main data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
++        className="mx-auto max-w-4xl space-y-3 px-4 pt-16">
++        <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
++        <p role="status">{snapshot.isPending ? "Loading Factory work…" : snapshot.error?.message ?? unavailable}</p>
++        <Link className="inline-flex min-h-9 items-center underline" to={
++          board ? "/extensions/jomak.factory-board/home" : "/extensions/jomak.factory/home"
++        }>Back to overview</Link>
++      </main>
++    );
++  }
 +  return (
 +    <main
 +      data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
@@ -3288,10 +3327,10 @@ index 0000000..0976988
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..07f3f02
+index 0000000..fad4f23
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,238 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -3469,6 +3508,13 @@ index 0000000..07f3f02
 +    throw new Error(detail ?? `Factory request failed (${response.status})`);
 +  }
 +  return data;
++}
++
++/** Preserve the distinction between no requested target and an invalid explicit one. */
++export function factoryTargetId(params: URLSearchParams, key: "project" | "run") {
++  const values = params.getAll(key);
++  if (!values.length) return undefined;
++  return values.length === 1 && /^[0-9a-f]{12}$/.test(values[0]) ? values[0] : "";
 +}
 +
 +export function nativeSessionPath(idOrUrl: string | null | undefined): string | null {

@@ -149,6 +149,61 @@ def source_receipt(fallback_id, candidate=HEAD_SHA):
     }
 
 
+def check_source_targets(page, source, projects, fallback_id):
+    project = projects[source][0]
+    first = project["tasks"][0]["run"]
+    sibling = source_receipt(fallback_id, "2" * 40)["tasks"][0]
+    sibling["key"] = "sibling"
+    sibling["run"].update(id="2" * 12, title="Verified sibling")
+    other = source_receipt(fallback_id, "3" * 40)
+    other.update(id="3" * 12, title="Other verified project")
+    other["tasks"][0]["run"].update(id="4" * 12, title="Other verified run")
+    project["tasks"].append(sibling)
+    projects[source].append(other)
+    cockpit = page.get_by_test_id("factory-chat-cockpit")
+    panel = page.get_by_test_id("factory-chat-side-panel")
+    try:
+        for query, message in (
+            (f"project={project['id']}&run={'0' * 12}", "Selected run unavailable"),
+            (f"project={project['id']}&run={other['tasks'][0]['run']['id']}", "Selected run unavailable"),
+            (f"project={project['id']}&run=", "Selected run unavailable"),
+            (f"project={project['id']}&run=invalid", "Selected run unavailable"),
+            (f"project={project['id']}&run={first['id']}&run={sibling['run']['id']}", "Selected run unavailable"),
+            ("project=bad", "Selected project unavailable"),
+            (f"project=&run={first['id']}", "Selected project unavailable"),
+            (f"project={'0' * 12}", "Selected project unavailable"),
+            (f"run={'0' * 12}", "Selected run unavailable"),
+        ):
+            page.goto(f"/c/{source}?{query}")
+            expect(panel.get_by_text(message, exact=True)).to_be_visible()
+            expect(panel.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+            expect(panel.get_by_text("Independent checks passed", exact=False)).to_have_count(0)
+            panel.get_by_role("button", name="Close Factory plan").click()
+            expect(cockpit.get_by_text(message, exact=True)).to_be_visible()
+            for label in ("Open review", "Discuss in chat", "Run details"):
+                expect(cockpit.get_by_role("button", name=label, exact=True)).to_have_count(0)
+            expect(cockpit.get_by_test_id("factory-chat-phase")).to_have_count(0)
+            expect(cockpit.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+
+        for query, run in (
+            (f"?project={project['id']}&run={first['id']}", first),
+            (f"?run={other['tasks'][0]['run']['id']}", other["tasks"][0]["run"]),
+            (f"?project={project['id']}", sibling["run"]),
+            ("", sibling["run"]),
+        ):
+            page.goto(f"/c/{source}{query}")
+            if query:
+                expect(panel.get_by_role("heading", name=run["title"], exact=True).last).to_be_visible()
+                panel.get_by_role("button", name="Close Factory plan").click()
+            expect(cockpit.get_by_test_id("factory-chat-phase")).to_have_text(
+                "Draft ready · Verified " + run["candidate_sha"][:12])
+            expect(cockpit.get_by_role("button", name="Open review", exact=True)).to_be_visible()
+            expect(cockpit.get_by_role("button", name="Discuss in chat", exact=True)).to_be_visible()
+    finally:
+        project["tasks"].remove(sibling)
+        projects[source].remove(other)
+
+
 def wait_host(client, process):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline and process.poll() is None:
@@ -282,6 +337,8 @@ def smoke(checkout, output):
                     expect(page.get_by_text("orders.py", exact=True).first).to_be_visible(timeout=20_000)
                     expect(page.get_by_text("return 0", exact=True)).to_be_visible()
                     page.screenshot(path=output / "omnigent-native-pr-changes.png")
+
+                    check_source_targets(page, source_id, projects, session_id)
 
                     # The latest observation governs, including when an older green record
                     # already exists for the current pair and only the base has changed.

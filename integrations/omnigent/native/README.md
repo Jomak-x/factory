@@ -28,7 +28,15 @@ uv pip install --python "$OMNI_CHECKOUT/.venv/bin/python" integrations/omnigent/
 
 The upstream web assets are built first and served from `$OMNI_CHECKOUT/omnigent/server/static/web-ui`. The environment variable on the Python install skips a duplicate web build. Use the same explicit checkout and `OMNIGENT_WEB_UI_DIST` when starting the service. For chat staging and optional managed runners, install [the Factory integration package](../README.md) too. Its existing sidebar entry focuses on recent sessions. **Factory board** is the project and evidence cockpit.
 
-The checked-in board bundle is built from the shared Factory frontend. Rebuild and reinstall the board wheel after changing that frontend or the upstream SDK. The overlay is additive and specific to the pinned Omnigent version. Verify the patch and the browser smoke again before upgrading the host.
+The checked-in board bundle is built from the shared Factory frontend. Rebuild and reinstall the board wheel after changing that frontend or the upstream SDK.
+
+Before upgrading, fetch the target Omnigent revision into a separate local clone. Check the ordered overlays against that revision using a disposable Git index. The command reports the first failing patch and Git hunk, or the exact combined tree ID on success.
+
+```sh
+python3 integrations/omnigent/native/check_upgrade.py /path/to/omnigent TARGET_SHA
+```
+
+For a proposed rebase, pass `--overlay` with the directory containing both updated patches. After a clean check, build the patched host in a separate checkout and run the authenticated browser checks below before choosing a deployment pin.
 
 ## Open the authenticated demo
 

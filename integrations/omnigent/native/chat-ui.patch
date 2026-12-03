@@ -2747,7 +2747,7 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..2d8430e
+index 0000000..fef8dac
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
 @@ -0,0 +1,474 @@
@@ -2869,8 +2869,8 @@ index 0000000..2d8430e
 +        <dt className="font-medium">{checkLabel[preview.check_source]}{showTaskScopes && " by task"}</dt>
 +        <dd className="text-muted-foreground">
 +          {checks.length ? (
-+            <ul>{checks.map((check) => (
-+              <li key={check.name}>{check.name} · {check.task_keys === null ? "all tasks" : check.task_keys.join(", ")}</li>
++            <ul>{checks.map((check, index) => (
++              <li key={index}>{check.name} · {check.task_keys === null ? "all tasks" : check.task_keys.join(", ")}</li>
 +            ))}</ul>
 +          ) : preview.checks.length ? "No local checks match these tasks." : "No local checks configured."}
 +        </dd>

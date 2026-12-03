@@ -46,6 +46,38 @@ def fixture_app():
     return app
 
 
+def check_older_approval_and_catalog(page, panel, chat_id):
+    # Project an old approval and a current operator update onto the actual owner-scoped state.
+    # The empty/single-profile catalog and duplicate check names mirror supported live configurations.
+    selection = {"profile": "default", "skills": [], "check_source": "inherited", "checks": [
+        {"name": "lint", "task_keys": None}, {"name": "lint", "task_keys": ["totals"]},
+    ]}
+
+    def current_catalog(route):
+        assert route.request.post_data_json["action"] == "state"
+        response = route.fetch()
+        assert response.ok
+        payload = response.json()
+        payload["profiles"] = [{"id": "default", "title": "Default", "approval_preview": selection}]
+        for project in payload["projects"]:
+            project.pop("approved_profile", None)
+        route.fulfill(response=response, json=payload)
+
+    page.route(f"**/v1/extensions/factory-chat/{chat_id}", current_catalog)
+    page.reload()
+    page.get_by_role("button", name="Open plan").click()
+    expect(panel.get_by_text("Approved skills and checks", exact=True)).to_have_count(0)
+    expect(panel.get_by_text("lint · all tasks", exact=True)).to_have_count(0)
+    panel.get_by_role("button", name="Plan follow-up").click()
+    panel.get_by_text("Budget and profile", exact=True).click()
+    expect(panel.get_by_text("Execution profile · Default", exact=True)).to_be_visible()
+    expect(panel.get_by_text("lint · all tasks", exact=True)).to_be_visible()
+    expect(panel.get_by_text("lint · totals", exact=True)).to_be_visible()
+    selection.update(checks=[])
+    expect(panel.get_by_text("No local checks configured.", exact=True)).to_be_visible(timeout=18000)
+    expect(panel.get_by_text("lint · all tasks", exact=True)).to_have_count(0)
+
+
 def check_profile_builders(context, origin, output):
     from smoke_chat_factory import chat, receipt
 
@@ -148,6 +180,7 @@ def check_profile_builders(context, origin, output):
                 else:
                     expect(panel.get_by_text("No skills assigned.", exact=True)).to_be_visible()
                     expect(panel.get_by_text("missing list · totals", exact=True)).to_be_visible()
+            check_older_approval_and_catalog(tabs[1], b, second)
         finally:
             for page in tabs:
                 page.close()

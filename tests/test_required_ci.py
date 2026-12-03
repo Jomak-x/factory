@@ -1043,6 +1043,41 @@ class RequiredCILifecycleTests(TestCase):
                 self.assertEqual(current["candidate_sha"], head)
                 self.assertEqual(self.forge.writes, ["POST"])
 
+    def test_conflicting_pr_and_branch_base_withholds_handback(self):
+        self.approve()
+        run = self.run_row()
+        raw = self.forge.raw
+        for observation in (1, 2):
+            with self.subTest(observation=observation):
+                # The PR describes the advanced base, then the branch returns to the verified base.
+                reads = 0
+
+                def moving_base(pull):
+                    nonlocal reads
+                    reads += 1
+                    if reads != observation:
+                        return raw(pull)
+                    ref = "refs/heads/main"
+                    git(self.forge.bare, "update-ref", ref, run["candidate_sha"], self.base)
+                    try:
+                        return raw(pull)
+                    finally:
+                        git(self.forge.bare, "update-ref", ref, self.base, run["candidate_sha"])
+
+                with patch.object(self.forge, "raw", side_effect=moving_base):
+                    self.sync()
+                current = self.run_row()
+                self.assertEqual((current["state"], current["pr"]["ci"]), ("awaiting_ci", "infra"))
+                self.assertFalse(current["pr"].get("ci_checks"))
+                self.assertEqual(self.thread()["task"]["role"], "reviewer")
+                self.assertEqual(reads, observation)
+
+                self.sync()
+                ready = self.run_row()
+                self.assertEqual((ready["state"], ready["pr"]["ci"]), ("draft", "passed"))
+                self.assertIsNone(self.thread()["task"]["role"])
+        self.assertEqual(self.forge.writes, ["POST"])
+
     def test_moved_ref_during_check_read_invalidates_green(self):
         self.approve()
         head = self.run_row()["pr"]["head"]

@@ -846,15 +846,17 @@ class FactoryLive:
                 return {**current, "ci": "stale"}
             ref_token = self.github.token("checkout")
             try:
-                current["base_sha"] = self.branch_sha(current["base"], ref_token)
+                base = self.branch_sha(current["base"], ref_token)
                 head = self.branch_sha(current["head"], ref_token)
             except GitHubError as error:
                 if error.status != 404:
                     raise
                 return {**current, "ci": "stale"}
-            if current["base_sha"] != pr["base_sha"] or head != pr["commit"]:
-                current["ci"] = "stale"
-            return current
+            if base != pr["base_sha"] or head != pr["commit"]:
+                return {**current, "base_sha": base, "ci": "stale"}
+            if current["base_sha"] is not None and current["base_sha"] != base:
+                raise RuntimeError("GitHub pull request and branch reads disagree on the base commit")
+            return {**current, "base_sha": base}
 
         current = observe()
         if current["state"] != "open" or current["ci"] == "stale":

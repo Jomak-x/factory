@@ -383,6 +383,118 @@ class RequiredCILifecycleTests(TestCase):
         chat.action("send", project["id"], project["revision"])
         return chat, project["id"]
 
+    def test_same_chat_parallel_plans_publish_and_release_only_their_exact_ci_receipts(self):
+        choices = {
+            "totals": {"route": "codex-primary", "model": "test-totals-builder"},
+            "names": {"route": "codex-backup", "model": "test-names-builder"},
+        }
+        profiles = Profiles({"profiles": {key: {"builder": choice} for key, choice in choices.items()}})
+        self.live.parallel_builds = self.live.parallel_verification = True
+        self.controller.telemetry.close()
+        self.controller = Controller(self.controller.root, self.live, profiles=profiles)
+        self.controller.prepare_verification_storage()
+        self.configure_independent_subscriptions(pin_roles=True)
+        self.controller.accounts.validate_profile_routing(profiles)
+        self.addCleanup(self.controller.close_verification)
+        self.live.verify = self.controller.demo_checks
+        self.forge.report = lambda commit: [check_run(commit, status="queued", conclusion=None)]
+        entered = {key: threading.Event() for key in choices}
+        release_builds = threading.Event()
+        bound = {}
+
+        def build(work, task, prompt, interrupted, *, account, **options):
+            key = task["key"]
+            bound[key] = {"route": account.route.id, "model": account.model}
+            entered[key].set()
+            if not release_builds.wait(10):
+                raise RuntimeError("Fixture builders were not released")
+            demo.apply_patch(work, key, 99)
+            return {}
+
+        self.live.build = build
+        chat = ChatFactory(self.controller, "conv_two_plans")
+        projects = {}
+        for task in demo.TASKS[:2]:
+            key = task["key"]
+            chat.stage({"title": task["title"], "goal": task["description"], "mode": "pr", "profile": key,
+                        "tasks": [{**task, "depends": []}]})
+            project = next(project for project in chat.state()["projects"] if project["profile"] == key)
+            self.assertIsNone(project["tasks"][0]["run"])
+            self.assertEqual(project["routing"]["roles"]["builder"], choices[key])
+            chat.action("send", project["id"], project["revision"])
+            projects[key] = project["id"]
+
+        def runs():
+            listed = chat.state()["projects"]
+            self.assertEqual({project["id"] for project in listed}, set(projects.values()))
+            return {project["profile"]: project["tasks"][0]["run"] for project in listed}
+
+        def sync(key):
+            chat.action("sync", projects[key], run_id=runs()[key]["id"])
+
+        self.assertTrue(self.controller.step())  # Pin totals.
+        with ThreadPoolExecutor(max_workers=1) as callers:
+            try:
+                starting = callers.submit(self.controller.step)
+                self.assertTrue(entered["totals"].wait(5))
+                self.assertTrue(starting.result(timeout=3), "The first builder did not release the primary lane")
+                self.assertTrue(self.controller.step())  # Pin names while totals is still running.
+                primary = callers.submit(self.controller.step)
+                self.assertTrue(entered["names"].wait(5), "The second approved builder did not overlap")
+                self.assertEqual(bound, choices)
+                self.assertEqual(self.forge.writes, [])
+            finally:
+                release_builds.set()
+            self.assertTrue(primary.result(timeout=3))
+            self.controller.side_stage.future.result(timeout=3)
+
+        for _ in range(12):
+            if all(run["state"] == "awaiting_ci" for run in runs().values()):
+                break
+            self.controller.step()
+            if self.controller.side_stage:
+                self.controller.side_stage.future.result(timeout=3)
+        pending = runs()
+        self.assertEqual({run["state"] for run in pending.values()}, {"awaiting_ci"})
+        self.assertEqual(self.forge.writes, ["POST", "POST"])
+        self.assertEqual(len({run["pr"]["number"] for run in pending.values()}), 2)
+        self.assertEqual(len({run["candidate_sha"] for run in pending.values()}), 2)
+        for key, run in pending.items():
+            head = f"factory/{projects[key]}/{key}"
+            self.assertEqual((run["state"], run["pr"]["ci"]), ("awaiting_ci", "pending"))
+            self.assertEqual((run["pr"]["head"], run["pr"]["base"], run["pr"]["base_sha"]),
+                             (head, "main", self.base))
+            verification = next(event["data"] for event in run["events"] if event["kind"] == "verification")
+            self.assertEqual((verification["base_sha"], verification["candidate_sha"], verification["passed"]),
+                             (self.base, self.forge.ref(head), True))
+            self.assertEqual(run["pr"]["commit"], verification["candidate_sha"])
+            self.assertTrue(run["pr"]["is_draft"])
+            sync(key)
+        self.assertEqual([(run["state"], run["pr"]["ci"]) for run in runs().values()],
+                         [("awaiting_ci", "pending")] * 2)
+
+        totals_sha, names_sha = (pending[key]["candidate_sha"] for key in ("totals", "names"))
+        totals_check = check_run(totals_sha, id=101)
+        self.forge.report = lambda _commit: [totals_check]
+        with self.assertRaises(KeyError):
+            chat.action("sync", projects["totals"], run_id=pending["names"]["id"])
+        sync("totals")
+        sync("names")  # A green report for totals cannot release names.
+        observed = runs()
+        self.assertEqual((observed["totals"]["state"], observed["totals"]["pr"]["ci"]), ("draft", "passed"))
+        self.assertEqual((observed["names"]["state"], observed["names"]["pr"]["ci"]), ("awaiting_ci", "infra"))
+        self.assertFalse(any(event["kind"] == "ci_ready" for event in observed["names"]["events"]))
+
+        self.forge.report = lambda commit: [totals_check if commit == totals_sha else check_run(names_sha, id=102)]
+        sync("names")
+        released = runs()
+        for key, check_id in (("totals", 101), ("names", 102)):
+            run = released[key]
+            self.assertEqual((run["state"], run["pr"]["ci"], run["pr"]["commit"]),
+                             ("draft", "passed", pending[key]["candidate_sha"]))
+            self.assertEqual(run["pr"]["ci_checks"], [{**RULE, "state": "passed", "run_id": check_id}])
+        self.assertEqual(self.forge.writes, ["POST", "POST"])
+
     def test_fan_in_verifies_on_main_after_both_squash_merges(self):
         git(self.controller.repo, "checkout", "--detach", self.base)
         self.live.repo_path = self.controller.repo

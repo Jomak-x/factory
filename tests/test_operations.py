@@ -2,12 +2,14 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from time import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, TransientFailure, WorkerFenceError, git
+from factory.live import GitHubRateLimited
 from factory.omnigent_runner import FencedBuildFailure
 from factory.profiles import Profiles
 
@@ -292,6 +294,24 @@ class OperationsTest(unittest.TestCase):
         self.assertEqual(metrics["event_counts"]["infra_retry"], 1)
         self.assertEqual(metrics["checks"]["receipts"], 1)
         self.assertEqual(next(stage["count"] for stage in metrics["stages"] if stage["stage"] == "verify"), 2)
+
+    def test_github_rate_limit_sets_a_later_retry_deadline(self):
+        self.start()
+        self.advance_to_verification()
+        run_id = self.current()["id"]
+        hint = 120
+        now = time()
+        limited = GitHubRateLimited("GET", "/repos/fixture/orders/pulls/1", 429, hint)
+        with (
+            patch("factory.engine.time.time", return_value=now),
+            patch.object(self.controller, "verify", side_effect=limited) as verify,
+        ):
+            self.assertTrue(self.controller.step())
+            self.assertFalse(self.controller.step())
+            verify.assert_called_once()
+        run = self.controller.detail(run_id)["run"]
+        self.assertEqual(run["retry_after"], now + hint)
+        self.assertEqual(run["infra_retries"], 1)
 
     def test_verified_profile_change_blocks_work_until_new_approval(self):
         skills = self.root / "skills"

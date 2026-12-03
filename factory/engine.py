@@ -1128,6 +1128,8 @@ class Controller:
                     if getattr(exc, "retryable", False) and run["infra_retries"] < 2:
                         count = run["infra_retries"] + 1
                         delay = (8, 25)[count - 1]
+                        if isinstance(hint := getattr(exc, "retry_after", None), (int, float)):
+                            delay = max(delay, hint)
                         outcome = "retry"
                         self.update(run, "infra_retry", f"Temporary service failure. Retrying in {delay} seconds",
                                     fields={"infra_retries": count, "retry_after": time.time() + delay},

@@ -15,6 +15,7 @@ import base64
 from copy import deepcopy
 import hashlib
 import json
+from math import ceil
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+from threading import Lock
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -42,6 +44,13 @@ MAX_BYTES = 160 * 1024 * 1024
 PROXY_VARS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY",
               "no_proxy", "ALL_PROXY", "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
               "GIT_SSL_CAINFO", "CURL_CA_BUNDLE")
+TOKEN_PERMISSIONS = {
+    "checkout": {"contents": "read"},
+    "publish": {"contents": "write", "pull_requests": "write"},
+    "reconcile": {"contents": "read", "pull_requests": "read"},
+    "status": {"pull_requests": "read", "checks": "read"},
+    "intake": {"issues": "read"},
+}
 
 
 def b64url(data):
@@ -89,6 +98,13 @@ class GitHubError(RuntimeError):
         self.retryable = status == 429 or 500 <= status < 600
 
 
+class GitHubRateLimited(GitHubError):
+    def __init__(self, method, path, status, retry_after):
+        super().__init__(method, path, status)
+        self.retryable = True
+        self.retry_after = retry_after
+
+
 def _github_id(value, label, *, allow_unset=False):
     text = str(value)
     if allow_unset and text == "0":
@@ -125,6 +141,9 @@ class GitHubApp:
             raise ValueError("Issue intake requires an exact GitHub label")
         self.http = build_opener(NoRedirect())
         self.tokens = {}
+        self.token_locks = {purpose: Lock() for purpose in TOKEN_PERMISSIONS}
+        self.rate_limit_lock = Lock()
+        self.rate_limit_until = 0
 
     def jwt(self):
         now = int(time.time())
@@ -140,6 +159,10 @@ class GitHubApp:
         return f"{message}.{b64url(proc.stdout)}"
 
     def request(self, method, path, token, data=None):
+        with self.rate_limit_lock:
+            delay = self.rate_limit_until - time.monotonic()
+        if delay > 0:
+            raise GitHubRateLimited(method, path, 429, ceil(delay))
         body = json.dumps(data).encode() if data is not None else None
         req = Request(
             f"https://api.github.com{path}", data=body, method=method,
@@ -155,30 +178,45 @@ class GitHubApp:
             with self.http.open(req, timeout=20) as response:
                 return json.load(response)
         except HTTPError as error:
+            delay = self.note_rate_limit(error)
+            if delay is not None:
+                raise GitHubRateLimited(method, path, error.code, delay) from None
             raise GitHubError(method, path, error.code) from None
         except (URLError, TimeoutError):
             raise TransientFailure("GitHub API connection failed") from None
 
+    def note_rate_limit(self, error):
+        headers = error.headers or {}
+        retry_after = headers.get("Retry-After")
+        exhausted = headers.get("X-RateLimit-Remaining") == "0"
+        if error.code != 429 and (error.code != 403 or (retry_after is None and not exhausted)):
+            return None
+        delays = []
+        if re.fullmatch(r"[0-9]{1,12}", retry_after or ""):
+            delays.append(int(retry_after))
+        reset = headers.get("X-RateLimit-Reset")
+        if exhausted and re.fullmatch(r"[0-9]{1,12}", reset or ""):
+            delays.append(ceil(int(reset) - time.time()))
+        delay = max(1, max(delays, default=60))
+        with self.rate_limit_lock:
+            now = time.monotonic()
+            self.rate_limit_until = max(self.rate_limit_until, now + delay)
+            return ceil(self.rate_limit_until - now)
+
     def token(self, purpose):
         if self.installation is None:
             raise ValueError("Configure a GitHub App installation ID before requesting a repository token")
-        cached = self.tokens.get(purpose)
-        if cached and cached[0] > time.monotonic():
-            return cached[1]
-        permissions = {
-            "checkout": {"contents": "read"},
-            "publish": {"contents": "write", "pull_requests": "write"},
-            "reconcile": {"contents": "read", "pull_requests": "read"},
-            "status": {"pull_requests": "read", "checks": "read"},
-            "intake": {"issues": "read"},
-        }[purpose]
-        result = self.request(
-            "POST", f"/app/installations/{self.installation}/access_tokens", self.jwt(),
-            {"repositories": [self.name], "permissions": permissions},
-        )
-        token = result["token"]
-        self.tokens[purpose] = (time.monotonic() + 35 * 60, token)
-        return token
+        with self.token_locks[purpose]:
+            cached = self.tokens.get(purpose)
+            if cached and cached[0] > time.monotonic():
+                return cached[1]
+            result = self.request(
+                "POST", f"/app/installations/{self.installation}/access_tokens", self.jwt(),
+                {"repositories": [self.name], "permissions": TOKEN_PERMISSIONS[purpose]},
+            )
+            token = result["token"]
+            self.tokens[purpose] = (time.monotonic() + 35 * 60, token)
+            return token
 
     def git_env(self, purpose):
         # HTTP Basic requires standard base64 and padding.
@@ -300,6 +338,9 @@ class FactoryLive:
         self.parallel_builds = config.get("parallel_builds", False)
         if type(self.parallel_builds) is not bool:
             raise ValueError("parallel_builds must be a boolean")
+        self.parallel_ci_observations = config.get("parallel_ci_observations", False)
+        if type(self.parallel_ci_observations) is not bool:
+            raise ValueError("parallel_ci_observations must be a boolean")
         self.goose_image = None
         if not split_subscription:
             self.goose_image = self.pinned_image(config["goose_image"])

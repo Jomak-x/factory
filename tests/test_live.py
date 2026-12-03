@@ -1,12 +1,16 @@
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from factory.gitops import Interrupted, git
-from factory.live import FactoryLive, GitHubApp, GitHubError, copy_tree
+from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited, copy_tree
 
 
 class MockGitHub:
@@ -134,7 +138,7 @@ class LivePublishTest(TestCase):
                 FactoryLive({**self.live.config, "verifier_pids_limit": value}, self.root / "verifier-mirror")
 
     def test_parallel_stages_require_explicit_boolean_opt_in(self):
-        for option in ("parallel_verification", "parallel_builds"):
+        for option in ("parallel_verification", "parallel_builds", "parallel_ci_observations"):
             self.assertFalse(getattr(self.live, option))
             config = {**self.live.config, option: True}
             self.assertTrue(getattr(FactoryLive(config, self.root / "parallel-mirror"), option))
@@ -347,6 +351,78 @@ class LivePublishTest(TestCase):
             "POST", "/app/installations/2/access_tokens", "fixture-jwt",
             {"repositories": ["sample"], "permissions": {"contents": "read", "pull_requests": "read"}},
         )
+
+    def test_token_refresh_is_shared_by_purpose_without_blocking_other_purposes(self):
+        client = GitHubApp(self.live.repository, self.live.config)
+        status_started, second_started, release = Event(), Event(), Event()
+
+        def mint(_method, _path, _jwt, data):
+            if "checks" in data["permissions"]:
+                status_started.set()
+                if not release.wait(4):
+                    raise AssertionError("The test did not release the status token request")
+                return {"token": "fixture-status"}
+            return {"token": "fixture-publish"}
+
+        def second_status():
+            second_started.set()
+            return client.token("status")
+
+        with (
+            patch.object(client, "jwt", return_value="fixture-jwt"),
+            patch.object(client, "request", side_effect=mint) as request,
+            ThreadPoolExecutor(max_workers=3) as threads,
+        ):
+            first = threads.submit(client.token, "status")
+            try:
+                self.assertTrue(status_started.wait(2))
+                second = threads.submit(second_status)
+                self.assertTrue(second_started.wait(2))
+                write = threads.submit(client.token, "publish")
+                self.assertEqual(write.result(timeout=2), "fixture-publish")
+                self.assertFalse(second.done())
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=2), "fixture-status")
+            self.assertEqual(second.result(timeout=2), "fixture-status")
+            self.assertEqual(request.call_count, 2)
+
+    def test_confirmed_rate_limit_pauses_other_github_requests_until_the_deadline(self):
+        path = "/repos/test-org/sample/pulls/1"
+        for status, headers, delay in (
+            (429, {"Retry-After": "120"}, 120),
+            (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1095"}, 95),
+            (429, {}, 60),
+        ):
+            with self.subTest(status=status, headers=headers):
+                client = GitHubApp(self.live.repository, self.live.config)
+                now = 100
+                error = HTTPError(f"https://api.github.com{path}", status, "Fixture limit", headers, None)
+                with (
+                    patch("factory.live.time.monotonic", side_effect=lambda: now),
+                    patch("factory.live.time.time", return_value=1000),
+                    patch.object(client.http, "open", side_effect=[error, BytesIO(b'{"resumed": true}')]) as send,
+                ):
+                    with self.assertRaises(GitHubRateLimited) as limited:
+                        client.request("GET", path, "read-token")
+                    self.assertEqual((limited.exception.status, limited.exception.retry_after), (status, delay))
+                    now += delay - 1
+                    with self.assertRaises(GitHubRateLimited) as waiting:
+                        client.request("GET", "/repos/test-org/sample/pulls/2", "other-token")
+                    self.assertEqual(waiting.exception.retry_after, 1)
+                    self.assertEqual(send.call_count, 1)
+                    now += 1
+                    self.assertEqual(client.request("GET", path, "read-token"), {"resumed": True})
+
+    def test_github_permission_failure_preserves_other_requests(self):
+        client = GitHubApp(self.live.repository, self.live.config)
+        path = "/repos/test-org/sample/pulls/1"
+        error = HTTPError(f"https://api.github.com{path}", 403, "Fixture denied", {}, None)
+        with patch.object(client.http, "open", side_effect=[error, BytesIO(b'{"allowed": true}')]):
+            with self.assertRaises(GitHubError) as denied:
+                client.request("GET", path, "unprivileged")
+            self.assertFalse(denied.exception.retryable)
+            self.assertEqual(client.request("GET", path, "allowed"), {"allowed": True})
 
     def test_expired_recovery_rejects_unrelated_missing_or_changed_proof(self):
         intents = []

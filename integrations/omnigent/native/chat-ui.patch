@@ -893,10 +893,10 @@ index 0000000..23d143a
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..88077ac
+index 0000000..92a4c41
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,427 @@
+@@ -0,0 +1,428 @@
 +import { useMutation, useQueries } from "@tanstack/react-query";
 +import { useState } from "react";
 +import {
@@ -948,7 +948,7 @@ index 0000000..88077ac
 +};
 +
 +export function factoryRunLabel(run: FactoryRun, draftChanged: boolean) {
-+  return draftChanged && run.state !== "stale"
++  return draftChanged && run.state === "draft"
 +    ? "PR changed after verification"
 +    : (RUN_LABELS[run.state] ?? run.state.replaceAll("_", " "));
 +}
@@ -1021,7 +1021,8 @@ index 0000000..88077ac
 +  const attach = useAttachSessionPullRequest(chatId);
 +  const reviewPath = nativeSessionPath(run.review_session_id ?? run.pr?.review_session_id);
 +  const prUrl = githubDraftUrl(run);
-+  const reviewable = !draftChanged && hasVerifiedDraft(run);
++  const reviewable = run.state === "draft" && !draftChanged && hasVerifiedDraft(run) &&
++    (run.pr?.state === undefined || run.pr.state === "open");
 +  const review = useMutation({
 +    mutationKey: ["factory-native-review", chatId, run.id, run.candidate_sha, run.base_sha],
 +    mutationFn: async () => {

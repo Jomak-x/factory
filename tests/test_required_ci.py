@@ -540,6 +540,40 @@ class RequiredCILifecycleTests(TestCase):
             self.assertEqual(self.thread()["task"]["role"], "reviewer")
         self.assertEqual(len(self.build_prompts), 1)
 
+    def test_exact_head_check_rejects_partial_pages_wrong_provenance_and_read_errors(self):
+        self.approve()
+        initial = self.run_row()
+        head = git(self.forge.bare, "rev-parse", f"refs/heads/{initial['pr']['head']}")
+        self.assertEqual(head, initial["candidate_sha"])
+        selected = check_run(head)
+        request = self.forge.request
+
+        observations = [
+            ({"total_count": 101, "check_runs": [selected]}, "infra"),
+            ({"total_count": 1, "check_runs": [check_run(head, app={"id": 24})]}, "missing"),
+            ({"total_count": 1, "check_runs": [check_run(self.base)]}, "infra"),
+        ]
+        observations.extend((GitHubError("GET", "/checks", code), "infra") for code in (401, 403, 404, 429, 503))
+        observations.append(({"total_count": 1, "check_runs": [selected]}, "passed"))
+        for result, expected in observations:
+            def observe(method, url, token, data=None):
+                original = request(method, url, token, data)
+                if not urlsplit(url).path.endswith("/check-runs"):
+                    return original
+                self.assertEqual(urlsplit(url).path, f"{self.forge.repo_api}/commits/{head}/check-runs")
+                if isinstance(result, GitHubError):
+                    raise result
+                return result
+
+            with self.subTest(result=result):
+                self.forge.request = observe
+                self.sync()
+                current = self.run_row()
+                self.assertEqual(current["pr"]["ci"], expected)
+                self.assertEqual(current["state"], "draft" if expected == "passed" else "awaiting_ci")
+                self.assertEqual(current["candidate_sha"], head)
+                self.assertEqual(self.forge.writes, ["POST"])
+
     def test_moved_ref_during_check_read_invalidates_green(self):
         self.approve()
         head = self.run_row()["pr"]["head"]

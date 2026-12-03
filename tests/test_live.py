@@ -53,8 +53,8 @@ class MockGitHub:
             pr = {
                 "number": 7, "title": data["title"], "body": data["body"],
                 "state": "open", "draft": True,
-                "head": {"sha": self.head, "ref": "factory/project/item"},
-                "base": {"ref": data["base"]},
+                "head": {"sha": self.head, "ref": "factory/project/item", "repo": {"full_name": "test-org/sample"}},
+                "base": {"ref": data["base"], "repo": {"full_name": "test-org/sample"}},
             }
             self.entries[:] = [pr]
             if self.lose_response:
@@ -357,6 +357,17 @@ class LivePublishTest(TestCase):
         self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
         self.remote.base = None
         self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
+
+    def test_expired_recovery_requires_both_pull_request_repository_identities(self):
+        intents = []
+        published = self.publish(on_intent=intents.append)
+        intent = {**intents[-1], "number": published["number"]}
+        draft = deepcopy(self.remote.entries[0])
+        for part in ("head", "base"):
+            with self.subTest(part=part):
+                omitted = {k: v for k, v in draft[part].items() if k != "repo"}
+                self.remote.entries[:] = [{**draft, part: omitted}]
+                self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
 
     def test_prior_intent_cannot_override_an_unrelated_head_or_marker(self):
         intents = []

@@ -735,9 +735,7 @@ class FactoryLive:
             if head.get("ref") != branch or head.get("sha") != candidate or base.get("ref") != base_branch:
                 return None
             for ref in (head, base):
-                if "repo" not in ref:
-                    continue
-                repo = ref["repo"]
+                repo = ref.get("repo")
                 if not isinstance(repo, dict) or str(repo.get("full_name")).casefold() != self.repository.casefold():
                     return None
             if self.branch_sha(branch, token) != candidate or self.branch_sha(base_branch, token) != verified_base:

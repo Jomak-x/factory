@@ -62,10 +62,11 @@ class LocalForge:
             head = safe_ref(data["head"])
             require(head.startswith("factory/") and data["draft"] is True, "Only the draft branch can publish")
             commit = git(self.remote, "rev-parse", "--verify", f"refs/heads/{head}")
+            repository = {"full_name": self.repository}
             receipt = {
                 "number": 1, "title": data["title"], "body": data["body"],
-                "state": "open", "draft": True, "head": {"ref": head, "sha": commit},
-                "base": {"ref": data["base"]},
+                "state": "open", "draft": True, "head": {"ref": head, "sha": commit, "repo": repository},
+                "base": {"ref": data["base"], "repo": repository},
             }
             # Exclusive creation makes a duplicate POST fail the smoke.
             with self.draft.open("x") as saved:

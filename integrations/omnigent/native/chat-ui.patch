@@ -3369,10 +3369,10 @@ index 0000000..28f4724
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..7333940
+index 0000000..9918535
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,753 @@
+@@ -0,0 +1,760 @@
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
 +import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
@@ -3747,16 +3747,23 @@ index 0000000..7333940
 +    return "/extensions/jomak.factory-board/home?" + query;
 +  }
 +  function sourceLink(p: Project, run?: FactoryRun) {
++    const source = p.source_session;
++    if (!source || !nativeSessionPath(source)) return null;
++    const label = ["Source chat"];
++    if (!board && run) {
++      const title = sessions.isSuccess ? recent.find((s) => s.id === source)?.title?.trim() : undefined;
++      if (title) label.push(title);
++      if (!title || recent.some((s) => s.id !== source && s.title?.trim() === title)) {
++        label.push(source);
++      }
++    }
 +    return (
-+      p.source_session &&
-+      nativeSessionPath(p.source_session) && (
-+        <Link
-+          className="inline-flex min-h-9 items-center text-sm underline"
-+          to={chatTarget(p.source_session, p.id, run?.id)}
-+        >
-+          Source chat
-+        </Link>
-+      )
++      <Link
++        className="inline-flex min-h-9 items-center text-sm underline"
++        to={chatTarget(source, p.id, run?.id)}
++      >
++        {label.join(" · ")}
++      </Link>
 +    );
 +  }
 +  function replaySourceLink(provenance: BoardData["replays"][number]["provenance"]) {

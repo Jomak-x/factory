@@ -3014,10 +3014,10 @@ index 0000000..9193de1
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..1bea473
+index 0000000..1a681cf
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,639 @@
+@@ -0,0 +1,650 @@
 +import { useLayoutEffect, useState } from "react";
 +import { hashKey, useMutation, useQuery } from "@tanstack/react-query";
 +import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
@@ -3037,7 +3037,7 @@ index 0000000..1bea473
 +  type BoardReplyDraft,
 +  type BoardReplyDraftStore,
 +} from "./FactoryCollaborationPanel";
-+import { FactoryStandaloneControls } from "./FactoryStandaloneControls";
++import { FactoryStandaloneControls, type RenewalDraft } from "./FactoryStandaloneControls";
 +import { PlanSummary } from "./FactoryPlanEditor";
 +import { FactoryRunStatus, factoryRunLabel, isActiveRun, useFactoryDraftIssue } from "./FactoryChatRuns";
 +import {
@@ -3358,6 +3358,16 @@ index 0000000..1bea473
 +  const run = enriched ?? pickedRun;
 +  const changed = useFactoryDraftIssue(selected?.source_session, run ?? undefined);
 +  const evidence = enriched && !changed && verificationForCandidate(enriched);
++  const renewalScope = board && !denied && !unavailable && (view === "projects" || pickedRun) &&
++    selected && !selected.source_session
++    ? JSON.stringify([selected.id, selected.revision, selected.status, selected.max_minutes, view, runId])
++    : undefined;
++  const [previousRenewalScope, setPreviousRenewalScope] = useState(renewalScope);
++  const [renewalDraft, setRenewalDraft] = useState<RenewalDraft | null>(null);
++  if (previousRenewalScope !== renewalScope) {
++    setPreviousRenewalScope(renewalScope);
++    setRenewalDraft(null);
++  }
 +  if (unavailable || snapshotFailed) {
 +    return (
 +      <main data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
@@ -3458,6 +3468,7 @@ index 0000000..1bea473
 +              <FactoryStandaloneControls key={`${selected.id}:${selected.revision}:${selected.status}`}
 +                project={selected} demo={snapshot.data?.backend === "demo"}
 +                skills={snapshot.data?.profiles?.find(profile => profile.id === selected.profile)?.skills}
++                renewalDraft={renewalDraft} setRenewalDraft={setRenewalDraft}
 +                boardRequest={methods["factory.board"]} refresh={() => snapshot.refetch()} />
 +            )}
 +            {run && (
@@ -4397,11 +4408,11 @@ index 0000000..a26b109
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..3855a52
+index 0000000..4ab8310
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
-@@ -0,0 +1,298 @@
-+import { useState } from "react";
+@@ -0,0 +1,322 @@
++import { useState, type Dispatch, type SetStateAction } from "react";
 +import { useMutation } from "@tanstack/react-query";
 +import { Button } from "@/components/ui/button";
 +import { Input } from "@/components/ui/input";
@@ -4476,6 +4487,8 @@ index 0000000..3855a52
 +  return actions;
 +}
 +
++export type RenewalDraft = { minutes: string; confirming: boolean };
++
 +export function FactoryStandaloneControls({
 +  project,
 +  run,
@@ -4483,6 +4496,8 @@ index 0000000..3855a52
 +  boardRequest,
 +  refresh,
 +  skills,
++  renewalDraft,
++  setRenewalDraft,
 +}: {
 +  project: Project;
 +  run?: FactoryRun;
@@ -4493,9 +4508,15 @@ index 0000000..3855a52
 +  ) => unknown | Promise<unknown>;
 +  refresh: () => Promise<unknown>;
 +  skills?: { name: string; digest: string; roles: string[] }[];
++  renewalDraft?: RenewalDraft | null;
++  setRenewalDraft?: Dispatch<SetStateAction<RenewalDraft | null>>;
 +}) {
-+  const [confirm, setConfirm] = useState<Action | null>(null);
-+  const [minutes, setMinutes] = useState(String(project.max_minutes));
++  const [otherConfirm, setOtherConfirm] = useState<Exclude<Action, "renew"> | null>(null);
++  const confirm = renewalDraft?.confirming ? "renew" : otherConfirm;
++  const minutes = renewalDraft?.minutes ?? String(project.max_minutes);
++  const dismissRenewal = () => setRenewalDraft?.((current) =>
++    current?.confirming ? { ...current, confirming: false } : current,
++  );
 +  const workspace =
 +    run?.state === "taken_over"
 +      ? run.events?.findLast((event) => event.kind === "taken_over")?.data
@@ -4554,7 +4575,12 @@ index 0000000..3855a52
 +        signal,
 +      );
 +    },
-+    onSuccess: () => setConfirm(null),
++    onSuccess: (_, action) => {
++      setOtherConfirm(null);
++      if (action === "renew") {
++        setRenewalDraft?.((current) => current === renewalDraft ? null : current);
++      }
++    },
 +    onSettled: async () => {
 +      await refresh();
 +    },
@@ -4605,10 +4631,16 @@ index 0000000..3855a52
 +            disabled={mutation.isPending}
 +            onClick={() => {
 +              mutation.reset();
-+              if (["pause", "resume", "sync"].includes(action)) {
-+                setConfirm(null);
-+                mutation.mutate(action);
-+              } else setConfirm(action);
++              if (action === "renew") {
++                setOtherConfirm(null);
++                setRenewalDraft?.({ minutes, confirming: true });
++              } else {
++                dismissRenewal();
++                if (["pause", "resume", "sync"].includes(action)) {
++                  setOtherConfirm(null);
++                  mutation.mutate(action);
++                } else setOtherConfirm(action);
++              }
 +            }}
 +          >
 +            {labels[action]}
@@ -4663,7 +4695,7 @@ index 0000000..3855a52
 +                min={1}
 +                max={1440}
 +                value={minutes}
-+                onChange={(event) => setMinutes(event.target.value)}
++                onChange={(event) => setRenewalDraft?.({ minutes: event.target.value, confirming: true })}
 +              />
 +            </label>
 +          ) : (
@@ -4688,7 +4720,10 @@ index 0000000..3855a52
 +              className="min-h-10"
 +              variant="ghost"
 +              disabled={mutation.isPending}
-+              onClick={() => setConfirm(null)}
++              onClick={() => {
++                setOtherConfirm(null);
++                dismissRenewal();
++              }}
 +            >
 +              Back
 +            </Button>

@@ -325,7 +325,7 @@ def smoke(checkout, output):
                     expect(activity.get_by_text("Draft ready · Verified " + HEAD_SHA[:12])).to_be_visible()
                     activity.get_by_role("button", name="Run details", exact=True).click()
                     details = page.get_by_test_id("factory-chat-side-panel")
-                    expect(details.get_by_text("Draft PR #42 · CI passed", exact=True)).to_be_visible()
+                    expect(details.get_by_text("Draft PR #42 · CI passed · Fixture orders check (passed)", exact=True)).to_be_visible()
                     details.get_by_role("button", name="Close Factory plan").click()
                     expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
                     activity.get_by_role("button", name="Open review", exact=True).click()

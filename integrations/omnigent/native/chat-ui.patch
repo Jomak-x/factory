@@ -1512,10 +1512,10 @@ index 0000000..677054c
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..c145894
+index 0000000..0323f55
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,918 @@
+@@ -0,0 +1,977 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent } from "react";
@@ -1882,15 +1882,13 @@ index 0000000..c145894
 +  openTask: (id: string) => void;
 +  openPlan?: () => void;
 +  staging: boolean;
-+  replyDrafts?: BoardReplyDraftStore | undefined;
++  replyDrafts: BoardReplyDraftStore;
 +}) {
-+  const [localDraft, setLocalDraft] = useState(EMPTY_BOARD_REPLY_DRAFT);
 +  const id = useId();
 +  const { task } = thread;
-+  const draft = replyDrafts?.read(task.id) ?? localDraft;
++  const draft = replyDrafts.read(task.id);
 +  function setDraft(update: UpdateReplyDraft) {
-+    if (replyDrafts) replyDrafts.update(task.id, update);
-+    else setLocalDraft(update);
++    replyDrafts.update(task.id, update);
 +  }
 +  function submit(event: FormEvent<HTMLFormElement>) {
 +    event.preventDefault();
@@ -2021,8 +2019,10 @@ index 0000000..c145894
 +  const queryClient = useQueryClient();
 +  const [form, setForm] = useState<"task" | "investigation" | null>(null);
 +  const [selected, setSelected] = useState<string>();
-+  const [error, setError] = useState<string>();
++  const [error, setError] = useState<{ message: string; taskId: string | undefined }>();
 +  const [localForms, setLocalForms] = useState(EMPTY_BOARD_FORMS);
++  const [localReplies, setLocalReplies] = useState(() => new Map<string, BoardReplyDraft>());
++  const detailBody = useRef<HTMLDivElement>(null);
 +  const mobile = useIsMobileViewport();
 +  const boardId = useId();
 +  const createId = boardId + "-new-task";
@@ -2033,6 +2033,18 @@ index 0000000..c145894
 +  useLayoutEffect(() => () => { interaction.current += 1; }, []);
 +
 +  const fields = formDrafts?.read() ?? localForms;
++  const replyStore: BoardReplyDraftStore = replyDrafts ?? {
++    read: (taskId) => localReplies.get(taskId) ?? EMPTY_BOARD_REPLY_DRAFT,
++    update: (taskId, update) => setLocalReplies((current) => {
++      const previous = current.get(taskId) ?? EMPTY_BOARD_REPLY_DRAFT;
++      const draft = update(previous);
++      if (draft === previous) return current;
++      const next = new Map(current);
++      if (draft.text) next.set(taskId, draft);
++      else next.delete(taskId);
++      return next;
++    }),
++  };
 +  function updateForm<K extends keyof BoardFormDrafts>(
 +    name: K,
 +    edit: (current: BoardFormDrafts[K]) => BoardFormDrafts[K],
@@ -2110,8 +2122,9 @@ index 0000000..c145894
 +      focusBoardControl(boardId, id);
 +    }
 +  }, [boardId, board.data?.tasks]);
++  const threadKey = [...boardKey, selected];
 +  const thread = useQuery({
-+    queryKey: [...boardKey, selected],
++    queryKey: threadKey,
 +    queryFn: ({ signal }) => boardRequest(chatId, { action: "state", task_id: selected }, signal),
 +    refetchInterval: 3000,
 +    enabled: Boolean(selected),
@@ -2121,31 +2134,36 @@ index 0000000..c145894
 +    mutationFn: (action: Exclude<BoardAction, { action: "state" }>) => boardRequest(chatId, action),
 +    onMutate: () => setError(undefined),
 +    onSuccess: () => void queryClient.invalidateQueries({ queryKey: boardKey }),
-+    onError: (failure) => setError(failure.message),
++    onError: (failure, action) => setError({
++      message: failure.message,
++      taskId: "task_id" in action ? action.task_id : undefined,
++    }),
 +  });
 +  useLayoutEffect(() => {
 +    if (!board.data?.denied) return;
 +    interaction.current += 1;
 +    setLocalForms(EMPTY_BOARD_FORMS);
++    setLocalReplies((current) => current.size ? new Map() : current);
 +    setForm(null);
 +    onScopeDenied?.();
 +  }, [board.data?.denied, onScopeDenied]);
 +  useLayoutEffect(() => {
-+    if (thread.data?.denied && selected) replyDrafts?.update(selected, () => EMPTY_BOARD_REPLY_DRAFT);
-+  }, [selected, thread.data?.denied, replyDrafts]);
++    if (thread.data?.denied && selected) replyStore.update(selected, () => EMPTY_BOARD_REPLY_DRAFT);
++  }, [selected, thread.data?.denied, replyStore]);
 +  if (board.data?.denied) {
 +    return <p role="alert" className="text-sm text-destructive">{board.data.denied}</p>;
 +  }
 +  const tasks = board.data?.tasks ?? [];
 +  const swarms = board.data?.swarms ?? [];
-+  const selectedThread = thread.data?.thread;
++  const receivedThread = thread.data?.thread;
++  const selectedThread = !thread.isError && receivedThread?.task.id === selected ? receivedThread : undefined;
 +  const selectedTask = selectedThread?.task;
 +  const canPlan =
 +    selectedTask &&
 +    (selectedTask.linked ||
 +      (selectedTask.role === "investigator" && selectedTask.state === "ready"));
 +  function openSelectedPlan() {
-+    if (!selectedTask) return;
++    if (!selectedTask || !hasCurrentThread()) return;
 +    if (selectedTask.project_id) {
 +      onOpenPlan?.(selectedTask.project_id);
 +      return;
@@ -2154,21 +2172,60 @@ index 0000000..c145894
 +      { action: "stage_task", task_id: selectedTask.id },
 +      {
 +        onSuccess: ifStillCurrent((result) => {
-+          if (result.project_id) onOpenPlan?.(result.project_id);
++          if (result.project_id && hasCurrentThread()) onOpenPlan?.(result.project_id);
 +        }),
 +      },
 +    );
 +  }
 +
-+  const detail = (
-+    <>
-+      {thread.data?.denied && <p role="alert" className="text-sm text-destructive">{thread.data.denied}</p>}
++  function hasCurrentThread() {
++    const result = queryClient.getQueryState<BoardState>(threadKey);
++    return result?.status === "success" && result.data?.thread?.task.id === selected;
++  }
++
++  const denial = thread.data?.denied;
++  const detail = selected && (
++    <div
++      ref={detailBody}
++      tabIndex={-1}
++      role="region"
++      aria-label="Selected task details"
++      className="space-y-2"
++    >
++      {denial ? (
++        <p role="alert" className="text-sm text-destructive">{denial}</p>
++      ) : thread.isError ? (
++        <div className="space-y-2">
++          <p role="alert" className="break-words text-sm text-destructive">
++            Could not load task details. {thread.error.message}
++          </p>
++          <Button
++            type="button"
++            variant="outline"
++            size="sm"
++            loading={thread.isFetching}
++            onClick={() => {
++              detailBody.current?.focus();
++              void thread.refetch();
++            }}
++          >
++            Retry
++          </Button>
++        </div>
++      ) : thread.isPending ? (
++        <p role="status" className="text-sm text-muted-foreground">Loading task details…</p>
++      ) : !selectedThread ? (
++        <p role="status" className="text-sm text-muted-foreground">Task details are unavailable.</p>
++      ) : null}
++      {selectedThread && error?.taskId === selected && (
++        <p role="alert" className="break-words text-sm text-destructive">{error.message}</p>
++      )}
 +      {selectedTask?.state === "ready" && selectedTask.role && !selectedTask.linked && (
 +        <Button
 +          variant="outline"
 +          disabled={mutation.isPending}
 +          onClick={() => {
-+            if (selectedTask.role)
++            if (selectedTask.role && hasCurrentThread())
 +              mutation.mutate({
 +                action: "claim",
 +                task_id: selectedTask.id,
@@ -2179,7 +2236,7 @@ index 0000000..c145894
 +          Claim task
 +        </Button>
 +      )}
-+      {selected && selectedThread && (
++      {selectedThread && (
 +        <BoardThread
 +          key={selected}
 +          thread={selectedThread}
@@ -2188,11 +2245,13 @@ index 0000000..c145894
 +          openPlan={canPlan && onOpenPlan ? openSelectedPlan : undefined}
 +          staging={mutation.isPending && mutation.variables?.action === "stage_task"}
 +          replying={mutation.isPending}
-+          reply={(action, onSuccess) => void mutation.mutateAsync(action).then(onSuccess, () => undefined)}
-+          replyDrafts={replyDrafts}
++          reply={(action, onSuccess) => {
++            if (hasCurrentThread()) void mutation.mutateAsync(action).then(onSuccess, () => undefined);
++          }}
++          replyDrafts={replyStore}
 +        />
 +      )}
-+    </>
++    </div>
 +  );
 +  return (
 +    <section
@@ -2226,14 +2285,14 @@ index 0000000..c145894
 +          </Button>
 +        </div>
 +      </div>
-+      {error && (
++      {error && !error.taskId && (
 +        <p role="alert" className="break-words text-ui text-destructive">
-+          {error}
++          {error.message}
 +        </p>
 +      )}
-+      {(board.error || thread.error) && (
++      {board.error && (
 +        <p role="alert" className="break-words text-ui text-destructive">
-+          {board.error?.message ?? thread.error?.message}
++          {board.error.message}
 +          <Button
 +            type="button"
 +            variant="ghost"

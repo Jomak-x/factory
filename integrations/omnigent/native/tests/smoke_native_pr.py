@@ -298,10 +298,26 @@ def wait_host(client, process):
     raise AssertionError("The fixture host did not connect to Omnigent")
 
 
-def smoke(checkout, output):
+def installed_assets(python):
+    inspect = (
+        "from pathlib import Path\n"
+        "from sysconfig import get_path\n"
+        "import omnigent\n"
+        "package = Path(get_path('purelib')) / 'omnigent'\n"
+        "if not omnigent.__file__ or Path(omnigent.__file__).resolve() != package.resolve() / '__init__.py':\n"
+        "    raise SystemExit('Install Omnigent as a wheel before using --installed-host')\n"
+        "print(package / 'server/static/web-ui')\n"
+    )
+    return Path(subprocess.check_output([str(python), "-I", "-c", inspect], text=True).strip())
+
+
+def smoke(checkout, output, *, installed_host=False):
     omni_python = checkout / ".venv/bin/python"
-    assets = checkout / "omnigent/server/static/web-ui"
-    if not omni_python.is_file() or not (assets / "index.html").is_file():
+    if not omni_python.is_file():
+        raise ValueError("Prepare the patched Omnigent Python environment")
+    python_args = [str(omni_python), "-I"] if installed_host else [str(omni_python)]
+    assets = installed_assets(omni_python) if installed_host else checkout / "omnigent/server/static/web-ui"
+    if not (assets / "index.html").is_file():
         raise ValueError("Prepare the patched Omnigent environment and frontend")
     output.mkdir(parents=True, exist_ok=True)
     sys.path[:0] = [str(ROOT), str(ROOT / "integrations/omnigent/src")]
@@ -340,17 +356,22 @@ def smoke(checkout, output):
             "OMNIGENT_FACTORY_API_ORIGIN": factory_origin,
             "OMNIGENT_FACTORY_API_USER": "factory",
             "OMNIGENT_FACTORY_API_PASSWORD": factory_password,
-            "PYTHONPATH": str(ROOT / "integrations/omnigent/native/src"),
             "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"],
         }
         for key in ("OMNIGENT_OIDC_ISSUER", "GH_TOKEN", "GITHUB_TOKEN",
                     "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
             env.pop(key, None)
-        command = [str(omni_python), "-m", "omnigent.cli", "server", "--host", "127.0.0.1",
+        if installed_host:
+            env.pop("PYTHONPATH", None)
+        else:
+            env["PYTHONPATH"] = str(ROOT / "integrations/omnigent/native/src")
+        command = [*python_args, "-m", "omnigent.cli", "server", "--host", "127.0.0.1",
                    "--port", origin.rsplit(":", 1)[1], "--database-uri", f"sqlite:///{data / 'chat.db'}",
                    "--artifact-location", str(data / "artifacts"), "--no-open"]
         with contextlib.ExitStack() as stack:
-            server = stack.enter_context(service(command, cwd=checkout, env=env, log=output / "review-server.log"))
+            server = stack.enter_context(service(
+                command, cwd=work if installed_host else checkout, env=env, log=output / "review-server.log",
+            ))
             readiness(origin + "/health", server)
             client = stack.enter_context(httpx.Client(base_url=origin, trust_env=False, timeout=20))
             login = client.post("/auth/login", json={"username": owner, "password": password})
@@ -367,7 +388,7 @@ def smoke(checkout, output):
                 "run_host_process(url)\n"
             )
             host = stack.enter_context(service(
-                [str(omni_python), "-c", host_code], cwd=work, env=host_env, log=output / "review-host.log"
+                [*python_args, "-c", host_code], cwd=work, env=host_env, log=output / "review-host.log"
             ))
             host_id = wait_host(client, host)
             agents = client.get("/v1/agents").json()["data"]
@@ -537,6 +558,7 @@ def smoke(checkout, output):
                     browser.close()
             (output / "same-chat-native-pr-review.json").write_text(json.dumps({
                 "environment": "Codex Cloud fixture",
+                "host_installation": "wheel" if installed_host else "checkout",
                 "omnigent": subprocess.check_output(
                     ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True,
                 ).strip(),
@@ -560,6 +582,7 @@ def smoke(checkout, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("checkout", type=Path)
+    parser.add_argument("--installed-host", action="store_true", help="run against the installed host and browser assets")
     parser.add_argument("--output", type=Path, default=Path("/tmp/factory-native-pr-smoke"))
     args = parser.parse_args()
-    smoke(args.checkout.resolve(), args.output.resolve())
+    smoke(args.checkout.resolve(), args.output.resolve(), installed_host=args.installed_host)

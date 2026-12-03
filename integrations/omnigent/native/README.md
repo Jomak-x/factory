@@ -96,3 +96,12 @@ python3 integrations/omnigent/native/tests/smoke_chat_factory.py "$OMNI_CHECKOUT
 ```
 
 The checks create local fixture credentials and stop their own processes. The chat check exercises plan editing, exact-revision send-off, independent review history and evidence in the source chat, mobile layout, all four plan choices, and board task replies. The sidebar check covers history, replay, health, and source-chat navigation. The profile check uses synthetic broker telemetry to verify the saved builder selection and independent approvals in two chats. The legacy `smoke_real_omnigent.py` expects the earlier iframe Board and is intended for builds that mount that interface.
+
+To check the packaged PR-review path, install Omnigent with `uv sync --frozen --no-dev --no-editable` after building its web assets. Install both Factory integration wheels in the same environment, then run:
+
+```sh
+python3 integrations/omnigent/native/tests/smoke_native_pr.py "$OMNI_CHECKOUT" \
+  --installed-host --output /tmp/factory-installed-pr-smoke
+```
+
+This launches the server and connected host outside the source checkout and uses the browser assets from the installed wheel. The authenticated fixture checks that PR review stays in the source chat and that changing the head withdraws the prior verification.

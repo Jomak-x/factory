@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from . import demo
 from .accounts import AccountPause, AccountRoutes, reported_usage
-from .gitops import Interrupted, WorkerFenceError, execute, git
+from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git
 from .omnigent_runner import FencedBuildFailure
 from .profiles import Profiles, check_applies, select_checks
 from .required_ci import repeated_failed_check
@@ -746,8 +746,13 @@ class Controller:
                 if (state == "needs_you" and pause
                         and history.get("account_resume", {}).get("event_id", 0) < pause["event_id"]):
                     raise Conflict("Resume this paused model route to preserve its checkpoint")
-                if self.row(db, "projects", run["project_id"])["status"] == "complete":
+                project = self.row(db, "projects", run["project_id"])
+                if project["status"] == "complete":
                     raise Conflict("Create a new plan to restart a completed project")
+                task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
+                if (run["error"] in {STALE_BASE_ERROR, DraftBaseMoved.message}
+                        and project["chat_snapshot"] and not task["depends"]):
+                    raise Conflict("The approved base moved. Approve a follow-up plan to retry this task.")
                 db.execute("""UPDATE runs SET state='queued', round=0, stop_action=NULL, error=NULL,
                     base_sha=NULL, candidate_sha=NULL, budget_stage=NULL, retry_after=NULL,
                     infra_retries=0, attempt=attempt+1 WHERE id=?""", (run_id,))
@@ -771,24 +776,41 @@ class Controller:
                 except RuntimeError:
                     if git(self.repo, "branch", "--list", branch) == "":
                         raise
-        open_parents = []
-        for dependency in task["depends"]:
+        direct = set(task["depends"])
+        prerequisites = direct.copy()
+        for entry in reversed(project["tasks"]):
+            if entry["key"] in prerequisites:
+                prerequisites.update(entry["depends"])
+        open_parents, merged_commits = [], []
+        for dependency in sorted(prerequisites):
             row = db.execute("SELECT * FROM runs WHERE project_id=? AND task_key=?",
                              (project["id"], dependency)).fetchone()
             if not row:
                 return None
             parent = decode(row, "pr")
             if parent["state"] == "merged":
+                commit = (parent["pr"] or {}).get("merge_commit_sha") or parent["candidate_sha"]
+                if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+                    return None
+                merged_commits.append(commit)
                 continue
-            if not project["stack"] or parent["state"] != "draft":
+            if not project["stack"] or parent["state"] != "draft" or not parent["pr"] or not parent["candidate_sha"]:
                 return None
-            open_parents.append(parent)
+            if dependency in direct:
+                open_parents.append(parent)
         if len(open_parents) > 1:
             return None
         if open_parents:
             parent = open_parents[0]
-            return parent["pr"]["head"], parent["candidate_sha"]
-        return branch, None
+            branch, candidate = parent["pr"]["head"], parent["candidate_sha"]
+            if not self.base_contains_merges(candidate, merged_commits):
+                return None
+            return branch, candidate, merged_commits
+        return branch, None, merged_commits
+
+    def base_contains_merges(self, base, merged_commits):
+        return all(execute(["git", "merge-base", "--is-ancestor", commit, base], cwd=self.repo)[0] == 0
+                   for commit in merged_commits)
 
     def next_run(self):
         with self.connect(True) as db:
@@ -948,6 +970,12 @@ class Controller:
                         db.execute("""UPDATE projects SET status='paused'
                             WHERE id=? AND status='active'""", (run["project_id"],))
                         self.event(db, run["id"], "worker_fence", "Worker termination could not be confirmed")
+                except DraftBaseMoved as exc:
+                    outcome = "needs_you"
+                    fields = {"state": "needs_you", "error": STALE_BASE_ERROR}
+                    if run["pr"]:
+                        fields["pr"] = json_dump({**run["pr"], "ci": "stale", "ci_checks": []})
+                    self.update(run, "stale", str(exc), fields=fields)
                 except Exception as exc:
                     if getattr(exc, "retryable", False) and run["infra_retries"] < 2:
                         count = run["infra_retries"] + 1
@@ -993,17 +1021,27 @@ class Controller:
             self.update(run, "approval_changed", "The approved repository, base branch, or checks changed", fields={
                 "state": "needs_you", "error": "Start a new plan to approve the current repository and checks"})
         elif stage == "queued":
-            branch, pinned = dep
+            branch, pinned, merged_commits = dep
             with self.git_guard:
                 snapshot = project["chat_snapshot"]
                 approved = snapshot["base_sha"] if snapshot and not task["depends"] else None
                 root_sha = self.live.prepare() if self.live and not (pinned or approved) else None
                 base = pinned or approved or root_sha or git(self.repo, "rev-parse", "--verify", f"refs/heads/{branch}")
-            self.update(run, "pinned", "Pinned the approved plan and base commit",
-                        fields={"base_sha": base, "base_branch": branch, "state": "build"},
-                        plan_revision=project["approved_revision"], base_sha=base, base_branch=branch,
-                        profile=project["profile"], profile_signature=project["profile_signature"],
-                        checks_sha256=project["approved_checks_sha256"] or (snapshot or {}).get("checks_sha256"))
+            with self.publish_guard, self.git_guard:
+                # Sync can invalidate a prerequisite between queue selection and pinning.
+                if task["depends"]:
+                    with self.connect() as db:
+                        if self.dependencies(db, project, task) != dep:
+                            return
+                if not pinned and not self.base_contains_merges(base, merged_commits):
+                    message = "The selected base no longer contains the recorded merged prerequisites."
+                    self.update(run, "stale", message, fields={"state": "needs_you", "error": message})
+                    return
+                self.update(run, "pinned", "Pinned the approved plan and base commit",
+                            fields={"base_sha": base, "base_branch": branch, "state": "build"},
+                            plan_revision=project["approved_revision"], base_sha=base, base_branch=branch,
+                            profile=project["profile"], profile_signature=project["profile_signature"],
+                            checks_sha256=project["approved_checks_sha256"] or (snapshot or {}).get("checks_sha256"))
         elif stage == "build":
             if project["required_ci"] and run["pr"] and run["pr"].get("ci") == "failed" and (
                 run["candidate_sha"] == run["pr"]["commit"]

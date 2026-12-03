@@ -16,8 +16,8 @@ from factory.board_workflow import BoardWorkflow
 from factory.chat import ChatFactory
 from factory.collaboration import Collaboration
 from factory import demo
-from factory.engine import Conflict, Controller
-from factory.gitops import Interrupted, execute, git
+from factory.engine import Conflict, Controller, STALE_BASE_ERROR
+from factory.gitops import DraftBaseMoved, Interrupted, execute, git
 from factory.live import FactoryLive, GitHubApp, GitHubError
 from factory.profiles import Profiles
 from factory.required_ci import check_receipt, combined_state, repeated_failed_check, required_checks
@@ -81,7 +81,7 @@ class LocalForge:
 
     def __init__(self, bare):
         self.bare = bare
-        self.pull = None
+        self.pulls = {}
         self.writes = []
         self.report = lambda commit: [check_run(commit)]
         self.after_read = None
@@ -98,17 +98,23 @@ class LocalForge:
         except RuntimeError:
             raise GitHubError("GET", "/git/ref", 404) from None
 
-    def raw(self):
-        return {**self.pull, **{kind: {"ref": self.pull[kind], "sha": self.ref(self.pull[kind]),
-                                      "repo": {"full_name": self.repository}} for kind in ("head", "base")}}
+    @property
+    def pull(self):
+        return self.pulls.get(1)
+
+    def raw(self, pull):
+        return {**pull, **{kind: {"ref": pull[kind], "sha": self.ref(pull[kind]),
+                                 "repo": {"full_name": self.repository}} for kind in ("head", "base")}}
 
     def request(self, method, url, token, data=None):
         path = urlsplit(url).path.removeprefix(self.repo_api)
         if method == "GET":
             if path == "/pulls":
-                return [self.raw()] if self.pull else []
-            if path == "/pulls/1":
-                return self.raw()
+                head = parse_qs(urlsplit(url).query).get("head")
+                return [self.raw(pull) for pull in self.pulls.values()
+                        if head is None or head == [f"{self.owner}:{pull['head']}"]]
+            if path.startswith("/pulls/"):
+                return self.raw(self.pulls[int(path.split("/")[-1])])
             if path.startswith("/git/ref/heads/"):
                 return {"object": {"sha": self.ref(unquote(path.removeprefix("/git/ref/heads/")))}}
             if path.endswith("/check-runs"):
@@ -122,10 +128,18 @@ class LocalForge:
                     callback()
                 return {"total_count": len(runs), "check_runs": runs}
         if method in ("POST", "PATCH"):
-            assert token == "write" and path in ("/pulls", "/pulls/1")
+            assert token == "write"
+            if method == "POST":
+                assert path == "/pulls"
+                number = len(self.pulls) + 1
+                previous = {}
+            else:
+                assert path.startswith("/pulls/")
+                number = int(path.split("/")[-1])
+                previous = self.pulls[number]
             self.writes.append(method)
-            self.pull = {**(self.pull or {}), **data, "number": 1, "state": "open"}
-            return self.raw()
+            self.pulls[number] = {**previous, **data, "number": number, "state": "open"}
+            return self.raw(self.pulls[number])
         raise AssertionError((method, path))
 
 
@@ -293,6 +307,99 @@ class RequiredCILifecycleTests(TestCase):
         self.assertTrue(all(task["run"] is None for task in project["tasks"]))
         chat.action("send", project["id"], project["revision"])
         return chat, project["id"]
+
+    def test_fan_in_verifies_on_main_after_both_squash_merges(self):
+        git(self.controller.repo, "checkout", "--detach", self.base)
+        self.live.repo_path = self.controller.repo
+        self.live.prepare = FactoryLive.prepare.__get__(self.live)
+        self.live.verify = self.controller.demo_checks
+
+        def build(work, task, *args, **kwargs):
+            demo.apply_patch(work, task["key"], 99)
+            return {}
+
+        self.live.build = build
+        chat = ChatFactory(self.controller, "conv_fan_in")
+        chat.stage({"title": "Related drafts", "goal": "Verify tags with totals and initials", "mode": "pr",
+                    "stack": True, "tasks": [*demo.TASKS[:2], {**demo.TASKS[2], "depends": ["totals", "names"]}]})
+        project, = chat.state()["projects"]
+        chat.action("send", project["id"], project["revision"])
+
+        def runs():
+            current, = chat.state()["projects"]
+            return [task["run"] for task in current["tasks"]]
+
+        def squash_and_sync(run):
+            base = self.live.prepare()
+            with TemporaryDirectory(dir=self.root) as tmp:
+                work = Path(tmp) / "merge"
+                self.controller.worktree(work, base)
+                git(work, "merge", "--squash", run["candidate_sha"])
+                git(work, "commit", "-m", f"Squash {run['task_key']}")
+                commit = git(work, "rev-parse", "HEAD")
+                git(work, "push", str(self.forge.bare), "HEAD:refs/heads/main")
+            self.assertNotEqual(commit, run["candidate_sha"])
+            self.forge.pulls[run["pr"]["number"]].update(merged=True, state="closed", merge_commit_sha=commit)
+            chat.action("sync", project["id"], run_id=run["id"])
+            return commit
+
+        for _ in range(10):
+            self.assertTrue(self.controller.step())
+        first, second, child = runs()
+        self.assertEqual([run["state"] for run in (first, second, child)], ["awaiting_ci", "awaiting_ci", "queued"])
+        for run in (first, second):
+            chat.action("sync", project["id"], run_id=run["id"])
+        first, second, child = runs()
+        self.assertEqual([run["state"] for run in (first, second, child)], ["draft", "draft", "queued"])
+        self.assertFalse(self.controller.step())
+
+        merged_first = squash_and_sync(first)
+        # The second draft's last CI observation is green, but its branch omits the first squash commit.
+        self.assertFalse(self.controller.step())
+        self.assertEqual([run["state"] for run in runs()], ["merged", "draft", "queued"])
+        self.assertEqual(self.forge.writes, ["POST", "POST"])
+
+        merged_second = squash_and_sync(second)
+        git(self.forge.bare, "update-ref", "refs/heads/main", self.base, merged_second)
+        self.assertTrue(self.controller.step())
+        child = runs()[-1]
+        self.assertEqual((child["state"], child["base_sha"]), ("needs_you", None))
+        self.assertEqual(self.forge.writes, ["POST", "POST"])
+        git(self.forge.bare, "update-ref", "refs/heads/main", merged_second, self.base)
+        self.controller.run_action(child["id"], "retry")
+        for _ in range(5):
+            self.assertTrue(self.controller.step())
+        child = runs()[-1]
+        self.assertEqual(child["base_sha"], merged_second)
+        self.assertEqual((child["pr"]["base"], child["pr"]["base_sha"]), ("main", merged_second))
+        git(self.controller.repo, "merge-base", "--is-ancestor", merged_first, child["candidate_sha"])
+        verification = next(event["data"] for event in child["events"] if event["kind"] == "verification")
+        self.assertEqual((verification["base_sha"], verification["candidate_sha"], verification["passed"]),
+                         (merged_second, child["pr"]["commit"], True))
+        chat.action("sync", project["id"], run_id=child["id"])
+        self.assertEqual((runs()[-1]["state"], runs()[-1]["pr"]["ci"]), ("draft", "passed"))
+
+    def test_chat_root_does_not_retry_after_its_approved_base_moves_before_publication(self):
+        chat = ChatFactory(self.controller, "conv_pinned_root")
+        chat.stage({"title": "Pinned root", "goal": "Fix totals", "mode": "pr", "tasks": demo.TASKS[:1]})
+        project, = chat.state()["projects"]
+        chat.action("send", project["id"], project["revision"])
+        for _ in range(4):
+            self.assertTrue(self.controller.step())
+        run = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(run["state"], "publish")
+        git(self.forge.bare, "fetch", str(self.controller.repo), run["candidate_sha"])
+        git(self.forge.bare, "update-ref", "refs/heads/main", run["candidate_sha"], self.base)
+        self.assertTrue(self.controller.step())
+        stored = self.controller.detail(run["id"])["run"]
+        self.assertEqual((stored["state"], stored["error"]), ("needs_you", STALE_BASE_ERROR))
+        with self.assertRaisesRegex(Conflict, "Approve a follow-up plan"):
+            self.controller.run_action(run["id"], "retry")
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET error=? WHERE id=?", (DraftBaseMoved.message, run["id"]))
+        with self.assertRaisesRegex(Conflict, "Approve a follow-up plan"):
+            self.controller.run_action(run["id"], "retry")
+        self.assertEqual(self.forge.writes, [])
 
     def test_other_chat_can_approve_backup_and_stack_only_on_its_own_verified_parent(self):
         used = self.configure_independent_subscriptions()

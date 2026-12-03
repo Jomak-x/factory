@@ -30,7 +30,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
-from .gitops import Interrupted, TransientFailure, WorkerFenceError, execute, git, safe_ref
+from .gitops import DraftBaseMoved, Interrupted, TransientFailure, WorkerFenceError, execute, git, safe_ref
 from .profiles import check_applies, select_checks
 from .required_ci import check_receipt, combined_state, required_checks
 
@@ -597,7 +597,7 @@ class FactoryLive:
 
     def require_publish_base(self, branch, expected, token):
         if self.branch_sha(branch, token) != expected:
-            raise RuntimeError("GitHub base moved after verification. A fresh candidate and checks are required.")
+            raise DraftBaseMoved()
 
     def publish(self, workspace: Path, branch: str, base_branch: str, candidate_sha: str,
                 title: str, body: str, run_id: str, *, base_sha=None, previous_sha=None,

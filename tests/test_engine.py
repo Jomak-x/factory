@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import threading
@@ -139,6 +140,51 @@ class EngineTests(unittest.TestCase):
         self.assertIn("stale", [e["kind"] for e in self.engine.detail(revised["id"])["events"]])
         self.engine.run_action(revised["id"], "merge")
         self.assertEqual(self.engine.state()["projects"][0]["status"], "complete")
+
+    def test_queued_child_rechecks_selected_open_base_after_parent_merges(self):
+        pid = self.create("pr", stack=True)
+        self.engine.project_action(pid, "approve", 1)
+        for _ in range(24):
+            parent = self.tasks(pid)["totals"]["run"]
+            if parent["state"] == "draft":
+                break
+            self.assertTrue(self.engine.step())
+        else:
+            self.fail("The parent did not reach draft")
+
+        selected = self.engine.next_run()
+        self.assertEqual(selected[0]["task_key"], "tags")
+        self.assertEqual(selected[3][:2], (parent["pr"]["head"], parent["candidate_sha"]))
+        self.engine.run_action(parent["id"], "merge")
+        self.engine.advance(*selected)
+        child = self.tasks(pid)["tags"]["run"]
+        self.assertEqual(child["state"], "queued")
+        self.assertIsNone(child["base_sha"])
+
+        self.assertTrue(self.engine.step())
+        child = self.tasks(pid)["tags"]["run"]
+        self.assertEqual((child["state"], child["base_branch"], child["base_sha"]),
+                         ("build", parent["base_branch"], parent["candidate_sha"]))
+
+    def test_queued_child_cannot_inherit_a_legacy_parent_missing_a_transitive_merge(self):
+        tasks = [*demo.TASKS[:2], {**demo.TASKS[2], "depends": ["names"]}]
+        pid = self.create("pr", stack=True, tasks=tasks)
+        self.engine.project_action(pid, "approve", 1)
+        for _ in range(40):
+            current = self.tasks(pid)
+            if all(current[key]["run"]["state"] == "draft" for key in ("totals", "names")):
+                break
+            self.assertTrue(self.engine.step())
+        else:
+            self.fail("The legacy drafts did not publish")
+
+        self.engine.run_action(current["totals"]["run"]["id"], "merge")
+        # Model a previously published draft whose branch omitted one prerequisite.
+        tasks[1] = {**tasks[1], "depends": ["totals"]}
+        with self.engine.connect(True) as db:
+            db.execute("UPDATE projects SET tasks=? WHERE id=?", (json.dumps(tasks), pid))
+        self.assertFalse(self.engine.step())
+        self.assertEqual(self.tasks(pid)["tags"]["run"]["state"], "queued")
 
     def test_parent_sync_waits_for_child_publication_receipt(self):
         pid = self.create("pr", stack=True)

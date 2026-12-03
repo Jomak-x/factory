@@ -54,7 +54,7 @@ def check_queue_dependencies(context, root, output):
             base = controller.dependencies(db, project, tasks[-1])
             assert (base is None) == bool(wait), title
             if stack and not wait:
-                assert base == ("totals", sha), title
+                assert base == ("totals", sha, [sha]), title
 
     page = context.new_page()
     try:

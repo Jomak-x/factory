@@ -14,6 +14,13 @@ class TransientFailure(RuntimeError):
     retryable = True
 
 
+class DraftBaseMoved(RuntimeError):
+    message = "GitHub base moved after verification. A fresh candidate and checks are required."
+
+    def __init__(self):
+        super().__init__(self.message)
+
+
 class WorkerFenceError(RuntimeError):
     fence_scope = "docker"
 

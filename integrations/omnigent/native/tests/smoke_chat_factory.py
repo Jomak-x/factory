@@ -409,6 +409,67 @@ def check_async_chat_mutations(context, origin, factory_root):
         accepted = controller.detail(run["id"])
         assert any(event["kind"] == "answer" and
                    event["data"]["answer"] == "Preserve existing non-empty totals." for event in accepted["events"])
+
+        # Use the real owner-scoped bridge with a synthetic account catalog. No provider is called.
+        with controller.connect(True) as db:
+            current = controller.row(db, "runs", run["id"])
+            db.execute("UPDATE runs SET state='needs_you',error=? WHERE id=?",
+                       ("Synthetic subscription limit", run["id"]))
+            controller.event(db, run["id"], "account_pause", "Synthetic subscription limit",
+                             route_id="included", attempt=current["attempt"], round=current["round"],
+                             workspace_sha=base, stage="build")
+        reject_account_poll = False
+        account_writes = []
+
+        def checkpoint_state(route):
+            nonlocal reject_account_poll
+            action = route.request.post_data_json
+            if action.get("action") == "account_resume":
+                account_writes.append(action)
+                route.abort()
+                return
+            if action != {"action": "state"}:
+                route.fallback()
+                return
+            if reject_account_poll:
+                reject_account_poll = False
+                route.fulfill(status=503, json={"detail": "Temporary checkpoint poll failure"})
+                return
+            response = route.fetch()
+            assert response.ok
+            payload = response.json()
+            payload["accounts"] = {"accounts": [
+                {"id": "included", "label": "Fixture subscription", "kind": "subscription",
+                 "status": "connected", "limit_status": "reported", "limits": []},
+                {"id": "synthetic-paid", "label": "Fixture paid route", "kind": "paid",
+                 "status": "available", "limit_status": "reported", "limits": []},
+            ]}
+            route.fulfill(response=response, json=payload)
+
+        page.route("**" + path, checkpoint_state)
+        try:
+            page.goto(f"/c/{source}?project={second_id}&run={run['id']}")
+            account_picker = panel.get_by_role("combobox", name="Resume using")
+            account_picker.click()
+            page.get_by_role("option", name="Fixture paid route · Billed", exact=True).click()
+            budget = panel.get_by_role("spinbutton", name="Approved spend cap (USD cents)")
+            budget.fill("137")
+            reject_account_poll = True
+            expect(panel.get_by_role("alert").filter(has_text="Factory status unconfirmed")).to_be_visible(
+                timeout=18_000,
+            )
+            expect(account_picker).to_have_count(0)
+            expect(budget).to_have_count(0)
+            expect(panel.get_by_role("button", name="Approve cap and resume")).to_have_count(0)
+            with page.expect_response(state_response) as retried:
+                panel.get_by_role("button", name="Retry refresh").click()
+            assert retried.value.ok and not reject_account_poll and not account_writes
+            expect(account_picker).to_contain_text("Fixture paid route")
+            expect(budget).to_have_value("137")
+            expect(panel.get_by_role("button", name="Approve cap and resume")).to_be_visible()
+            assert not account_writes
+        finally:
+            page.unroute("**" + path, checkpoint_state)
     finally:
         page.close()
 

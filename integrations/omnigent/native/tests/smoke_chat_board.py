@@ -569,6 +569,174 @@ def check_reply_on_snapshot_error(context, source, task_title):
         page.close()
 
 
+def check_form_drafts_on_snapshot_error(context, origin, task_title, pinned, case="both"):
+    page = context.new_page()
+    headers = {"Origin": origin, "X-Omnigent-Factory-Chat": "1"}
+    source = chat(context.request, origin, "Board form refresh fixture")
+    thread_path = f"/v1/extensions/factory-chat/{source}/board"
+    seed = context.request.post(thread_path, headers=headers, data={
+        "action": "create", "title": task_title, "description": "Existing dependency for this test.",
+    })
+    assert seed.ok, (seed.status, seed.text())
+    outer_status = None
+    scoped_status = None
+    held_action = None
+    held = []
+    sent = []
+
+    def board_snapshot(route):
+        if outer_status and route.request.post_data_json["operation"] == "state":
+            route.fulfill(status=outer_status, json={"detail": f"Fixture snapshot {outer_status}"})
+        else:
+            route.continue_()
+
+    def collaboration_request(route):
+        body = route.request.post_data_json
+        if body["action"] == "state" and scoped_status:
+            route.fulfill(status=scoped_status, json={"detail": "Fixture chat scope denied"})
+            return
+        if body["action"] in {"create", "start_swarm"}:
+            sent.append(body)
+            if body["action"] == held_action:
+                held.append((route, route.fetch()))
+                return
+        route.continue_()
+
+    try:
+        page.route("**/v1/extensions/factory-board", board_snapshot)
+        page.route("**" + thread_path, collaboration_request)
+        page.goto(f"/extensions/jomak.factory-board/home?chat={source}")
+        surface = page.get_by_test_id("factory-board-surface")
+        board = surface.get_by_role("region", name="Collaboration board")
+        new = board.get_by_role("button", name="New task", exact=True)
+        investigate = board.get_by_role("button", name="Investigate", exact=True)
+        title = board.get_by_role("textbox", name="Task title", exact=True)
+        description = board.get_by_role("textbox", name="What should be investigated?", exact=True)
+        commit = board.get_by_label("Pinned commit")
+        scopes = board.get_by_label("Repository paths")
+        dependency = board.get_by_role("checkbox", name=task_title, exact=True)
+        verified = surface.get_by_text(re.compile(r"^Verified commit [0-9a-f]{40}$"))
+        retry = surface.get_by_role("button", name="Retry refresh")
+
+        def outage():
+            nonlocal outer_status
+            outer_status = 503
+            expect(surface.get_by_role("alert")).to_contain_text("Fixture snapshot 503", timeout=12_000)
+            expect(board).to_have_count(0)
+            expect(verified).to_have_count(0)
+
+        def recover():
+            nonlocal outer_status
+            outer_status = None
+            retry.click()
+            expect(verified).to_be_visible(timeout=12_000)
+
+        def release(acknowledged):
+            nonlocal held_action
+            assert len(held) == 1 and held[0][1].ok
+            route, response = held.pop()
+            held_action = None
+            if acknowledged:
+                route.fulfill(response=response)
+            else:
+                route.fulfill(status=502, json={"detail": "Fixture lost acknowledgement"})
+
+        expect(verified).to_be_visible(timeout=15_000)
+        if case != "investigation":
+            new.click()
+            title.fill("Retain this task title")
+            description.fill("Retain the description across a failed refresh.")
+            board.get_by_text("Dependencies", exact=True).click()
+            dependency.check()
+            outage()
+            recover()
+            new.click()
+            expect(title).to_have_value("Retain this task title")
+            expect(description).to_have_value("Retain the description across a failed refresh.")
+            board.get_by_text("Dependencies", exact=True).click()
+            expect(dependency).to_be_checked()
+
+            held_action = "create"
+            board.get_by_role("button", name="Create task", exact=True).click()
+            expect(board.get_by_role("button", name="Loading Create task", exact=True)).to_be_disabled()
+            outage()
+            release(False)
+            recover()
+            new.click()
+            expect(title).to_have_value("Retain this task title")
+            board.get_by_role("button", name="Create task", exact=True).click()
+            detail = page.get_by_role("dialog", name="Task detail")
+            expect(detail.get_by_role("heading", name="Retain this task title")).to_be_visible()
+            assert sent[-1] == sent[-2]
+            tasks = context.request.post(thread_path, headers=headers, data={"action": "state"}).json()["tasks"]
+            assert [task["title"] for task in tasks].count("Retain this task title") == 1
+            page.keyboard.press("Escape")
+            new.click()
+            expect(title).to_have_value("")
+
+        if case != "task":
+            investigate.click()
+            commit.fill(pinned)
+            scopes.fill("src, .")
+            outage()
+            recover()
+            investigate.click()
+            expect(commit).to_have_value(pinned)
+            expect(scopes).to_have_value("src, .")
+
+            held_action = "start_swarm"
+            board.get_by_role("button", name="Start investigation", exact=True).click()
+            expect(board.get_by_role("button", name="Loading Start investigation", exact=True)).to_be_disabled()
+            outage()
+            release(True)
+            recover()
+            investigate.click()
+            expect(scopes).to_have_value(".")
+            reports = board.get_by_label("Investigations").locator("summary")
+            expect(reports.filter(has_text="Complete")).to_have_count(1, timeout=15_000)
+
+        if case == "both":
+            scopes.fill("Do not restore A after denial")
+            new.click()
+            title.fill("Private draft for source A")
+            description.fill("Private description")
+            different = chat(context.request, origin, "Independent Board draft scope")
+            response = context.request.post(f"/v1/extensions/factory-chat/{different}/board", headers=headers, data={
+                "action": "create", "title": "Independent task", "description": "Give this scope its own list.",
+            })
+            assert response.ok, (response.status, response.text())
+            picker = surface.get_by_role("combobox", name="Source chat")
+            picker.click()
+            page.get_by_role("option", name=different, exact=True).click(timeout=12_000)
+            new.click()
+            expect(title).to_have_value("")
+            title.fill("Leave source B untouched")
+            picker.click()
+            page.get_by_role("option", name=re.compile(re.escape(source))).click()
+            new.click()
+            expect(title).to_have_value("Private draft for source A")
+
+            scoped_status = 403
+            expect(surface.get_by_role("alert")).to_contain_text("Fixture chat scope denied", timeout=12_000)
+            expect(title).to_have_count(0)
+            with page.expect_response(lambda receipt: receipt.url.endswith(thread_path) and receipt.status == 503):
+                scoped_status = 503
+            expect(surface.get_by_role("alert")).to_contain_text("Fixture chat scope denied")
+            scoped_status = None
+            new.click(timeout=12_000)
+            expect(title).to_have_value("")
+            investigate.click()
+            expect(scopes).to_have_value(".")
+            picker.click()
+            page.get_by_role("option", name=different, exact=True).click()
+            new.click()
+            expect(title).to_have_value("Leave source B untouched")
+    finally:
+        for route, _ in held:
+            route.abort()
+        page.close()
+
+
 def check_source_selection_across_poll(context, origin, source, task_title, output):
     page = context.new_page()
     try:
@@ -634,7 +802,7 @@ def check_source_selection_across_poll(context, origin, source, task_title, outp
         page.close()
 
 
-def smoke(checkout, output, *, poll_draft_only=False):
+def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None):
     output.mkdir(parents=True, exist_ok=True)
     factory_port, host_port = free_port(), free_port()
     origin = f"http://127.0.0.1:{host_port}"
@@ -695,7 +863,7 @@ def smoke(checkout, output, *, poll_draft_only=False):
             request = context.request
             sign_in = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert sign_in.ok, sign_in.status
-            if not poll_draft_only:
+            if not (poll_draft_only or form_draft_only):
                 check_pending_replies(context, origin)
                 check_board_write_navigation(context, origin, pinned)
                 check_queue_dependencies(context, root / "queue-cases", output)
@@ -738,6 +906,12 @@ def smoke(checkout, output, *, poll_draft_only=False):
             run = receipt(request, origin, source)["tasks"][0]["run"]
             assert proof["tasks"][0]["candidate"] == run["pr"]["commit"]
             assert run["pr"]["commit"] == run["candidate_sha"]
+            if not poll_draft_only:
+                check_form_drafts_on_snapshot_error(context, origin, title, pinned, form_draft_only or "both")
+            if form_draft_only:
+                browser.close()
+                print("Verified Board form fields, request identity, acknowledgement, and scope across failed refreshes.")
+                return
             check_reply_on_snapshot_error(context, source, title)
             if poll_draft_only:
                 browser.close()
@@ -830,5 +1004,7 @@ if __name__ == "__main__":
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--output", type=Path, default=Path("/tmp/factory-chat-board"))
     parser.add_argument("--poll-draft-only", action="store_true")
+    parser.add_argument("--form-draft-only", choices=("task", "investigation", "both"))
     args = parser.parse_args()
-    smoke(args.checkout.resolve(), args.output.resolve(), poll_draft_only=args.poll_draft_only)
+    smoke(args.checkout.resolve(), args.output.resolve(),
+          poll_draft_only=args.poll_draft_only, form_draft_only=args.form_draft_only)

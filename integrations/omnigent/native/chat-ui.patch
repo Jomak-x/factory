@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..3fc7508
+index 0000000..dfef31b
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,914 @@
+@@ -0,0 +1,929 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -108,6 +108,7 @@ index 0000000..3fc7508
 +  isActiveRun,
 +  useFactoryDraftIssue,
 +  type AnswerDraft,
++  type CheckpointDraft,
 +} from "./FactoryChatRuns";
 +import {
 +  editablePlan,
@@ -444,10 +445,12 @@ index 0000000..3fc7508
 +  const [previousDraftScope, setPreviousDraftScope] = useState(draftScope);
 +  const [intakeDraft, setIntakeDraft] = useState<IntakeDraft | null>(null);
 +  const [answerDrafts, setAnswerDrafts] = useState<Partial<Record<string, AnswerDraft>>>({});
++  const [checkpointDrafts, setCheckpointDrafts] = useState<Partial<Record<string, CheckpointDraft>>>({});
 +  if (previousDraftScope !== draftScope) {
 +    setPreviousDraftScope(draftScope);
 +    setIntakeDraft(null);
 +    setAnswerDrafts({});
++    setCheckpointDrafts({});
 +  }
 +
 +  const newPlan = useCallback(() => {
@@ -789,15 +792,27 @@ index 0000000..3fc7508
 +                                }),
 +                              });
 +                            }}
-+                            onAccountResume={(routeId, cap) =>
-+                              act({
++                            checkpointDraft={checkpointDrafts[run.id]}
++                            onCheckpointDraftChange={(draft) =>
++                              setCheckpointDrafts((current) => ({ ...current, [run.id]: draft }))
++                            }
++                            onAccountResume={(routeId, cap) => {
++                              const submitted = checkpointDrafts[run.id];
++                              command.mutate({
 +                                action: "account_resume",
 +                                project_id: project.id,
 +                                run_id: run.id,
 +                                ...(routeId ? { route_id: routeId } : {}),
 +                                ...(cap ? { approved_cap_cents: cap } : {}),
-+                              })
-+                            }
++                              }, {
++                                onSuccess: () => setCheckpointDrafts((current) => {
++                                  if (!submitted || current[run.id] !== submitted) return current;
++                                  const remaining = { ...current };
++                                  delete remaining[run.id];
++                                  return remaining;
++                                }),
++                              });
++                            }}
 +                            onSync={() =>
 +                              act({
 +                                action: "sync",
@@ -976,10 +991,10 @@ index 0000000..3fc7508
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..ac67a95
+index 0000000..677054c
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,504 @@
+@@ -0,0 +1,515 @@
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
 +import {
@@ -1001,7 +1016,7 @@ index 0000000..ac67a95
 +import { useChatStore } from "@/store/chatStore";
 +
 +import { type Observations, observationKey, observationsFrom, prState, remember } from "./factoryPrObservations";
-+import { FactoryRunAccount, FactoryRunQuestion, runAttention } from "./FactoryRunAttention";
++import { FactoryRunAccount, FactoryRunQuestion, runAttention, type AccountDraft } from "./FactoryRunAttention";
 +import {
 +  type FactoryAccounts,
 +  type FactoryChatState,
@@ -1247,6 +1262,7 @@ index 0000000..ac67a95
 +}
 +
 +export type AnswerDraft = { questionId: string; answer: string };
++export type CheckpointDraft = { checkpoint: string; draft: AccountDraft };
 +
 +export function FactoryChatRun({
 +  run,
@@ -1260,6 +1276,8 @@ index 0000000..ac67a95
 +  answerDraft,
 +  onAnswerDraftChange,
 +  onAnswer,
++  checkpointDraft,
++  onCheckpointDraftChange,
 +  onAccountResume,
 +  onSync,
 +  onReverify,
@@ -1274,6 +1292,8 @@ index 0000000..ac67a95
 +  answerDraft: AnswerDraft | undefined;
 +  onAnswerDraftChange: (questionId: string, answer: string) => void;
 +  onAnswer: (questionId: string, answer: string) => void;
++  checkpointDraft: CheckpointDraft | undefined;
++  onCheckpointDraftChange: (draft: CheckpointDraft) => void;
 +  onAccountResume: (routeId?: string, cap?: number) => void;
 +  onSync: () => void;
 +  onReverify: () => void;
@@ -1283,6 +1303,10 @@ index 0000000..ac67a95
 +  const draftIssue = useFactoryDraftIssue(demo ? undefined : chatId, run);
 +  const candidate = verificationForCandidate(run);
 +  const attention = runAttention(run);
++  const checkpoint = attention?.kind === "account_pause" ? JSON.stringify([
++    run.attempt, run.round, attention.created_at, attention.data?.stage,
++    attention.data?.workspace_sha, attention.data?.route_id,
++  ]) : undefined;
 +  const workspace =
 +    run.state === "taken_over"
 +      ? run.events?.findLast(({ kind }) => kind === "taken_over")?.data?.workspace
@@ -1336,13 +1360,15 @@ index 0000000..ac67a95
 +          onAnswer={onAnswer}
 +        />
 +      )}
-+      {attention?.kind === "account_pause" && (
++      {attention?.kind === "account_pause" && checkpoint && (
 +        <FactoryRunAccount
-+          key={attention.created_at}
++          key={checkpoint}
 +          runId={run.id}
 +          event={attention}
 +          catalog={accounts}
 +          busy={busy}
++          draft={checkpointDraft?.checkpoint === checkpoint ? checkpointDraft.draft : undefined}
++          onDraftChange={(draft) => onCheckpointDraftChange({ checkpoint, draft })}
 +          onResume={onAccountResume}
 +        />
 +      )}
@@ -1486,10 +1512,10 @@ index 0000000..ac67a95
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..a052dfc
+index 0000000..c145894
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,846 @@
+@@ -0,0 +1,918 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent } from "react";
@@ -1637,32 +1663,57 @@ index 0000000..a052dfc
 +  return result;
 +}
 +
-+/** Retry the same form contents with the same request identity after a network error. */
-+function useBoardRequestKey() {
-+  const previous = useRef<{ body: string; id: string } | null>(null);
-+  return (body: unknown) => {
-+    const serialized = JSON.stringify(body);
-+    if (previous.current?.body !== serialized) {
-+      previous.current = { body: serialized, id: crypto.randomUUID() };
-+    }
-+    return previous.current.id;
++type Draft<T> = T & { request?: { body: string; id: string } };
++type DraftUpdate<T> = (current: Draft<T> | undefined) => Draft<T> | undefined;
++type TaskFields = { title: string; description: string; depends: string[] };
++type InvestigationFields = { commit: string; scopes: string };
++export interface BoardFormDrafts {
++  task?: Draft<TaskFields>;
++  investigation?: Draft<InvestigationFields>;
++}
++export const EMPTY_BOARD_FORMS: BoardFormDrafts = {};
++export interface BoardFormDraftStore {
++  read: () => BoardFormDrafts;
++  update: (update: (drafts: BoardFormDrafts) => BoardFormDrafts) => void;
++}
++
++function prepareFormRequest<T>(draft: Draft<T>, update: (edit: DraftUpdate<T>) => void, body: object) {
++  const serialized = JSON.stringify(body);
++  const request = draft.request?.body === serialized ? draft.request : { body: serialized, id: crypto.randomUUID() };
++  const submitted = { ...draft, request };
++  update(() => submitted);
++  return {
++    requestId: request.id,
++    acknowledge: () => update((current) => current === submitted ? undefined : current),
 +  };
 +}
 +
 +function BoardTaskForm({
 +  tasks,
++  saved,
++  update,
 +  submit,
 +  pending,
 +}: {
 +  tasks: BoardTask[];
-+  submit: (body: Extract<BoardAction, { action: "create" }>) => void;
++  saved: Draft<TaskFields> | undefined;
++  update: (edit: DraftUpdate<TaskFields>) => void;
++  submit: (body: Extract<BoardAction, { action: "create" }>, acknowledge: () => void) => void;
 +  pending: boolean;
 +}) {
 +  const id = useId();
-+  const requestKey = useBoardRequestKey();
-+  const [title, setTitle] = useState("");
-+  const [description, setDescription] = useState("");
-+  const [depends, setDepends] = useState<string[]>([]);
++  const draft = saved ?? { title: "", description: "", depends: [] };
++  const { title, description, depends } = draft;
++  function edit(fields: Partial<TaskFields>) {
++    update((current) => ({ ...(current ?? draft), ...fields }));
++  }
++  function setDependency(id: string, checked: boolean) {
++    update((current) => {
++      const fields = current ?? draft;
++      const depends = fields.depends;
++      return { ...fields, depends: checked ? [...depends, id] : depends.filter((key) => key !== id) };
++    });
++  }
 +  function create(event: FormEvent<HTMLFormElement>) {
 +    event.preventDefault();
 +    const body = {
@@ -1670,8 +1721,9 @@ index 0000000..a052dfc
 +      description: description.trim(),
 +      depends,
 +    };
-+    if (body.title && body.description)
-+      submit({ action: "create", ...body, request_id: requestKey(body) });
++    if (pending || !body.title || !body.description) return;
++    const submission = prepareFormRequest(draft, update, body);
++    submit({ action: "create", ...body, request_id: submission.requestId }, submission.acknowledge);
 +  }
 +
 +  return (
@@ -1685,7 +1737,7 @@ index 0000000..a052dfc
 +          required
 +          maxLength={100}
 +          value={title}
-+          onChange={(event) => setTitle(event.target.value)}
++          onChange={(event) => edit({ title: event.target.value })}
 +        />
 +      </div>
 +      <div className="space-y-1.5">
@@ -1697,7 +1749,7 @@ index 0000000..a052dfc
 +          required
 +          maxLength={4000}
 +          value={description}
-+          onChange={(event) => setDescription(event.target.value)}
++          onChange={(event) => edit({ description: event.target.value })}
 +        />
 +      </div>
 +      {tasks.length > 0 && (
@@ -1709,13 +1761,7 @@ index 0000000..a052dfc
 +                <Checkbox
 +                  disabled={depends.length >= 12 && !depends.includes(task.id)}
 +                  checked={depends.includes(task.id)}
-+                  onCheckedChange={(checked) =>
-+                    setDepends((current) =>
-+                      checked === true
-+                        ? [...current, task.id]
-+                        : current.filter((item) => item !== task.id),
-+                    )
-+                  }
++                  onCheckedChange={(checked) => setDependency(task.id, checked === true)}
 +                />
 +                <span className="min-w-0 break-words">{task.title}</span>
 +              </label>
@@ -1732,17 +1778,24 @@ index 0000000..a052dfc
 +
 +function InvestigationForm({
 +  baseCommit,
++  saved,
++  update,
 +  submit,
 +  pending,
 +}: {
 +  baseCommit?: string;
-+  submit: (body: Extract<BoardAction, { action: "start_swarm" }>) => void;
++  saved: Draft<InvestigationFields> | undefined;
++  update: (edit: DraftUpdate<InvestigationFields>) => void;
++  submit: (body: Extract<BoardAction, { action: "start_swarm" }>, acknowledge: () => void) => void;
 +  pending: boolean;
 +}) {
 +  const id = useId();
-+  const requestKey = useBoardRequestKey();
-+  const [commit, setCommit] = useState(baseCommit ?? "");
-+  const [scopes, setScopes] = useState(".");
++  const [initialCommit] = useState(baseCommit ?? "");
++  const draft = saved ?? { commit: initialCommit, scopes: "." };
++  const { commit, scopes } = draft;
++  function edit(fields: Partial<InvestigationFields>) {
++    update((current) => ({ ...(current ?? draft), ...fields }));
++  }
 +  const selectedScopes = scopes
 +    .split(",")
 +    .map((scope) => scope.trim())
@@ -1753,9 +1806,10 @@ index 0000000..a052dfc
 +    selectedScopes.length <= 6;
 +  function start(event: FormEvent<HTMLFormElement>) {
 +    event.preventDefault();
-+    if (!valid) return;
++    if (pending || !valid) return;
 +    const body = { commit: commit.trim(), scopes: selectedScopes };
-+    submit({ action: "start_swarm", ...body, request_id: requestKey(body) });
++    const submission = prepareFormRequest(draft, update, body);
++    submit({ action: "start_swarm", ...body, request_id: submission.requestId }, submission.acknowledge);
 +  }
 +  return (
 +    <form onSubmit={start} className="space-y-3 rounded-xl border p-3">
@@ -1774,7 +1828,7 @@ index 0000000..a052dfc
 +          spellCheck={false}
 +          maxLength={64}
 +          value={commit}
-+          onChange={(event) => setCommit(event.target.value)}
++          onChange={(event) => edit({ commit: event.target.value })}
 +          className="font-mono"
 +        />
 +      </div>
@@ -1790,7 +1844,7 @@ index 0000000..a052dfc
 +          spellCheck={false}
 +          maxLength={1325}
 +          value={scopes}
-+          onChange={(event) => setScopes(event.target.value)}
++          onChange={(event) => edit({ scopes: event.target.value })}
 +        />
 +        <p id={`${id}-scope-help`} className="text-sm text-muted-foreground">
 +          Up to six paths, separated by commas. Use . for the whole tree.
@@ -1953,17 +2007,22 @@ index 0000000..a052dfc
 +  drawer = false,
 +  onOpenPlan,
 +  replyDrafts,
++  formDrafts,
++  onScopeDenied,
 +}: {
 +  chatId: string;
 +  baseCommit?: string;
 +  drawer?: boolean;
 +  onOpenPlan?: (projectId: string) => void;
 +  replyDrafts?: BoardReplyDraftStore | undefined;
++  formDrafts?: BoardFormDraftStore;
++  onScopeDenied?: () => void;
 +}) {
 +  const queryClient = useQueryClient();
 +  const [form, setForm] = useState<"task" | "investigation" | null>(null);
 +  const [selected, setSelected] = useState<string>();
 +  const [error, setError] = useState<string>();
++  const [localForms, setLocalForms] = useState(EMPTY_BOARD_FORMS);
 +  const mobile = useIsMobileViewport();
 +  const boardId = useId();
 +  const createId = boardId + "-new-task";
@@ -1971,6 +2030,23 @@ index 0000000..a052dfc
 +  const openerId = useRef<string | null>(null);
 +  const focusedRowId = useRef<string | null>(null);
 +  const interaction = useRef(0);
++  useLayoutEffect(() => () => { interaction.current += 1; }, []);
++
++  const fields = formDrafts?.read() ?? localForms;
++  function updateForm<K extends keyof BoardFormDrafts>(
++    name: K,
++    edit: (current: BoardFormDrafts[K]) => BoardFormDrafts[K],
++  ) {
++    const update = formDrafts?.update ?? setLocalForms;
++    update((current) => {
++      const draft = edit(current[name]);
++      if (draft === current[name]) return current;
++      const next = { ...current };
++      if (draft) next[name] = draft;
++      else delete next[name];
++      return next;
++    });
++  }
 +
 +  function markInteraction() {
 +    interaction.current += 1;
@@ -2047,6 +2123,16 @@ index 0000000..a052dfc
 +    onSuccess: () => void queryClient.invalidateQueries({ queryKey: boardKey }),
 +    onError: (failure) => setError(failure.message),
 +  });
++  useLayoutEffect(() => {
++    if (!board.data?.denied) return;
++    interaction.current += 1;
++    setLocalForms(EMPTY_BOARD_FORMS);
++    setForm(null);
++    onScopeDenied?.();
++  }, [board.data?.denied, onScopeDenied]);
++  useLayoutEffect(() => {
++    if (thread.data?.denied && selected) replyDrafts?.update(selected, () => EMPTY_BOARD_REPLY_DRAFT);
++  }, [selected, thread.data?.denied, replyDrafts]);
 +  if (board.data?.denied) {
 +    return <p role="alert" className="text-sm text-destructive">{board.data.denied}</p>;
 +  }
@@ -2161,22 +2247,34 @@ index 0000000..a052dfc
 +      {form === "task" && (
 +        <BoardTaskForm
 +          tasks={tasks}
++          saved={fields.task}
++          update={(edit) => updateForm("task", edit)}
 +          pending={mutation.isPending}
-+          submit={(action) =>
-+            mutation.mutate(action, {
-+              onSuccess: ifStillCurrent((result) => {
-+                openDetail(result.task?.id, createId);
-+                setForm(null);
-+              }),
-+            })
-+          }
++          submit={(action, acknowledge) => {
++            const complete = ifStillCurrent((result) => {
++              openDetail(result.task?.id, createId);
++              setForm(null);
++            });
++            void mutation.mutateAsync(action).then((result) => {
++              acknowledge();
++              complete(result);
++            }, () => undefined);
++          }}
 +        />
 +      )}
 +      {form === "investigation" && (
 +        <InvestigationForm
 +          baseCommit={baseCommit}
++          saved={fields.investigation}
++          update={(edit) => updateForm("investigation", edit)}
 +          pending={mutation.isPending}
-+          submit={(action) => mutation.mutate(action, { onSuccess: ifStillCurrent(() => setForm(null)) })}
++          submit={(action, acknowledge) => {
++            const complete = ifStillCurrent(() => setForm(null));
++            void mutation.mutateAsync(action).then((result) => {
++              acknowledge();
++              complete(result);
++            }, () => undefined);
++          }}
 +        />
 +      )}
 +      {board.isPending && (
@@ -2812,11 +2910,11 @@ index 0000000..06d0ebe
 +}
 diff --git a/web/src/components/factory/FactoryRunAttention.tsx b/web/src/components/factory/FactoryRunAttention.tsx
 new file mode 100644
-index 0000000..6d107b6
+index 0000000..09058e1
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
-@@ -0,0 +1,184 @@
-+import { useId, useState, type FormEvent } from "react";
+@@ -0,0 +1,190 @@
++import { useId, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
 +import { Input } from "@/components/ui/input";
@@ -2913,30 +3011,36 @@ index 0000000..6d107b6
 +  );
 +}
 +
++export type AccountDraft = { routeId: string | undefined; cap: string };
++
 +export function FactoryRunAccount({
 +  runId,
 +  event,
 +  catalog,
 +  busy,
++  draft,
++  onDraftChange,
 +  onResume,
 +}: {
 +  runId: string;
 +  event: RunEvent;
 +  catalog?: FactoryAccounts | undefined;
 +  busy: boolean;
++  draft: AccountDraft | undefined;
++  onDraftChange: (draft: AccountDraft) => void;
 +  onResume: (routeId?: string, cap?: number) => void;
 +}) {
 +  const id = useId();
 +  const previous = event.data?.route_id;
-+  const [selected, setSelected] = useState(previous);
-+  const [cap, setCap] = useState<number>();
++  const selected = event.data?.route_pinned ? previous : draft?.routeId ?? previous;
++  const cap = draft && draft.routeId === selected ? draft.cap : "";
 +  const accounts = (catalog?.accounts ?? []).filter(({ id }) => !event.data?.route_pinned || id === previous);
 +  const route = accounts.find(({ id: routeId }) => routeId === selected);
 +  const reset = accounts.find(({ id: routeId }) => routeId === previous)?.resets_at;
 +
 +  function resume(submit: FormEvent<HTMLFormElement>) {
 +    submit.preventDefault();
-+    onResume(selected, route?.kind === "paid" ? cap : undefined);
++    onResume(selected, route?.kind === "paid" && cap ? Number(cap) : undefined);
 +  }
 +
 +  return (
@@ -2963,7 +3067,7 @@ index 0000000..6d107b6
 +          <label htmlFor={id} className="text-sm">
 +            Resume using
 +          </label>
-+          <Select value={selected} onValueChange={setSelected}>
++          <Select value={selected} onValueChange={(routeId) => onDraftChange({ routeId, cap })}>
 +            <SelectTrigger id={id} className="w-full">
 +              <SelectValue />
 +            </SelectTrigger>
@@ -2989,8 +3093,8 @@ index 0000000..6d107b6
 +            required
 +            type="number"
 +            min={1}
-+            value={cap ?? ""}
-+            onChange={(change) => setCap(change.target.valueAsNumber)}
++            value={cap}
++            onChange={(change) => onDraftChange({ routeId: selected, cap: change.target.value })}
 +          />
 +        </label>
 +      )}
@@ -3002,11 +3106,11 @@ index 0000000..6d107b6
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..b6412eb
+index 0000000..79ee5ec
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,647 @@
-+import { useLayoutEffect, useState } from "react";
+@@ -0,0 +1,698 @@
++import { useCallback, useLayoutEffect, useState } from "react";
 +import { hashKey, useMutation, useQuery } from "@tanstack/react-query";
 +import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
@@ -3020,12 +3124,15 @@ index 0000000..b6412eb
 +import { Link, useNavigate, useSearchParams } from "@/lib/routing";
 +import type { ExtensionSessionPage } from "@/extensions/types";
 +import {
++  EMPTY_BOARD_FORMS,
 +  EMPTY_BOARD_REPLY_DRAFT,
 +  FactoryCollaborationPanel,
++  type BoardFormDrafts,
++  type BoardFormDraftStore,
 +  type BoardReplyDraft,
 +  type BoardReplyDraftStore,
 +} from "./FactoryCollaborationPanel";
-+import { FactoryStandaloneControls } from "./FactoryStandaloneControls";
++import { FactoryStandaloneControls, type RenewalDraft } from "./FactoryStandaloneControls";
 +import { PlanSummary } from "./FactoryPlanEditor";
 +import { FactoryRunStatus, factoryRunLabel, isActiveRun, useFactoryDraftIssue } from "./FactoryChatRuns";
 +import {
@@ -3228,8 +3335,12 @@ index 0000000..b6412eb
 +  const snapshotFailed = snapshot.isError || denied;
 +  const snapshotError = snapshot.error?.message || denial || "Could not refresh the Factory snapshot.";
 +  const [replyDrafts, setReplyDrafts] = useState(() => new Map<string, BoardReplyDraft>());
++  const [formDrafts, setFormDrafts] = useState(() => new Map<string, BoardFormDrafts>());
 +  useLayoutEffect(() => {
-+    if (denied) setReplyDrafts((drafts) => drafts.size ? new Map() : drafts);
++    if (denied) {
++      setReplyDrafts((drafts) => drafts.size ? new Map() : drafts);
++      setFormDrafts((drafts) => drafts.size ? new Map() : drafts);
++    }
 +  }, [denied]);
 +  const replay = useMutation({
 +    mutationFn: async (target?: { project: string; run: string }) =>
@@ -3265,6 +3376,37 @@ index 0000000..b6412eb
 +      ? "Selected chat unavailable" : undefined;
 +  const [initialSource, setInitialSource] = useState<string>();
 +  const chat = params.get("chat") ?? selected?.source_session ?? (explicit ? undefined : initialSource);
++  const formStore: BoardFormDraftStore = {
++    read: () => (chat ? formDrafts.get(chat) : undefined) ?? EMPTY_BOARD_FORMS,
++    update: (edit) => {
++      if (!chat) return;
++      setFormDrafts((drafts) => {
++        const previous = drafts.get(chat) ?? EMPTY_BOARD_FORMS;
++        const next = edit(previous);
++        if (previous === next) return drafts;
++        const copy = new Map(drafts);
++        if (next.task || next.investigation) copy.set(chat, next);
++        else copy.delete(chat);
++        return copy;
++      });
++    },
++  };
++  const clearSourceDrafts = useCallback(() => {
++    if (!chat) return;
++    setFormDrafts((drafts) => {
++      if (!drafts.has(chat)) return drafts;
++      const copy = new Map(drafts);
++      copy.delete(chat);
++      return copy;
++    });
++    setReplyDrafts((drafts) => {
++      const keys = [...drafts.keys()].filter((key) => key.startsWith(`${chat}/`));
++      if (!keys.length) return drafts;
++      const copy = new Map(drafts);
++      for (const key of keys) copy.delete(key);
++      return copy;
++    });
++  }, [chat]);
 +  const draftStore: BoardReplyDraftStore = {
 +    read: (taskId) => replyDrafts.get(`${chat}/${taskId}`) ?? EMPTY_BOARD_REPLY_DRAFT,
 +    update: (taskId, update) => setReplyDrafts((drafts) => {
@@ -3354,6 +3496,16 @@ index 0000000..b6412eb
 +  const run = enriched ?? pickedRun;
 +  const changed = useFactoryDraftIssue(selected?.source_session, run ?? undefined);
 +  const evidence = enriched && !changed && verificationForCandidate(enriched);
++  const renewalScope = board && !denied && !unavailable && (view === "projects" || pickedRun) &&
++    selected && !selected.source_session
++    ? JSON.stringify([selected.id, selected.revision, selected.status, selected.max_minutes, view, runId])
++    : undefined;
++  const [previousRenewalScope, setPreviousRenewalScope] = useState(renewalScope);
++  const [renewalDraft, setRenewalDraft] = useState<RenewalDraft | null>(null);
++  if (previousRenewalScope !== renewalScope) {
++    setPreviousRenewalScope(renewalScope);
++    setRenewalDraft(null);
++  }
 +  if (unavailable || snapshotFailed) {
 +    return (
 +      <main data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
@@ -3440,6 +3592,8 @@ index 0000000..b6412eb
 +                key={chat}
 +                chatId={chat}
 +                replyDrafts={draftStore}
++                formDrafts={formStore}
++                onScopeDenied={clearSourceDrafts}
 +                onOpenPlan={(id) => navigate(chatTarget(chat, id))}
 +              />
 +            )}
@@ -3454,6 +3608,7 @@ index 0000000..b6412eb
 +              <FactoryStandaloneControls key={`${selected.id}:${selected.revision}:${selected.status}`}
 +                project={selected} demo={snapshot.data?.backend === "demo"}
 +                skills={profile?.skills} checks={profile?.checks} requiredCI={snapshot.data?.required_ci}
++                renewalDraft={renewalDraft} setRenewalDraft={setRenewalDraft}
 +                boardRequest={methods["factory.board"]} refresh={() => snapshot.refetch()} />
 +            )}
 +            {run && (
@@ -4406,11 +4561,11 @@ index 0000000..a26b109
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..d2dfdc7
+index 0000000..dbfee27
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
-@@ -0,0 +1,315 @@
-+import { useState } from "react";
+@@ -0,0 +1,339 @@
++import { useState, type Dispatch, type SetStateAction } from "react";
 +import { useMutation } from "@tanstack/react-query";
 +import { Button } from "@/components/ui/button";
 +import { Input } from "@/components/ui/input";
@@ -4486,6 +4641,8 @@ index 0000000..d2dfdc7
 +  return actions;
 +}
 +
++export type RenewalDraft = { minutes: string; confirming: boolean };
++
 +export function FactoryStandaloneControls({
 +  project,
 +  run,
@@ -4495,6 +4652,8 @@ index 0000000..d2dfdc7
 +  skills,
 +  checks,
 +  requiredCI,
++  renewalDraft,
++  setRenewalDraft,
 +}: {
 +  project: Project;
 +  run?: FactoryRun;
@@ -4507,9 +4666,15 @@ index 0000000..d2dfdc7
 +  skills?: { name: string; digest: string; roles: string[] }[] | undefined;
 +  checks?: string[] | null | undefined;
 +  requiredCI?: { name: string; app_id: number }[] | undefined;
++  renewalDraft?: RenewalDraft | null;
++  setRenewalDraft?: Dispatch<SetStateAction<RenewalDraft | null>>;
 +}) {
-+  const [confirm, setConfirm] = useState<Action | null>(null);
-+  const [minutes, setMinutes] = useState(String(project.max_minutes));
++  const [otherConfirm, setOtherConfirm] = useState<Exclude<Action, "renew"> | null>(null);
++  const confirm = renewalDraft?.confirming ? "renew" : otherConfirm;
++  const minutes = renewalDraft?.minutes ?? String(project.max_minutes);
++  const dismissRenewal = () => setRenewalDraft?.((current) =>
++    current?.confirming ? { ...current, confirming: false } : current,
++  );
 +  const workspace =
 +    run?.state === "taken_over"
 +      ? run.events?.findLast((event) => event.kind === "taken_over")?.data
@@ -4568,7 +4733,12 @@ index 0000000..d2dfdc7
 +        signal,
 +      );
 +    },
-+    onSuccess: () => setConfirm(null),
++    onSuccess: (_, action) => {
++      setOtherConfirm(null);
++      if (action === "renew") {
++        setRenewalDraft?.((current) => current === renewalDraft ? null : current);
++      }
++    },
 +    onSettled: async () => {
 +      await refresh();
 +    },
@@ -4619,10 +4789,16 @@ index 0000000..d2dfdc7
 +            disabled={mutation.isPending}
 +            onClick={() => {
 +              mutation.reset();
-+              if (["pause", "resume", "sync"].includes(action)) {
-+                setConfirm(null);
-+                mutation.mutate(action);
-+              } else setConfirm(action);
++              if (action === "renew") {
++                setOtherConfirm(null);
++                setRenewalDraft?.({ minutes, confirming: true });
++              } else {
++                dismissRenewal();
++                if (["pause", "resume", "sync"].includes(action)) {
++                  setOtherConfirm(null);
++                  mutation.mutate(action);
++                } else setOtherConfirm(action);
++              }
 +            }}
 +          >
 +            {labels[action]}
@@ -4689,7 +4865,7 @@ index 0000000..d2dfdc7
 +                min={1}
 +                max={1440}
 +                value={minutes}
-+                onChange={(event) => setMinutes(event.target.value)}
++                onChange={(event) => setRenewalDraft?.({ minutes: event.target.value, confirming: true })}
 +              />
 +            </label>
 +          ) : (
@@ -4714,7 +4890,10 @@ index 0000000..d2dfdc7
 +              className="min-h-10"
 +              variant="ghost"
 +              disabled={mutation.isPending}
-+              onClick={() => setConfirm(null)}
++              onClick={() => {
++                setOtherConfirm(null);
++                dismissRenewal();
++              }}
 +            >
 +              Back
 +            </Button>

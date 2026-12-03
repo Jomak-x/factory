@@ -136,6 +136,40 @@ def check_standalone_draft_receipts(context, origin, factory_root):
             page.close()
 
 
+def check_surface_targets(context, origin, source, factory_root):
+    project = receipt(context.request, origin, source)
+    run = project["tasks"][0]["run"]
+    other = next(p for p in Controller(factory_root).state()["projects"]
+                 if p["id"] != project["id"] and any(t.get("run") for t in p["tasks"]))
+    other_run = next(t["run"] for t in other["tasks"] if t.get("run"))
+    for extension in ("jomak.factory", "jomak.factory-board"):
+        path = "/extensions/" + extension + "/home"
+        page = context.new_page()
+        try:
+            for query, message in (
+                (f"view=projects&project={'0' * 12}", "Selected project unavailable"),
+                (f"project={project['id']}&run={other_run['id']}", "Selected run unavailable"),
+                ("run=bogus", "Selected run unavailable"),
+                (f"view=overview&project={project['id']}&chat=other-chat", "Selected chat unavailable"),
+                (f"project=&run={run['id']}", "Selected project unavailable"),
+            ):
+                page.goto(path + "?" + query)
+                surface = page.locator('[data-testid^="factory-"][data-testid$="-surface"]')
+                expect(surface.get_by_text(message, exact=True)).to_be_visible()
+                expect(surface.get_by_text(re.compile("^Verified commit"))).to_have_count(0)
+                expect(surface.get_by_role("link", name="Source chat", exact=True)).to_have_count(0)
+                expect(surface.get_by_role("button")).to_have_count(0)
+                expect(surface.get_by_role("link", name="Back to overview")).to_have_attribute("href", path)
+            surface.get_by_role("link", name="Back to overview").click()
+            expect(surface.get_by_role("heading", name="Draft receipts", exact=True)).to_be_visible()
+            page.goto(f"{path}?project={project['id']}&run={run['id']}")
+            expect(surface.get_by_role("heading", name=run["title"], exact=True)).to_be_visible()
+            link = f"/c/{source}?project={project['id']}&run={run['id']}"
+            expect(surface.locator(f'a[href="{link}"]').first).to_be_visible()
+        finally:
+            page.close()
+
+
 def check_lagging_chat_receipt(context, origin, source, factory_root):
     project = receipt(context.request, origin, source)
     run = project["tasks"][0]["run"]
@@ -452,6 +486,7 @@ def smoke(checkout, output):
                 expect(new_task).to_be_focused()
                 check_moving_task_focus(board_page, request, origin, source, name, output, viewport)
             check_standalone_draft_receipts(context, origin, root / "factory")
+            check_surface_targets(context, origin, source, root / "factory")
             check_lagging_chat_receipt(context, origin, source, root / "factory")
             browser.close()
     print("Verified actual Omnigent board, approval, exact candidate handoffs, pinned scan, and phone layout.")

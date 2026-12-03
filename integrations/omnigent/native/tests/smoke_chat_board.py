@@ -163,7 +163,10 @@ def check_surface_targets(context, origin, source, factory_root):
             surface.get_by_role("link", name="Back to overview").click()
             expect(surface.get_by_role("heading", name="Draft receipts", exact=True)).to_be_visible()
             page.goto(f"{path}?project={project['id']}&run={run['id']}")
-            expect(surface.get_by_role("heading", name=run["title"], exact=True)).to_be_visible()
+            # The demo task and its project share a title. Scope the heading to the selected run.
+            heading = surface.get_by_text("Draft ready", exact=True).locator("..").get_by_role(
+                "heading", name=run["title"], exact=True)
+            expect(heading).to_be_visible()
             link = f"/c/{source}?project={project['id']}&run={run['id']}"
             expect(surface.locator(f'a[href="{link}"]').first).to_be_visible()
         finally:

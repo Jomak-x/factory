@@ -100,6 +100,18 @@ class DeploymentPreflightTests(unittest.TestCase):
             preflight(self.write(self.split()), self.data)
         self.probe.assert_not_called()
 
+    def test_preflight_validates_profile_checks_before_resource_probes(self):
+        config = self.split()
+        profile = {"checks": ["missing local check"]}
+        config["profiles"] = {"release": profile}
+        with self.assertRaisesRegex(ValueError, "Profile check must name one operator-owned live check"):
+            preflight(self.write(config), self.data)
+        self.execute.assert_not_called()
+
+        profile["checks"] = ["fixture"]
+        preflight(self.write(config), self.data)
+        self.assertIn("Split Codex configuration", self.output.getvalue())
+
     def test_split_preflight_rejects_credentials_in_factory_data(self):
         config = self.split()
         config["accounts"]["routes"][0]["codex_broker"]["credential_directory"] = str(self.data / "credentials")

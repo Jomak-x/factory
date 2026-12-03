@@ -111,6 +111,7 @@ def preflight(config_path, data, check_github=False, *, check_account=None):
         raise ValueError("Factory data must be a private directory owned by the controller account")
     live = FactoryLive(config["live"], data / "repository")
     profiles = Profiles(config)
+    profiles.validate_checks(live)
     if live.omnigent and live.omnigent.subscription_split:
         require_image(live.docker, live.verifier_image)
         accounts = preflight_subscriptions(live, config.get("accounts"), data)

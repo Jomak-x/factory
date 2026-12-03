@@ -20,6 +20,21 @@ Configure two trusted settings before enabling routing. Each model name below is
 
 Update the controller, native panel, Omnigent provider extension and pinned split broker worker image together. Omitting `send_off_routing` preserves the existing account selection for newly staged work. Enabling, changing or disabling the policy requires saving a fresh draft revision for pending work. Already-sent work with a changed approval requires a new plan. The approval records the role map, subscription bindings, provider endpoint, quota threshold and selected skill profile digest. Only the route/model names and approval hash appear in public routing receipts.
 
+With that policy enabled, an operator can add a builder choice to a Factory profile. Select the profile in the chat plan editor and save the revision to see the resolved route and model at approval. The three other roles inherit the deployment settings.
+
+```json
+{
+  "profiles": {
+    "alternate": {
+      "title": "Alternate subscription",
+      "builder": {"route": "codex-alternate", "model": "approved-alternate-model"}
+    }
+  }
+}
+```
+
+Register the alternate included broker route and allow its model in the split provider before using the profile. Changing the selection or its broker binding invalidates receipts that used it. Quota recovery stays on the account and model recorded in the plan. Route aliases for the same pinned workspace and user share one broker lease.
+
 The approval screen shows all four choices. Before each model session, Factory checks the pinned account’s authorization and reported included-use limits. The provider checks the model allowlist and writes an isolated job config with OpenAI and ChatGPT sign-in. The broker checks the actual user, workspace and included allowance, looks up the exact visible model in the account’s Codex catalog, and requires the thread to confirm that model and the OpenAI provider before sending the task. Low quota or unknown usage pauses the run. Resume uses the same account and model. A missing model or incompatible worker stops dispatch for operator attention.
 
 A challenged candidate may receive **one repair round per task**, within its existing review and time budgets. For a failing check, the reviewer reruns the same command on a fresh checkout of the exact candidate. A matching check and failure exit code qualify for repair. A failed replication pauses the run. A reviewer challenge on passing checks can also request repair. The selection survives checkpoints, controller restarts and retries. A second challenge after the repair round needs the operator. Separate tasks each have their own limit.

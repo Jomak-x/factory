@@ -189,6 +189,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 if not live or not live.omnigent:
                     raise ValueError("Named account routes require a managed Omnigent deployment")
                 service.accounts = AccountRoutes(config["accounts"], broker_probe=broker_probe)
+            service.accounts.validate_profile_routing(profiles)
             if live:
                 live.clean_orphan_containers()
                 service.recover_fences(("docker", "omnigent") if live.omnigent else ("docker",))

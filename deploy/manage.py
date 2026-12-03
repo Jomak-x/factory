@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from factory.gitops import execute, git
 from factory.live import FactoryLive, GitHubApp, sha
+from factory.profiles import Profiles
 
 
 def require_image(docker, image):
@@ -100,9 +101,11 @@ def preflight(config_path, data, check_github=False, *, check_account=None):
     if data.exists() and (not data.is_dir() or data.stat().st_uid != os.getuid() or data.stat().st_mode & 0o077):
         raise ValueError("Factory data must be a private directory owned by the controller account")
     live = FactoryLive(config["live"], data / "repository")
+    profiles = Profiles(config)
     if live.omnigent and live.omnigent.subscription_split:
         require_image(live.docker, live.verifier_image)
         accounts = preflight_subscriptions(live, config.get("accounts"), data)
+        accounts.validate_profile_routing(profiles)
         print("Split Codex configuration, app key permissions, pinned images, and isolated account networks passed")
         if check_account is not None:
             route = accounts.routes.get(check_account or accounts.default)
@@ -111,6 +114,8 @@ def preflight(config_path, data, check_github=False, *, check_account=None):
             accounts.select(route.id)
             print("Codex subscription identity and reported included usage passed")
     else:
+        if any(profile.get("builder") for profile in profiles.items.values()):
+            raise ValueError("Profile builders require a split Codex subscription deployment")
         if check_account is not None:
             raise ValueError("The account check requires a split Codex subscription deployment")
         for image in (live.goose_image, live.verifier_image):

@@ -58,6 +58,13 @@ class Profiles:
                 raise ValueError("Configure one to twelve unique live check names per profile")
             self.items[name] = {"id": name, "title": title, "skills": skills,
                                 "checks": tuple(checks) if checks is not None else None}
+            if "builder" in profile:
+                choice = profile["builder"]
+                if not isinstance(choice, dict) or set(choice) != {"route", "model"} or not all(
+                    isinstance(value, str) and value for value in choice.values()
+                ):
+                    raise ValueError("A profile builder needs an exact route and model")
+                self.items[name]["builder"] = dict(choice)
 
     @staticmethod
     def load_skill(root, entry):

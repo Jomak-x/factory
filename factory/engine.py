@@ -228,10 +228,9 @@ class Controller:
                    (run_id, kind, iso(), message, json_dump(data)))
 
     def routing_receipt(self, profile):
-        if not self.accounts.role_routes:
-            return None
         endpoint = getattr(getattr(self.live, "omnigent", None), "url", None)
-        return self.accounts.routing_receipt(self.profiles.signature(profile), endpoint)
+        builder = self.profiles.require(profile).get("builder")
+        return self.accounts.routing_receipt(self.profiles.signature(profile), endpoint, builder=builder)
 
     def draft_routing(self, profile):
         receipt = self.routing_receipt(profile)
@@ -640,17 +639,21 @@ class Controller:
     def account_binding(self, run):
         with self.connect() as db:
             history = self.account_history(db, run)
+            project = self.row(db, "projects", run["project_id"]) if self.accounts.role_routes else None
         if self.accounts.fixture:
             if history:
                 raise Conflict("Restore the account configuration before resuming this run")
             return None
         selection = {}
-        if self.accounts.role_routes:
+        if project is not None:
+            if project["routing"] != self.routing_receipt(project["profile"]):
+                raise Conflict("Start a new plan to approve the current routing and skill profile")
             role = "reviewer" if run["state"] == "review" else "builder"
             if (role == "builder" and run["repair_round"] == run["round"]
                     and run["repair_attempt"] == run["attempt"]):
                 role = "repair"
-            account = self.accounts.bind_role(role, run_id=run["id"])
+            builder = self.profiles.require(project["profile"]).get("builder")
+            account = self.accounts.bind_role(role, run_id=run["id"], builder=builder)
             selection = {"role": role, "model": account.model, "round": run["round"]}
         else:
             options = history.get("account_resume") or history.get("account_route") or history.get("account_pause") or {}

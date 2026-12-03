@@ -35,6 +35,10 @@ class Route:
     user_id: str | None = None
     broker: BrokerRoute | None = None
 
+    @property
+    def broker_identity(self):
+        return (self.workspace_id, self.user_id) if self.broker else None
+
 
 class AccountPause(RuntimeError):
     """A route needs operator action before another model call."""
@@ -251,7 +255,7 @@ class AccountRoutes:
                 raise ValueError("Use separate credential directories and distinct native account bindings")
             self.routes[route_id] = Route(route_id, label, kind, agent_id, socket, workspace_id, user_id, broker)
             if broker:
-                self.broker_locks[route_id] = Lock()
+                self.broker_locks.setdefault(self.routes[route_id].broker_identity, Lock())
         if not self.fixture and (not isinstance(self.default, str) or self.default not in self.routes
                                  or self.routes[self.default].kind != "subscription"):
             raise ValueError("The default account must be a configured Codex subscription")
@@ -262,27 +266,46 @@ class AccountRoutes:
             if not isinstance(roles, dict) or set(roles) != {"planner", "builder", "reviewer", "repair"}:
                 raise ValueError("Pin the planner, builder, reviewer and repair route and model")
             for role, item in roles.items():
-                if not isinstance(item, dict) or set(item) != {"route", "model"}:
-                    raise ValueError("Each Send off role needs an exact subscription route and model")
-                route = self.routes.get(item["route"]) if isinstance(item["route"], str) else None
-                if not route or not route.broker or route.kind != "subscription":
-                    raise ValueError("Send off routing requires a configured included Codex broker subscription")
-                if not isinstance(item["model"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", item["model"]):
-                    raise ValueError("Pin an exact Codex model identifier for each role")
+                self.validate_role_choice(item)
                 self.role_routes[role] = dict(item)
             if roles["builder"]["model"] == roles["repair"]["model"]:
                 raise ValueError("Select a distinct operator-approved repair model")
 
-    def routing_receipt(self, profile_digest, endpoint):
-        if not self.role_routes:
-            return None
-        bindings = [asdict(self.routes[key]) for key in sorted({r["route"] for r in self.role_routes.values()})]
-        approval = [self.role_routes, bindings, self.low_percent, profile_digest, endpoint]
-        digest = hashlib.sha256(json.dumps(approval, sort_keys=True, default=str).encode()).hexdigest()
-        return {"roles": self.role_routes, "provider": "openai", "billing": "included", "sha256": digest}
+    def validate_role_choice(self, choice):
+        if not isinstance(choice, dict) or set(choice) != {"route", "model"}:
+            raise ValueError("Each Send off role needs an exact subscription route and model")
+        route = self.routes.get(choice["route"]) if isinstance(choice["route"], str) else None
+        if not route or not route.broker or route.kind != "subscription":
+            raise ValueError("Send off routing requires a configured included Codex broker subscription")
+        if not isinstance(choice["model"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", choice["model"]):
+            raise ValueError("Pin an exact Codex model identifier for each role")
 
-    def bind_role(self, role, *, run_id=None):
-        choice = self.role_routes[role]
+    def roles_for(self, builder):
+        if builder is None:
+            return self.role_routes
+        if not self.role_routes:
+            raise ValueError("A profile builder requires accounts.send_off_routing")
+        self.validate_role_choice(builder)
+        if builder["model"] == self.role_routes["repair"]["model"]:
+            raise ValueError("Select a distinct operator-approved repair model")
+        return {**self.role_routes, "builder": builder}
+
+    def validate_profile_routing(self, profiles):
+        for profile in profiles.items.values():
+            self.roles_for(profile.get("builder"))
+
+    def routing_receipt(self, profile_digest, endpoint, *, builder=None):
+        roles = self.roles_for(builder)
+        if not roles:
+            return None
+        bindings = [asdict(self.routes[key]) for key in sorted({choice["route"] for choice in roles.values()})]
+        approval = [roles, bindings, self.low_percent, profile_digest, endpoint]
+        digest = hashlib.sha256(json.dumps(approval, sort_keys=True, default=str).encode()).hexdigest()
+        return {"roles": {role: dict(choice) for role, choice in roles.items()},
+                "provider": "openai", "billing": "included", "sha256": digest}
+
+    def bind_role(self, role, *, run_id=None, builder=None):
+        choice = self.roles_for(builder)[role]
         account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
         return replace(account, model=choice["model"])
 
@@ -388,9 +411,9 @@ class AccountRoutes:
         previous = self.snapshots.get(route.id)
         if allow_cache and previous and time.monotonic() - previous[0] <= 15:
             return previous[1]
-        lock = self.broker_locks.get(route.id)
+        lock = self.broker_locks.get(route.broker_identity)
         if lock is not None:
-            if (route.id in self.broker_turns
+            if (route.broker_identity in self.broker_turns
                     or not (lock.acquire(blocking=False) if allow_cache else lock.acquire(timeout=45))):
                 prior = previous[1] if previous else self.unknown_snapshot(route)
                 return {**prior, "status": "busy"}
@@ -407,7 +430,7 @@ class AccountRoutes:
     def broker_catalog_snapshot(self, route):
         saved = self.snapshots.get(route.id)
         last = saved[1] if saved else self.unknown_snapshot(route)
-        if route.id in self.broker_turns:
+        if route.broker_identity in self.broker_turns:
             return {**last, "status": "busy"}
         if saved and time.monotonic() - saved[0] <= 15:
             return last
@@ -422,12 +445,13 @@ class AccountRoutes:
 
     @contextmanager
     def broker_turn_lock(self, route):
-        with self.broker_locks[route.id]:
-            self.broker_turns.add(route.id)
+        identity = route.broker_identity
+        with self.broker_locks[identity]:
+            self.broker_turns.add(identity)
             try:
                 yield
             finally:
-                self.broker_turns.discard(route.id)
+                self.broker_turns.discard(identity)
 
     def close(self):
         with self.catalog_guard:

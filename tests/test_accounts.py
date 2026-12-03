@@ -268,6 +268,29 @@ class AccountPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "separate credential directories"):
             AccountRoutes(config, broker_probe=lambda *_: {})
 
+    def test_broker_aliases_share_the_account_turn_lease(self):
+        config = self.broker_configuration("/private/primary")
+        alias = self.broker_configuration("/private/alias")["routes"][0]
+        alias.update(id="alias")
+        alternate = self.broker_configuration("/private/alternate")["routes"][0]
+        alternate.update(id="alternate", workspace_id="other_workspace", user_id="other_user")
+        config["routes"].extend([alias, alternate])
+        probe = Mock(return_value={"status": "connected", "ordinary_usage_allowed": True,
+                                   "observed_at": int(time.time()), "limit_status": "reported",
+                                   "limits": [{"name": "primary", "used_percent": 30}]})
+        routes = AccountRoutes(config, broker_probe=probe)
+        self.addCleanup(routes.close)
+        account = routes.bind()
+        with account.broker_turn_lock():
+            self.assertEqual(routes.broker_catalog_snapshot(routes.routes["alias"])["status"], "busy")
+            with self.assertRaises(AccountPause) as blocked:
+                routes.bind("alias")
+            self.assertEqual(blocked.exception.reason, "account_busy")
+            self.assertEqual(probe.call_count, 1)
+            self.assertEqual(routes.bind("alternate").route.id, "alternate")
+        self.assertEqual(routes.bind("alias").route.id, "alias")
+        self.assertEqual(probe.call_count, 3)
+
 
 class CheckpointTests(unittest.TestCase):
     def test_low_quota_retains_the_worker_snapshot_and_switches_routes_on_same_run_after_restart(self):

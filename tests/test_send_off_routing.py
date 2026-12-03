@@ -11,6 +11,7 @@ from factory.accounts import AccountRoutes
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.omnigent_runner import OmnigentRunner
+from factory.profiles import Profiles
 
 
 def configuration():
@@ -38,9 +39,9 @@ class RoutingTests(unittest.TestCase):
     def configure(self):
         self.engine.accounts = AccountRoutes(self.config, broker_probe=lambda *_: self.report)
 
-    def stage(self):
-        chat = ChatFactory(self.engine, "conv_test")
-        plan = {"title": "Totals", "goal": "Fix missing orders", "mode": "pr"}
+    def stage(self, profile="default", chat_id="conv_test"):
+        chat = ChatFactory(self.engine, chat_id)
+        plan = {"title": "Totals", "goal": "Fix missing orders", "mode": "pr", "profile": profile}
         chat.stage(plan)
         project = chat.state()["projects"][0]
         return chat, project
@@ -52,6 +53,92 @@ class RoutingTests(unittest.TestCase):
 
     def assert_state(self, run_id, state):
         self.assertEqual(self.engine.detail(run_id)["run"]["state"], state)
+
+    def add_alternate_profile(self):
+        backup = deepcopy(self.config["routes"][0])
+        backup.update(id="alternate", workspace_id="other-workspace", user_id="other-user")
+        backup["codex_broker"]["credential_directory"] = "/private/fake-alternate"
+        self.config["routes"].append(backup)
+        self.configure()
+        self.engine.profiles = Profiles({"profiles": {"alternate": {
+            "title": "Alternate subscription",
+            "builder": {"route": "alternate", "model": "fixture-alternate"},
+        }}})
+        self.engine.accounts.validate_profile_routing(self.engine.profiles)
+
+    def test_profile_only_overrides_its_approved_builder_and_quota_checkpoint(self):
+        default_receipt = self.engine.routing_receipt("default")
+        self.add_alternate_profile()
+        primary_chat, primary = self.stage()
+        alternate_chat, alternate = self.stage("alternate", "conv_other")
+        self.assertEqual(primary["routing"], default_receipt)
+        self.assertEqual(alternate["routing"]["roles"], {
+            **primary["routing"]["roles"], "builder": {"route": "alternate", "model": "fixture-alternate"},
+        })
+        self.assertNotEqual(primary["routing"]["sha256"], alternate["routing"]["sha256"])
+        self.assertNotIn("other-workspace", str(alternate["routing"]))
+        primary_chat.action("send", primary["id"], 1)
+        alternate_chat.action("send", alternate["id"], 1)
+        primary_run = primary_chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        alternate_run = alternate_chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        alternate_allowed = False
+        self.engine.accounts.broker_probe = lambda route, _: {
+            **self.report, "ordinary_usage_allowed": route.id == "codex" or alternate_allowed,
+        }
+        for _ in range(12):
+            if not self.engine.step():
+                break
+        self.assert_state(alternate_run, "needs_you")
+        self.assertIn("fixture-builder", [
+            event["data"]["model"] for event in self.engine.detail(primary_run)["events"]
+            if event["kind"] == "account_route"
+        ])
+        with self.assertRaisesRegex(Conflict, "pins"):
+            self.engine.resume_account(alternate_run, "codex")
+        alternate_allowed = True
+        self.engine.resume_account(alternate_run)
+        self.assertTrue(self.engine.step())
+        self.assert_state(alternate_run, "verify")
+        self.assertEqual([
+            (event["data"]["route_id"], event["data"]["model"])
+            for event in self.engine.detail(alternate_run)["events"] if event["kind"] == "account_route"
+        ], [("alternate", "fixture-alternate")])
+
+    def test_profile_builder_model_change_requires_fresh_approval(self):
+        self.add_alternate_profile()
+        chat, project = self.stage("alternate")
+        self.engine.profiles.require("alternate")["builder"]["model"] = "fixture-second"
+        with self.assertRaisesRegex(Conflict, "new plan revision"):
+            chat.action("send", project["id"], 1)
+        chat.stage({"title": "Totals", "goal": "Fix missing orders", "mode": "pr", "profile": "alternate",
+                    "stack": False, "max_rounds": 3, "max_minutes": 30, "issue_intake": False},
+                   project_id=project["id"], revision=1)
+        chat.action("send", project["id"], 2)
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        self.assertTrue(self.engine.step())
+        self.engine.profiles.require("alternate")["builder"]["model"] = "fixture-third"
+        with patch.object(self.engine.accounts, "broker_probe") as probe:
+            self.assertTrue(self.engine.step())
+            probe.assert_not_called()
+        self.assert_state(run_id, "needs_you")
+
+    def test_profile_builder_requires_pinned_included_route_and_distinct_repair_model(self):
+        for route, model, message in (
+            ("paid", "fixture-builder", "included"), ("missing", "fixture-builder", "included"),
+            ("codex", "fixture-repair", "distinct"), ("codex", "modern model", "exact"),
+        ):
+            with self.subTest(route=route, model=model), self.assertRaisesRegex(ValueError, message):
+                self.engine.accounts.validate_profile_routing(Profiles({"profiles": {"extra": {
+                    "builder": {"route": route, "model": model},
+                }}}))
+        self.config.pop("send_off_routing")
+        self.configure()
+        with self.assertRaisesRegex(ValueError, "send_off_routing"):
+            self.engine.accounts.validate_profile_routing(Profiles({"profiles": {"extra": {
+                "builder": {"route": "codex", "model": "fixture-builder"},
+            }}}))
+        with self.assertRaisesRegex(ValueError, "exact route and model"):
+            Profiles({"profiles": {"extra": {"builder": {"route": "codex", "model": None}}}})
 
     def test_roles_and_one_durable_repair_then_operator(self):
         run_id = self.send()

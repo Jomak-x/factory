@@ -59,10 +59,10 @@ index 0000000..cd434b6
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..739aab2
+index 0000000..f7ce213
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1022 @@
+@@ -0,0 +1,1034 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -119,6 +119,7 @@ index 0000000..739aab2
 +  EMPTY_PLAN,
 +  FactoryPlanEditor,
 +  PlanSummary,
++  ProfileDetails,
 +  type EditorPlan,
 +} from "./FactoryPlanEditor";
 +import {
@@ -483,6 +484,7 @@ index 0000000..739aab2
 +  const draft = project?.approved_revision === null;
 +  const demo = supported?.backend === "demo";
 +  const repository = project?.chat_snapshot ?? supported?.repository;
++  const savedProfile = draft ? project?.chat_snapshot?.approval_preview : project?.approved_profile;
 +  const error = command.error ?? state.error;
 +
 +  // Keep unsent input above the branch that hides actions on a failed owner poll.
@@ -745,7 +747,9 @@ index 0000000..739aab2
 +                    )}
 +                  </p>
 +                )}
-+                {!!repository.checks?.length && <p>Checks · {repository.checks.join(", ")}</p>}
++                {!editing && !savedProfile && !!project?.chat_snapshot?.checks?.length && (
++                  <p>Checks · {project.chat_snapshot.checks.join(", ")}</p>
++                )}
 +                {!!repository.required_ci?.length && (
 +                  <p>Required GitHub checks · {repository.required_ci.map(check => `${check.name} (App ${check.app_id})`).join(", ")}. Failures may use approved repair rounds.</p>
 +                )}
@@ -783,6 +787,14 @@ index 0000000..739aab2
 +            ) : project ? (
 +              <>
 +                <PlanSummary project={project} />
++                {savedProfile?.profile === project.profile && (
++                  <details className="space-y-2 border-border border-t pt-3">
++                    <summary className="cursor-pointer font-medium text-ui">
++                      {draft ? "Saved skills and checks" : "Approved skills and checks"}
++                    </summary>
++                    <ProfileDetails preview={savedProfile} tasks={project.tasks} />
++                  </details>
++                )}
 +                {project.mode === "auto" && project.approved_revision !== null && (
 +                  <FactoryIntakeForm
 +                    key={project.id}
@@ -2735,10 +2747,10 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..0ac8131
+index 0000000..2d8430e
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,474 @@
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -2755,7 +2767,7 @@ index 0000000..0ac8131
 +import { Textarea } from "@/components/ui/textarea";
 +import { useChatStore } from "@/store/chatStore";
 +
-+import type { ChatProject, PlanDraft, PlanTask } from "./factoryChatApi";
++import type { ChatProject, FactoryProfile, PlanDraft, PlanTask, ProfilePreview } from "./factoryChatApi";
 +
 +export type PlanMode = "plan" | "pr" | "stack" | "auto";
 +
@@ -2836,6 +2848,37 @@ index 0000000..0ac8131
 +  return goal.length <= 4000 ? { title, goal } : null;
 +}
 +
++export function ProfileDetails({ preview, tasks }: { preview: ProfilePreview; tasks: PlanTask[] }) {
++  const keys = new Set(tasks.map((task) => task.key));
++  const checks = preview.checks.filter((check) =>
++    !keys.size || check.task_keys === null || check.task_keys.some((key) => keys.has(key)),
++  );
++  const checkLabel = { fixture: "Fixture checks", inherited: "Repository checks", selected: "Profile checks" };
++  const showTaskScopes = !keys.size && checks.some((check) => check.task_keys !== null);
++  return (
++    <dl className="min-w-0 space-y-2 text-sm wrap-anywhere">
++      <div>
++        <dt className="font-medium">Role skills</dt>
++        <dd className="text-muted-foreground">
++          {preview.skills.length ? (
++            <ul>{preview.skills.map((skill) => <li key={skill.name}>{skill.name} · {skill.roles.join(", ")}</li>)}</ul>
++          ) : "No skills assigned."}
++        </dd>
++      </div>
++      <div>
++        <dt className="font-medium">{checkLabel[preview.check_source]}{showTaskScopes && " by task"}</dt>
++        <dd className="text-muted-foreground">
++          {checks.length ? (
++            <ul>{checks.map((check) => (
++              <li key={check.name}>{check.name} · {check.task_keys === null ? "all tasks" : check.task_keys.join(", ")}</li>
++            ))}</ul>
++          ) : preview.checks.length ? "No local checks match these tasks." : "No local checks configured."}
++        </dd>
++      </div>
++    </dl>
++  );
++}
++
 +export function FactoryPlanEditor({
 +  plan,
 +  setPlan,
@@ -2846,7 +2889,7 @@ index 0000000..0ac8131
 +}: {
 +  plan: EditorPlan;
 +  setPlan: (next: EditorPlan) => void;
-+  profiles: { id: string; title: string }[];
++  profiles: FactoryProfile[];
 +  demo: boolean;
 +  disabled: boolean;
 +  chatId: string;
@@ -2856,6 +2899,7 @@ index 0000000..0ac8131
 +  const update = <Key extends keyof EditorPlan>(key: Key, value: EditorPlan[Key]) =>
 +    setPlan({ ...plan, [key]: value });
 +  const tasks = plan.tasks ?? [];
++  const selectedProfile = profiles.find((entry) => entry.id === plan.profile);
 +  const mode = planMode(plan);
 +  const updateTask = (editorId: string, patch: Partial<PlanTask>) => {
 +    const currentKey = tasks.find((task) => task.editorId === editorId)?.key;
@@ -3125,7 +3169,7 @@ index 0000000..0ac8131
 +          {profiles.length > 1 && (
 +            <div className="col-span-full space-y-1">
 +              <label htmlFor={`${formId}-profile`} className="text-sm">
-+                Role skills
++                Execution profile
 +              </label>
 +              <Select
 +                value={plan.profile}
@@ -3145,6 +3189,14 @@ index 0000000..0ac8131
 +              </Select>
 +            </div>
 +          )}
++          <div className="col-span-full min-w-0 space-y-2">
++            {profiles.length <= 1 && (
++              <p className="text-sm">Execution profile · {selectedProfile?.title ?? plan.profile}</p>
++            )}
++            {selectedProfile?.approval_preview?.profile === plan.profile ? (
++              <ProfileDetails preview={selectedProfile.approval_preview} tasks={tasks} />
++            ) : <p className="text-sm text-muted-foreground">Profile details unavailable.</p>}
++          </div>
 +        </div>
 +      </details>
 +    </div>
@@ -4184,10 +4236,10 @@ index 0000000..658a3ab
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..b415599
+index 0000000..78daae6
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,280 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -4280,10 +4332,24 @@ index 0000000..b415599
 +  events?: RunEvent[];
 +}
 +
++export interface ProfilePreview {
++  profile: string;
++  skills: { name: string; roles: string[] }[];
++  check_source: "fixture" | "inherited" | "selected";
++  checks: { name: string; task_keys: string[] | null }[];
++}
++
++export interface FactoryProfile {
++  id: string;
++  title: string;
++  approval_preview?: ProfilePreview;
++}
++
 +export interface ChatProject extends Omit<PlanDraft, "tasks"> {
 +  id: string;
 +  revision: number;
 +  approved_revision: number | null;
++  approved_profile?: ProfilePreview | null;
 +  status: string;
 +  time_window_expired?: boolean;
 +  tasks: (PlanTask & { run?: FactoryRun | null })[];
@@ -4293,6 +4359,7 @@ index 0000000..b415599
 +    base_branch?: string;
 +    base_sha?: string | null;
 +    checks?: string[];
++    approval_preview?: ProfilePreview;
 +    required_ci?: Array<{ name: string; app_id: number }>;
 +    checks_sha256?: string;
 +  } | null;
@@ -4321,7 +4388,7 @@ index 0000000..b415599
 +  backend: "demo" | "live";
 +  projects: ChatProject[];
 +  repository?: ChatProject["chat_snapshot"];
-+  profiles?: { id: string; title: string }[];
++  profiles?: FactoryProfile[];
 +  accounts?: FactoryAccounts;
 +  intake_receipt?: IntakeReceipt;
 +}

@@ -1,5 +1,7 @@
 """Check saved profile builder choices in two authenticated native chat approvals."""
 from contextlib import asynccontextmanager
+import json
+from pathlib import Path
 
 from playwright.sync_api import expect
 
@@ -32,8 +34,11 @@ def fixture_app():
                 {"default": "standard", "routes": routes, "send_off_routing": roles},
                 broker_probe=lambda *_: {},
             )
-            service.profiles = Profiles({"profiles": {
-                "research": {"title": "Research", "builder": {"route": "research", "model": "fixture-research"}},
+            root = Path(__file__).resolve().parents[4]
+            example = json.loads((root / "profiles.example.json").read_text())
+            service.profiles = Profiles({"skills_dir": root / "skills", "profiles": {
+                "research": {"title": "Research", "builder": {"route": "research", "model": "fixture-research"},
+                             "skills": example["profiles"]["evidence-first"]["skills"]},
             }})
             yield
 
@@ -58,7 +63,7 @@ def check_profile_builders(context, origin, output):
             budget = panel.get_by_text("Budget and profile", exact=True)
             if not budget.evaluate("el => el.closest('details').open"):
                 budget.click()
-            panel.get_by_label("Role skills", exact=True).click()
+            panel.get_by_label("Execution profile", exact=True).click()
             page.get_by_role("option", name=title, exact=True).click()
 
         def stage(page, panel, title, profile):
@@ -68,6 +73,9 @@ def check_profile_builders(context, origin, output):
             panel.get_by_label("Mode", exact=True).click()
             page.get_by_role("option", name="Plan only", exact=True).click()
             select_profile(page, panel, profile)
+            expect(panel.get_by_text("No skills assigned.", exact=True)).to_be_visible()
+            expect(panel.get_by_text("Fixture checks by task", exact=True)).to_be_visible()
+            expect(panel.get_by_text("multi-word names · names", exact=True)).to_be_visible()
             panel.get_by_role("button", name="Save plan").click()
 
         def verify(panel, source, profile, revision, approved=None):
@@ -99,9 +107,28 @@ def check_profile_builders(context, origin, output):
 
             a.get_by_role("button", name="Edit plan").click()
             select_profile(tabs[0], a, "Research")
+            expect(a.get_by_text("evidence-first · builder, reviewer", exact=True)).to_be_visible()
+            expect(a.get_by_text("dependency-planning · planner", exact=True)).to_be_visible()
+            expect(a.get_by_text("missing list · totals", exact=True)).to_be_visible()
+            expect(a.get_by_text("multi-word names · names", exact=True)).to_have_count(0)
+            a.get_by_text("Tasks (1)", exact=True).click()
+            key = a.get_by_label("Task key", exact=True)
+            key.fill("unmatched")
+            expect(a.get_by_text("No local checks match these tasks.", exact=True)).to_be_visible()
+            key.fill("names")
+            expect(a.get_by_text("multi-word names · names", exact=True)).to_be_visible()
+            expect(a.get_by_text("missing list · totals", exact=True)).to_have_count(0)
+            profile = a.get_by_text("Budget and profile", exact=True).locator("..")
+            profile.scroll_into_view_if_needed()
+            assert profile.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+            tabs[0].screenshot(path=output / f"profile-editor-{width}.png", animations="disabled")
             a.get_by_role("button", name="Save plan").click()
             expect(a.get_by_text("Revision 2", exact=True)).to_be_visible()
             verify(a, first, "research", 2)
+            a.get_by_text("Saved skills and checks", exact=True).click()
+            expect(a.get_by_text("dependency-planning · planner", exact=True)).to_be_visible()
+            expect(a.get_by_text("multi-word names · names", exact=True)).to_be_visible()
+            expect(a.get_by_text("missing list · totals", exact=True)).to_have_count(0)
             review = a.get_by_role("region", name="Approved models")
             review.scroll_into_view_if_needed()
             tabs[0].screenshot(path=output / f"profile-builder-{width}.png", animations="disabled")
@@ -114,6 +141,13 @@ def check_profile_builders(context, origin, output):
                 page.reload()
                 page.get_by_role("button", name="Open plan").click()
                 verify(panel, source, profile, revision, approved=revision)
+                panel.get_by_text("Approved skills and checks", exact=True).click()
+                if profile == "research":
+                    expect(panel.get_by_text("evidence-first · builder, reviewer", exact=True)).to_be_visible()
+                    expect(panel.get_by_text("multi-word names · names", exact=True)).to_be_visible()
+                else:
+                    expect(panel.get_by_text("No skills assigned.", exact=True)).to_be_visible()
+                    expect(panel.get_by_text("missing list · totals", exact=True)).to_be_visible()
         finally:
             for page in tabs:
                 page.close()

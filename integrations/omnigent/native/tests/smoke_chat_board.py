@@ -354,7 +354,7 @@ def check_task_detail_retry(context, origin, width):
         with page.expect_response(lambda response: response.url.endswith(path) and response.status == 503,
                                   timeout=12_000):
             modes[first["id"]] = 503
-        expect(alert).to_contain_text("Fixture task read 403")
+        expect(alert).to_have_text(denied_message)
         unavailable()
         del modes[first["id"]]
         expect(reply).to_have_value("", timeout=12_000)

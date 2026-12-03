@@ -14,7 +14,7 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
         }""", destination)
 
     def seed(records, owner=source, clock=None):
-        page.evaluate("""({session, url, records, clock}) => {
+        latest = page.evaluate("""({session, url, records, clock}) => {
           const element = document.querySelector("main") ?? document.querySelector("#root > *");
           const key = Object.keys(element).find(name => name.startsWith("__reactFiber$"));
           let fiber = element[key];
@@ -30,7 +30,11 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
             client.setQueryData(key, {pr: entry ? {url, ...entry.pr} : null},
                                 {updatedAt: now + (entry?.time ?? 0)});
           });
+          return now + Math.max(0, ...records.map(entry => entry?.time ?? 0));
         }""", {"session": owner, "url": url, "records": records, "clock": clock})
+        # The next wall-clock read must follow these synthetic observations. An explicit
+        # clock still allows tests to replay older or equal timestamps within a case.
+        page.wait_for_function("written => Date.now() > written", arg=latest, polling=5)
 
     def read(time, **pr):
         return {"time": time, "pr": pr}

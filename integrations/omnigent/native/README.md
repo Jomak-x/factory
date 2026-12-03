@@ -83,8 +83,8 @@ python3 integrations/omnigent/native/tests/smoke_chat_factory.py "$OMNI_CHECKOUT
 python3 integrations/omnigent/native/tests/smoke_chat_board.py "$OMNI_CHECKOUT" \
   --output /tmp/factory-chat-board
 
-python3 integrations/omnigent/native/tests/smoke_real_omnigent.py "$OMNI_CHECKOUT" \
-  --output /tmp/factory-native-smoke
+python3 integrations/omnigent/native/tests/smoke_chat_factory.py "$OMNI_CHECKOUT" \
+  --profile-routing-only --output /tmp/factory-profile-smoke
 ```
 
-Both checks create local fixture credentials and stop their own processes. The chat check exercises plan editing, exact-revision send-off, independent review history and evidence in the source chat, mobile layout, all four plan choices, and board task replies. The sidebar check covers history, replay, health, and source-chat navigation. The live repository, model route, and managed worker are configured separately.
+The checks create local fixture credentials and stop their own processes. The chat check exercises plan editing, exact-revision send-off, independent review history and evidence in the source chat, mobile layout, all four plan choices, and board task replies. The sidebar check covers history, replay, health, and source-chat navigation. The profile check uses synthetic broker telemetry to verify the saved builder selection and independent approvals in two chats. The legacy `smoke_real_omnigent.py` expects the earlier iframe Board and is intended for builds that mount that interface.

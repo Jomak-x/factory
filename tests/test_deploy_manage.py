@@ -1,6 +1,6 @@
 """Check production preflight without starting a worker or contacting a provider."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -161,6 +161,93 @@ class DeploymentPreflightTests(unittest.TestCase):
         return {"id": 2, "app_id": 1, "account": {"login": "fixture"}, "repository_selection": "selected",
                 "suspended_at": None, "permissions": {"metadata": "read", "contents": "write",
                                                         "pull_requests": "write", "checks": "read"}}
+
+    def run_installation_lookup(self, live):
+        self.write({"live": live})
+        argv = ["manage", "github-installation", "--config", str(self.path)]
+        with patch("sys.argv", argv):
+            main()
+
+    def test_installation_lookup_prints_only_verified_id_without_docker_or_config_changes(self):
+        live = {field: self.live[field] for field in ("repository", "github_app_id", "github_private_key_file")}
+        for configured in ({}, {"github_installation_id": 0}, {"github_installation_id": "0"},
+                           {"github_installation_id": 2}, {"github_installation_id": "2"},
+                           {"github_issue_label": "factory-ready"}):
+            with self.subTest(configured=configured):
+                installation = self.github_installation()
+                if "github_issue_label" in configured:
+                    installation["permissions"]["issues"] = "read"
+                self.request.reset_mock()
+                self.request.side_effect = [installation, {"token": "inventory-token"},
+                    {"total_count": 1, "repositories": [{"full_name": "Fixture/Repository"}]}]
+                self.output.seek(0)
+                self.output.truncate()
+                fields = {**live, **configured}
+                self.run_installation_lookup(fields)
+                self.assertEqual(self.output.getvalue(), "2\n")
+                self.assertEqual(self.path.read_text(), json.dumps({"live": fields}))
+                self.assertEqual(self.request.call_args_list, [
+                    call("GET", "/repos/fixture/repository/installation", "fixture-jwt"),
+                    call("POST", "/app/installations/2/access_tokens", "fixture-jwt",
+                         {"permissions": {"contents": "read"}}),
+                    call("GET", "/installation/repositories?per_page=2", "inventory-token"),
+                ])
+        self.execute.assert_not_called()
+        self.token.assert_not_called()
+
+    def test_installation_lookup_rejects_malformed_ids_and_configured_mismatch(self):
+        installation = self.github_installation()
+        for fields, reply, expected in (
+            ({"github_installation_id": 7}, installation, "must match"),
+            ({"github_installation_id": 0}, {**installation, "id": "2"}, "must match"),
+            ({"github_installation_id": "0"}, {**installation, "id": True}, "must match"),
+            ({"github_installation_id": 0}, {**installation, "app_id": "1"}, "must match"),
+            ({"github_installation_id": None}, None, "positive integer"),
+            ({"github_installation_id": False}, None, "positive integer"),
+            ({"github_installation_id": 0.0}, None, "positive integer"),
+            ({"github_installation_id": -5}, None, "positive integer"),
+            ({"github_installation_id": "０"}, None, "positive integer"),
+            ({"github_app_id": 0}, None, "positive integer"),
+            ({"repository": "fixture/repository?anything"}, None, "allowlisted GitHub"),
+            ({"github_private_key_file": None}, None, "private key file"),
+        ):
+            with self.subTest(fields=fields, reply=reply):
+                self.request.reset_mock()
+                self.request.side_effect = [reply] if reply is not None else AssertionError("Invalid config reached GitHub")
+                errors = StringIO()
+                with redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
+                    self.run_installation_lookup({**self.live, **fields})
+                self.assertEqual(failure.exception.code, 1)
+                self.assertIn(expected, errors.getvalue())
+                if reply is not None:
+                    self.request.assert_called_once_with("GET", "/repos/fixture/repository/installation", "fixture-jwt")
+                else:
+                    self.request.assert_not_called()
+        self.assertEqual(self.output.getvalue(), "")
+        self.execute.assert_not_called()
+
+    def test_installation_lookup_withholds_id_when_inventory_is_incomplete(self):
+        self.request.side_effect = [self.github_installation(), {"token": "inventory-token"},
+            {"total_count": 2, "repositories": [{"full_name": "fixture/repository"}]}]
+        errors = StringIO()
+        with redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
+            self.run_installation_lookup({**self.live, "github_installation_id": 0})
+        self.assertEqual(failure.exception.code, 1)
+        self.assertIn("exactly the configured repository", errors.getvalue())
+        self.assertNotIn("inventory-token", errors.getvalue())
+        self.assertEqual(self.output.getvalue(), "")
+        self.execute.assert_not_called()
+
+    def test_ordinary_preflight_requires_an_explicit_positive_installation_id(self):
+        for fields in ({}, {"github_installation_id": 0}, {"github_installation_id": "0"}):
+            with self.subTest(fields=fields):
+                config = self.goose_config()
+                del config["live"]["github_installation_id"]
+                config["live"].update(fields)
+                with self.assertRaisesRegex(ValueError, "installation ID must be a positive integer"):
+                    preflight(self.write(config), self.data)
+        self.execute.assert_not_called()
+        self.request.assert_not_called()
 
     def test_legacy_goose_and_opt_in_read_only_github_use_existing_checks(self):
         self.token.return_value = "synthetic-token"

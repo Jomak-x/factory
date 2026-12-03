@@ -89,18 +89,40 @@ class GitHubError(RuntimeError):
         self.retryable = status == 429 or 500 <= status < 600
 
 
+def _github_id(value, label, *, allow_unset=False):
+    text = str(value)
+    if allow_unset and text == "0":
+        return None
+    canonical = text.lstrip("0")
+    if not canonical or not re.fullmatch(r"[0-9]+", text):
+        raise ValueError(f"GitHub App {label} must be a positive integer")
+    return canonical
+
+
 class GitHubApp:
-    def __init__(self, repository, config):
+    def __init__(self, repository, config, *, discover_installation=False):
+        if not isinstance(repository, str) or not REPO.fullmatch(repository):
+            raise ValueError("Live mode requires a single allowlisted GitHub owner/repo")
         self.repository = repository
         self.owner, self.name = repository.split("/")
         self.repo_api = f"/repos/{repository}"
-        self.app = str(config["github_app_id"])
-        self.installation = str(config["github_installation_id"])
-        if not self.app.isdigit() or not self.installation.isdigit():
-            raise ValueError("GitHub App and installation IDs must be numeric")
-        self.key_path = Path(config["github_private_key_file"]).expanduser().resolve()
+        self.app = _github_id(config.get("github_app_id"), "ID")
+        self.installation = _github_id(
+            config.get("github_installation_id", "0" if discover_installation else None),
+            "installation ID", allow_unset=discover_installation,
+        )
+        key_path = config.get("github_private_key_file")
+        if not isinstance(key_path, (str, Path)):
+            raise ValueError("Configure the GitHub App private key file")
+        self.key_path = Path(key_path).expanduser().resolve()
         if not self.key_path.is_file() or self.key_path.stat().st_mode & 0o077:
             raise ValueError("GitHub App key must be a private file with mode 0600")
+        self.issue_label = config.get("github_issue_label")
+        if self.issue_label is not None and (
+            not isinstance(self.issue_label, str) or not self.issue_label.strip()
+            or len(self.issue_label) > 50 or any(ch in self.issue_label for ch in ",\r\n")
+        ):
+            raise ValueError("Issue intake requires an exact GitHub label")
         self.http = build_opener(NoRedirect())
         self.tokens = {}
 
@@ -138,6 +160,8 @@ class GitHubApp:
             raise TransientFailure("GitHub API connection failed") from None
 
     def token(self, purpose):
+        if self.installation is None:
+            raise ValueError("Configure a GitHub App installation ID before requesting a repository token")
         cached = self.tokens.get(purpose)
         if cached and cached[0] > time.monotonic():
             return cached[1]
@@ -259,13 +283,11 @@ class FactoryLive:
         self.repo_path = repo_path.resolve()
         self.container_label = f"private-factory={hashlib.sha256(os.fsencode(self.repo_path)).hexdigest()[:32]}"
         self.repository = self.repo_name = config["repository"]
-        if not isinstance(self.repository, str) or not REPO.fullmatch(self.repository):
-            raise ValueError("Live mode requires a single allowlisted GitHub owner/repo")
+        self.github = GitHubApp(self.repository, config)
         self.remote = f"https://github.com/{self.repository}.git"
         self.base_branch = safe_ref(config.get("base_branch", "main"))
         if self.base_branch.startswith("factory/"):
             raise ValueError("The configured base branch cannot be in the factory namespace")
-        self.github = GitHubApp(self.repository, config)
         omnigent_config = config.get("omnigent")
         split_subscription = isinstance(omnigent_config, dict) and omnigent_config.get("split_codex") == "subscription"
         self.verifier_image = self.pinned_image(config["verifier_image"])
@@ -317,12 +339,7 @@ class FactoryLive:
         self.container_user = str(config.get("docker_user", f"{os.getuid()}:{os.getgid()}"))
         if not re.fullmatch(r"[0-9]{1,10}:[0-9]{1,10}", self.container_user):
             raise ValueError("Docker user must be a numeric UID:GID")
-        self.issue_label = config.get("github_issue_label")
-        if self.issue_label is not None and (
-            not isinstance(self.issue_label, str) or not self.issue_label.strip()
-            or len(self.issue_label) > 50 or any(ch in self.issue_label for ch in ",\r\n")
-        ):
-            raise ValueError("Issue intake requires an exact GitHub label")
+        self.issue_label = self.github.issue_label
         self.protected = [".github", ".factory", ".gitmodules", ".gitattributes"]
         for path in config.get("protected_paths", []):
             if (not isinstance(path, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*", path)

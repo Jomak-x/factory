@@ -53,6 +53,15 @@ install -m 0644 deploy/factory.service "$HOME/.config/systemd/user/factory.servi
 
 Edit `~/.config/factory/controller.env` and set a strong random password and the absolute `FACTORY_CONFIG` path. Use a separate random staging token if enabling Omnigent plan staging. If both tools run on one VPS, configure staging through the private operator-approved Omnigent origin.
 
+After the repository owner installs the GitHub App, set `live.repository`, `live.github_app_id`, and `live.github_private_key_file` in the private config. Leave `live.github_installation_id` unset or at the example value `0` and run this setup check from the Factory checkout on the VPS.
+
+```sh
+"$HOME/.local/share/factory/venv/bin/python" -m deploy.manage github-installation \
+  --config "$HOME/.config/factory/live.json"
+```
+
+The command prints the installation ID after confirming the account, permissions, and single-repository access. Copy that ID into `live.github_installation_id` before running the full preflight or starting the service. If the config already contains an installation ID, discovery requires it to match the verified ID.
+
 ```sh
 "$HOME/.local/share/factory/venv/bin/python" -m deploy.manage preflight \
   --config "$HOME/.config/factory/live.json" \

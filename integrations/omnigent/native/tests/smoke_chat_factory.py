@@ -63,6 +63,86 @@ def settled_mobile_drawer(page, drawer):
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
 
 
+def check_mobile_work_list(browser, context, origin):
+    source = chat(context.request, origin, "Mobile Factory work list")
+    project_title, task_title = "P" * 100, "T" * 100
+    path = f"/v1/extensions/factory-chat/{source}"
+    headers = {"Origin": origin, "X-Omnigent-Factory-Chat": "1"}
+    other = context.request.post(path, headers=headers, data={"action": "stage", "plan": {
+        "title": "Another project", "goal": "Check the project picker", "mode": "plan",
+    }})
+    assert other.ok, (other.status, other.text())
+    staged = context.request.post(path, headers=headers, data={"action": "stage", "plan": {
+        "title": project_title, "goal": "Check a long project and task title", "mode": "pr",
+        "tasks": [{"key": "totals", "title": task_title, "description": "Preserve existing totals."}],
+    }})
+    assert staged.ok, (staged.status, staged.text())
+    project = staged.json()["projects"][0]
+    sent = context.request.post(path, headers=headers, data={
+        "action": "send", "project_id": project["id"], "revision": project["revision"],
+    })
+    assert sent.ok, (sent.status, sent.text())
+
+    for width in (390, 320):
+        for theme in ("light", "dark"):
+            mobile = browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                         viewport={"width": width, "height": 844}, is_mobile=True,
+                                         has_touch=True, color_scheme=theme)
+            try:
+                mobile.add_init_script(f"localStorage.setItem('omnigent:theme', '{theme}')")
+                page = mobile.new_page()
+                page.goto(f"/c/{source}")
+                page.wait_for_function("dark => document.documentElement.classList.contains('dark') === dark",
+                                       arg=theme == "dark")
+                cockpit = page.get_by_test_id("factory-chat-cockpit")
+                work = cockpit.locator("details")
+                work.locator("summary").press("Enter")
+                row = work.get_by_role("button", name=re.compile(project_title))
+                expect(row).to_contain_text(task_title)
+
+                def fits(label, locator):
+                    expect(locator).to_be_visible()
+                    scroll, client = locator.evaluate("node => [node.scrollWidth, node.clientWidth]")
+                    assert scroll <= client, f"{label} in {theme} at {width}px: {scroll}px content / {client}px box"
+
+                fits("expanded work list", work)
+                fits("work row", row)
+                row.press("Enter")
+                drawer = page.get_by_test_id("factory-chat-drawer")
+                settled_mobile_drawer(page, drawer)
+                heading = drawer.get_by_role("heading", name=project_title, exact=True)
+                fits("drawer project title", heading)
+                picker = drawer.get_by_role("combobox", name="Project in this chat")
+                fits("drawer project picker", picker)
+                picker.click()
+                option = page.get_by_role("option", name=project_title, exact=True)
+                fits("project option", option)
+                menu = page.get_by_role("listbox")
+                fits("open project picker", menu)
+                menu_box = menu.bounding_box()
+                assert menu_box and menu_box["x"] >= 0 and menu_box["x"] + menu_box["width"] <= width
+                page.keyboard.press("Escape")
+                fits("drawer task title", drawer.locator("ol > li").filter(has_text=task_title))
+                run_heading = drawer.get_by_role("heading", name=task_title, exact=True)
+                fits("drawer run title", run_heading)
+                fits("drawer run header", run_heading.locator(".."))
+                fits("scrolling drawer body", heading.locator("xpath=ancestor::div[contains(@class,'overflow-y-auto')][1]"))
+                if width == 390:
+                    page.route("**" + path, lambda route: route.fulfill(status=503, json={"detail": "Unavailable"}))
+                    expect(drawer.get_by_role("alert")).to_contain_text("Factory status unconfirmed", timeout=18_000)
+                    fits("unconfirmed project title", drawer.get_by_text(project_title, exact=True))
+                    fits("unconfirmed run title", drawer.get_by_role("heading", name=task_title, exact=True))
+                    page.unroute("**" + path)
+                    drawer.get_by_role("button", name="Retry refresh").click()
+                    expect(heading).to_be_visible()
+                page.keyboard.press("Escape")
+                expect(row).to_be_focused()
+                fits("receipt title", cockpit.get_by_text(project_title, exact=True))
+                fits("receipt status", cockpit.get_by_test_id("factory-chat-phase"))
+            finally:
+                mobile.close()
+
+
 def check_replay_actions(context, project, run, output):
     page = context.new_page()
     requests = []
@@ -553,7 +633,7 @@ def check_async_chat_mutations(context, origin, factory_root):
         page.close()
 
 
-def smoke(checkout, output, *, mutations_only=False):
+def smoke(checkout, output, *, mutations_only=False, work_list_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -606,6 +686,11 @@ def smoke(checkout, output, *, mutations_only=False):
             request = context.request
             auth = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert auth.ok, auth.status
+            if not mutations_only:
+                check_mobile_work_list(browser, context, base)
+            if work_list_only:
+                browser.close()
+                return
             check_editor_focus_after_poll(context, base)
             check_async_chat_mutations(context, base, root / "factory")
             if mutations_only:
@@ -751,6 +836,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mutations-only", action="store_true")
+    filters = parser.add_mutually_exclusive_group()
+    filters.add_argument("--mutations-only", action="store_true")
+    filters.add_argument("--work-list-only", action="store_true")
     args = parser.parse_args()
-    smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only)
+    smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only,
+          work_list_only=args.work_list_only)

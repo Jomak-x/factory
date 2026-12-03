@@ -107,7 +107,7 @@ class OmnigentRunner:
 
     @classmethod
     async def complete_turn(cls, client, session_id, prompt, account=None, *,
-                            native_codex=None, split_codex=False):
+                            native_codex=None, split_codex=False, interrupted=lambda: False):
         subscription = account is not None and account.route.kind == "subscription"
         if native_codex is None:
             native_codex = subscription
@@ -126,6 +126,8 @@ class OmnigentRunner:
                     # Some deployments do not emit a ready event. The pending
                     # read is already subscribed, following the SDK chat flow.
                     pass
+                if interrupted():
+                    raise Interrupted()
                 await client.sessions.post_event(session_id, {
                     "type": "message",
                     "data": {"role": "user", "content": [{"type": "input_text", "text": prompt}]},
@@ -223,7 +225,8 @@ class OmnigentRunner:
                 or profile.get("harness") != "acp:factory-codex-split"):
             raise RuntimeError("Omnigent did not confirm the approved split Codex agent profile")
 
-    async def create_and_run(self, host_id, prompt, on_session, account=None, role="builder"):
+    async def create_and_run(self, host_id, prompt, on_session, account=None, role="builder",
+                             *, interrupted=lambda: False):
         token = os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "")
         headers = {"Authorization": f"Bearer {token}"} if token else None
         async with self.client_factory(self.url, headers=headers) as client:
@@ -232,6 +235,8 @@ class OmnigentRunner:
                 raise RuntimeError("This Omnigent server cannot choose an exact managed host ID")
             split = self.uses_split_codex(account)
             agent_id = account.route.agent_id if account else self.agent_id
+            if interrupted():
+                raise Interrupted()
             session = await client.sessions.create_from_agent_id(
                 agent_id, title=f"Factory {role}", host_id=host_id,
                 host_type="managed", sandbox_provider="factorycodex" if split else "factorydocker",
@@ -268,14 +273,17 @@ class OmnigentRunner:
             if split:
                 await self.confirm_split_profile(session.id, agent_id, headers)
             turn = await self.complete_turn(client, session.id, prompt, account,
-                                            native_codex=subscription and not split, split_codex=split)
+                                            native_codex=subscription and not split, split_codex=split,
+                                            interrupted=interrupted)
             rebuttal = turn.get("reply", {}).get("rebuttal")
             rebuttal = rebuttal.strip()[:2000] if isinstance(rebuttal, str) and rebuttal.strip() else None
             return {**turn, "session_id": session.id, "session_url": session_url, "rebuttal": rebuttal,
                     "message": "Omnigent finished on its fenced disposable workspace."}
 
     async def cancellable(self, host_id, prompt, interrupted, on_session, account=None, role="builder"):
-        task = asyncio.create_task(self.create_and_run(host_id, prompt, on_session, account, role))
+        task = asyncio.create_task(self.create_and_run(
+            host_id, prompt, on_session, account, role, interrupted=interrupted,
+        ))
         next_check = time.monotonic() + 20
         try:
             async with asyncio.timeout(self.timeout):
@@ -291,7 +299,10 @@ class OmnigentRunner:
                                 raise
                         next_check = time.monotonic() + 20
                     await asyncio.wait({task}, timeout=0.2)
-                return task.result()
+                result = task.result()
+                if interrupted():
+                    raise Interrupted()
+                return result
         finally:
             if not task.done():
                 task.cancel()

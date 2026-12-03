@@ -1,5 +1,6 @@
 """Managed sandbox, exact handoff, cancellation and PR association checks."""
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -258,6 +259,83 @@ class RunnerTests(unittest.TestCase):
         config = {**self.config, "split_codex": True}
         with self.assertRaisesRegex(ValueError, "credential-free fixture"):
             OmnigentRunner(config, self.live, client_factory=object)
+
+    def test_managed_stop_blocks_session_creation_and_prompt_submission(self):
+        for stop_after in ("info", "stream"):
+            with self.subTest(stop_after=stop_after):
+                stopped = False
+                running = False
+                host_id = None
+
+                async def info():
+                    nonlocal stopped
+                    stopped = stop_after == "info"
+                    return {"request_managed_sandbox_host_id": True}
+
+                async def create(_agent, **options):
+                    nonlocal host_id
+                    host_id = options["host_id"]
+                    runner.control.launch(host_id, ["pinned-image"], {})
+                    return SimpleNamespace(id="conv_worker")
+
+                async def get(*_args, **_options):
+                    return SimpleNamespace(sandbox_status=None, status="idle", host_id=host_id, runner_id="runner")
+
+                async def stream(_session):
+                    nonlocal stopped
+                    if stop_after == "stream":
+                        stopped = True
+                    yield SimpleNamespace(type="session.status", status="idle")
+                    yield SimpleNamespace(type="response.completed", response=SimpleNamespace(
+                        id="resp_worker", status="completed", output=[],
+                    ))
+
+                sessions = SimpleNamespace(
+                    create_from_agent_id=AsyncMock(side_effect=create), get=get, stream=stream, post_event=AsyncMock(),
+                )
+
+                @asynccontextmanager
+                async def client_factory(*_args, **_options):
+                    yield SimpleNamespace(info=info, sessions=sessions)
+
+                def docker(*args, **_options):
+                    nonlocal running
+                    if args[0] == "inspect":
+                        return SimpleNamespace(returncode=0 if running else 1, stdout=runner.control.label,
+                                               stderr="" if running else "No such object")
+                    self.assertIn(args[0], {"run", "rm"})
+                    running = args[0] == "run"
+                    return SimpleNamespace(returncode=0)
+
+                runner = OmnigentRunner(self.config, self.live, client_factory=client_factory)
+                with (
+                    patch.object(runner.control, "call", side_effect=docker),
+                    patch.object(runner, "fence", wraps=runner.fence) as fence,
+                ):
+                    with self.assertRaises(Interrupted):
+                        runner.build(self.workspace, "Approved prompt", lambda: stopped)
+                if stop_after == "info":
+                    sessions.create_from_agent_id.assert_not_awaited()
+                else:
+                    sessions.create_from_agent_id.assert_awaited_once()
+                sessions.post_event.assert_not_awaited()
+                fence.assert_called_once()
+                self.assertFalse(running)
+                self.assertEqual(list(self.spool.iterdir()), [])
+                self.assertEqual((self.workspace / "app.py").read_text(), "base\n")
+
+    def test_managed_stop_rejects_completion_between_cancellation_polls(self):
+        runner = OmnigentRunner(self.config, self.live, client_factory=object)
+        stopped = False
+
+        async def completed(*_args, **_options):
+            nonlocal stopped
+            stopped = True
+            return {"reply": {"done": True}}
+
+        with patch.object(runner, "create_and_run", side_effect=completed):
+            with self.assertRaises(Interrupted):
+                asyncio.run(runner.cancellable(HOST, "Approved prompt", lambda: stopped, None))
 
     def test_split_codex_matches_the_completed_turn_when_output_is_omitted(self):
         async def events(_):

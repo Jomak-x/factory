@@ -157,6 +157,12 @@ def smoke(checkout, output):
             assert request.get(items_path).json()["data"] == items_before
             screenshot(page, output / "chat-desktop-discuss.png")
 
+            project_page = context.new_page()
+            project_page.goto(f"/extensions/jomak.factory-board/home?project={state['id']}")
+            project_surface = project_page.get_by_test_id("factory-board-surface")
+            expect(project_surface.get_by_role("heading", name=state["title"], exact=True)).to_be_visible()
+            project_page.close()
+
             mobile = browser.new_context(
                 base_url=base, storage_state=context.storage_state(),
                 viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True,
@@ -166,13 +172,22 @@ def smoke(checkout, output):
             expect(phone.get_by_test_id("factory-chat-phase")).to_have_text(
                 re.compile(r"Draft ready · Verified [0-9a-f]{12}"),
             )
-            phone.get_by_role("button", name="Run details").click()
+            trigger = phone.get_by_role("button", name="Run details")
+            trigger.focus()
+            trigger.press("Enter")
             drawer = phone.get_by_test_id("factory-chat-drawer")
             settled_mobile_drawer(phone, drawer)
             expect(drawer.get_by_text("Independent checks passed", exact=False)).to_be_visible()
             screenshot(phone, output / "chat-mobile-receipt.png")
-            drawer.get_by_role("button", name="Close", exact=True).click()
+            close_button = drawer.get_by_role("button", name="Close", exact=True)
+            expect(close_button).to_be_focused()
+            phone.keyboard.press("Shift+Tab")
+            assert drawer.evaluate("panel => panel.contains(document.activeElement)")
+            phone.keyboard.press("Tab")
+            expect(close_button).to_be_focused()
+            phone.keyboard.press("Escape")
             expect(drawer).to_have_attribute("data-state", "closed")
+            expect(trigger).to_be_focused()
 
             plan_only = chat(request, base, "Plan-only order change")
             phone.goto(f"/c/{plan_only}")

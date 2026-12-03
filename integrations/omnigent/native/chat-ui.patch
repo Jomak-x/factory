@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..6901068
+index 0000000..18f37a5
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,768 @@
+@@ -0,0 +1,759 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -73,7 +73,6 @@ index 0000000..6901068
 +  createContext,
 +  useCallback,
 +  useContext,
-+  useEffect,
 +  useRef,
 +  useMemo,
 +  useState,
@@ -94,7 +93,7 @@ index 0000000..6901068
 +import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 +import { Link, useSearchParams } from "@/lib/routing";
 +import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
-+import { MobilePanelDrawer } from "@/shell/MobilePanelDrawer";
++import { FactoryMobileDrawer } from "./FactoryMobileDrawer";
 +
 +import { FactoryAccountInfo } from "./FactoryAccountInfo";
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
@@ -317,14 +316,6 @@ index 0000000..6901068
 +    setOpen(false);
 +    requestAnimationFrame(() => trigger.current?.focus());
 +  };
-+  useEffect(() => {
-+    if (open && mobile)
-+      document
-+        .querySelector<HTMLButtonElement>(
-+          '[data-testid="factory-chat-drawer"] button[aria-label="Close"]',
-+        )
-+        ?.focus();
-+  }, [open, mobile]);
 +  const [section, setSection] = useState<"plan" | "board">("plan");
 +  const [editing, setEditing] = useState<PlanEdit | null>(null);
 +  if (previousRoute !== route) {
@@ -794,14 +785,14 @@ index 0000000..6901068
 +    <ChatActivityContext.Provider value={activity}>
 +      {children}
 +      {supported && mobile && (
-+        <MobilePanelDrawer
++        <FactoryMobileDrawer
 +          open={open}
 +          title="Factory plan"
 +          onClose={close}
 +          testId="factory-chat-drawer"
 +        >
 +          {panelBody}
-+        </MobilePanelDrawer>
++        </FactoryMobileDrawer>
 +      )}
 +      {supported && open && !mobile && (
 +        <aside
@@ -1257,13 +1248,13 @@ index 0000000..cff3747
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..9794447
+index 0000000..7b34c8b
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,750 @@
+@@ -0,0 +1,735 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
-+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
++import { useId, useRef, useState, type FormEvent } from "react";
 +
 +import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 +import { Button } from "@/components/ui/button";
@@ -1271,7 +1262,7 @@ index 0000000..9794447
 +import { Input } from "@/components/ui/input";
 +import { Textarea } from "@/components/ui/textarea";
 +import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-+import { MobilePanelDrawer } from "@/shell/MobilePanelDrawer";
++import { FactoryMobileDrawer } from "./FactoryMobileDrawer";
 +import { authenticatedFetch } from "@/lib/identity";
 +
 +const roleLabel = {
@@ -1700,21 +1691,6 @@ index 0000000..9794447
 +  const [error, setError] = useState<string>();
 +  const mobile = useIsMobileViewport();
 +  const opener = useRef<HTMLButtonElement | null>(null);
-+  const drawerId = useId();
-+  const detailOpen = drawer && mobile && !!selected;
-+  useEffect(() => {
-+    if (!detailOpen) return;
-+    const panel = document.getElementById(drawerId)?.closest("aside");
-+    panel?.querySelector<HTMLButtonElement>('button[aria-label="Close"]')?.focus();
-+    const escape = (event: KeyboardEvent) => {
-+      if (event.key === "Escape") {
-+        setSelected(undefined);
-+        requestAnimationFrame(() => opener.current?.focus());
-+      }
-+    };
-+    panel?.addEventListener("keydown", escape);
-+    return () => panel?.removeEventListener("keydown", escape);
-+  }, [detailOpen, drawerId]);
 +  const boardKey = ["factory-collaboration", chatId];
 +  const board = useQuery({
 +    queryKey: boardKey,
@@ -1904,7 +1880,7 @@ index 0000000..9794447
 +        );
 +      })}
 +      {mobile && drawer ? (
-+        <MobilePanelDrawer
++        <FactoryMobileDrawer
 +          title="Task detail"
 +          open={!!selected}
 +          onClose={() => {
@@ -1912,10 +1888,10 @@ index 0000000..9794447
 +            requestAnimationFrame(() => opener.current?.focus());
 +          }}
 +        >
-+          <div id={drawerId} className="min-h-0 overflow-y-auto p-4">
++          <div className="min-h-0 overflow-y-auto p-4">
 +            {detail}
 +          </div>
-+        </MobilePanelDrawer>
++        </FactoryMobileDrawer>
 +      ) : drawer ? (
 +        <Dialog
 +          open={!!selected}
@@ -2009,6 +1985,41 @@ index 0000000..9794447
 +        </section>
 +      )}
 +    </section>
++  );
++}
+diff --git a/web/src/components/factory/FactoryMobileDrawer.tsx b/web/src/components/factory/FactoryMobileDrawer.tsx
+new file mode 100644
+index 0000000..694bd81
+--- /dev/null
++++ b/web/src/components/factory/FactoryMobileDrawer.tsx
+@@ -0,0 +1,29 @@
++import type { ComponentProps } from "react";
++import * as Dialog from "radix-ui/dialog";
++
++import { DialogPortal } from "@/components/ui/dialog";
++import { MobilePanelDrawer } from "@/shell/MobilePanelDrawer";
++
++export function FactoryMobileDrawer(props: ComponentProps<typeof MobilePanelDrawer>) {
++  const panel = <MobilePanelDrawer {...props} />;
++  if (!props.open) return panel;
++
++  return (
++    <Dialog.Root
++      open
++      onOpenChange={(open) => {
++        if (!open) props.onClose();
++      }}
++    >
++      <DialogPortal>
++        <Dialog.Content
++          aria-describedby={undefined}
++          onCloseAutoFocus={(event) => event.preventDefault()}
++        >
++          <Dialog.Title className="sr-only">{props.title}</Dialog.Title>
++          {panel}
++        </Dialog.Content>
++      </DialogPortal>
++    </Dialog.Root>
 +  );
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
@@ -2638,7 +2649,7 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..73f69af
+index 0000000..b1d07f0
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
 @@ -0,0 +1,408 @@
@@ -2731,7 +2742,7 @@ index 0000000..73f69af
 +}) {
 +  const [params, setParams] = useSearchParams();
 +  const navigate = useNavigate();
-+  const view = params.get("view") ?? "overview";
++  const view = params.get("view") ?? (board && params.has("project") ? "projects" : "overview");
 +  const sessions = useQuery({
 +    queryKey: ["factory-recent-sessions"],
 +    queryFn: async ({ signal }) =>

@@ -102,6 +102,51 @@ def check_pr_observations(page, source, project, url, head, base):
             expect(selected.get_by_text(changed, exact=True)).to_be_visible()
             seed([changed_head, base_only, matched])
             expect(selected.get_by_text("Draft ready", exact=True)).to_be_visible()
+        # The owner observes closure independently of revisions, even when another read
+        # supplies the exact verified SHAs or overwrites the original key without a state.
+        navigate(path)
+        for terminal, label in (("CLOSED", "PR closed"), ("MERGED", "PR merged")):
+            seed([read(1, state=terminal), matched])
+            expect(phase).to_have_text(label)
+            seed([read(2, head_sha=head), read(3, base_sha=base), read(4, state="OPEN", url=url+"1")])
+            expect(phase).to_have_text(label)
+            expect(picker_row).to_contain_text(label)
+            for action in ("Open review", "Discuss in chat"):
+                expect(activity.get_by_role("button", name=action, exact=True)).to_have_count(0)
+            expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+            for extension in ("jomak.factory", "jomak.factory-board"):
+                navigate(f'/extensions/{extension}/home?project={project["id"]}&run={run["id"]}')
+                selected = page.get_by_role("heading", name=run["title"], exact=True).last.locator("..")
+                expect(selected.get_by_text(label, exact=True)).to_be_visible()
+                expect(link).to_contain_text(label)
+                expect(link.locator("..").get_by_text("Verified commit " + head)).to_have_count(0)
+            navigate(path)
+            seed([read(4, state="OPEN", head_sha=head, base_sha=base)])
+            expect(phase).to_have_text(verified)
+            expect(activity.get_by_role("button", name="Open review", exact=True)).to_be_visible()
+
+        # The review fetch itself can be the first observation of closure. Preserve the
+        # authenticated host response and replace only the forge lifecycle in this fixture.
+        pr_api = f"**/v1/sessions/{source}/resources/github?*"
+        for terminal, label in (("CLOSED", "PR closed"), ("MERGED", "PR merged")):
+            page.goto(path)
+            expect(phase).to_have_text(verified)
+            def terminal_read(route):
+                response = route.fetch()
+                assert response.ok
+                info = response.json()
+                assert info["pr"]["head_sha"] == head and info["pr"]["base_sha"] == base
+                info["pr"]["state"] = terminal
+                route.fulfill(response=response, json=info)
+            page.route(pr_api, terminal_read)
+            try:
+                activity.get_by_role("button", name="Open review", exact=True).click()
+                expect(activity.get_by_text(f"The pull request is {terminal.lower()}.")).to_be_visible(timeout=25_000)
+                expect(phase).to_have_text(label)
+                expect(page.get_by_role("tablist", name="Pull request", exact=True)).to_have_count(0)
+                expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+            finally:
+                page.unroute(pr_api)
         # A merged run is history. A later read of the same PR may legitimately see a new base.
         source_run = project["tasks"][0]["run"]
         original_pr = source_run["pr"]

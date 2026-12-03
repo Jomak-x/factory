@@ -56,7 +56,7 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..e062de7
+index 0000000..b1f9ccd
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
 @@ -0,0 +1,816 @@
@@ -104,7 +104,7 @@ index 0000000..e062de7
 +  FactoryRunStatus,
 +  factoryRunLabel,
 +  isActiveRun,
-+  useFactoryDraftChanged,
++  useFactoryDraftIssue,
 +} from "./FactoryChatRuns";
 +import {
 +  editablePlan,
@@ -162,16 +162,16 @@ index 0000000..e062de7
 +export function FactoryChatActivity({ onDiscuss }: { onDiscuss: (receipt: string) => boolean }) {
 +  const activity = useContext(ChatActivityContext);
 +  const run = activity?.run;
-+  const draftChanged = useFactoryDraftChanged(activity?.demo ? undefined : activity?.chatId, run);
++  const draftIssue = useFactoryDraftIssue(activity?.demo ? undefined : activity?.chatId, run);
 +  if (!activity) return null;
 +  const { project, show, chatId, demo, open } = activity;
 +  const evidence = run && verificationForCandidate(run);
 +  const attention = run && runAttention(run);
 +  const discussion =
-+    !draftChanged && project && run && factoryDiscussionReceipt(project, run, demo);
++    !draftIssue && project && run && factoryDiscussionReceipt(project, run, demo);
 +  const worker = run && nativeSessionPath(run.session_url);
 +  const phase = run
-+    ? factoryRunLabel(run, draftChanged)
++    ? factoryRunLabel(run, draftIssue)
 +    : project?.approved_revision
 +      ? "Plan approved"
 +      : "Ready for review";
@@ -255,7 +255,7 @@ index 0000000..e062de7
 +              data-testid="factory-chat-phase"
 +            >
 +              {phase}
-+              {!draftChanged &&
++              {!draftIssue &&
 +                evidence?.data?.passed &&
 +                ` · Verified ${run?.candidate_sha?.slice(0, 12)}`}
 +            </p>
@@ -269,7 +269,7 @@ index 0000000..e062de7
 +            )}
 +          </div>
 +          {run && (
-+            <FactoryReviewLink run={run} chatId={chatId} demo={demo} draftChanged={draftChanged} />
++            <FactoryReviewLink run={run} chatId={chatId} demo={demo} draftIssue={draftIssue} />
 +          )}
 +          {discussion && (
 +            <Button
@@ -878,12 +878,12 @@ index 0000000..e062de7
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..efd3959
+index 0000000..56b86a3
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,426 @@
-+import { useMutation, useQueries } from "@tanstack/react-query";
-+import { useState } from "react";
+@@ -0,0 +1,479 @@
++import { skipToken, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
++import { useEffect, useState } from "react";
 +import {
 +  ArrowUpRightIcon,
 +  BadgeCheckIcon,
@@ -930,34 +930,74 @@ index 0000000..efd3959
 +  stale: "Base changed",
 +};
 +
-+export function factoryRunLabel(run: FactoryRun, draftChanged: boolean) {
-+  return draftChanged && run.state === "draft"
-+    ? "PR changed after verification"
-+    : (RUN_LABELS[run.state] ?? run.state.replaceAll("_", " "));
++type DraftIssue = "PR changed after verification" | "PR closed" | "PR merged" | undefined;
++type PrState = "OPEN" | "CLOSED" | "MERGED";
++type Observation = { state: PrState; at: number };
++
++function prState(value?: string): PrState | undefined {
++  const state = value?.toUpperCase();
++  return state === "OPEN" || state === "CLOSED" || state === "MERGED" ? state : undefined;
++}
++
++function newestState(left?: Observation, right?: Observation) {
++  if (!left || !right) return left ?? right;
++  if (left.at !== right.at) return left.at > right.at ? left : right;
++  const priority = { OPEN: 0, CLOSED: 1, MERGED: 2 };
++  return priority[left.state] >= priority[right.state] ? left : right;
++}
++
++export function factoryRunLabel(run: FactoryRun, issue: DraftIssue) {
++  return (run.state === "draft" && issue) || RUN_LABELS[run.state] || run.state.replaceAll("_", " ");
 +}
 +
 +/** Observe the current chat's native PR reads without making a request of our own. */
-+export function useFactoryDraftChanged(chatId: string | undefined, run: FactoryRun | undefined) {
-+  const url = run ? githubDraftUrl(run) : undefined;
++export function useFactoryDraftIssue(chatId: string | undefined, run: FactoryRun | undefined): DraftIssue {
++  const client = useQueryClient();
++  const url = run ? githubDraftUrl(run)?.toLowerCase() : undefined;
++  const originalUrl = run ? githubDraftUrl(run) : undefined;
 +  const queryKeys =
-+    chatId && url
++    chatId && originalUrl
 +      ? [
 +          pullRequestInfoQueryKey(chatId),
-+          pullRequestInfoQueryKey(chatId, url),
++          pullRequestInfoQueryKey(chatId, originalUrl),
 +          ["pr-page-github-info", chatId],
-+          pullRequestRecordKey("pr-page-github-info", url, sessionRecordOwner(chatId)),
++          pullRequestRecordKey("pr-page-github-info", originalUrl, sessionRecordOwner(chatId)),
 +        ]
 +      : [];
 +  const observations = useQueries({
 +    queries: queryKeys.map((queryKey) => ({ queryKey, enabled: false })),
 +  });
-+  if (!run) return false;
-+  if (run.pr && !draftMatchesRun(run)) return true;
-+  if (!url) return false;
 +  const reads = observations.flatMap(({ data, dataUpdatedAt }) => {
 +    const pr = (data as PullRequestInfo | undefined)?.pr;
-+    return pr?.url?.toLowerCase() === url.toLowerCase() ? [{ pr, dataUpdatedAt }] : [];
++    return pr && url && pr.url?.toLowerCase() === url ? [{ pr, dataUpdatedAt }] : [];
 +  });
++  const observed = reads.reduce<Observation | undefined>((latest, { pr, dataUpdatedAt }) => {
++    const state = prState(pr.state);
++    return state ? newestState(latest, { state, at: dataUpdatedAt }) : latest;
++  }, undefined);
++  // An owner-scoped native read can later be replaced by a partial response on the same
++  // query key. Retain its explicit lifecycle observation in the same in-memory client.
++  const retained = useQuery<Observation>({
++    queryKey: ["factory-pr-observed-state", chatId, url],
++    queryFn: skipToken,
++  }).data;
++  const observedAt = observed?.at;
++  const observedState = observed?.state;
++  useEffect(() => {
++    if (!chatId || !url || !observedState || observedAt === undefined) return;
++    client.setQueryData<Observation>(["factory-pr-observed-state", chatId, url], (previous) => {
++      const next = newestState(previous, { state: observedState, at: observedAt });
++      return next === previous ? undefined : next;
++    });
++  }, [client, chatId, url, observedState, observedAt]);
++
++  if (!run) return undefined;
++  const cached = newestState(retained, observed)?.state;
++  const stored = prState(run.pr?.state);
++  if (run.state === "draft") {
++    if (stored === "MERGED" || cached === "MERGED") return "PR merged";
++    if (stored === "CLOSED" || cached === "CLOSED") return "PR closed";
++  }
 +  function changed(field: "head_sha" | "base_sha", expected: string | null | undefined) {
 +    if (!expected) return false;
 +    const recorded = reads.filter(({ pr }) => !!pr[field]);
@@ -965,11 +1005,13 @@ index 0000000..efd3959
 +    // Conflicting reads in the same millisecond cannot establish a matching revision.
 +    return recorded.some(({ pr, dataUpdatedAt }) => dataUpdatedAt === latest && pr[field] !== expected);
 +  }
-+  return changed("head_sha", run.candidate_sha) || changed("base_sha", run.base_sha);
++  return (run.pr && !draftMatchesRun(run)) ||
++    changed("head_sha", run.candidate_sha) || changed("base_sha", run.base_sha)
++    ? "PR changed after verification" : undefined;
 +}
 +
 +export function FactoryRunStatus({ run, chatId }: { run: FactoryRun; chatId: string | undefined }) {
-+  const changed = useFactoryDraftChanged(chatId, run);
++  const changed = useFactoryDraftIssue(chatId, run);
 +  return factoryRunLabel(run, changed);
 +}
 +
@@ -991,21 +1033,22 @@ index 0000000..efd3959
 +  run,
 +  chatId,
 +  demo,
-+  draftChanged,
++  draftIssue,
 +  onReview,
 +}: {
 +  run: FactoryRun;
 +  chatId: string;
 +  demo: boolean;
-+  draftChanged: boolean;
++  draftIssue: DraftIssue;
 +  onReview?: () => void;
 +}) {
++  const client = useQueryClient();
 +  const openGithub = useOpenGithubTab();
 +  const attach = useAttachSessionPullRequest(chatId);
 +  const reviewPath = nativeSessionPath(run.review_session_id ?? run.pr?.review_session_id);
 +  const prUrl = githubDraftUrl(run);
 +  const reviewable =
-+    !draftChanged &&
++    !draftIssue &&
 +    run.state === "draft" &&
 +    verificationForCandidate(run)?.data?.passed === true;
 +  const review = useMutation({
@@ -1017,12 +1060,22 @@ index 0000000..efd3959
 +      if (linked.toLowerCase() !== prUrl.toLowerCase()) {
 +        throw new Error("Omnigent selected a different pull request.");
 +      }
-+      const { pr } = await fetchPullRequestInfo(chatId, linked);
-+      if (!pr?.head_sha || (run.base_sha && !pr.base_sha)) {
-+        throw new Error("The connected GitHub host could not confirm the draft commit.");
++      const info = await fetchPullRequestInfo(chatId, linked);
++      const pr = info.pr;
++      if (!pr || pr.url.toLowerCase() !== prUrl.toLowerCase()) {
++        throw new FactoryReviewRevisionError("Omnigent could not confirm this pull request.");
 +      }
-+      if (pr.url.toLowerCase() !== prUrl.toLowerCase()) {
-+        throw new Error("Omnigent returned a different pull request.");
++      client.setQueryData(pullRequestInfoQueryKey(chatId, linked), info);
++      const state = prState(pr.state);
++      if (state !== "OPEN") {
++        throw new FactoryReviewRevisionError(
++          state === "CLOSED" ? "The pull request is closed." :
++          state === "MERGED" ? "The pull request is merged." :
++          "The connected GitHub host could not confirm an open pull request.",
++        );
++      }
++      if (!pr.head_sha || (run.base_sha && !pr.base_sha)) {
++        throw new Error("The connected GitHub host could not confirm the draft commit.");
 +      }
 +      if (pr.head_sha !== run.candidate_sha || (run.base_sha && pr.base_sha !== run.base_sha)) {
 +        throw new FactoryReviewRevisionError(
@@ -1109,7 +1162,7 @@ index 0000000..efd3959
 +  onReview: () => void;
 +}) {
 +  const [confirmTakeover, setConfirmTakeover] = useState(false);
-+  const draftChanged = useFactoryDraftChanged(demo ? undefined : chatId, run);
++  const draftIssue = useFactoryDraftIssue(demo ? undefined : chatId, run);
 +  const candidate = verificationForCandidate(run);
 +  const attention = runAttention(run);
 +  const workspace =
@@ -1140,7 +1193,7 @@ index 0000000..efd3959
 +  const merged = run.state === "merged";
 +  const ci = run.pr?.ci;
 +  const ciLabel =
-+    run.pr?.commit === run.candidate_sha && !demo && !draftChanged
++    run.pr?.commit === run.candidate_sha && !demo && !draftIssue
 +      ? typeof ci === "string"
 +        ? ci
 +        : (ci?.conclusion ?? ci?.status)
@@ -1151,7 +1204,7 @@ index 0000000..efd3959
 +      <div className="flex items-start justify-between gap-3">
 +        <h3 className="min-w-0 break-words font-medium text-ui">{run.title}</h3>
 +        <span className="shrink-0 text-sm text-muted-foreground">
-+          {factoryRunLabel(run, draftChanged)}
++          {factoryRunLabel(run, draftIssue)}
 +        </span>
 +      </div>
 +      {attention?.kind === "question" && (
@@ -1232,7 +1285,7 @@ index 0000000..efd3959
 +              <CircleAlertIcon className="size-3.5 text-warning" />
 +            )}
 +            {verified
-+              ? draftChanged
++              ? draftIssue
 +                ? "Previous candidate passed independent checks"
 +                : "Independent checks passed"
 +              : "Independent checks need attention"}
@@ -1273,7 +1326,7 @@ index 0000000..efd3959
 +          run={run}
 +          chatId={chatId}
 +          demo={demo}
-+          draftChanged={draftChanged}
++          draftIssue={draftIssue}
 +          onReview={onReview}
 +        />
 +        {run.state === "draft" && !demo && (
@@ -2766,7 +2819,7 @@ index 0000000..d4a3fb7
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..1635956
+index 0000000..10add03
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
 @@ -0,0 +1,585 @@
@@ -2786,7 +2839,7 @@ index 0000000..1635956
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
 +import { FactoryStandaloneControls } from "./FactoryStandaloneControls";
 +import { PlanSummary } from "./FactoryPlanEditor";
-+import { FactoryRunStatus, factoryRunLabel, isActiveRun, useFactoryDraftChanged } from "./FactoryChatRuns";
++import { FactoryRunStatus, factoryRunLabel, isActiveRun, useFactoryDraftIssue } from "./FactoryChatRuns";
 +import {
 +  draftMatchesRun,
 +  factoryChatRequest,
@@ -2900,7 +2953,7 @@ index 0000000..1635956
 +    : detail?.run?.project_id === project.id && detail.run.id === run.id
 +      ? { ...detail.run, events: detail.events }
 +      : undefined;
-+  const changed = useFactoryDraftChanged(source, current ?? undefined);
++  const changed = useFactoryDraftIssue(source, current ?? undefined);
 +  const evidence = current && verificationForCandidate(current)?.data;
 +  if (
 +    (source ? receipt.isError : standalone.isError) ||
@@ -3065,7 +3118,7 @@ index 0000000..1635956
 +    ? { ...pickedRun, events: detail.data.events }
 +    : undefined;
 +  const run = enriched ?? pickedRun;
-+  const changed = useFactoryDraftChanged(selected?.source_session, run ?? undefined);
++  const changed = useFactoryDraftIssue(selected?.source_session, run ?? undefined);
 +  const evidence = enriched && !changed && verificationForCandidate(enriched);
 +  if (unavailable) {
 +    return (

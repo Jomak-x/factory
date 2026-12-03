@@ -1,0 +1,285 @@
+"""Real controller and Git with deterministic builder, verifier and forge doubles."""
+
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest import TestCase
+from unittest.mock import patch
+
+from factory import demo
+from factory.chat import ChatFactory
+from factory.engine import BUDGET_ERROR, Conflict, Controller
+from factory.gitops import WorkerFenceError, execute, git
+
+
+class CheckGate:
+    def __init__(self, task, *, error=None):
+        self.task = task
+        self.error = error
+        self.entered = Event()
+        self.release = Event()
+        self.interrupted = None
+
+    def finish(self, interrupted):
+        self.interrupted = interrupted
+        self.entered.set()
+        if not self.release.wait(15):
+            raise RuntimeError("Fixture verifier release did not arrive")
+        if self.error is not None:
+            raise self.error
+
+
+class OfflineLive:
+    config = {}
+    repository = "fixture/orders"
+    base_branch = "main"
+    omnigent = None
+    verifier_image = "fixture-orders"
+    required_ci_checks = []
+    verify_checks = [{"name": name, "command": [sys.executable, "-c", source], "task_keys": [key]}
+                     for key, checks in demo.CHECKS.items() for name, source in checks]
+
+    def __init__(self, repo, *, parallel):
+        self.repo = repo
+        self.parallel_verification = parallel
+        self.built = []
+        self.checked = []
+        self.published = []
+        self.merged = {}
+        self.gate = None
+
+    def prepare(self):
+        return git(self.repo, "rev-parse", "refs/heads/main")
+
+    def build(self, work, task, prompt, interrupted, **options):
+        self.built.append(task["key"])
+        demo.apply_patch(work, task["key"], 99)
+        return {}
+
+    def verify(self, work, task, interrupted):
+        key = task["key"]
+        self.checked.append((key, git(work, "rev-parse", "HEAD")))
+        receipts = []
+        for check in self.verify_checks:
+            if key in check["task_keys"]:
+                code, output = execute(check["command"], cwd=work, interrupted=interrupted)
+                receipts.append({"name": check["name"], "command": check["command"], "code": code, "output": output})
+        if self.gate and self.gate.task == key and work.name == "candidate" and not self.gate.entered.is_set():
+            # The result already exists, but the runner has not confirmed teardown.
+            self.gate.finish(interrupted)
+        return receipts
+
+    def critique(self, *args, **options):
+        return {"verdict": "accept", "finding": "Fixture checks passed"}
+
+    def publish(self, repo, branch, base, commit, title, body, run_id, *, base_sha, before_write, **options):
+        before_write()
+        self.published.append(run_id)
+        number = len(self.published)
+        return {"url": f"https://fixture.example/pull/{number}", "number": number, "state": "open",
+                "title": title, "is_draft": True, "head": branch, "base": base, "base_sha": base_sha,
+                "commit": commit, "ci": "unknown"}
+
+    def status(self, receipt):
+        if receipt["number"] in self.merged:
+            return {**receipt, "state": "merged", "merge_commit_sha": self.merged[receipt["number"]]}
+        return receipt
+
+
+class ParallelVerificationTests(TestCase):
+    def start(self, *, parallel=True):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        seed = Controller(self.root)
+        seed.telemetry.close()
+        self.live = OfflineLive(seed.repo, parallel=parallel)
+        self.controller = Controller(self.root, self.live)
+        self.controller.chat_fixture_model = True
+        self.callers = ThreadPoolExecutor(max_workers=1)
+        self.gates = []
+        self.chat_number = 0
+        self.addCleanup(self.shutdown)
+
+    def shutdown(self):
+        self.controller.halt.set()
+        for gate in self.gates:
+            gate.release.set()
+        self.callers.shutdown(wait=True)
+        close = getattr(self.controller, "close_verification", None)
+        if close is not None:
+            close()
+        self.controller.telemetry.close()
+
+    def send(self, *tasks, stack=False):
+        self.chat_number += 1
+        chat = ChatFactory(self.controller, f"source-chat-{self.chat_number}")
+        chat.stage({"title": "Orders changes", "goal": "Apply the chosen Orders tasks",
+                    "mode": "pr", "stack": stack, "tasks": list(tasks)})
+        project, = chat.state()["projects"]
+        chat.action("send", project["id"], project["revision"])
+        project, = chat.state()["projects"]
+        return [task["run"]["id"] for task in project["tasks"]]
+
+    def row(self, run_id):
+        return self.controller.detail(run_id)["run"]
+
+    def proofs(self, run_id):
+        return [event["data"] for event in self.controller.detail(run_id)["events"]
+                if event["kind"] == "verification"]
+
+    def advance(self, run_id, state):
+        for _ in range(20):
+            current = self.row(run_id)
+            if current["state"] == state:
+                return current
+            if not self.controller.step():
+                self.assertTrue(self.controller.wakeup.wait(5), self.row(run_id))
+                self.controller.wakeup.clear()
+        self.fail(f"Run did not reach {state}: {self.row(run_id)}")
+
+    def dispatch(self, task, *, error=None):
+        gate = CheckGate(task, error=error)
+        self.gates.append(gate)
+        self.live.gate = gate
+        call = self.callers.submit(self.controller.step)
+        self.assertTrue(gate.entered.wait(5), "Verifier did not enter teardown")
+        if self.live.parallel_verification:
+            returned = Event()
+            call.add_done_callback(lambda _: returned.set())
+            self.assertTrue(returned.wait(3), "Dispatch waited for verifier teardown")
+            self.assertTrue(call.result())
+        return gate, call
+
+    def retire(self, gate):
+        self.controller.wakeup.clear()
+        gate.release.set()
+        self.assertTrue(self.controller.wakeup.wait(5), "Verifier did not retire")
+
+    def test_one_verifier_overlaps_another_chat_build_and_reserves_replay(self):
+        self.start()
+        first, = self.send(demo.TASKS[0])
+        before = self.advance(first, "verify")
+        second, = self.send(demo.TASKS[1])
+        gate, _ = self.dispatch("totals")
+        self.advance(second, "verify")
+        self.assertIn("names", self.live.built)
+        self.assertFalse(self.controller.step())
+        self.assertEqual(self.live.checked, [("totals", before["base_sha"]), ("totals", before["candidate_sha"])])
+        self.assertEqual(self.proofs(first), [])
+        with patch.object(self.controller, "record_replay") as replay:
+            with self.assertRaises(Conflict):
+                self.controller.replay(first)
+            replay.assert_not_called()
+
+        self.retire(gate)
+        proof, = self.proofs(first)
+        self.assertEqual((proof["base_sha"], proof["candidate_sha"], proof["attempt"], proof["round"]),
+                         (before["base_sha"], before["candidate_sha"], before["attempt"], before["round"]))
+        self.assertTrue(proof["passed"])
+        self.advance(second, "draft")
+        self.assertEqual(self.live.published, [first, second])
+
+    def test_overlap_is_opt_in(self):
+        self.start(parallel=False)
+        first, = self.send(demo.TASKS[0])
+        self.advance(first, "verify")
+        second, = self.send(demo.TASKS[1])
+        gate, dispatch = self.dispatch("totals")
+        self.assertFalse(dispatch.done())
+        self.assertFalse(self.controller.step())
+        self.assertEqual(self.row(second)["state"], "queued")
+        gate.release.set()
+        self.assertTrue(dispatch.result(timeout=3))
+
+    def test_stop_and_takeover_wait_for_verifier_teardown(self):
+        self.start()
+        for action, terminal in (("stop", "cancelled"), ("takeover", "taken_over")):
+            with self.subTest(action=action):
+                run_id, = self.send(demo.TASKS[0])
+                before = self.advance(run_id, "verify")
+                gate, _ = self.dispatch("totals")
+                if action == "stop":
+                    self.controller.project_action(before["project_id"], "stop")
+                else:
+                    self.controller.run_action(run_id, "takeover")
+                self.assertTrue(gate.interrupted())
+                self.controller.step()
+                path = self.controller.takeover_path(run_id, before["attempt"])
+                self.assertEqual(self.row(run_id)["state"], "stopping")
+                self.assertFalse(path.exists())
+                self.assertEqual(self.proofs(run_id), [])
+                self.retire(gate)
+                self.advance(run_id, terminal)
+                self.assertEqual(self.proofs(run_id), [])
+                self.assertEqual(path.exists(), action == "takeover")
+                if action == "takeover":
+                    self.assertEqual(git(path, "rev-parse", "HEAD"), before["candidate_sha"])
+
+    def test_parent_merge_discards_obsolete_child_verification(self):
+        self.start()
+        parent, child = self.send(demo.TASKS[0], demo.TASKS[2], stack=True)
+        parent_run = self.advance(parent, "draft")
+        old = self.advance(child, "verify")
+        gate, _ = self.dispatch("tags")
+        git(self.live.repo, "update-ref", "refs/heads/main", parent_run["candidate_sha"], parent_run["base_sha"])
+        self.live.merged[parent_run["pr"]["number"]] = parent_run["candidate_sha"]
+        self.controller.run_action(parent, "sync")
+        self.assertTrue(gate.interrupted())
+        self.controller.step()
+        invalidated = self.row(child)
+        self.assertEqual((invalidated["state"], invalidated["attempt"]), ("queued", old["attempt"] + 1))
+        self.retire(gate)
+        self.assertEqual(self.proofs(child), [])
+        fresh = self.advance(child, "draft")
+        proof, = self.proofs(child)
+        self.assertEqual((fresh["base_branch"], proof["attempt"], proof["base_sha"], proof["candidate_sha"]),
+                         ("main", invalidated["attempt"], parent_run["candidate_sha"], fresh["candidate_sha"]))
+        self.assertTrue(proof["passed"])
+
+    def test_deadline_expires_before_late_green_result_is_recorded(self):
+        self.start()
+        run_id, = self.send(demo.TASKS[1])
+        before = self.advance(run_id, "verify")
+        gate, _ = self.dispatch("names")
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET approved_at=0 WHERE id=?", (before["project_id"],))
+        self.assertTrue(gate.interrupted())
+        self.retire(gate)
+        settled = self.advance(run_id, "needs_you")
+        self.assertEqual((settled["error"], settled["budget_stage"]), (BUDGET_ERROR, "verify"))
+        self.assertEqual(self.proofs(run_id), [])
+        self.assertEqual(self.live.published, [])
+
+    def test_failed_teardown_preserves_pending_takeover_and_blocks_publication(self):
+        self.start()
+        ready, = self.send(demo.TASKS[1])
+        publish = self.advance(ready, "publish")
+        self.controller.project_action(publish["project_id"], "pause")
+        verifying, = self.send(demo.TASKS[0])
+        before = self.advance(verifying, "verify")
+        gate, _ = self.dispatch("totals", error=WorkerFenceError("fixture verifier termination unknown"))
+        self.controller.project_action(publish["project_id"], "resume")
+        self.controller.run_action(verifying, "takeover")
+        self.assertFalse(self.controller.step())
+        self.assertEqual(self.live.published, [])
+        self.retire(gate)
+        self.assertFalse(self.controller.step())
+        self.assertEqual(self.live.published, [])
+        self.assertEqual(self.proofs(verifying), [])
+        self.assertEqual(self.row(ready)["state"], "publish")
+
+        reopened = Controller(self.root, self.live)
+        try:
+            detail = reopened.detail(verifying)
+            self.assertEqual((detail["run"]["state"], detail["run"]["worker_fence"]), ("stopping", "docker"))
+            fence, = [event["data"] for event in detail["events"] if event["kind"] == "worker_fence"]
+            self.assertEqual((fence["attempt"], fence["candidate_sha"]), (before["attempt"], before["candidate_sha"]))
+            self.assertFalse(reopened.step())
+            self.assertEqual(self.live.published, [])
+        finally:
+            reopened.halt.set()
+            reopened.close_verification()
+            reopened.telemetry.close()

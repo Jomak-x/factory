@@ -879,10 +879,10 @@ index 0000000..93d4213
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..9305c87
+index 0000000..6cbb615
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,483 @@
 +import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
 +import {
@@ -1041,6 +1041,8 @@ index 0000000..9305c87
 +      if (!stillReviewable(target)) throw new FactoryReviewRevisionError("Factory verification changed.");
 +      const started = Date.now();
 +      const info = await fetchPullRequestInfo(chatId, linked);
++      if (!target || target !== selection.current || useChatStore.getState().conversationId !== chatId)
++        throw new FactoryReviewRevisionError("Factory selection changed.");
 +      const pr = info.pr;
 +      const identityMatches = pr?.url?.toLowerCase() === prUrl.toLowerCase();
 +      // A failed deliberate confirmation is distinct from a routine sparse native read.
@@ -4414,10 +4416,10 @@ index 0000000..3855a52
 +}
 diff --git a/web/src/components/factory/factoryPrObservations.ts b/web/src/components/factory/factoryPrObservations.ts
 new file mode 100644
-index 0000000..1390e6e
+index 0000000..ae144af
 --- /dev/null
 +++ b/web/src/components/factory/factoryPrObservations.ts
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,105 @@
 +import type { Query, QueryClient } from "@tanstack/react-query";
 +import type { PullRequestInfo } from "@/hooks/usePullRequests";
 +
@@ -4489,7 +4491,7 @@ index 0000000..1390e6e
 +export function watchFactoryPrReads(client: QueryClient) {
 +  if (subscribed.has(client)) return;
 +  subscribed.add(client);
-+  const previous = new WeakMap<Query, { url: string; fields: Observations }>();
++  const previous = new WeakMap<Query, { url: string; fields: Observations; cacheTime: number }>();
 +  const started = new WeakMap<Query, number>();
 +  client.getQueryCache().subscribe(event => {
 +    if (event.type !== "updated") return;
@@ -4503,19 +4505,23 @@ index 0000000..1390e6e
 +    if (action.type !== "success") return;
 +    const pr = (action.data as PullRequestInfo | undefined)?.pr;
 +    const url = pr?.url?.toLowerCase();
-+    if (!url || (exactUrl !== undefined && (typeof exactUrl !== "string" || exactUrl.toLowerCase() !== url))) return;
++    if (!url || (exactUrl !== undefined && (typeof exactUrl !== "string" || exactUrl.toLowerCase() !== url))) {
++      previous.delete(query);
++      return;
++    }
 +    const prior = previous.get(query);
 +    const same = prior?.url === url ? prior.fields : {};
 +    const at = action.manual ? query.state.dataUpdatedAt : (started.get(query) ?? query.state.dataUpdatedAt);
-+    const incoming = observationsFrom(action.data, at, url);
++    const raw = observationsFrom(action.data, at, url);
++    const incoming = { ...raw };
++    previous.set(query, { url, fields: raw, cacheTime: query.state.dataUpdatedAt });
 +    // React Query stamps successful fetches itself. Explicitly timestamped writes
 +    // can also publish a real read. Other manual updates only observe fields they change.
-+    if (action.manual && action.dataUpdatedAt === undefined) {
++    if (action.manual && (action.dataUpdatedAt === undefined || action.dataUpdatedAt === prior?.cacheTime)) {
 +      for (const field of fields) {
 +        if (incoming[field]?.value === same[field]?.value) delete incoming[field];
 +      }
 +    }
-+    previous.set(query, { url, fields: combine(same, incoming) });
 +    remember(client, chat, url, incoming);
 +  });
 +}

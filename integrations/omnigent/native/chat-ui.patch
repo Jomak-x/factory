@@ -3335,7 +3335,7 @@ index 0000000..834bd6c
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..16539f5
+index 0000000..1eeda7c
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
 @@ -0,0 +1,735 @@
@@ -3766,7 +3766,7 @@ index 0000000..16539f5
 +  if (unavailable || (snapshotFailed && !suspension)) {
 +    return (
 +      <main data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
-+        className="mx-auto max-w-4xl space-y-3 px-4 pt-16">
++        className="mx-auto h-full min-h-0 w-full min-w-0 max-w-4xl space-y-3 overflow-y-auto px-4 pt-16 [overflow-wrap:anywhere]">
 +        <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
 +        {snapshotFailed ? (
 +          <>

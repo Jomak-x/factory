@@ -14,6 +14,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from factory.engine import Controller
 from factory.gitops import git
+from smoke_snapshot_error_layout import check_snapshot_error_layout
 from smoke_board_source_picker import check_source_picker
 from smoke_standalone_controls import check_standalone_controls
 from smoke_run_poll import check_run_poll
@@ -1274,6 +1275,7 @@ def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task
             check_standalone_draft_receipts(context, origin, root / "factory")
             check_surface_targets(context, origin, source, root / "factory")
             check_lagging_chat_receipt(context, origin, source, root / "factory")
+            check_snapshot_error_layout(context, origin)
             browser.close()
     print("Verified actual Omnigent board, approval, exact candidate handoffs, pinned scan, and phone layout.")
 

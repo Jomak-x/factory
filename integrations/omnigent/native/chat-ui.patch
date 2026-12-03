@@ -56,10 +56,10 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..0b3e683
+index 0000000..670e570
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,818 @@
+@@ -0,0 +1,826 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -73,6 +73,7 @@ index 0000000..0b3e683
 +  createContext,
 +  useCallback,
 +  useContext,
++  useLayoutEffect,
 +  useRef,
 +  useState,
 +  type FormEvent,
@@ -323,10 +324,11 @@ index 0000000..0b3e683
 +  const [runId, setRunId] = useState<string | undefined>(targetRun);
 +  const openerId = useRef<string | undefined>(undefined);
 +  const intendedRoute = useRef<string | undefined>(undefined);
-+  const activeRoute = useRef(route);
++  const activeRoute = useRef({ chatId, route });
 +  const focusFrame = useRef(0);
 +  const close = () => {
-+    if (activeRoute.current !== route) return;
++    const origin = activeRoute.current;
++    if (origin.chatId !== chatId) return;
 +    const destination = intendedRoute.current;
 +    const trigger = openerId.current;
 +    const focused = document.activeElement;
@@ -334,7 +336,7 @@ index 0000000..0b3e683
 +    setOpen(false);
 +    cancelAnimationFrame(focusFrame.current);
 +    focusFrame.current = requestAnimationFrame(() => {
-+      if (activeRoute.current !== route && activeRoute.current !== destination) return;
++      if (activeRoute.current !== origin && activeRoute.current.route !== destination) return;
 +      if (document.activeElement !== document.body && document.activeElement !== focused) return;
 +      const opener = trigger ? document.getElementById(trigger) : null;
 +      const group = opener?.closest("details");
@@ -348,19 +350,25 @@ index 0000000..0b3e683
 +  const [editing, setEditing] = useState<PlanEdit | null>(null);
 +  if (previousRoute !== route) {
 +    setPreviousRoute(route);
-+    activeRoute.current = route;
 +    // An intentional selection already updated the panel; a late URL commit must
 +    // preserve both its opener and any keyboard close since the selection.
 +    if (intendedRoute.current !== route) {
-+      openerId.current = undefined;
 +      setOpen(explicit);
 +      setSelected(target);
 +      setRunId(targetRun);
 +      setEditing(null);
 +      setSection("plan");
 +    }
-+    intendedRoute.current = undefined;
 +  }
++  // The dialog can receive Escape while React is preparing the next URL. Only a
++  // committed route may invalidate the opener or consume the pending selection.
++  useLayoutEffect(() => {
++    if (activeRoute.current.route !== route) {
++      activeRoute.current = { chatId, route };
++      if (intendedRoute.current !== route) openerId.current = undefined;
++      intendedRoute.current = undefined;
++    }
++  }, [chatId, route]);
 +
 +  const state = useQuery({
 +    queryKey,
@@ -423,9 +431,9 @@ index 0000000..0b3e683
 +  }
 +
 +  function chooseProject(id: string, nextRun?: string, writeUrl = explicit) {
-+    if (activeRoute.current !== route) return;
++    if (activeRoute.current.chatId !== chatId) return;
 +    const destination = JSON.stringify([chatId, id, nextRun]);
-+    if (writeUrl && destination !== route) {
++    if (writeUrl && destination !== (intendedRoute.current ?? activeRoute.current.route)) {
 +      intendedRoute.current = destination;
 +      const next = new URLSearchParams(params);
 +      next.set("project", id);
@@ -499,7 +507,7 @@ index 0000000..0b3e683
 +          !followUp && projectId
 +            ? next?.projects.find(({ id }) => id === projectId)
 +            : next?.projects[0];
-+        if (nextProject) chooseProject(nextProject.id);
++        if (nextProject && activeRoute.current.route === route) chooseProject(nextProject.id);
 +      },
 +    });
 +  }
@@ -509,7 +517,7 @@ index 0000000..0b3e683
 +      { action: "send", project_id: current.id, revision: current.revision },
 +      {
 +        onSuccess: () => {
-+          if (mobile) close();
++          if (mobile && activeRoute.current.route === route) close();
 +        },
 +      },
 +    );
@@ -632,7 +640,7 @@ index 0000000..0b3e683
 +                        project_id: project.id,
 +                        intake,
 +                      });
-+                      if (next?.intake_receipt) chooseProject(project.id);
++                      if (next?.intake_receipt && activeRoute.current.route === route) chooseProject(project.id);
 +                      return next?.intake_receipt;
 +                    }}
 +                  />
@@ -718,7 +726,7 @@ index 0000000..0b3e683
 +                              })
 +                            }
 +                            onReview={() => {
-+                              if (mobile) close();
++                              if (mobile && activeRoute.current.route === route) close();
 +                            }}
 +                            onTakeover={() =>
 +                              act({

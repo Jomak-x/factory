@@ -156,9 +156,10 @@ diff --git a/web/src/extensions/ExtensionViewHost.tsx b/web/src/extensions/Exten
              if (!withinBudget) {
 diff --git a/web/src/extensions/services/factoryBoard.ts b/web/src/extensions/services/factoryBoard.ts
 new file mode 100644
+index 0000000..bad6e03
 --- /dev/null
 +++ b/web/src/extensions/services/factoryBoard.ts
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,68 @@
 +import { authenticatedFetch } from "@/lib/identity";
 +import { ExtensionHostServiceError } from "./errors";
 +
@@ -171,6 +172,15 @@ new file mode 100644
 +const VIEWS = new Set(["overview", "projects", "runs", "replay", "health"]);
 +const isObject = (value: unknown): value is Record<string, unknown> =>
 +  typeof value === "object" && value !== null && !Array.isArray(value);
++
++export class FactoryBoardRequestError extends ExtensionHostServiceError {
++  readonly status: number;
++
++  constructor(status: number, message: string) {
++    super("HostError", message);
++    this.status = status;
++  }
++}
 +
 +function boardLocation(): { search: string } {
 +  const search = new URLSearchParams(window.location.search);
@@ -207,7 +217,7 @@ new file mode 100644
 +    const message = isObject(data) && typeof data.detail === "string"
 +      ? data.detail
 +      : `Factory board request failed (${response.status})`;
-+    throw new ExtensionHostServiceError("HostError", message.slice(0, 512));
++    throw new FactoryBoardRequestError(response.status, message.slice(0, 512));
 +  }
 +  if (input.operation === "getRun" && isObject(data) && isObject(data.run) && isObject(data.run.pr)) {
 +    const url = data.run.pr.url;

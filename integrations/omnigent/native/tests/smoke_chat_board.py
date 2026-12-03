@@ -470,6 +470,105 @@ def check_board_write_navigation(context, origin, pinned):
         page.close()
 
 
+def check_reply_on_snapshot_error(context, source, task_title):
+    page = context.new_page()
+    thread_path = f"/v1/extensions/factory-chat/{source}/board"
+    outer_status = None
+    held = []
+    sent = []
+    hold_reply = False
+
+    def board_snapshot(route):
+        if route.request.post_data_json["operation"] == "state" and outer_status:
+            route.fulfill(status=outer_status, json={"detail": f"Fixture snapshot {outer_status}"})
+        else:
+            route.continue_()
+
+    def reply_request(route):
+        data = route.request.post_data_json
+        if data["action"] == "reply":
+            sent.append(data)
+            if hold_reply:
+                held.append((route, route.fetch()))
+                return
+        route.continue_()
+
+    try:
+        page.route("**/v1/extensions/factory-board", board_snapshot)
+        page.route("**" + thread_path, reply_request)
+        page.goto(f"/extensions/jomak.factory-board/home?chat={source}")
+        surface = page.get_by_test_id("factory-board-surface")
+        row = surface.get_by_role("button", name=re.compile(re.escape(task_title) + r".*Complete"))
+        detail = page.get_by_role("dialog", name="Task detail")
+        note = detail.get_by_role("textbox", name="Reply to task")
+        verified = surface.get_by_text(re.compile(r"^Verified commit [0-9a-f]{40}$"))
+        retry = surface.get_by_role("button", name="Retry refresh")
+
+        def outage(status):
+            nonlocal outer_status
+            outer_status = status
+            expect(surface.get_by_role("alert")).to_contain_text(f"Fixture snapshot {status}", timeout=12_000)
+            expect(detail).to_have_count(0)
+            expect(verified).to_have_count(0)
+
+        def recover():
+            nonlocal outer_status
+            outer_status = None
+            retry.click()
+            expect(verified).to_be_visible(timeout=12_000)
+            row.click()
+
+        expect(verified).to_be_visible(timeout=15_000)
+        row.click()
+        note.fill("Keep this reply")
+        outage(503)
+        recover()
+        expect(note).to_have_value("Keep this reply")
+
+        # An acknowledged write clears only its submitted revision across an unmount.
+        button = detail.get_by_role("button", name="Reply", exact=True)
+        hold_reply = True
+        button.click()
+        expect(detail.get_by_role("button", name="Loading Reply", exact=True)).to_be_disabled()
+        outage(503)
+        assert len(held) == 1 and held[0][1].ok
+        reply_route, saved = held.pop()
+        hold_reply = False
+        reply_route.fulfill(response=saved)
+        recover()
+        expect(note).to_have_value("")
+        expect(detail.get_by_text("Keep this reply", exact=True)).to_have_count(1)
+
+        # A lost acknowledgement leaves the draft retryable with its original key.
+        note.fill("Retry with the same request key")
+        hold_reply = True
+        button.click()
+        expect(detail.get_by_role("button", name="Loading Reply", exact=True)).to_be_disabled()
+        outage(503)
+        assert len(held) == 1 and held[0][1].ok
+        reply_route, _ = held.pop()
+        hold_reply = False
+        reply_route.fulfill(status=502, json={"detail": "Fixture lost acknowledgement"})
+        recover()
+        expect(note).to_have_value("Retry with the same request key")
+        button.click()
+        expect(note).to_have_value("")
+        assert sent[-1]["request_id"] == sent[-2]["request_id"]
+        expect(detail.get_by_text("Retry with the same request key", exact=True)).to_have_count(1)
+
+        note.fill("Discard after owner denial")
+        outage(403)
+        outer_status = 503
+        retry.click()
+        outage(503)
+        recover()
+        expect(note).to_have_value("")
+    finally:
+        for route, _ in held:
+            route.abort()
+        page.close()
+
+
 def check_source_selection_across_poll(context, origin, source, task_title, output):
     page = context.new_page()
     try:
@@ -535,7 +634,7 @@ def check_source_selection_across_poll(context, origin, source, task_title, outp
         page.close()
 
 
-def smoke(checkout, output):
+def smoke(checkout, output, *, poll_draft_only=False):
     output.mkdir(parents=True, exist_ok=True)
     factory_port, host_port = free_port(), free_port()
     origin = f"http://127.0.0.1:{host_port}"
@@ -596,10 +695,11 @@ def smoke(checkout, output):
             request = context.request
             sign_in = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert sign_in.ok, sign_in.status
-            check_pending_replies(context, origin)
-            check_board_write_navigation(context, origin, pinned)
-            check_queue_dependencies(context, root / "queue-cases", output)
-            check_standalone_controls(context, root / "standalone-cases")
+            if not poll_draft_only:
+                check_pending_replies(context, origin)
+                check_board_write_navigation(context, origin, pinned)
+                check_queue_dependencies(context, root / "queue-cases", output)
+                check_standalone_controls(context, root / "standalone-cases")
             source = chat(request, origin, "Order totals collaboration")
             page = context.new_page()
             page.goto(f"/c/{source}")
@@ -638,6 +738,11 @@ def smoke(checkout, output):
             run = receipt(request, origin, source)["tasks"][0]["run"]
             assert proof["tasks"][0]["candidate"] == run["pr"]["commit"]
             assert run["pr"]["commit"] == run["candidate_sha"]
+            check_reply_on_snapshot_error(context, source, title)
+            if poll_draft_only:
+                browser.close()
+                print("Verified draft retention, request identity and proof withdrawal after Board poll failures.")
+                return
             check_source_selection_across_poll(context, origin, source, title, output)
 
             board.get_by_role("button", name="Investigate", exact=True).click()
@@ -724,5 +829,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--output", type=Path, default=Path("/tmp/factory-chat-board"))
+    parser.add_argument("--poll-draft-only", action="store_true")
     args = parser.parse_args()
-    smoke(args.checkout.resolve(), args.output.resolve())
+    smoke(args.checkout.resolve(), args.output.resolve(), poll_draft_only=args.poll_draft_only)

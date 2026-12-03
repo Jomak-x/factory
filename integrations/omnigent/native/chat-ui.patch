@@ -1407,10 +1407,10 @@ index 0000000..4b4aee1
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..e3155fd
+index 0000000..0fca9d0
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,803 @@
+@@ -0,0 +1,826 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent } from "react";
@@ -1520,6 +1520,8 @@ index 0000000..e3155fd
 +    }
 +  | { action: "approve_finding"; swarm_id: string; finding_id: string };
 +
++type BoardWriteResult = { task?: BoardTask; swarm?: Investigation; project_id?: string };
++
 +async function boardRequest(
 +  chatId: string,
 +  body: { action: "state"; task_id?: string },
@@ -1529,7 +1531,7 @@ index 0000000..e3155fd
 +  chatId: string,
 +  body: Exclude<BoardAction, { action: "state" }>,
 +  signal?: AbortSignal,
-+): Promise<{ task?: BoardTask; swarm?: Investigation; project_id?: string }>;
++): Promise<BoardWriteResult>;
 +async function boardRequest(chatId: string, body: BoardAction, signal?: AbortSignal) {
 +  const response = await authenticatedFetch(
 +    `/v1/extensions/factory-chat/${encodeURIComponent(chatId)}/board`,
@@ -1872,11 +1874,33 @@ index 0000000..e3155fd
 +  // A row can move between groups while its dialog is open.
 +  const openerId = useRef<string | null>(null);
 +  const focusedRowId = useRef<string | null>(null);
++  const interaction = useRef(0);
++
++  function markInteraction() {
++    interaction.current += 1;
++  }
++
++  function selectTask(id?: string) {
++    markInteraction();
++    setSelected(id);
++  }
++
++  function toggleForm(next: "task" | "investigation") {
++    markInteraction();
++    setForm((current) => current === next ? null : next);
++  }
++
++  function ifStillCurrent(effect: (result: BoardWriteResult) => void) {
++    const submitted = interaction.current;
++    return (result: BoardWriteResult) => {
++      if (interaction.current === submitted) effect(result);
++    };
++  }
 +
 +  function openDetail(id: string | undefined, triggerId: string) {
 +    if (!id) return;
 +    openerId.current = triggerId;
-+    setSelected(id);
++    selectTask(id);
 +  }
 +
 +  function restoreDetailFocus() {
@@ -1946,9 +1970,9 @@ index 0000000..e3155fd
 +    mutation.mutate(
 +      { action: "stage_task", task_id: selectedTask.id },
 +      {
-+        onSuccess: (result) => {
++        onSuccess: ifStillCurrent((result) => {
 +          if (result.project_id) onOpenPlan?.(result.project_id);
-+        },
++        }),
 +      },
 +    );
 +  }
@@ -1976,7 +2000,7 @@ index 0000000..e3155fd
 +          key={selected}
 +          thread={thread.data.thread}
 +          tasks={tasks}
-+          openTask={setSelected}
++          openTask={selectTask}
 +          openPlan={canPlan && onOpenPlan ? openSelectedPlan : undefined}
 +          staging={mutation.isPending && mutation.variables?.action === "stage_task"}
 +          replying={mutation.isPending}
@@ -1990,6 +2014,7 @@ index 0000000..e3155fd
 +      id={boardId}
 +      tabIndex={-1}
 +      className="min-w-0 space-y-3"
++      onChangeCapture={markInteraction}
 +      aria-label="Collaboration board"
 +    >
 +      <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2001,7 +2026,7 @@ index 0000000..e3155fd
 +            size="sm"
 +            id={createId}
 +            aria-expanded={form === "task"}
-+            onClick={() => setForm((current) => (current === "task" ? null : "task"))}
++            onClick={() => toggleForm("task")}
 +          >
 +            <ListTodoIcon className="size-3.5" aria-hidden /> New task
 +          </Button>
@@ -2010,9 +2035,7 @@ index 0000000..e3155fd
 +            variant="ghost"
 +            size="sm"
 +            aria-expanded={form === "investigation"}
-+            onClick={() =>
-+              setForm((current) => (current === "investigation" ? null : "investigation"))
-+            }
++            onClick={() => toggleForm("investigation")}
 +          >
 +            <SearchIcon className="size-3.5" aria-hidden /> Investigate
 +          </Button>
@@ -2042,10 +2065,10 @@ index 0000000..e3155fd
 +          pending={mutation.isPending}
 +          submit={(action) =>
 +            mutation.mutate(action, {
-+              onSuccess: (result) => {
++              onSuccess: ifStillCurrent((result) => {
 +                openDetail(result.task?.id, createId);
 +                setForm(null);
-+              },
++              }),
 +            })
 +          }
 +        />
@@ -2054,7 +2077,7 @@ index 0000000..e3155fd
 +        <InvestigationForm
 +          baseCommit={baseCommit}
 +          pending={mutation.isPending}
-+          submit={(action) => mutation.mutate(action, { onSuccess: () => setForm(null) })}
++          submit={(action) => mutation.mutate(action, { onSuccess: ifStillCurrent(() => setForm(null)) })}
 +        />
 +      )}
 +      {board.isPending && (
@@ -2087,7 +2110,7 @@ index 0000000..e3155fd
 +                      className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2.5 text-left text-ui hover:bg-muted/60 focus-visible:outline-ring aria-expanded:bg-muted"
 +                      onClick={(event) => {
 +                        if (selected === task.id) {
-+                          setSelected(undefined);
++                          selectTask(undefined);
 +                          openerId.current = null;
 +                        } else {
 +                          openDetail(task.id, event.currentTarget.id);
@@ -2118,7 +2141,7 @@ index 0000000..e3155fd
 +          title="Task detail"
 +          open={!!selected}
 +          onClose={() => {
-+            setSelected(undefined);
++            selectTask(undefined);
 +            restoreDetailFocus();
 +          }}
 +        >
@@ -2128,7 +2151,7 @@ index 0000000..e3155fd
 +        <Dialog
 +          open={!!selected}
 +          onOpenChange={(open) => {
-+            if (!open) setSelected(undefined);
++            if (!open) selectTask(undefined);
 +          }}
 +        >
 +          <DialogContent
@@ -2193,7 +2216,7 @@ index 0000000..e3155fd
 +                      }
 +                      mutation.mutate(
 +                        { action: "approve_finding", swarm_id: swarm.id, finding_id: finding.id },
-+                        { onSuccess: (result) => openDetail(result.task?.id, triggerId) },
++                        { onSuccess: ifStillCurrent((result) => openDetail(result.task?.id, triggerId)) },
 +                      );
 +                    }}
 +                  >

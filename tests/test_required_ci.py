@@ -900,6 +900,43 @@ class RequiredCILifecycleTests(TestCase):
         self.assertNotEqual(self.run_row()["pr"]["ci"], "passed")
         self.assertFalse(any(e["kind"] == "ci_ready" for e in self.controller.detail(self.run_row()["id"])["events"]))
 
+    def test_external_merge_keeps_ci_when_the_verified_base_is_confirmed(self):
+        self.approve()
+        self.sync()
+        draft = self.run_row()
+        self.assertEqual((draft["state"], draft["pr"]["ci"]), ("draft", "passed"))
+        self.forge.pull.update(merged=True, state="closed", merge_commit_sha=draft["candidate_sha"])
+        self.sync()
+        run = self.run_row()
+        self.assertEqual((run["state"], run["pr"]["base_sha"], run["pr"]["ci"]), ("merged", self.base, "passed"))
+        self.assertEqual(run["pr"]["ci_checks"], draft["pr"]["ci_checks"])
+
+    def test_external_merge_on_a_changed_base_keeps_only_historical_ci_proof(self):
+        self.approve()
+        self.sync()
+        draft = self.run_row()
+        self.assertEqual((draft["state"], draft["pr"]["ci"]), ("draft", "passed"))
+        work = self.root / "external-merge"
+        git(self.root, "clone", str(self.forge.bare), str(work))
+        (work / "upstream.txt").write_text("Independent update to main\n")
+        git(work, "add", "upstream.txt")
+        git(work, "commit", "-m", "Advance main")
+        git(work, "merge", "--no-ff", "-m", "Merge the draft externally", "origin/" + draft["pr"]["head"])
+        merged = git(work, "rev-parse", "HEAD")
+        git(work, "push", "origin", "HEAD:main")
+        self.forge.pull.update(merged=True, state="closed", merge_commit_sha=merged)
+
+        self.sync()
+        run = self.run_row()
+        self.assertEqual((run["state"], run["pr"]["base_sha"]), ("merged", merged))
+        self.assertEqual(run["pr"]["commit"], draft["candidate_sha"])
+        self.assertNotEqual(run["pr"]["ci"], "passed")
+        self.assertFalse(run["pr"].get("ci_checks"))
+        events = self.controller.detail(run["id"])["events"]
+        ready, = [event["data"] for event in events if event["kind"] == "ci_ready"]
+        self.assertEqual((ready["base_sha"], ready["candidate_sha"]), (self.base, draft["candidate_sha"]))
+        self.assertEqual(ready["ci_checks"], draft["pr"]["ci_checks"])
+
     def test_pinned_required_identity_survives_config_change(self):
         self.approve()
         self.live.required_ci_checks = []

@@ -1800,8 +1800,9 @@ class Controller:
                     if receipt["state"] != "merged" or receipt["ci"] == "stale" or receipt.get("commit") != run["candidate_sha"]:
                         self.sync_required_ci(run, project, receipt, active_only=active_only)
                         return {"id": run_id}
-                    # An external merge is recorded independently of CI. Retain prior proof only for this exact head.
-                    if run["state"] == "draft" and run["pr"]["ci"] == "passed":
+                    # Keep prior checks current only when the merged receipt confirms the verified pair.
+                    if (run["state"] == "draft" and run["pr"]["ci"] == "passed"
+                            and receipt.get("base_sha") == run["base_sha"] == run["pr"].get("base_sha")):
                         receipt.update(ci="passed", ci_checks=run["pr"]["ci_checks"])
                 merged = receipt["state"] == "merged"
                 if (

@@ -1,11 +1,13 @@
 """Local deployment checks and stopped data backups for a single controller."""
 import argparse
-from contextlib import closing
 import fcntl
 import json
 import os
 from pathlib import Path
+import posixpath
 import sqlite3
+import subprocess
+import sys
 import tarfile
 import tempfile
 from urllib.parse import quote
@@ -13,6 +15,13 @@ from urllib.parse import quote
 from factory.gitops import execute, git
 from factory.live import FactoryLive, GitHubApp, sha
 from factory.profiles import Profiles
+from factory.sqlite_snapshot import read_stopped_database
+
+
+ARCHIVE_ROOT = "factory-data"
+TRANSIENT_MEMBERS = {f"{ARCHIVE_ROOT}/controller.lock", f"{ARCHIVE_ROOT}/factory.sqlite3-shm"}
+DIRTY_BACKUP = ("Factory data has an unclean or unverified worker runtime. Reopen it on the original "
+                "runtime and data path, then stop Factory cleanly before moving the data.")
 
 
 def require_image(docker, image):
@@ -136,15 +145,144 @@ def preflight(config_path, data, check_github=False, *, check_account=None):
         print("Single-repository GitHub App installation and read-only base branch access passed")
 
 
+def archive_path(name):
+    parts = name.split("/")
+    if parts[0] != ARCHIVE_ROOT or any(part in ("", ".", "..") for part in parts):
+        raise ValueError("Factory archive entries must stay inside factory-data")
+
+
+def validate_member(member):
+    archive_path(member.name)
+    if member.issym():
+        archive_path(posixpath.normpath(posixpath.join(posixpath.dirname(member.name), member.linkname)))
+    elif member.islnk():
+        archive_path(member.linkname)
+    elif not member.isdir() and not member.isfile():
+        raise ValueError("Factory archives can contain only directories, regular files and internal links")
+    return member
+
+
+def validate_members(members):
+    entries = {}
+    for member in members:
+        validate_member(member)
+        if member.name in entries:
+            raise ValueError("Factory archive contains a duplicate entry")
+        entries[member.name] = member
+    if ARCHIVE_ROOT not in entries or not entries[ARCHIVE_ROOT].isdir():
+        raise ValueError("Factory archive needs a real factory-data root directory")
+    for member in members:
+        parent = posixpath.dirname(member.name)
+        while parent:
+            if parent in entries and not entries[parent].isdir():
+                raise ValueError("Factory archive entry traverses a non-directory")
+            parent = posixpath.dirname(parent)
+        if member.islnk() and (member.linkname not in entries or not entries[member.linkname].isfile()):
+            raise ValueError("Factory archive hard links must reference an archived regular file")
+
+
+def validate_links(data):
+    root = data.resolve()
+    for directory, subdirs, files in os.walk(root):
+        for name in (*subdirs, *files):
+            path = Path(directory) / name
+            if path.is_symlink() and (Path(os.readlink(path)).is_absolute() or not path.resolve().is_relative_to(root)):
+                raise ValueError("Factory data contains a symbolic link outside its portable root")
+
+
+def read_backup_database(connection):
+    if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+        raise RuntimeError("The Factory SQLite integrity check failed")
+    tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"projects", "runs", "events"} <= tables:
+        raise ValueError("The database does not contain the Factory tables")
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(runs)")}
+    if "state" not in columns:
+        raise ValueError("The database does not contain Factory run state")
+    commits = set()
+    needs_repository = False
+    for column in ("base_sha", "candidate_sha"):
+        if column in columns:
+            for (commit,) in connection.execute(f"""SELECT DISTINCT {column} FROM runs
+                WHERE state NOT IN ('merged','cancelled') AND {column} IS NOT NULL"""):
+                commits.add(sha(commit))
+            pinned = connection.execute(f"SELECT 1 FROM runs WHERE {column} IS NOT NULL LIMIT 1").fetchone()
+            needs_repository |= pinned is not None
+    project_columns = {row[1] for row in connection.execute("PRAGMA table_info(projects)")}
+    if "chat_snapshot" in project_columns:
+        for (commit,) in connection.execute("""SELECT DISTINCT json_extract(chat_snapshot,'$.base_sha') FROM projects
+            WHERE json_extract(chat_snapshot,'$.base_sha') IS NOT NULL"""):
+            commits.add(sha(commit))
+    event_columns = {row[1] for row in connection.execute("PRAGMA table_info(events)")}
+    if "kind" in event_columns:
+        needs_repository |= connection.execute("""SELECT 1 FROM events
+            WHERE kind IN ('pinned','candidate','verification','takeover_saved','taken_over','account_pause','publish_intent')
+            LIMIT 1""").fetchone() is not None
+    runtime_columns = {row[1] for row in connection.execute("PRAGMA table_info(worker_runtime)")}
+    runtime = (connection.execute("SELECT clean FROM worker_runtime WHERE id=1").fetchone()
+               if {"id", "clean"} <= runtime_columns else None)
+    needs_repository |= bool(commits)
+    if runtime is not None:
+        return commits, needs_repository, runtime != (1,)
+    fence = " OR worker_fence IS NOT NULL" if "worker_fence" in columns else ""
+    interrupted = connection.execute(f"""SELECT 1 FROM runs
+        WHERE state IN ('build','verify','review','publish','stopping'){fence} LIMIT 1""").fetchone()
+    return commits, needs_repository, interrupted is not None
+
+
+def validate_repository(mirror, commits):
+    dot_git = mirror / ".git"
+    git_dir = dot_git if dot_git.exists() or dot_git.is_symlink() else mirror
+    directories = [git_dir, git_dir / "objects", git_dir / "refs"]
+    if (any(path.is_symlink() or not path.is_dir() for path in directories)
+            or any(path.is_symlink() or not path.is_file() for path in (git_dir / "HEAD", git_dir / "config"))):
+        raise ValueError("Factory evidence needs a self-contained bare or demo Git repository")
+    objects = git_dir / "objects"
+    dependencies = (git_dir / "commondir", git_dir / "shallow", objects / "info/alternates",
+                    objects / "info/http-alternates", *objects.glob("pack/*.promisor"))
+    if any(path.exists() or path.is_symlink() for path in dependencies):
+        raise ValueError("Factory Git evidence cannot use alternates, linked worktrees or partial mirrors")
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1",
+           "GIT_NO_REPLACE_OBJECTS": "1"}
+    location = f"--git-dir={git_dir}"
+    config = ["git", location, "config", "--local", "--no-includes"]
+    code, _ = execute([*config, "--name-only", "--get-regexp",
+                       r"^(core\.worktree|extensions\.partialclone|include\.path|includeif\..*\.path)$"],
+                      cwd=mirror, env=env)
+    if code != 1:
+        raise ValueError("Factory Git evidence cannot use external config or partial mirrors")
+    promisor = subprocess.run([*config, "--type=bool", "--get-regexp", r"^remote\..*\.promisor$"],
+                              text=True, capture_output=True, cwd=mirror, env=env, timeout=60)
+    if promisor.returncode not in (0, 1) or any(not line.endswith(" false") for line in promisor.stdout.splitlines()):
+        raise ValueError("Factory Git evidence cannot use partial mirrors")
+    git(mirror, location, "fsck", "--no-dangling", env=env)
+    if commits:
+        expected = sorted(commits)
+        result = subprocess.run(["git", location, "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                                input="\n".join(expected) + "\n", text=True, capture_output=True,
+                                cwd=mirror, env=env, timeout=60)
+        if result.returncode or result.stdout.splitlines() != [f"{commit} commit" for commit in expected]:
+            raise ValueError("Factory Git evidence is missing an exact commit needed to resume a run")
+
+
 def validate_data(data):
     db_path = data / "factory.sqlite3"
     mirror = data / "repository"
-    if not db_path.is_file() or not mirror.is_dir():
-        raise ValueError("The data directory does not contain a Factory database and Git evidence")
-    with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as connection:
-        if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-            raise RuntimeError("The Factory SQLite integrity check failed")
-    git(mirror, "fsck", "--no-dangling")
+    if db_path.is_symlink() or not db_path.is_file():
+        raise ValueError("Factory data needs a real factory.sqlite3 database file")
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = db_path.with_name(db_path.name + suffix)
+        if sidecar.is_symlink() or (sidecar.exists() and not sidecar.is_file()):
+            raise ValueError("Factory SQLite sidecars must be regular files")
+    validate_links(data)
+    with read_stopped_database(db_path) as connection:
+        commits, needs_repository, dirty = read_backup_database(connection)
+    if mirror.is_symlink() or ((mirror.exists() or needs_repository) and not mirror.is_dir()):
+        raise ValueError("Factory data needs a real repository directory for its Git evidence")
+    if mirror.is_dir():
+        validate_repository(mirror, commits)
+    return dirty
 
 
 def backup(data, archive):
@@ -153,22 +291,27 @@ def backup(data, archive):
         raise ValueError("Place the backup outside the active data directory")
     if archive.exists() or archive.is_symlink():
         raise FileExistsError("The backup destination already exists")
-    with (data / "controller.lock").open("a") as lock:
+    lock_path = data / "controller.lock"
+    if lock_path.is_symlink() or (lock_path.exists() and not lock_path.is_file()):
+        raise ValueError("Factory controller lock must be a regular file")
+    with lock_path.open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("Stop the Factory controller before creating a backup") from None
-        validate_data(data)
+        dirty = validate_data(data)
         with tempfile.NamedTemporaryFile(dir=archive.parent, prefix=".factory-backup-", suffix=".tar.gz") as temporary:
             os.chmod(temporary.name, 0o600)
             with tarfile.open(fileobj=temporary, mode="w:gz") as bundle:
-                bundle.add(data, arcname="factory-data", filter=lambda entry: (
-                    None if entry.name == "factory-data/controller.lock" else entry
+                bundle.add(data, arcname=ARCHIVE_ROOT, filter=lambda entry: (
+                    None if entry.name in TRANSIENT_MEMBERS else validate_member(entry)
                 ))
             temporary.flush()
             os.fsync(temporary.fileno())
             os.link(temporary.name, archive)
     print(f"Backed up Factory data to {archive}")
+    if dirty:
+        print(DIRTY_BACKUP, file=sys.stderr)
 
 
 def restore(archive, data):
@@ -176,18 +319,14 @@ def restore(archive, data):
     if destination.exists() or destination.is_symlink():
         raise FileExistsError("Restore to a new directory that does not exist")
     with tempfile.TemporaryDirectory(prefix=".factory-restore-", dir=destination.parent) as temporary:
-        staged = Path(temporary) / "factory-data"
-        # The data filter blocks path escapes, unsafe special files, and external symlinks.
+        staged = Path(temporary) / ARCHIVE_ROOT
         with tarfile.open(archive, "r:gz") as bundle:
             members = bundle.getmembers()
-            if not members or any(
-                entry.name != "factory-data" and not entry.name.startswith("factory-data/")
-                for entry in members
-            ):
-                raise ValueError("This is not a Factory backup archive")
-            bundle.extractall(temporary, members=members, filter="data")
+            validate_members(members)
+            retained = [member for member in members if member.name not in TRANSIENT_MEMBERS]
+            bundle.extractall(temporary, members=retained, filter="data")
         staged.chmod(0o700)
-        validate_data(staged)
+        dirty = validate_data(staged)
         destination.mkdir(mode=0o700)
         try:
             staged.rename(destination)
@@ -196,6 +335,8 @@ def restore(archive, data):
                 destination.rmdir()
             raise
     print(f"Restored verified Factory data to {destination}")
+    if dirty:
+        print(DIRTY_BACKUP, file=sys.stderr)
 
 
 def main():
@@ -223,7 +364,7 @@ def main():
             backup(args.data, args.archive)
         else:
             restore(args.archive, args.data)
-    except (RuntimeError, ValueError, OSError, KeyError, tarfile.TarError, sqlite3.Error) as error:
+    except (RuntimeError, ValueError, OSError, KeyError, subprocess.TimeoutExpired, tarfile.TarError, sqlite3.Error) as error:
         parser.exit(1, f"Factory {args.action} failed: {error}\n")
 
 

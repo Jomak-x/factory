@@ -115,4 +115,6 @@ systemctl --user stop factory
 systemctl --user start factory
 ```
 
-Restore to a new path with `python -m deploy.manage restore --data /new/path --archive /path/to/backup.tar.gz`. The helper validates the archive and checks the restored Git and SQLite data before putting it in place. Point the stopped service's `FACTORY_DATA` at that path and start it. Keep the old directory until the restored dashboard and target project evidence are verified.
+Use a cleanly stopped controller for a portable backup. Backup and restore warn if the saved worker runtime is unclean or unverified. Keep that archive for recovery or inspection. Reopen the original data on its original runtime and path, stop Factory cleanly, and take a new backup before moving it.
+
+Restore to a new path with `python -m deploy.manage restore --data /new/path --archive /path/to/backup.tar.gz`. The helper validates SQLite, verifies that the Git repository is self-contained, and checks that resumable runs still have their exact commits. Point the stopped service's `FACTORY_DATA` at that path and start it. Keep the old directory until the restored dashboard and target project evidence are verified.

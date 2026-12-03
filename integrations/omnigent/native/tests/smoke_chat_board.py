@@ -277,6 +277,199 @@ def check_moving_task_focus(page, request, origin, source, title, output, viewpo
         page.unroute("**" + url, without_row)
 
 
+def check_pending_replies(context, origin):
+    source = chat(context.request, origin, "Pending board replies")
+    api = f"/v1/extensions/factory-chat/{source}/board"
+    titles = ["First reply task", "Second reply task"]
+    for title in titles:
+        created = context.request.post(api, headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"},
+            data={"action": "create", "title": title, "description": "Check reply delivery.", "depends": []})
+        assert created.ok, created.status
+
+    page = context.new_page()
+    held = []
+    requests = []
+    hold = False
+
+    def intercept(route):
+        body = route.request.post_data_json
+        if body["action"] == "reply":
+            requests.append(body["request_id"])
+            if hold:
+                held.append(route)
+                return
+        route.continue_()
+
+    try:
+        page.route("**" + api, intercept)
+        page.goto("/extensions/jomak.factory-board/home?chat=" + source)
+        surface = page.get_by_test_id("factory-board-surface")
+        surface.get_by_role("button", name=re.compile(titles[0])).click()
+        thread = page.get_by_label("Task thread")
+        editor = thread.get_by_role("textbox", name="Reply to task")
+        send = thread.locator('button[type="submit"]')
+
+        def held_send(text):
+            nonlocal hold
+            editor.fill(text)
+            hold = True
+            with page.expect_request(lambda req: req.url.endswith(api) and req.post_data_json["action"] == "reply"):
+                send.click()
+            expect(send).to_be_disabled()
+
+        def release(fail=False):
+            nonlocal hold
+            hold = False
+            route = held.pop()
+            response = route.fetch()
+            assert response.ok, response.status
+            if fail:
+                # The controller accepted the note, but the client could not confirm delivery.
+                route.fulfill(status=503, json={"detail": "Reply confirmation unavailable"})
+            else:
+                route.fulfill(response=response)
+
+        held_send("First reply")
+        editor.fill("Second reply")
+        release()
+        expect(thread.get_by_text("First reply", exact=True)).to_be_visible()
+        expect(editor).to_have_value("Second reply")
+        send.click()
+        expect(thread.get_by_text("Second reply", exact=True)).to_be_visible()
+        expect(editor).to_have_value("")
+
+        held_send("Deliberately repeated reply")
+        editor.fill("Editing")
+        editor.fill("Deliberately repeated reply")
+        release()
+        expect(send).to_be_enabled()
+        expect(editor).to_have_value("Deliberately repeated reply")
+        send.click()
+        expect(thread.get_by_text("Deliberately repeated reply", exact=True)).to_have_count(2)
+        expect(editor).to_have_value("")
+        assert requests[-2] != requests[-1]
+
+        held_send("Retry once")
+        release(fail=True)
+        expect(surface.get_by_text("Reply confirmation unavailable", exact=True)).to_be_visible()
+        expect(editor).to_have_value("Retry once")
+        send.click()
+        expect(editor).to_have_value("")
+        expect(thread.get_by_text("Retry once", exact=True)).to_have_count(1)
+        assert requests[-2] == requests[-1]
+
+        held_send("Still belongs to the first task")
+        page.keyboard.press("Escape")
+        surface.get_by_role("button", name=re.compile(titles[1])).click()
+        expect(thread.get_by_role("heading", name=titles[1], exact=True)).to_be_visible()
+        editor.fill("Unsent on the second task")
+        release()
+        expect(send).to_be_enabled()
+        expect(editor).to_have_value("Unsent on the second task")
+        send.click()
+        expect(thread.get_by_text("Unsent on the second task", exact=True)).to_be_visible()
+        expect(editor).to_have_value("")
+    finally:
+        page.close()
+
+
+def check_board_write_navigation(context, origin, pinned):
+    source = chat(context.request, origin, "Pending board forms")
+    api = f"/v1/extensions/factory-chat/{source}/board"
+    page = context.new_page()
+
+    @contextlib.contextmanager
+    def delay(action):
+        held = []
+        def intercept(route):
+            if route.request.post_data_json["action"] == action and not held:
+                held.append(route)
+            else:
+                route.continue_()
+        page.route("**" + api, intercept)
+        try:
+            yield
+            assert len(held) == 1, action
+            response = held[0].fetch()
+            assert response.ok, (action, response.status)
+            held[0].fulfill(response=response)
+        finally:
+            page.unroute("**" + api, intercept)
+
+    try:
+        path = "/extensions/jomak.factory-board/home?chat=" + source
+        page.goto(path)
+        board = page.get_by_role("region", name="Collaboration board")
+        new = board.get_by_role("button", name="New task", exact=True)
+        investigate = board.get_by_role("button", name="Investigate", exact=True)
+        title = board.get_by_label("Task title")
+        description = board.get_by_label("What should be investigated?")
+        create = board.locator('form button[type="submit"]')
+        thread = page.get_by_label("Task thread")
+        dialog = page.get_by_role("dialog", name="Task detail")
+        new.click()
+        title.fill("First saved task")
+        description.fill("Original description")
+        with delay("create"):
+            create.click()
+            title.fill("Revised task")
+            description.fill("Revised description")
+        expect(create).to_be_enabled()
+        expect(title).to_have_value("Revised task")
+        expect(description).to_have_value("Revised description")
+        expect(dialog).to_have_count(0)
+        create.click()
+        expect(thread.get_by_role("heading", name="Revised task")).to_be_visible()
+        page.keyboard.press("Escape")
+
+        first = board.get_by_role("button", name=re.compile("^First saved task"))
+        revised = board.get_by_role("button", name=re.compile("^Revised task"))
+        first.click()
+        with delay("stage_task"):
+            thread.get_by_role("button", name="Plan in this chat").click()
+            page.keyboard.press("Escape")
+            revised.click()
+            thread.get_by_label("Reply to task").fill("Continue on this task")
+        expect(thread.locator('button[type="submit"]')).to_be_enabled()
+        expect(thread.get_by_role("heading", name="Revised task")).to_be_visible()
+        expect(thread.get_by_label("Reply to task")).to_have_value("Continue on this task")
+        expect(page).to_have_url(origin + path)
+        page.keyboard.press("Escape")
+
+        investigate.click()
+        board.get_by_label("Pinned commit").fill(pinned)
+        scopes = board.get_by_label("Repository paths")
+        scopes.fill(".")
+        with delay("start_swarm"):
+            create.click()
+            scopes.fill("src")
+        expect(create).to_be_enabled()
+        expect(scopes).to_have_value("src")
+        reports = board.get_by_label("Investigations").locator("summary")
+        expect(reports.filter(has_text="Complete").first).to_be_visible(timeout=15_000)
+        with delay("start_swarm"):
+            create.click()
+            new.click()
+            title.fill("Keep this task form")
+            description.fill("A new form entered before the investigation returned")
+        expect(create).to_be_enabled()
+        expect(title).to_have_value("Keep this task form")
+        expect(description).to_have_value("A new form entered before the investigation returned")
+        new.click()
+
+        report = reports.filter(has_text=re.compile(r"Complete.+1 findings")).first
+        report.click(timeout=15_000)
+        with delay("approve_finding"):
+            board.get_by_role("button", name="Approve as task").first.click()
+            revised.click()
+            thread.get_by_label("Reply to task").fill("Still on the selected task")
+        expect(thread.locator('button[type="submit"]')).to_be_enabled()
+        expect(thread.get_by_role("heading", name="Revised task")).to_be_visible()
+        expect(thread.get_by_label("Reply to task")).to_have_value("Still on the selected task")
+    finally:
+        page.close()
+
+
 def check_source_selection_across_poll(context, origin, source, task_title, output):
     page = context.new_page()
     try:
@@ -403,6 +596,8 @@ def smoke(checkout, output):
             request = context.request
             sign_in = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert sign_in.ok, sign_in.status
+            check_pending_replies(context, origin)
+            check_board_write_navigation(context, origin, pinned)
             check_queue_dependencies(context, root / "queue-cases", output)
             check_standalone_controls(context, root / "standalone-cases")
             source = chat(request, origin, "Order totals collaboration")

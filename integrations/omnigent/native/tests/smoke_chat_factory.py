@@ -233,7 +233,150 @@ def manual_auto_intake(request, origin, page, panel):
     expect(panel.get_by_role("heading", name="Clean order names", exact=True)).to_be_visible()
 
 
-def smoke(checkout, output):
+def check_async_chat_mutations(context, origin, factory_root):
+    if str(FACTORY_ROOT) not in sys.path:
+        sys.path.insert(0, str(FACTORY_ROOT))
+    from factory.engine import Controller, QUESTION_ERROR
+    from factory.gitops import git
+
+    request = context.request
+    headers = {"Origin": origin, "X-Omnigent-Factory-Chat": "1"}
+    source = chat(request, origin, "Chat mutation scope")
+    path = f"/v1/extensions/factory-chat/{source}"
+    page = context.new_page()
+    panel = page.get_by_test_id("factory-chat-side-panel")
+
+    def submit(action, **fields):
+        response = request.post(path, headers=headers, data={"action": action, **fields})
+        assert response.ok, (response.status, response.text())
+        return response.json()
+
+    def approve(title, mode):
+        project = submit("stage", plan={
+            "title": title, "goal": "Preserve order totals", "mode": mode, "tasks": [
+                {"key": "totals", "title": "Fix totals", "description": "Keep non-empty totals."},
+            ],
+        })["projects"][0]
+        submit("send", project_id=project["id"], revision=project["revision"])
+        if mode != "plan":
+            submit("pause", project_id=project["id"])
+        return project["id"]
+
+    def fill_intake(source_ref, title, key):
+        panel.get_by_role("button", name="Add intake task").click()
+        form = panel.get_by_role("form", name="Add intake task")
+        form.get_by_label("Source reference").fill(source_ref)
+        form.get_by_label("Task key").fill(key)
+        form.get_by_label("Title", exact=True).fill(title)
+        form.get_by_label("Description").fill("Preserve existing orders.")
+        return form
+
+    try:
+        first, second = "First approved Auto", "Second approved Auto"
+        first_id, second_id = approve(first, "auto"), approve(second, "auto")
+        approve("Approved Plan only", "plan")
+        page.goto(f"/c/{source}")
+        page.get_by_role("button", name="Open plan", exact=True).click(timeout=15_000)
+        picker = panel.get_by_role("combobox", name="Project in this chat")
+
+        def pick(title):
+            picker.click()
+            page.get_by_role("option", name=title, exact=True).click()
+
+        held = []
+        hold = {}
+
+        def hold_response(route):
+            action = route.request.post_data_json
+            if hold and all(action.get(key) == value for key, value in hold.items()):
+                held.append((route, route.fetch() if action["action"] != "answer" else None))
+            else:
+                route.continue_()
+
+        def release(status):
+            assert len(held) == 1 and held[0][1].status == status
+            route, response = held.pop()
+            hold.clear()
+            route.fulfill(response=response)
+
+        def state_response(response):
+            return response.url.endswith(path) and response.request.post_data_json == {"action": "state"}
+
+        page.route("**" + path, hold_response)
+        hold.update(action="intake", project_id=first_id)
+        pick(first)
+        intake = fill_intake("ticket-a", "A accepted task", "names")
+        intake.get_by_role("button", name="Queue task").click()
+        expect(intake.get_by_label("Title", exact=True)).to_be_disabled()
+        pick(second)
+        draft = fill_intake("ticket-b", "B typed while A waits", "names")
+        with page.expect_response(state_response):
+            release(200)
+        expect(panel.get_by_role("heading", name="B typed while A waits")).to_have_count(0)
+        expect(draft.get_by_label("Title", exact=True)).to_have_value("B typed while A waits")
+        expect(picker).to_contain_text(second)
+        draft.get_by_role("button", name="Queue task").click()
+        expect(panel.get_by_role("heading", name="B typed while A waits")).to_be_visible()
+
+        # An older successful response cannot replace the newer snapshot from another project.
+        hold.update(action="intake", project_id=first_id)
+        pick(first)
+        old = fill_intake("ticket-a2", "A second task", "tags")
+        old.get_by_role("button", name="Queue task").click()
+        expect(old.get_by_label("Title", exact=True)).to_be_disabled()
+        pick(second)
+        newer = fill_intake("ticket-b2", "B newer successful task", "tags")
+        newer.get_by_role("button", name="Queue task").click()
+        new_heading = panel.get_by_role("heading", name="B newer successful task")
+        expect(new_heading).to_be_visible()
+        with page.expect_response(state_response):
+            release(200)
+        expect(new_heading).to_be_visible()
+        expect(picker).to_contain_text(second)
+
+        hold.update(action="intake", project_id=first_id)
+        pick(first)
+        failed = fill_intake("github:42", "Rejected source scope", "tags")
+        failed.get_by_role("button", name="Queue task").click()
+        expect(failed.get_by_label("Title", exact=True)).to_be_disabled()
+        pick(second)
+        next_draft = fill_intake("ticket-b3", "B retains its draft after A fails", "tags")
+        release(422)
+        expect(next_draft.get_by_label("Title", exact=True)).to_have_value("B retains its draft after A fails")
+        expect(panel.get_by_role("alert")).to_have_count(0)
+
+        # Put the second project into the same durable question state a live worker records.
+        controller = Controller(factory_root)
+        question = "Which order totals should be preserved?"
+        question_id = "87" * 6
+        with controller.connect(True) as db:
+            run = db.execute("SELECT * FROM runs WHERE project_id=? AND task_key='totals'", (second_id,)).fetchone()
+            base = git(controller.repo, "rev-parse", "demo-base")
+            db.execute("UPDATE runs SET state='needs_you',base_sha=?,error=? WHERE id=?",
+                       (base, QUESTION_ERROR, run["id"]))
+            controller.event(db, run["id"], "question", QUESTION_ERROR, question=question, question_id=question_id,
+                             workspace_sha=base, attempt=run["attempt"], round=run["round"])
+        page.goto(f"/c/{source}?project={second_id}&run={run['id']}")
+        answer = panel.get_by_role("textbox", name=question)
+        answer.fill("Preserve existing non-empty totals.")
+        hold.update(action="answer", question_id=question_id)
+        panel.get_by_role("button", name="Send answer").click()
+        expect(answer).to_be_disabled()
+        pick(first)
+        pick(second)
+        expect(answer).to_be_disabled()
+        assert len(held) == 1 and held[0][1] is None
+        held.pop()[0].continue_()
+        hold.clear()
+        expect(answer).to_have_count(0)
+        accepted = controller.detail(run["id"])
+        assert any(event["kind"] == "answer" and
+                   event["data"]["answer"] == "Preserve existing non-empty totals." for event in accepted["events"])
+    finally:
+        page.close()
+
+
+def smoke(checkout, output, *, mutations_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -286,6 +429,11 @@ def smoke(checkout, output):
             request = context.request
             auth = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert auth.ok, auth.status
+            check_async_chat_mutations(context, base, root / "factory")
+            if mutations_only:
+                browser.close()
+                print("Verified held native intake responses and a pending worker answer.")
+                return
             source = chat(request, base, "Fix empty order totals")
             page = context.new_page()
             page.goto(f"/c/{source}")
@@ -425,5 +573,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--mutations-only", action="store_true")
     args = parser.parse_args()
-    smoke(args.checkout.resolve(), args.output.resolve())
+    smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only)

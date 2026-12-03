@@ -56,11 +56,11 @@ index 0000000..7f1002d
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..fe6b7ab
+index 0000000..3b7f5d4
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,863 @@
-+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+@@ -0,0 +1,884 @@
++import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
 +  FileTextIcon,
@@ -335,10 +335,14 @@ index 0000000..fe6b7ab
 +  const openerId = useRef<string | undefined>(undefined);
 +  const intendedRoute = useRef<string | undefined>(undefined);
 +  const activeRoute = useRef({ chatId, route });
++  const interaction = useRef(0);
++  const sameInteraction = (started: number) =>
++    activeRoute.current.route === route && interaction.current === started;
 +  const focusFrame = useRef(0);
 +  const close = () => {
 +    const origin = activeRoute.current;
 +    if (origin.chatId !== chatId) return;
++    interaction.current += 1;
 +    const destination = intendedRoute.current;
 +    const trigger = openerId.current;
 +    const focused = document.activeElement;
@@ -401,14 +405,17 @@ index 0000000..fe6b7ab
 +      if (!chatId) throw new Error("Open a chat to use Factory");
 +      return factoryChatRequest(chatId, action);
 +    },
-+    onSuccess: async (next) => {
-+      // Only a successful owner refresh may restore proof after the state poll failed.
-+      if (queryClient.getQueryState(queryKey)?.status === "error") {
-+        await state.refetch();
-+        return;
-+      }
-+      await queryClient.cancelQueries({ queryKey, exact: true });
-+      queryClient.setQueryData(queryKey, next);
++    onMutate: () => queryKey,
++    onSuccess: async (_next, _action, affectedKey) => {
++      // Responses can arrive out of order after the user selects other work.
++      if (affectedKey) await queryClient.invalidateQueries({ queryKey: affectedKey, exact: true });
++    },
++  });
++  const answeringRuns = useMutationState({
++    filters: { mutationKey: queryKey, exact: true, status: "pending" },
++    select: (mutation) => {
++      const action = mutation.state.variables as FactoryAction | undefined;
++      return action?.action === "answer" ? action.run_id : undefined;
 +    },
 +  });
 +  const supported = state.data;
@@ -432,10 +439,12 @@ index 0000000..fe6b7ab
 +  const error = command.error ?? state.error;
 +
 +  const newPlan = useCallback(() => {
++    interaction.current += 1;
 +    setEditing({ plan: { ...EMPTY_PLAN }, requestId: crypto.randomUUID() });
 +  }, []);
 +
 +  function show(id: string, displayedRunId?: string) {
++    interaction.current += 1;
 +    cancelAnimationFrame(focusFrame.current);
 +    openerId.current = id;
 +    setOpen(true);
@@ -447,6 +456,7 @@ index 0000000..fe6b7ab
 +
 +  function chooseProject(id: string, nextRun?: string, writeUrl = explicit) {
 +    if (activeRoute.current.chatId !== chatId) return;
++    interaction.current += 1;
 +    const destination = JSON.stringify([chatId, id, nextRun]);
 +    if (writeUrl && destination !== (intendedRoute.current ?? activeRoute.current.route)) {
 +      intendedRoute.current = destination;
@@ -464,6 +474,7 @@ index 0000000..fe6b7ab
 +  }
 +
 +  function editProject(current: ChatProject, followUp = false) {
++    interaction.current += 1;
 +    setEditing({
 +      plan: editablePlan(current),
 +      projectId: current.id,
@@ -481,6 +492,7 @@ index 0000000..fe6b7ab
 +  function savePlan(event: FormEvent<HTMLFormElement>) {
 +    event.preventDefault();
 +    if (!editing) return;
++    const started = interaction.current;
 +    const { plan, projectId, revision, followUp, requestId } = editing;
 +    const tasks = plan.tasks?.length
 +      ? plan.tasks.map(({ key, title, description, depends }) => ({
@@ -523,20 +535,28 @@ index 0000000..fe6b7ab
 +          !followUp && projectId
 +            ? next?.projects.find(({ id }) => id === projectId)
 +            : next?.projects[0];
-+        if (nextProject && activeRoute.current.route === route) chooseProject(nextProject.id);
++        if (!nextProject) return;
++        if (sameInteraction(started)) chooseProject(nextProject.id);
++        else setEditing((current) => current?.requestId === requestId ? null : current);
 +      },
 +    });
 +  }
 +
 +  function sendPlan(current: ChatProject) {
++    const started = interaction.current;
 +    command.mutate(
 +      { action: "send", project_id: current.id, revision: current.revision },
 +      {
 +        onSuccess: () => {
-+          if (mobile && activeRoute.current.route === route) close();
++          if (mobile && sameInteraction(started)) close();
 +        },
 +      },
 +    );
++  }
++
++  function selectSection(next: "plan" | "board") {
++    if (next !== section) interaction.current += 1;
++    setSection(next);
 +  }
 +
 +  const panelBody = supported && chatId && (
@@ -550,7 +570,7 @@ index 0000000..fe6b7ab
 +          variant={section === "plan" ? "secondary" : "ghost"}
 +          size="sm"
 +          aria-pressed={section === "plan"}
-+          onClick={() => setSection("plan")}
++          onClick={() => selectSection("plan")}
 +        >
 +          Plan and runs
 +        </Button>
@@ -559,7 +579,7 @@ index 0000000..fe6b7ab
 +          variant={section === "board" ? "secondary" : "ghost"}
 +          size="sm"
 +          aria-pressed={section === "board"}
-+          onClick={() => setSection("board")}
++          onClick={() => selectSection("board")}
 +        >
 +          Board
 +        </Button>
@@ -661,12 +681,13 @@ index 0000000..fe6b7ab
 +                    busy={command.isPending}
 +                    onReset={command.reset}
 +                    onQueue={async (intake) => {
++                      const started = interaction.current;
 +                      const next = await command.mutateAsync({
 +                        action: "intake",
 +                        project_id: project.id,
 +                        intake,
 +                      });
-+                      if (next?.intake_receipt && activeRoute.current.route === route) chooseProject(project.id);
++                      if (next?.intake_receipt && sameInteraction(started)) chooseProject(project.id);
 +                      return next?.intake_receipt;
 +                    }}
 +                  />
@@ -727,7 +748,7 @@ index 0000000..fe6b7ab
 +                            projectId={project.id}
 +                            chatId={chatId}
 +                            demo={demo}
-+                            busy={command.isPending}
++                            busy={command.isPending || answeringRuns.includes(run.id)}
 +                            accounts={supported.accounts}
 +                            onAnswer={(questionId, answer) =>
 +                              act({
@@ -1427,10 +1448,10 @@ index 0000000..a0ff86b
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..07ef337
+index 0000000..0fca9d0
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,797 @@
+@@ -0,0 +1,826 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent } from "react";
@@ -1540,6 +1561,8 @@ index 0000000..07ef337
 +    }
 +  | { action: "approve_finding"; swarm_id: string; finding_id: string };
 +
++type BoardWriteResult = { task?: BoardTask; swarm?: Investigation; project_id?: string };
++
 +async function boardRequest(
 +  chatId: string,
 +  body: { action: "state"; task_id?: string },
@@ -1549,7 +1572,7 @@ index 0000000..07ef337
 +  chatId: string,
 +  body: Exclude<BoardAction, { action: "state" }>,
 +  signal?: AbortSignal,
-+): Promise<{ task?: BoardTask; swarm?: Investigation; project_id?: string }>;
++): Promise<BoardWriteResult>;
 +async function boardRequest(chatId: string, body: BoardAction, signal?: AbortSignal) {
 +  const response = await authenticatedFetch(
 +    `/v1/extensions/factory-chat/${encodeURIComponent(chatId)}/board`,
@@ -1758,15 +1781,18 @@ index 0000000..07ef337
 +  openPlan?: () => void;
 +  staging: boolean;
 +}) {
-+  const [message, setMessage] = useState("");
++  const [draft, setDraft] = useState({ text: "", revision: 0 });
 +  const id = useId();
 +  const requestKey = useBoardRequestKey();
 +  const { task } = thread;
 +  function submit(event: FormEvent<HTMLFormElement>) {
 +    event.preventDefault();
-+    const body = { task_id: task.id, message: message.trim() };
-+    if (body.message)
-+      reply({ action: "reply", ...body, request_id: requestKey(body) }, () => setMessage(""));
++    const body = { task_id: task.id, message: draft.text.trim() };
++    if (!body.message) return;
++    const requestId = requestKey({ ...body, revision: draft.revision });
++    reply({ action: "reply", ...body, request_id: requestId }, () => {
++      setDraft((current) => current === draft ? { text: "", revision: current.revision + 1 } : current);
++    });
 +  }
 +
 +  return (
@@ -1838,17 +1864,20 @@ index 0000000..07ef337
 +        </label>
 +        <Textarea
 +          id={id}
-+          value={message}
++          value={draft.text}
 +          placeholder="Reply to task…"
 +          maxLength={4000}
-+          onChange={(event) => setMessage(event.target.value)}
++          onChange={(event) => {
++            const text = event.target.value;
++            setDraft((current) => ({ text, revision: current.revision + 1 }));
++          }}
 +        />
 +        <Button
 +          type="submit"
 +          size="sm"
 +          variant="outline"
 +          loading={replying}
-+          disabled={!message.trim()}
++          disabled={!draft.text.trim()}
 +        >
 +          Reply
 +        </Button>
@@ -1886,11 +1915,33 @@ index 0000000..07ef337
 +  // A row can move between groups while its dialog is open.
 +  const openerId = useRef<string | null>(null);
 +  const focusedRowId = useRef<string | null>(null);
++  const interaction = useRef(0);
++
++  function markInteraction() {
++    interaction.current += 1;
++  }
++
++  function selectTask(id?: string) {
++    markInteraction();
++    setSelected(id);
++  }
++
++  function toggleForm(next: "task" | "investigation") {
++    markInteraction();
++    setForm((current) => current === next ? null : next);
++  }
++
++  function ifStillCurrent(effect: (result: BoardWriteResult) => void) {
++    const submitted = interaction.current;
++    return (result: BoardWriteResult) => {
++      if (interaction.current === submitted) effect(result);
++    };
++  }
 +
 +  function openDetail(id: string | undefined, triggerId: string) {
 +    if (!id) return;
 +    openerId.current = triggerId;
-+    setSelected(id);
++    selectTask(id);
 +  }
 +
 +  function restoreDetailFocus() {
@@ -1960,9 +2011,9 @@ index 0000000..07ef337
 +    mutation.mutate(
 +      { action: "stage_task", task_id: selectedTask.id },
 +      {
-+        onSuccess: (result) => {
++        onSuccess: ifStillCurrent((result) => {
 +          if (result.project_id) onOpenPlan?.(result.project_id);
-+        },
++        }),
 +      },
 +    );
 +  }
@@ -1990,7 +2041,7 @@ index 0000000..07ef337
 +          key={selected}
 +          thread={thread.data.thread}
 +          tasks={tasks}
-+          openTask={setSelected}
++          openTask={selectTask}
 +          openPlan={canPlan && onOpenPlan ? openSelectedPlan : undefined}
 +          staging={mutation.isPending && mutation.variables?.action === "stage_task"}
 +          replying={mutation.isPending}
@@ -2004,6 +2055,7 @@ index 0000000..07ef337
 +      id={boardId}
 +      tabIndex={-1}
 +      className="min-w-0 space-y-3"
++      onChangeCapture={markInteraction}
 +      aria-label="Collaboration board"
 +    >
 +      <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2015,7 +2067,7 @@ index 0000000..07ef337
 +            size="sm"
 +            id={createId}
 +            aria-expanded={form === "task"}
-+            onClick={() => setForm((current) => (current === "task" ? null : "task"))}
++            onClick={() => toggleForm("task")}
 +          >
 +            <ListTodoIcon className="size-3.5" aria-hidden /> New task
 +          </Button>
@@ -2024,9 +2076,7 @@ index 0000000..07ef337
 +            variant="ghost"
 +            size="sm"
 +            aria-expanded={form === "investigation"}
-+            onClick={() =>
-+              setForm((current) => (current === "investigation" ? null : "investigation"))
-+            }
++            onClick={() => toggleForm("investigation")}
 +          >
 +            <SearchIcon className="size-3.5" aria-hidden /> Investigate
 +          </Button>
@@ -2056,10 +2106,10 @@ index 0000000..07ef337
 +          pending={mutation.isPending}
 +          submit={(action) =>
 +            mutation.mutate(action, {
-+              onSuccess: (result) => {
++              onSuccess: ifStillCurrent((result) => {
 +                openDetail(result.task?.id, createId);
 +                setForm(null);
-+              },
++              }),
 +            })
 +          }
 +        />
@@ -2068,7 +2118,7 @@ index 0000000..07ef337
 +        <InvestigationForm
 +          baseCommit={baseCommit}
 +          pending={mutation.isPending}
-+          submit={(action) => mutation.mutate(action, { onSuccess: () => setForm(null) })}
++          submit={(action) => mutation.mutate(action, { onSuccess: ifStillCurrent(() => setForm(null)) })}
 +        />
 +      )}
 +      {board.isPending && (
@@ -2101,7 +2151,7 @@ index 0000000..07ef337
 +                      className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2.5 text-left text-ui hover:bg-muted/60 focus-visible:outline-ring aria-expanded:bg-muted"
 +                      onClick={(event) => {
 +                        if (selected === task.id) {
-+                          setSelected(undefined);
++                          selectTask(undefined);
 +                          openerId.current = null;
 +                        } else {
 +                          openDetail(task.id, event.currentTarget.id);
@@ -2132,7 +2182,7 @@ index 0000000..07ef337
 +          title="Task detail"
 +          open={!!selected}
 +          onClose={() => {
-+            setSelected(undefined);
++            selectTask(undefined);
 +            restoreDetailFocus();
 +          }}
 +        >
@@ -2142,7 +2192,7 @@ index 0000000..07ef337
 +        <Dialog
 +          open={!!selected}
 +          onOpenChange={(open) => {
-+            if (!open) setSelected(undefined);
++            if (!open) selectTask(undefined);
 +          }}
 +        >
 +          <DialogContent
@@ -2207,7 +2257,7 @@ index 0000000..07ef337
 +                      }
 +                      mutation.mutate(
 +                        { action: "approve_finding", swarm_id: swarm.id, finding_id: finding.id },
-+                        { onSuccess: (result) => openDetail(result.task?.id, triggerId) },
++                        { onSuccess: ifStillCurrent((result) => openDetail(result.task?.id, triggerId)) },
 +                      );
 +                    }}
 +                  >
@@ -2704,10 +2754,10 @@ index 0000000..06d0ebe
 +}
 diff --git a/web/src/components/factory/FactoryRunAttention.tsx b/web/src/components/factory/FactoryRunAttention.tsx
 new file mode 100644
-index 0000000..10647d9
+index 0000000..e618f8f
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,181 @@
 +import { useId, useState, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
@@ -2779,7 +2829,7 @@ index 0000000..10647d9
 +      className="space-y-2 rounded-lg border border-border p-2"
 +      onSubmit={(submit) => {
 +        submit.preventDefault();
-+        if (answer.trim()) onAnswer(questionId, answer.trim());
++        if (!busy && answer.trim()) onAnswer(questionId, answer.trim());
 +      }}
 +    >
 +      <label htmlFor={id} className="block break-words font-medium text-ui">
@@ -2791,6 +2841,7 @@ index 0000000..10647d9
 +        value={answer}
 +        required
 +        maxLength={4000}
++        disabled={busy}
 +        onChange={(change) => setAnswer(change.target.value)}
 +        placeholder="Reply to the background worker"
 +      />

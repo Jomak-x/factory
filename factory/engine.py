@@ -620,7 +620,7 @@ class Controller:
     def detail(self, run_id):
         with self.connect() as db:
             run = self.row(db, "runs", run_id)
-            events = [decode(row, "data") for row in db.execute(
+            events = [self.run_event(run_id, row) for row in db.execute(
                 "SELECT kind,created_at,message,data FROM events WHERE run_id=? ORDER BY idx", (run_id,)
             )]
         diff = ""
@@ -631,6 +631,14 @@ class Controller:
             except RuntimeError:
                 pass
         return {"run": run, "events": events, "preview_diff": diff}
+
+    def run_event(self, run_id, row):
+        event = decode(row, "data")
+        if event["kind"] == "taken_over":
+            workspace = self.retained_workspace(run_id, event["data"].pop("workspace", None))
+            if workspace is not None:
+                event["data"]["workspace"] = str(workspace)
+        return event
 
     def worktree(self, destination, sha):
         git(destination.parent, "clone", "--quiet", "--no-hardlinks", "--no-checkout",
@@ -990,6 +998,18 @@ class Controller:
         name = f"{run_id}-{attempt}" if attempt else run_id
         return self.root / "workspaces" / name
 
+    def retained_workspace(self, run_id, recorded):
+        if not isinstance(recorded, str) or not recorded:
+            return None
+        name = Path(recorded).name
+        if not re.fullmatch(rf"{re.escape(run_id)}(?:-[1-9][0-9]*)?", name):
+            return None
+        work = self.root / "workspaces" / name
+        git_dir = work / ".git"
+        if git_dir.is_dir() and git_dir.resolve() == git_dir:
+            return work
+        return None
+
     def stop_run(self, run):
         takeover = run["stop_action"] == "takeover"
         state = "taken_over" if takeover else "cancelled"
@@ -1039,10 +1059,10 @@ class Controller:
                     raise Conflict("Create a new plan to restart a completed project")
                 handback = db.execute("""SELECT json_extract(data,'$.workspace') AS workspace FROM events
                     WHERE run_id=? AND kind='taken_over' ORDER BY idx DESC LIMIT 1""", (run_id,)).fetchone()
-            work = self.takeover_path(run_id, run["attempt"])
-            if handback and handback["workspace"] and Path(handback["workspace"]).name == run_id:
-                work = self.takeover_path(run_id)
-            if run["state"] != "taken_over" or not (work / ".git").is_dir():
+            expected = self.takeover_path(run_id, run["attempt"])
+            recorded = handback["workspace"] if handback else None
+            work = self.retained_workspace(run_id, recorded or str(expected))
+            if run["state"] != "taken_over" or work is None or work.name not in (run_id, expected.name):
                 raise Conflict("Take over a pinned run before submitting an edited workspace")
             git(work, "add", "--all")
             if git(work, "status", "--porcelain"):

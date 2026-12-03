@@ -34,7 +34,6 @@ def check_receipt(value):
 
 
 def event_receipt(event):
-    event = decode(event, "data")
     data = event["data"]
     public = pick(data, EVENT_FIELDS)
     if event["kind"] == "infra_retry":
@@ -113,7 +112,7 @@ class ChatFactory:
                 'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume'
             ) GROUP BY kind
         ) ORDER BY idx""", (run["id"], run["id"])).fetchall()
-        output["events"] = [event_receipt(event) for event in rows]
+        output["events"] = [event_receipt(self.svc.run_event(run["id"], event)) for event in rows]
         totals = {}
         for row in db.execute("SELECT data FROM events WHERE run_id=? AND kind='model_usage'", (run["id"],)):
             usage = reported_usage(decode(row, "data")["data"].get("usage"))

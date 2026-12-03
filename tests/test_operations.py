@@ -6,6 +6,7 @@ from time import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from deploy.manage import backup, restore
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, TransientFailure, WorkerFenceError, git
@@ -227,6 +228,46 @@ class OperationsTest(unittest.TestCase):
         self.assertEqual(displayed["pr"]["ci"], "stale")
         self.assertIsNone(displayed["candidate_sha"])
         self.assertEqual(self.current()["candidate_sha"], run["candidate_sha"])
+
+    def test_restored_takeover_receipts_point_at_the_workspace_that_reverifies(self):
+        chat_id = "conv_restored_takeover"
+        original_chat = ChatFactory(self.controller, chat_id)
+        original_chat.stage({"title": "Fix totals", "goal": "Keep the human's retained edit", "mode": "pr"})
+        project, = original_chat.state()["projects"]
+        original_chat.action("send", project["id"], project["revision"])
+        self.assertTrue(self.controller.step())
+        run_id = self.current()["id"]
+        original_chat.action("takeover", project["id"], run_id=run_id)
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "taken_over")
+        original = self.controller.takeover_path(run_id)
+        original_source = (original / "orders.py").read_text()
+
+        archive = self.root / "factory.tar.gz"
+        destination = self.root / "restored"
+        backup(self.controller.root, archive)
+        restore(archive, destination)
+        restored = Controller(destination)
+        self.addCleanup(restored.telemetry.close)
+        restored_chat = ChatFactory(restored, chat_id)
+        run = restored_chat.state()["projects"][0]["tasks"][0]["run"]
+        workspace = destination / "workspaces" / original.name
+        for events in (run["events"], restored.detail(run_id)["events"]):
+            handed_back, = [event for event in events if event["kind"] == "taken_over"]
+            self.assertEqual(handed_back["data"]["workspace"], str(workspace))
+        with restored.connect() as db:
+            retained_path = db.execute(
+                "SELECT json_extract(data,'$.workspace') FROM events WHERE run_id=? AND kind='taken_over'",
+                (run_id,),
+            ).fetchone()[0]
+        self.assertEqual(retained_path, str(original))
+
+        (workspace / "orders.py").write_text("def total(items):\n    return sum(items or [])\n")
+        restored_chat.action("reverify", project["id"], run_id=run_id)
+        edited = restored.detail(run_id)["run"]
+        self.assertEqual(edited["state"], "verify")
+        self.assertIn("sum(items or [])", git(restored.repo, "show", f"{edited['candidate_sha']}:orders.py"))
+        self.assertEqual((original / "orders.py").read_text(), original_source)
 
     def test_renew_keeps_the_pinned_candidate_and_approved_revision(self):
         project_id = self.start()

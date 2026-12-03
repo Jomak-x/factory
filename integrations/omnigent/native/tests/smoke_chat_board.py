@@ -601,8 +601,9 @@ def check_board_write_navigation(context, origin, pinned):
         page.close()
 
 
-def check_reply_on_snapshot_error(context, source, task_title):
+def check_reply_on_snapshot_error(context, source, task_title, width):
     page = context.new_page()
+    page.set_viewport_size({"width": width, "height": 844})
     thread_path = f"/v1/extensions/factory-chat/{source}/board"
     outer_status = None
     held = []
@@ -635,28 +636,77 @@ def check_reply_on_snapshot_error(context, source, task_title):
         verified = surface.get_by_text(re.compile(r"^Verified commit [0-9a-f]{40}$"))
         retry = surface.get_by_role("button", name="Retry refresh")
 
-        def outage(status):
+        def outage(status, retained=True):
             nonlocal outer_status
             outer_status = status
-            expect(surface.get_by_role("alert")).to_contain_text(f"Fixture snapshot {status}", timeout=12_000)
-            expect(detail).to_have_count(0)
+            target = detail if retained else surface
+            expect(target.get_by_role("alert")).to_contain_text(f"Fixture snapshot {status}", timeout=12_000)
+            if retained:
+                expect(detail).to_have_attribute("data-continuity-fixture", "dialog")
+                expect(detail.get_by_role("heading", name=task_title, exact=True)).to_be_visible()
+                expect(note).to_have_attribute("data-continuity-fixture", "editor")
+            else:
+                expect(detail).to_have_count(0)
             expect(verified).to_have_count(0)
 
-        def recover():
+        def recover(retained=True):
             nonlocal outer_status
             outer_status = None
-            retry.click()
-            expect(verified).to_be_visible(timeout=12_000)
-            row.click()
+            if retained:
+                modal_retry = detail.get_by_role("button", name="Retry refresh")
+                modal_retry.focus()
+                page.keyboard.press("Enter")
+                expect(modal_retry).to_have_count(0, timeout=12_000)
+                expect(detail.get_by_role("region", name="Selected task details")).to_be_focused()
+                expect(detail).to_have_attribute("data-continuity-fixture", "dialog")
+                expect(note).to_have_attribute("data-continuity-fixture", "editor")
+            else:
+                retry.click()
+                expect(verified).to_be_visible(timeout=12_000)
+                row.click()
+
+        def mark_dialog():
+            detail.evaluate("(node) => node.dataset.continuityFixture = 'dialog'")
+            note.evaluate("(node) => node.dataset.continuityFixture = 'editor'")
 
         expect(verified).to_be_visible(timeout=15_000)
-        row.click()
+        row.evaluate("(node) => node.dataset.continuityFixture = 'opener'")
+        row.focus()
+        page.keyboard.press("Enter")
+        mark_dialog()
         note.fill("Keep this reply")
+        note.evaluate("(node) => node.setSelectionRange(5, 9)")
         outage(503)
+        expect(note).to_be_focused()
+        assert note.evaluate("(node) => [node.selectionStart, node.selectionEnd]") == [5, 9]
+        expect(detail.get_by_role("button", name="Reply", exact=True)).to_be_disabled()
+        note.evaluate("(node) => node.form.requestSubmit()")
+        assert not sent
+        note.fill("Keep this edited reply")
         recover()
-        expect(note).to_have_value("Keep this reply")
+        expect(note).to_have_value("Keep this edited reply")
+        page.keyboard.press("Escape")
+        expect(detail).to_have_count(0)
+        expect(row).to_have_attribute("data-continuity-fixture", "opener")
+        expect(row).to_be_focused()
+        expect(verified).to_be_visible()
+        assert not sent
+        if width < 768:
+            page.keyboard.press("Enter")
+            mark_dialog()
+            outage(503)
+            page.keyboard.press("Escape")
+            expect(detail).to_have_count(0)
+            expect(retry).to_be_focused()
+            outer_status = None
+            page.keyboard.press("Enter")
+            expect(row).to_be_focused(timeout=12_000)
+            expect(row).to_have_attribute("data-continuity-fixture", "opener")
+            return
 
-        # An acknowledged write clears only its submitted revision across an unmount.
+        # Acknowledge the submitted revision while the snapshot is unavailable.
+        page.keyboard.press("Enter")
+        mark_dialog()
         button = detail.get_by_role("button", name="Reply", exact=True)
         hold_reply = True
         button.click()
@@ -668,7 +718,7 @@ def check_reply_on_snapshot_error(context, source, task_title):
         reply_route.fulfill(response=saved)
         recover()
         expect(note).to_have_value("")
-        expect(detail.get_by_text("Keep this reply", exact=True)).to_have_count(1)
+        expect(detail.get_by_text("Keep this edited reply", exact=True)).to_have_count(1)
 
         # A lost acknowledgement leaves the draft retryable with its original key.
         note.fill("Retry with the same request key")
@@ -688,11 +738,11 @@ def check_reply_on_snapshot_error(context, source, task_title):
         expect(detail.get_by_text("Retry with the same request key", exact=True)).to_have_count(1)
 
         note.fill("Discard after owner denial")
-        outage(403)
+        outage(403, retained=False)
         outer_status = 503
         retry.click()
-        outage(503)
-        recover()
+        outage(503, retained=False)
+        recover(retained=False)
         expect(note).to_have_value("")
     finally:
         for route, _ in held:
@@ -781,10 +831,8 @@ def check_form_drafts_on_snapshot_error(context, origin, task_title, pinned, cas
             dependency.check()
             outage()
             recover()
-            new.click()
             expect(title).to_have_value("Retain this task title")
             expect(description).to_have_value("Retain the description across a failed refresh.")
-            board.get_by_text("Dependencies", exact=True).click()
             expect(dependency).to_be_checked()
 
             held_action = "create"
@@ -793,7 +841,6 @@ def check_form_drafts_on_snapshot_error(context, origin, task_title, pinned, cas
             outage()
             release(False)
             recover()
-            new.click()
             expect(title).to_have_value("Retain this task title")
             board.get_by_role("button", name="Create task", exact=True).click()
             detail = page.get_by_role("dialog", name="Task detail")
@@ -811,7 +858,6 @@ def check_form_drafts_on_snapshot_error(context, origin, task_title, pinned, cas
             scopes.fill("src, .")
             outage()
             recover()
-            investigate.click()
             expect(commit).to_have_value(pinned)
             expect(scopes).to_have_value("src, .")
 
@@ -821,7 +867,6 @@ def check_form_drafts_on_snapshot_error(context, origin, task_title, pinned, cas
             outage()
             release(True)
             recover()
-            investigate.click()
             expect(scopes).to_have_value(".")
             reports = board.get_by_label("Investigations").locator("summary")
             expect(reports.filter(has_text="Complete")).to_have_count(1, timeout=15_000)
@@ -1050,7 +1095,8 @@ def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task
                 browser.close()
                 print("Verified Board form fields, request identity, acknowledgement, and scope across failed refreshes.")
                 return
-            check_reply_on_snapshot_error(context, source, title)
+            check_reply_on_snapshot_error(context, source, title, 1540)
+            check_reply_on_snapshot_error(context, source, title, 390)
             if poll_draft_only:
                 browser.close()
                 print("Verified draft retention, request identity and proof withdrawal after Board poll failures.")

@@ -1512,10 +1512,10 @@ index 0000000..677054c
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..0323f55
+index 0000000..4bbacc6
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,977 @@
+@@ -0,0 +1,1032 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent } from "react";
@@ -1874,6 +1874,7 @@ index 0000000..0323f55
 +  openPlan,
 +  staging,
 +  replyDrafts,
++  suspended,
 +}: {
 +  thread: NonNullable<BoardState["thread"]>;
 +  tasks: BoardTask[];
@@ -1883,6 +1884,7 @@ index 0000000..0323f55
 +  openPlan?: () => void;
 +  staging: boolean;
 +  replyDrafts: BoardReplyDraftStore;
++  suspended: boolean;
 +}) {
 +  const id = useId();
 +  const { task } = thread;
@@ -1893,7 +1895,7 @@ index 0000000..0323f55
 +  function submit(event: FormEvent<HTMLFormElement>) {
 +    event.preventDefault();
 +    const body = { task_id: task.id, message: draft.text.trim() };
-+    if (!body.message) return;
++    if (suspended || !body.message) return;
 +    reply({ action: "reply", ...body, request_id: draft.requestId }, () => {
 +      setDraft((current) => current === draft ? EMPTY_BOARD_REPLY_DRAFT : current);
 +    });
@@ -1903,16 +1905,16 @@ index 0000000..0323f55
 +    <section className="min-w-0 space-y-3 rounded-xl border" aria-label="Task thread">
 +      <div className="space-y-1.5 border-b px-3 py-2.5">
 +        <h3 className="break-words text-ui font-medium">{task.title}</h3>
-+        <p className="whitespace-pre-wrap break-words text-ui text-muted-foreground">
++        <p className="whitespace-pre-wrap break-words text-ui text-muted-foreground" hidden={suspended}>
 +          {task.description}
 +        </p>
-+        {task.claim && (
++        {!suspended && task.claim && (
 +          <p className="break-words text-sm text-muted-foreground">
 +            {task.claim.actor} holds this task until{" "}
 +            {new Date(task.claim.expires_at * 1_000).toLocaleTimeString()}
 +          </p>
 +        )}
-+        {task.depends.length > 0 && (
++        {!suspended && task.depends.length > 0 && (
 +          <div className="flex flex-wrap items-center gap-1 text-sm text-muted-foreground">
 +            <GitBranchIcon className="size-3.5" aria-hidden />
 +            {task.depends.map((dependency) => (
@@ -1929,13 +1931,13 @@ index 0000000..0323f55
 +            ))}
 +          </div>
 +        )}
-+        {openPlan && (
++        {!suspended && openPlan && (
 +          <Button type="button" variant="outline" size="sm" loading={staging} onClick={openPlan}>
 +            {task.project_id ? "Open plan" : "Plan in this chat"}
 +          </Button>
 +        )}
 +      </div>
-+      <ol className="space-y-2 px-3">
++      <ol className="space-y-2 px-3" hidden={suspended}>
 +        {thread.notes
 +          .filter((note) => note.kind !== "created")
 +          .map((note) => (
@@ -1982,7 +1984,7 @@ index 0000000..0323f55
 +          size="sm"
 +          variant="outline"
 +          loading={replying}
-+          disabled={!draft.text.trim()}
++          disabled={suspended || !draft.text.trim()}
 +        >
 +          Reply
 +        </Button>
@@ -2007,6 +2009,9 @@ index 0000000..0323f55
 +  replyDrafts,
 +  formDrafts,
 +  onScopeDenied,
++  onScopeReady,
++  suspension,
++  boardIsCurrent,
 +}: {
 +  chatId: string;
 +  baseCommit?: string;
@@ -2015,6 +2020,14 @@ index 0000000..0323f55
 +  replyDrafts?: BoardReplyDraftStore | undefined;
 +  formDrafts?: BoardFormDraftStore;
 +  onScopeDenied?: () => void;
++  onScopeReady?: (confirmed: boolean) => void;
++  suspension?: {
++    message: string;
++    retrying: boolean;
++    retry: () => void;
++    restoreFocus: () => boolean;
++  };
++  boardIsCurrent?: () => boolean;
 +}) {
 +  const queryClient = useQueryClient();
 +  const [form, setForm] = useState<"task" | "investigation" | null>(null);
@@ -2028,9 +2041,20 @@ index 0000000..0323f55
 +  const createId = boardId + "-new-task";
 +  // A row can move between groups while its dialog is open.
 +  const openerId = useRef<string | null>(null);
++  const recoveringOpenerId = useRef<string | null>(null);
 +  const focusedRowId = useRef<string | null>(null);
 +  const interaction = useRef(0);
 +  useLayoutEffect(() => () => { interaction.current += 1; }, []);
++  const suspended = !!suspension;
++  useLayoutEffect(() => {
++    if (suspended) {
++      interaction.current += 1;
++    } else if (recoveringOpenerId.current) {
++      const id = recoveringOpenerId.current;
++      recoveringOpenerId.current = null;
++      if (document.activeElement === document.body) focusBoardControl(boardId, id);
++    }
++  }, [boardId, suspended]);
 +
 +  const fields = formDrafts?.read() ?? localForms;
 +  const replyStore: BoardReplyDraftStore = replyDrafts ?? {
@@ -2077,7 +2101,7 @@ index 0000000..0323f55
 +  function ifStillCurrent(effect: (result: BoardWriteResult) => void) {
 +    const submitted = interaction.current;
 +    return (result: BoardWriteResult) => {
-+      if (interaction.current === submitted) effect(result);
++      if (interaction.current === submitted && (boardIsCurrent?.() ?? true)) effect(result);
 +    };
 +  }
 +
@@ -2091,7 +2115,9 @@ index 0000000..0323f55
 +    const id = openerId.current;
 +    openerId.current = null;
 +    requestAnimationFrame(() => {
-+      if (!openerId.current) focusBoardControl(boardId, id);
++      if (openerId.current) return;
++      if (suspension?.restoreFocus()) recoveringOpenerId.current = id;
++      else focusBoardControl(boardId, id);
 +    });
 +  }
 +
@@ -2114,6 +2140,11 @@ index 0000000..0323f55
 +    refetchInterval: 3000,
 +    retry: false,
 +  });
++  useLayoutEffect(() => () => onScopeReady?.(false), [onScopeReady]);
++  useLayoutEffect(() => {
++    if (board.data?.denied) onScopeReady?.(false);
++    else if (board.isSuccess && board.isFetchedAfterMount) onScopeReady?.(true);
++  }, [board.data?.denied, board.isSuccess, board.isFetchedAfterMount, onScopeReady]);
 +  useLayoutEffect(() => {
 +    // A later poll can remount the row after the dialog has returned focus.
 +    const id = focusedRowId.current;
@@ -2131,7 +2162,10 @@ index 0000000..0323f55
 +    retry: false,
 +  });
 +  const mutation = useMutation({
-+    mutationFn: (action: Exclude<BoardAction, { action: "state" }>) => boardRequest(chatId, action),
++    mutationFn: (action: Exclude<BoardAction, { action: "state" }>) => {
++      if (boardIsCurrent && !boardIsCurrent()) throw new Error("Refresh the Factory board before changing a task.");
++      return boardRequest(chatId, action);
++    },
 +    onMutate: () => setError(undefined),
 +    onSuccess: () => void queryClient.invalidateQueries({ queryKey: boardKey }),
 +    onError: (failure, action) => setError({
@@ -2145,6 +2179,7 @@ index 0000000..0323f55
 +    setLocalForms(EMPTY_BOARD_FORMS);
 +    setLocalReplies((current) => current.size ? new Map() : current);
 +    setForm(null);
++    setSelected(undefined);
 +    onScopeDenied?.();
 +  }, [board.data?.denied, onScopeDenied]);
 +  useLayoutEffect(() => {
@@ -2180,7 +2215,7 @@ index 0000000..0323f55
 +
 +  function hasCurrentThread() {
 +    const result = queryClient.getQueryState<BoardState>(threadKey);
-+    return result?.status === "success" && result.data?.thread?.task.id === selected;
++    return (boardIsCurrent?.() ?? true) && result?.status === "success" && result.data?.thread?.task.id === selected;
 +  }
 +
 +  const denial = thread.data?.denied;
@@ -2192,6 +2227,25 @@ index 0000000..0323f55
 +      aria-label="Selected task details"
 +      className="space-y-2"
 +    >
++      {suspension && (
++        <div className="space-y-2">
++          <p role="alert" className="break-words text-sm text-destructive">
++            Factory status unconfirmed. {suspension.message}
++          </p>
++          <Button
++            type="button"
++            variant="outline"
++            size="sm"
++            loading={suspension.retrying}
++            onClick={() => {
++              detailBody.current?.focus();
++              suspension.retry();
++            }}
++          >
++            Retry refresh
++          </Button>
++        </div>
++      )}
 +      {denial ? (
 +        <p role="alert" className="text-sm text-destructive">{denial}</p>
 +      ) : thread.isError ? (
@@ -2217,10 +2271,10 @@ index 0000000..0323f55
 +      ) : !selectedThread ? (
 +        <p role="status" className="text-sm text-muted-foreground">Task details are unavailable.</p>
 +      ) : null}
-+      {selectedThread && error?.taskId === selected && (
++      {!suspended && selectedThread && error?.taskId === selected && (
 +        <p role="alert" className="break-words text-sm text-destructive">{error.message}</p>
 +      )}
-+      {selectedTask?.state === "ready" && selectedTask.role && !selectedTask.linked && (
++      {!suspended && selectedTask?.state === "ready" && selectedTask.role && !selectedTask.linked && (
 +        <Button
 +          variant="outline"
 +          disabled={mutation.isPending}
@@ -2245,6 +2299,7 @@ index 0000000..0323f55
 +          openPlan={canPlan && onOpenPlan ? openSelectedPlan : undefined}
 +          staging={mutation.isPending && mutation.variables?.action === "stage_task"}
 +          replying={mutation.isPending}
++          suspended={suspended}
 +          reply={(action, onSuccess) => {
 +            if (hasCurrentThread()) void mutation.mutateAsync(action).then(onSuccess, () => undefined);
 +          }}
@@ -3165,12 +3220,12 @@ index 0000000..09058e1
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..79ee5ec
+index 0000000..c987318
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,698 @@
-+import { useCallback, useLayoutEffect, useState } from "react";
-+import { hashKey, useMutation, useQuery } from "@tanstack/react-query";
+@@ -0,0 +1,739 @@
++import { useCallback, useLayoutEffect, useRef, useState } from "react";
++import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
 +  Select,
@@ -3342,6 +3397,8 @@ index 0000000..79ee5ec
 +  );
 +}
 +
++const boardSnapshotKey = ["factory-board-state"];
++
 +export function FactorySurface({
 +  board,
 +  methods,
@@ -3351,6 +3408,7 @@ index 0000000..79ee5ec
 +}) {
 +  const [params, setParams] = useSearchParams();
 +  const navigate = useNavigate();
++  const queryClient = useQueryClient();
 +  const projectId = factoryTargetId(params, "project");
 +  const runId = factoryTargetId(params, "run");
 +  const explicit = projectId !== undefined || runId !== undefined;
@@ -3364,7 +3422,7 @@ index 0000000..79ee5ec
 +  });
 +  const recent = board ? [] : (sessions.data?.sessions ?? []);
 +  const snapshot = useQuery({
-+    queryKey: ["factory-board-state"],
++    queryKey: boardSnapshotKey,
 +    queryFn: async ({ signal }) => {
 +      const input = { operation: "state" };
 +      // This built-in monitor reads the same owner-checked snapshot as the board.
@@ -3435,6 +3493,18 @@ index 0000000..79ee5ec
 +      ? "Selected chat unavailable" : undefined;
 +  const [initialSource, setInitialSource] = useState<string>();
 +  const chat = params.get("chat") ?? selected?.source_session ?? (explicit ? undefined : initialSource);
++  const [confirmedChat, setConfirmedChat] = useState<string>();
++  const retryButton = useRef<HTMLButtonElement>(null);
++  const confirmChat = useCallback((confirmed: boolean) => {
++    setConfirmedChat((current) => {
++      if (confirmed) return chat;
++      return current === chat ? undefined : current;
++    });
++  }, [chat]);
++  function boardIsCurrent() {
++    const state = queryClient.getQueryState<BoardData>(boardSnapshotKey);
++    return state?.status === "success" && state.data?.denied === undefined;
++  }
 +  const formStore: BoardFormDraftStore = {
 +    read: () => (chat ? formDrafts.get(chat) : undefined) ?? EMPTY_BOARD_FORMS,
 +    update: (edit) => {
@@ -3565,7 +3635,28 @@ index 0000000..79ee5ec
 +    setPreviousRenewalScope(renewalScope);
 +    setRenewalDraft(null);
 +  }
-+  if (unavailable || snapshotFailed) {
++  // Retain only the mounted, owner-confirmed source through a transient failure.
++  const canRetainBoard = board && view === "overview" && !unavailable && !denied &&
++    chat && confirmedChat === chat && snapshot.data &&
++    (snapshot.error instanceof TypeError ||
++      (snapshot.error instanceof FactoryBoardRequestError && snapshot.error.status >= 500));
++  const suspension = snapshotFailed && canRetainBoard ? {
++    message: snapshotError,
++    retrying: snapshot.isFetching,
++    retry: () => void snapshot.refetch(),
++    restoreFocus: () => {
++      retryButton.current?.focus();
++      return document.activeElement === retryButton.current;
++    },
++  } : undefined;
++  const retryStatus = (
++    <>
++      <p role="alert">Factory status unconfirmed. {snapshotError}</p>
++      <Button ref={retryButton} type="button" size="sm" variant="outline"
++        onClick={() => void snapshot.refetch({ cancelRefetch: false })}>Retry refresh</Button>
++    </>
++  );
++  if (unavailable || (snapshotFailed && !suspension)) {
 +    return (
 +      <main data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
 +        className="mx-auto max-w-4xl space-y-3 px-4 pt-16">
@@ -3574,8 +3665,7 @@ index 0000000..79ee5ec
 +          <>
 +            {!denied && selected && <p>{selected.title}</p>}
 +            {!denied && pickedRun && <h2>{pickedRun.title}</h2>}
-+            <p role="alert">Factory status unconfirmed. {snapshotError}</p>
-+            <Button type="button" size="sm" variant="outline" onClick={() => void snapshot.refetch()}>Retry refresh</Button>
++            {retryStatus}
 +          </>
 +        ) : <p role="status">{snapshot.isPending ? "Loading Factory work…" : unavailable}</p>}
 +        <Link className="inline-flex min-h-9 items-center underline" to={
@@ -3602,7 +3692,8 @@ index 0000000..79ee5ec
 +            </Button>
 +          )}
 +        </header>
-+        {board && (
++        {suspension && retryStatus}
++        {board && !suspension && (
 +          <nav aria-label="Factory views" className="flex flex-wrap gap-1">
 +            {["overview", "projects", "runs", "queue", "replay", "health"].map((name) => (
 +              <Button
@@ -3622,10 +3713,10 @@ index 0000000..79ee5ec
 +          </nav>
 +        )}
 +        {snapshot.isPending && <p role="status">Loading Factory…</p>}
-+        {error && <p role="alert">{error.message}</p>}
++        {error && !suspension && <p role="alert">{error.message}</p>}
 +        {board && view === "overview" && (
 +          <section className="space-y-3">
-+            <div className="space-y-1">
++            <div className="space-y-1" hidden={!!suspension}>
 +              <label htmlFor="factory-source-chat" className="text-sm">
 +                Source chat
 +              </label>
@@ -3645,20 +3736,25 @@ index 0000000..79ee5ec
 +                </SelectContent>
 +              </Select>
 +            </div>
-+            {chat && sources.includes(chat) && (
-+              <FactoryCollaborationPanel
-+                drawer
-+                key={chat}
-+                chatId={chat}
-+                replyDrafts={draftStore}
-+                formDrafts={formStore}
-+                onScopeDenied={clearSourceDrafts}
-+                onOpenPlan={(id) => navigate(chatTarget(chat, id))}
-+              />
++            {/* The task dialog is portalled and stays mounted when the board is hidden. */}
++            {snapshot.data && chat && sources.includes(chat) && (
++              <div key={chat} hidden={!!suspension}>
++                <FactoryCollaborationPanel
++                  drawer
++                  chatId={chat}
++                  suspension={suspension}
++                  boardIsCurrent={boardIsCurrent}
++                  replyDrafts={draftStore}
++                  formDrafts={formStore}
++                  onScopeDenied={clearSourceDrafts}
++                  onScopeReady={confirmChat}
++                  onOpenPlan={(id) => navigate(chatTarget(chat, id))}
++                />
++              </div>
 +            )}
 +          </section>
 +        )}
-+        {(view === "projects" || !!pickedRun) && selected && (
++        {!suspension && (view === "projects" || !!pickedRun) && selected && (
 +          <section className="space-y-2 rounded-lg border p-4">
 +            <PlanSummary project={selected} />
 +            <p className="text-sm">Project · {selected.status}</p>
@@ -3782,7 +3878,7 @@ index 0000000..79ee5ec
 +            )}
 +          </section>
 +        )}
-+        {["overview", "projects", "runs", "queue"].includes(view) && (
++        {!suspension && ["overview", "projects", "runs", "queue"].includes(view) && (
 +          <>
 +            {["overview", "projects"].includes(view) && (
 +              <section>

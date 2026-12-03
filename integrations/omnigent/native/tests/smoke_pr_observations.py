@@ -121,8 +121,20 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
           while (fiber && !fiber.memoizedProps?.client?.setQueryData) fiber = fiber.return;
           const client = fiber.memoizedProps.client;
           const key = ["github-info", source];
-          if (operation === "refetch-source") {
-            return client.invalidateQueries({queryKey:["factory-chat",source], exact:true});
+          if (operation === "refetch-source" || operation === "refetch-board") {
+            const queryKey = operation === "refetch-source" ? ["factory-chat",source] : ["factory-board-state"];
+            return client.invalidateQueries({queryKey, exact:true});
+          }
+          if (operation === "click-on-poll-error") {
+            const button = Array.from(document.querySelectorAll("button")).find(b => b.textContent.trim() === "Discuss in chat");
+            const stop = client.getQueryCache().subscribe(event => {
+              if (event.type === "updated" && event.action.type === "error" &&
+                  event.query.queryKey[0] === "factory-chat" && event.query.queryKey[1] === source) {
+                stop();
+                button.click();
+              }
+            });
+            return;
           }
           if (operation === "refetch-pr") {
             const data = client.getQueryData(key);
@@ -149,12 +161,73 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
     native_cache("refetch-pr")
     expect(phase).to_have_text(verified)
 
+    # The source owner has advanced the candidate while a previously green state poll fails.
+    # Exercise the native click handler at the instant the failure enters the cache.
+    source_run = project["tasks"][0]["run"]
+    saved = dict(source_run)
+    state_api = f"**/v1/extensions/factory-chat/{source}"
+    moved_head = "4" * 40
+    navigate(path + f"?project={project['id']}&run={source_run['id']}")
+    expect(phase).to_have_text(verified)
+    composer = page.locator("[data-composer-input]:visible").first
+    composer.fill("Keep my current question")
+    failed = True
+    def poll(route):
+        if failed and route.request.post_data_json["action"] == "state":
+            route.fulfill(status=503, json={"detail": "Source temporarily unavailable"})
+        else:
+            route.continue_()
+    page.route(state_api, poll)
+    try:
+        source_run.update(candidate_sha=moved_head, pr={**saved["pr"], "commit":moved_head})
+        if saved["pr"].get("ci_required"):
+            source_run["pr"].update(ci="pending", ci_checks=[])
+        native_cache("click-on-poll-error")
+        native_cache("refetch-source")
+        expect(phase).to_have_text("Factory status unconfirmed")
+        for label in ("Discuss in chat", "Open review"):
+            expect(activity.get_by_role("button", name=label, exact=True)).to_have_count(0)
+        expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+        assert composer.evaluate("box => box.value ?? box.innerText") == "Keep my current question"
+        activity.get_by_role("button", name="Run details", exact=True).click()
+        panel = page.get_by_test_id("factory-chat-side-panel")
+        expect(panel.get_by_text("Independent checks passed", exact=False)).to_have_count(0)
+        expect(panel.get_by_role("alert")).to_contain_text("Source temporarily unavailable")
+        expect(panel.get_by_role("heading", name=source_run["title"], exact=True)).to_be_visible()
+        failed = False
+        panel.get_by_role("button", name="Retry refresh", exact=True).click()
+        expect(phase).to_have_text("PR changed after verification")
+        # The last native PR read still identifies the old head. Refresh it independently.
+        seed([read(1, state="OPEN", is_draft=True, head_sha=moved_head, base_sha=base)])
+        expect(phase).to_have_text("Draft ready")
+        expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
+        last = saved["events"][-1]
+        source_run["events"] = [*saved["events"], {**last, "data":{**last["data"], "candidate_sha":moved_head}}]
+        native_cache("refetch-source")
+        if saved["pr"].get("ci_required"):
+            expect(phase).to_have_text("Draft ready")
+            expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
+            new_checks = [{**check, "run_id": 457} for check in saved["pr"]["ci_checks"]]
+            source_run["pr"].update(ci="passed", ci_checks=new_checks)
+            native_cache("refetch-source")
+        expect(phase).to_have_text("Draft ready · Verified " + moved_head[:12])
+        expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_be_visible()
+        panel.get_by_role("button", name="Close Factory plan", exact=True).click()
+    finally:
+        source_run.update(saved)
+        page.unroute(state_api)
+    page.goto(path)
+    expect(phase).to_have_text(verified)
+
     listing = {**project, "source_session": source}
     state = {"backend": "live", "projects": [listing], "replays": []}
     board_api = "**/v1/extensions/factory-board"
+    board_failed = False
     def board_read(route):
         operation = route.request.post_data_json["operation"]
-        if operation == "getRun":
+        if operation == "state" and board_failed:
+            route.fulfill(status=503, json={"detail": "Board temporarily unavailable"})
+        elif operation == "getRun":
             route.fulfill(json={"run": run, "events": run["events"]})
         else:
             route.fulfill(json=state)
@@ -182,6 +255,21 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
             expect(selected.get_by_text(changed, exact=True)).to_be_visible()
             seed([changed_head, base_only, matched])
             expect(selected.get_by_text("Draft ready", exact=True)).to_be_visible()
+        for extension in ("jomak.factory", "jomak.factory-board"):
+            target = f'/extensions/{extension}/home?project={project["id"]}&run={run["id"]}'
+            navigate(target)
+            claim = page.get_by_text("Verified commit " + head, exact=True)
+            expect(claim).to_be_visible()
+            board_failed = True
+            native_cache("refetch-board")
+            expect(page.get_by_role("alert")).to_contain_text("Factory status unconfirmed")
+            expect(page.get_by_role("heading", name=run["title"], exact=True)).to_be_visible()
+            expect(claim).to_have_count(0)
+            expect(page.get_by_role("button", name="Replay candidates", exact=True)).to_have_count(0)
+            board_failed = False
+            page.get_by_role("button", name="Retry refresh", exact=True).click()
+            expect(claim).to_be_visible()
+            assert page.url.endswith(target)
         # The owner observes closure independently of revisions, even when another read
         # supplies the exact verified SHAs or overwrites the original key without a state.
         navigate(path)

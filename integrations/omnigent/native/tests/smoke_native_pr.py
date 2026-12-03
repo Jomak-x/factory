@@ -202,6 +202,14 @@ def check_pinned_run_on_poll(page, source, projects):
             expect(page).to_have_url(re.compile(re.escape(path + second["id"]) + "$"))
             close()
             expect(row).to_be_focused()
+            if mobile:
+                for target in (first, second) * 6:
+                    trigger = cockpit.locator(f'#factory-work-{source}-{project["id"]}-{target["id"]}')
+                    trigger.press("Enter")
+                    expect(panel.get_by_role("heading", name=target["title"], exact=True)).to_be_visible()
+                    expect(page).to_have_url(re.compile(re.escape(path + target["id"]) + "$"))
+                    close()
+                    expect(trigger).to_be_focused()
             page.goto(f"/c/{source}")
             expect(phase).to_have_text("Needs your input")
     finally:

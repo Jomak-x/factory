@@ -39,6 +39,7 @@ class DeploymentPreflightTests(unittest.TestCase):
         self.output = StringIO()
         self.enterContext(redirect_stdout(self.output))
         self.execute = self.enterContext(patch("deploy.manage.execute", return_value=(0, "true\n")))
+        self.jwt = self.enterContext(patch("factory.live.GitHubApp.jwt", return_value="fixture-jwt"))
         self.request = self.enterContext(patch("factory.live.GitHubApp.request"))
         self.token = self.enterContext(patch("factory.live.GitHubApp.token"))
         self.probe = self.enterContext(patch("factory.codex_broker_probe.BrokerAccountProbe.__call__"))
@@ -150,22 +151,59 @@ class DeploymentPreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Connect the approved ChatGPT account"):
             preflight(self.path, self.data, check_account="second")
 
+    def goose_config(self):
+        return {"live": {**self.live, "goose_image": GOOSE, "goose_model": "fixture-model",
+                         "goose_network": "goose-model", "goose_gateway": "http://mock:9080",
+                         "base_branch": "release/main"}}
+
+    @staticmethod
+    def github_installation():
+        return {"id": 2, "app_id": 1, "account": {"login": "fixture"}, "repository_selection": "selected",
+                "suspended_at": None, "permissions": {"metadata": "read", "contents": "write",
+                                                        "pull_requests": "write", "checks": "read"}}
+
     def test_legacy_goose_and_opt_in_read_only_github_use_existing_checks(self):
-        config = {"live": {**self.live, "goose_image": GOOSE, "goose_model": "fixture-model",
-                           "goose_network": "goose-model", "goose_gateway": "http://mock:9080",
-                           "base_branch": "release/main"}}
         self.token.return_value = "synthetic-token"
-        self.request.return_value = {"object": {"sha": "a" * 40}}
-        preflight(self.write(config), self.data, check_github=True)
+        self.request.side_effect = [self.github_installation(), {"token": "inventory-token"}, {
+            "total_count": 1, "repositories": [{"full_name": "Fixture/Repository"}],
+        }, {"object": {"sha": "a" * 40}}]
+        preflight(self.write(self.goose_config()), self.data, check_github=True)
         self.assertEqual(self.execute.call_args_list, [
             call([*DOCKER, "image", "inspect", GOOSE], timeout=15),
             call([*DOCKER, "image", "inspect", VERIFIER], timeout=15),
             call([*DOCKER, "network", "inspect", "--format", "{{.Internal}}", "goose-model"], timeout=15),
         ])
         self.token.assert_called_once_with("checkout")
-        self.request.assert_called_once_with("GET", "/repos/fixture/repository/git/ref/heads/release/main",
-                                            "synthetic-token")
+        self.assertEqual(self.request.call_args_list, [
+            call("GET", "/repos/fixture/repository/installation", "fixture-jwt"),
+            call("POST", "/app/installations/2/access_tokens", "fixture-jwt", {"permissions": {"contents": "read"}}),
+            call("GET", "/installation/repositories?per_page=2", "inventory-token"),
+            call("GET", "/repos/fixture/repository/git/ref/heads/release/main", "synthetic-token"),
+        ])
+        self.assertNotIn("inventory-token", self.output.getvalue())
         self.probe.assert_not_called()
+
+    def test_github_preflight_rejects_invalid_installation_or_repository_inventory(self):
+        installation = self.github_installation()
+        target = {"full_name": "fixture/repository"}
+        config = self.write(self.goose_config())
+        for changes in ({"id": 7}, {"app_id": 7}, {"account": {"login": "other"}},
+                        {"repository_selection": "all"}, {"suspended_at": "2026-12-03T00:00:00Z"},
+                        {"permissions": {**installation["permissions"], "workflows": "write"}}):
+            with self.subTest(changes=changes):
+                self.request.reset_mock()
+                self.request.side_effect = [{**installation, **changes}]
+                with self.assertRaisesRegex(RuntimeError, "GitHub App installation"):
+                    preflight(config, self.data, check_github=True)
+                self.request.assert_called_once_with("GET", "/repos/fixture/repository/installation", "fixture-jwt")
+        for inventory in ({"total_count": 2, "repositories": [target]},
+                          {"total_count": 1, "repositories": [{"full_name": "another/repository"}]},
+                          {"total_count": True, "repositories": [target]}):
+            with self.subTest(inventory=inventory):
+                self.request.side_effect = [installation, {"token": "inventory-token"}, inventory]
+                with self.assertRaisesRegex(RuntimeError, "exactly the configured repository"):
+                    preflight(config, self.data, check_github=True)
+        self.token.assert_not_called()
 
 
 if __name__ == "__main__":

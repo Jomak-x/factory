@@ -44,6 +44,38 @@ def preflight_subscriptions(live, settings, data):
     return accounts
 
 
+def check_github_installation(live):
+    github = live.github
+    jwt = github.jwt()
+    installation = github.request("GET", f"{github.repo_api}/installation", jwt)
+    if not isinstance(installation, dict):
+        raise RuntimeError("GitHub App installation response is invalid")
+    account = installation.get("account")
+    permissions = {"metadata": "read", "contents": "write", "pull_requests": "write", "checks": "read"}
+    if live.issue_label:
+        permissions["issues"] = "read"
+    if (str(installation.get("id")) != github.installation or str(installation.get("app_id")) != github.app
+            or not isinstance(account, dict) or str(account.get("login", "")).casefold() != github.owner.casefold()
+            or installation.get("repository_selection") != "selected"
+            or "suspended_at" not in installation or installation["suspended_at"] is not None
+            or installation.get("permissions") != permissions):
+        raise RuntimeError("GitHub App installation must match the configured IDs, account, and permissions")
+
+    # A repository-filtered token would hide extra installation grants from this check.
+    issued = github.request("POST", f"/app/installations/{github.installation}/access_tokens", jwt,
+                            {"permissions": {"contents": "read"}})
+    if not isinstance(issued, dict) or not isinstance(issued.get("token"), str) or not issued["token"]:
+        raise RuntimeError("GitHub did not issue an installation inventory token")
+    inventory = github.request("GET", "/installation/repositories?per_page=2", issued["token"])
+    if not isinstance(inventory, dict):
+        raise RuntimeError("GitHub App installation must contain exactly the configured repository")
+    repositories = inventory.get("repositories")
+    if (type(inventory.get("total_count")) is not int or inventory["total_count"] != 1
+            or not isinstance(repositories, list) or len(repositories) != 1 or not isinstance(repositories[0], dict)
+            or str(repositories[0].get("full_name", "")).casefold() != live.repository.casefold()):
+        raise RuntimeError("GitHub App installation must contain exactly the configured repository")
+
+
 def preflight(config_path, data, check_github=False, *, check_account=None):
     data = data.resolve()
     config = json.loads(config_path.read_text())
@@ -74,12 +106,13 @@ def preflight(config_path, data, check_github=False, *, check_account=None):
             raise RuntimeError("The configured Goose network is missing or is not internal")
         print("Live configuration, app key permissions, pinned images, and internal Docker network passed")
     if check_github:
+        check_github_installation(live)
         token = live.github.token("checkout")
         checked = live.github.request(
             "GET", f"{live.github.repo_api}/git/ref/heads/{quote(live.base_branch, safe='/')}", token,
         )
         sha(checked["object"]["sha"])
-        print("Read-only GitHub App access to the configured base branch passed")
+        print("Single-repository GitHub App installation and read-only base branch access passed")
 
 
 def validate_data(data):

@@ -318,6 +318,25 @@ def smoke(checkout, output):
                         expect(activity.get_by_role("button", name=label, exact=True)).to_have_count(0)
                     run["pr"]["ci_checks"] = checks
 
+                    # A fresh chat also sees branch movement already recorded by Factory,
+                    # without requiring the operator to open a native GitHub tab first.
+                    pr = run["pr"]
+                    # Both optional and required CI can still report green for the stored old identity.
+                    for moved in ({"commit": "8" * 40}, {"base_sha": "9" * 40}):
+                        for required in (False, True):
+                            run["pr"] = {**pr, **moved, "ci_required": required}
+                            page.reload()
+                            expect(activity.get_by_test_id("factory-chat-phase")).to_have_text(
+                                "PR changed after verification"
+                            )
+                            for label in ("Open review", "Discuss in chat"):
+                                expect(activity.get_by_role("button", name=label, exact=True)).to_have_count(0)
+                            expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
+                            activity.get_by_role("button", name="Run details", exact=True).click()
+                            expect(details.get_by_text("Independent checks passed", exact=False)).to_have_count(0)
+                            expect(details.get_by_role("button", name="Open review", exact=True)).to_have_count(0)
+                    run["pr"] = pr
+
                     # The preconfigured review chat must not preempt the source
                     # chat's owner-authenticated native review.
                     page.goto(f"/c/{source_id}")

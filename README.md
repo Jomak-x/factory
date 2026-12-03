@@ -8,6 +8,8 @@ Pin included Codex models by role and authorize one repair round per task. [Send
 
 Open an Omnigent chat you own and choose **Plan work**. The Factory drawer holds the plan, current runs, accounts, and collaboration. The same chat shows reviewer objections, requests for a decision, and verified draft receipts. You can open permitted worker chats and use Omnigent's native PR review. The add-on also includes a sidebar view for project history and replay.
 
+Use **Filter runs** in the Factory monitor to find activity by project, task title, run ID, or source chat. Each result keeps its status group and opens its exact run. You can return to the filtered list after reviewing a draft.
+
 The controller uses disposable build workspaces, independent verification and exact-commit evidence. The native router uses Omnigent authentication and the session owner grant. The controller API stays on loopback. [Native add-on setup](integrations/omnigent/native/README.md) · [System sheet](docs/system-sheet.md) · [One-VPS setup](deploy/omnigent/README.md)
 
 ## Try the full workflow
@@ -33,6 +35,8 @@ Open the dashboard on that machine, or forward port 3000 through your private Cl
 | Replay | Select **Replay lab → Run demo replay**. Both implementations run the same checks. Select **Draft improvement plan** to turn the comparison into a proposal for review. |
 
 The demo uses real Git commits and independent Python test processes. Its agents use scripted responses and its draft PRs stay inside Factory. The fixture is an order-processing library with three tasks. Demo mode runs only that fixture unless you explicitly take over and edit a workspace.
+
+For a stacked plan, each child waits for a base that contains its merged prerequisites, including recorded squash merges. Merge a prerequisite and let Factory reverify its dependents. If the approved base of an independent task moves, review a follow-up plan in the source chat before retrying it.
 
 ## Run on a private VPS
 

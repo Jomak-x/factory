@@ -36,3 +36,38 @@ jobs:
         env:
           PYTHONPATH: integrations/omnigent/native/src
         run: python -m unittest discover -s integrations/omnigent/native/tests -p 'test_*.py' -v
+
+  release:
+    name: Build verified Factory main release
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Check out the accepted main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.20.0
+          package-manager-cache: false
+      - name: Build and verify the offline release
+        env:
+          FACTORY_RELEASE_BROWSER: '1'
+        run: |
+          python -m pip install uv==0.13.4 -r requirements-dev.txt
+          python -m playwright install --with-deps chromium
+          bash deploy/release/build.sh "$RUNNER_TEMP/factory-release.tar.gz"
+      - name: Upload the immutable release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-main-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/factory-release.tar.gz
+          if-no-files-found: error
+          compression-level: 0

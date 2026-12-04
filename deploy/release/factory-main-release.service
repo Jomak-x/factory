@@ -1,0 +1,10 @@
+[Unit]
+Description=Update Factory's installed Omnigent stack from verified GitHub main
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3.12 %h/.local/share/factory-release/main_release.py update --config %h/.config/factory/main-release.json
+TimeoutStartSec=15min
+NoNewPrivileges=true
+UMask=0077

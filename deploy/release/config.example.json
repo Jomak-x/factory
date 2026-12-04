@@ -1,0 +1,11 @@
+{
+  "repository": "Jomak-x/factory",
+  "repository_id": 1468972869,
+  "root": "/home/ubuntu/.local/share/factory-release",
+  "gh": "/home/ubuntu/.local/share/factory/github-cli/2.106.1/bin/gh",
+  "gh_config_dir": "/home/ubuntu/.config/factory/release-reader",
+  "units": ["factory-omnigent.service", "factory-omnigent-loopback.socket", "factory-omnigent-relay.service", "factory.service", "factory-omnigent.target"],
+  "health": ["http://127.0.0.1:3010/v1/info", "http://127.0.0.1:3000/healthz"],
+  "factory_data": "/home/ubuntu/.local/share/factory/data",
+  "state": ["/home/ubuntu/.local/share/factory/data", "/home/ubuntu/.local/share/factory-omnigent/data"]
+}

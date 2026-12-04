@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a verified Factory main release
+
+[Timer]
+OnBootSec=90sec
+OnUnitInactiveSec=5min
+RandomizedDelaySec=15sec
+
+[Install]
+WantedBy=timers.target

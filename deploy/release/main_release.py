@@ -200,6 +200,8 @@ import omnigent_factory_extension.plugin
 assert Path(omnigent.__file__).with_name("server").joinpath("static/web-ui/index.html").is_file()
 """)
     run(python, "-c", "from factory.app import make_app", cwd=destination / "factory")
+    require(os.access(destination / "factory/deploy/omnigent/relay.sh", os.X_OK),
+            "The packaged Omnigent relay launcher is not executable")
 
 
 def stage(bundle, destination, commit, digest, installer=install_runtime):

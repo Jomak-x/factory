@@ -16,6 +16,8 @@ trap 'rm -rf -- "$scratch"' EXIT
 payload="$scratch/payload"
 mkdir -p "$payload/factory" "$payload/host-wheels" "$payload/controller-wheels"
 git archive "$revision" | tar -x -C "$payload/factory"
+# Systemd and the controller's startup check invoke this launcher directly.
+chmod 0755 "$payload/factory/deploy/omnigent/relay.sh"
 git -c core.hooksPath=/dev/null init -q "$scratch/omnigent"
 git -C "$scratch/omnigent" -c core.hooksPath=/dev/null fetch --depth=1 --no-tags \
     https://github.com/omnigent-ai/omnigent.git "$host_revision"

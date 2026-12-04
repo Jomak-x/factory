@@ -204,12 +204,20 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(repair["feedback"][0]["candidate"][1]["output"], {"index": 1})
         self.assertEqual(repair["feedback"][1]["reproduction"]["output"], {"index": 1})
         check_pair = [("/trusted/lint", []), ("/trusted/regression", ["--orders"])]
-        self.assertEqual(invocations, [(version, path, args) for version in [0, 1, 1, 0, 2]
-                                       for path, args in check_pair])
+        full_checks = [(version, path, args) for version in [0, 1, 0, 2] for path, args in check_pair]
+        self.assertEqual(invocations, full_checks[:4] + [(1, *check_pair[1])] + full_checks[4:])
         invocations.clear()
         replay = self.service.replay(run["id"])
         self.assertEqual(replay["provenance"]["checks_sha256"], snapshot["checks_sha256"])
         self.assertEqual(invocations, [(version, path, args) for version in [1, 2, 0] for path, args in check_pair])
+
+    def test_reproduction_rejects_check_drift_before_starting_a_container(self):
+        self.live.run_container = Mock()
+        observed = {"name": "Regression", "command": ["/trusted/regression", "--old"]}
+        with self.assertRaisesRegex(RuntimeError, "changed before reproduction"):
+            self.live.reproduce_check(self.repo, demo.TASKS[0], lambda: False,
+                                      check_names=["Lint", "Regression"], index=1, observed=observed)
+        self.live.run_container.assert_not_called()
 
     def test_check_drift_blocks_direct_approval_but_unselected_drift_does_not(self):
         project_id = self.direct_approval()

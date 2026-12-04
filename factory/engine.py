@@ -1729,16 +1729,21 @@ class Controller:
                 index = next(i for i, value in enumerate(receipt["candidate"]) if value["code"] != 0)
             reproduced = False
             if type(index) is int and 0 <= index < len(receipt["candidate"]):
-                check = self.verification_for(project["profile"])
+                observed = receipt["candidate"][index]
                 with TemporaryDirectory(dir=self.root) as scratch:
                     work = Path(scratch) / "challenge"
                     with self.git_guard:
                         self.worktree(work, run["candidate_sha"])
-                    finding["reproduction"] = check(work, task, lambda: self.interrupted(run))[index]
-                    observed = receipt["candidate"][index]
-                    repeat = finding["reproduction"]
-                    reproduced = (observed["code"] != 0 and repeat["code"] == observed["code"]
-                                  and check_identity(repeat) == check_identity(observed))
+                    cancel = lambda: self.interrupted(run)
+                    reproduce = getattr(self.live, "reproduce_check", None)
+                    if reproduce is None:
+                        repeat = self.verification_for(project["profile"])(work, task, cancel)[index]
+                    else:
+                        check_names = self.profiles.require(project["profile"])["checks"]
+                        repeat = reproduce(work, task, cancel, check_names=check_names, index=index, observed=observed)
+                finding["reproduction"] = repeat
+                reproduced = (observed["code"] != 0 and repeat["code"] == observed["code"]
+                              and check_identity(repeat) == check_identity(observed))
             operator_candidate = any(
                 event["kind"] == "candidate" and event["data"].get("resume") == "operator"
                 and event["data"].get("candidate_sha") == run["candidate_sha"]

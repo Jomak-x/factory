@@ -1,6 +1,7 @@
 """Chat-scoped plan editing and structured run updates."""
 import time
 
+from . import repository_writes
 from .accounts import reported_usage
 from .engine import Conflict, deadline, decode
 
@@ -218,12 +219,14 @@ class ChatFactory:
             self.svc.answer_question(run_id, options["question_id"], options["answer"])
         elif action == "publish_as_user":
             self.svc.approve_user_publication(self.chat_id, project_id, run_id, options["candidate_sha"])
+        elif action == "release":
+            self.svc.run_action(run_id, action, attempt=options["attempt"])
         elif action in {"takeover", "sync", "reverify"}:
             self.svc.run_action(run_id, action)
 
-    def run_receipt(self, db, row, project):
+    def run_receipt(self, db, row, project, writer=None):
         run = self.svc.run_with_duration(db, row)
-        output = pick(run, RUN_FIELDS)
+        output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(run, writer)}
         output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
         if run["pr"]:
             output["review_session_id"] = run["pr"].get("review_session_id")
@@ -254,12 +257,14 @@ class ChatFactory:
         projects = []
         now = time.time()
         with self.svc.connect() as db:
+            db.execute("BEGIN")
+            writer = self.svc.repository_writer(db, now=now)
             rows = db.execute("""SELECT * FROM projects WHERE source_session=?
                 ORDER BY rowid DESC""", (self.chat_id,))
             for row in rows:
                 project = decode(row, "tasks", "chat_snapshot", "routing", "model_accounts")
                 expires = deadline(project)
-                runs = {run["task_key"]: self.run_receipt(db, run, project) for run in db.execute(
+                runs = {run["task_key"]: self.run_receipt(db, run, project, writer) for run in db.execute(
                     "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
                 project = {
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],

@@ -61,10 +61,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..491e8a1
+index 0000000..988bbf3
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1385 @@
+@@ -0,0 +1,1393 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -946,6 +946,14 @@ index 0000000..491e8a1
 +            run_id: run.id,
 +          })
 +        }
++        onRelease={() =>
++          act({
++            action: "release",
++            project_id: current.id,
++            run_id: run.id,
++            attempt: run.attempt ?? 0,
++          })
++        }
 +        onReverify={() =>
 +          act({
 +            action: "reverify",
@@ -1452,10 +1460,10 @@ index 0000000..491e8a1
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..fa5b591
+index 0000000..ae3c74c
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,599 @@
+@@ -0,0 +1,614 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1531,6 +1539,7 @@ index 0000000..fa5b591
 +}
 +
 +export function factoryRunLabel(run: FactoryRun, issue: DraftIssue) {
++  if (run.repository_wait) return "Waiting for repository";
 +  return (run.state === "draft" && issue) || RUN_LABELS[run.state] || run.state.replaceAll("_", " ");
 +}
 +
@@ -1766,6 +1775,7 @@ index 0000000..fa5b591
 +  onAccountResume,
 +  onSync,
 +  onReverify,
++  onRelease,
 +  publishDisabled,
 +  onPublish,
 +  cockpit = false,
@@ -1785,6 +1795,7 @@ index 0000000..fa5b591
 +  onAccountResume: (routeId?: string, cap?: number) => void;
 +  onSync: () => void;
 +  onReverify: () => void;
++  onRelease?: () => void;
 +  onReview: () => void;
 +  publishDisabled: boolean;
 +  onPublish: () => void;
@@ -1915,9 +1926,21 @@ index 0000000..fa5b591
 +            Use private SSH as the Factory host user to edit this checkout, then return here and
 +            select Reverify workspace.
 +          </p>
-+          <Button type="button" variant="outline" size="sm" loading={busy} onClick={onReverify}>
-+            Reverify workspace
-+          </Button>
++          <div className="flex flex-wrap gap-2">
++            <Button type="button" variant="outline" size="sm" loading={busy} onClick={onReverify}>
++              Reverify workspace
++            </Button>
++            {run.repository_reserved && onRelease && (
++              <Button type="button" variant="ghost" size="sm" loading={busy} onClick={onRelease}>
++                Release editing access
++              </Button>
++            )}
++          </div>
++          {run.repository_reserved && (
++            <p className="text-muted-foreground">
++              Stop editing before you release access. Factory keeps this checkout for later review.
++            </p>
++          )}
 +        </div>
 +      )}
 +      {!run.error && latestReview && (
@@ -4023,10 +4046,10 @@ index 0000000..28f4724
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..136fbc1
+index 0000000..43588ec
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,834 @@
+@@ -0,0 +1,848 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -4084,6 +4107,7 @@ index 0000000..136fbc1
 +interface BoardData {
 +  backend: "demo" | "live";
 +  projects: Project[];
++  repository_writer?: { run_id: string | null; kind: "builder" | "takeover" | "board_claim" } | null;
 +  source_chats?: string[];
 +  source_chat_info?: Record<string, { title: string; project_id: string | null; project_name: string | null; orbit: boolean }>;
 +  denied?: string;
@@ -4413,6 +4437,8 @@ index 0000000..136fbc1
 +  const runs = projects.flatMap((project) =>
 +    project.tasks.flatMap((task) => (task.run ? [{ project, task, run: task.run }] : [])),
 +  );
++  const writer = snapshot.isError ? undefined : snapshot.data?.repository_writer;
++  const writerRun = writer?.run_id && runs.find(({ run }) => run.id === writer.run_id);
 +  function sourceTitle(source: string | undefined) {
 +    return source ? chatInfo?.[source]?.title?.trim() || recent.find((s) => s.id === source)?.title?.trim() : undefined;
 +  }
@@ -4543,6 +4569,17 @@ index 0000000..136fbc1
 +          )}
 +        </header>
 +        {suspension && retryStatus}
++        {writer && (
++          <p className="text-sm text-muted-foreground">
++            {writer.kind === "takeover" ? "Repository reserved for handback" : "Repository being edited"}
++            {" · "}
++            {writerRun ? (
++              <Link className="underline" to={projectPath(writerRun.project, writerRun.run)}>
++                {writerRun.project.title} · {writerRun.run.title}
++              </Link>
++            ) : "Board builder"}
++          </p>
++        )}
 +        {board && !suspension && (
 +          <nav aria-label="Factory views" className="flex flex-wrap gap-1">
 +            {["overview", "projects", "runs", "queue", "replay", "health"].map((name) => (
@@ -4863,10 +4900,10 @@ index 0000000..136fbc1
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..b4da814
+index 0000000..dd92d92
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,312 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -4952,6 +4989,8 @@ index 0000000..b4da814
 +  candidate_sha?: string | null;
 +  error?: string | null;
 +  worker_fence?: string | null;
++  repository_wait?: boolean;
++  repository_reserved?: boolean;
 +  session_url?: string | null;
 +  review_session_id?: string | null;
 +  publish_review?: PublishReview | null;
@@ -5054,6 +5093,7 @@ index 0000000..b4da814
 +  | { action: "intake"; project_id: string; intake: TaskIntake }
 +  | { action: "pause" | "resume" | "cancel_queue"; project_id: string }
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
++  | { action: "release"; project_id: string; run_id: string; attempt: number }
 +  | { action: "publish_as_user"; project_id: string; run_id: string; candidate_sha: string }
 +  | { action: "renew"; project_id: string; minutes: number }
 +  | {
@@ -5811,10 +5851,10 @@ index 0000000..eccd84c
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..dbfee27
+index 0000000..de6285d
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,343 @@
 +import { useState, type Dispatch, type SetStateAction } from "react";
 +import { useMutation } from "@tanstack/react-query";
 +import { Button } from "@/components/ui/button";
@@ -5836,6 +5876,7 @@ index 0000000..dbfee27
 +  | "cancel"
 +  | "retry"
 +  | "reverify"
++  | "release"
 +  | "sync"
 +  | "merge";
 +const labels: Record<Action, string> = {
@@ -5848,6 +5889,7 @@ index 0000000..dbfee27
 +  cancel: "Cancel run",
 +  retry: "Retry run",
 +  reverify: "Verify edited workspace",
++  release: "Release editing access",
 +  sync: "Sync GitHub",
 +  merge: "Demo merge",
 +};
@@ -5857,6 +5899,7 @@ index 0000000..dbfee27
 +  cancel: "Stop this run attempt.",
 +  retry: "Start a new attempt of this task under the approved project.",
 +  reverify: "Submit the retained workspace for independent verification.",
++  release: "Stop editing before releasing access. Factory keeps the checkout for later review.",
 +  merge: "Merge the verified draft into the local fixture branch.",
 +};
 +
@@ -5869,6 +5912,7 @@ index 0000000..dbfee27
 +  const actions: Action[] = [];
 +  if (run.state === "draft" && run.pr) actions.push(demo ? "merge" : "sync");
 +  if (run.state === "awaiting_ci" && run.pr && !demo) actions.push("sync");
++  if (run.repository_reserved && !run.worker_fence) actions.push("release");
 +  if (project.status === "complete" || run.worker_fence) return actions;
 +  if (
 +    ["queued", "build", "verify", "review", "needs_you"].includes(run.state)
@@ -5883,7 +5927,7 @@ index 0000000..dbfee27
 +  );
 +  if (
 +    ["needs_you", "taken_over", "cancelled"].includes(run.state) &&
-+    account?.kind !== "account_pause"
++    account?.kind !== "account_pause" && !run.repository_reserved
 +  ) {
 +    actions.push("retry");
 +  }
@@ -5968,7 +6012,7 @@ index 0000000..dbfee27
 +          );
 +        }
 +        return boardRequest(
-+          { operation: "runAction", id: run.id, body: { action } },
++          { operation: "runAction", id: run.id, body: action === "release" ? { action, attempt: run.attempt ?? 0 } : { action } },
 +          signal,
 +        );
 +      }

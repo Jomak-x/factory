@@ -183,6 +183,12 @@ class OperationsTest(unittest.TestCase):
         self.assertIn("Managed attempt 0", (first / "orders.py").read_text())
         (first / "operator-notes.txt").write_text("Keep the first handback intact.\n")
 
+        restarted = Controller(self.controller.root)
+        restarted.recover_repository_writer()
+        self.assertTrue(restarted.detail(run_id)["run"]["repository_reserved"])
+        with self.assertRaisesRegex(Conflict, "Release or submit"):
+            self.controller.run_action(run_id, "retry")
+        self.controller.run_action(run_id, "release", attempt=0)
         self.controller.run_action(run_id, "retry")
         update = self.controller.update
 
@@ -199,10 +205,14 @@ class OperationsTest(unittest.TestCase):
         self.assertIn("Managed attempt 1", (second / "orders.py").read_text())
         self.assertIn("Managed attempt 0", (first / "orders.py").read_text())
         self.assertTrue((first / "operator-notes.txt").is_file())
+        with self.assertRaisesRegex(Conflict, "workspace changed"):
+            self.controller.run_action(run_id, "release", attempt=0)
+        self.assertTrue(self.current()["repository_reserved"])
         (second / "orders.py").write_text((second / "orders.py").read_text() + "# Operator review\n")
         self.controller.reverify_takeover(run_id)
         final = self.current()
         self.assertEqual(final["state"], "verify")
+        self.assertIsNone(self.controller.state()["repository_writer"])
         reviewed = git(self.controller.repo, "show", f"{final['candidate_sha']}:orders.py")
         self.assertIn("Managed attempt 1", reviewed)
         self.assertIn("Operator review", reviewed)

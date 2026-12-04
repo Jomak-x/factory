@@ -26,9 +26,10 @@ class BuilderGate:
 
 
 class BuildLive(OfflineLive):
-    def __init__(self, repo, *, enabled=True):
+    def __init__(self, repo, *, enabled=True, reservations=False):
         super().__init__(repo, parallel=True)
         self.parallel_builds = enabled
+        self.repository_write_reservations = reservations
         self.gates = {}
 
     def build(self, work, task, prompt, interrupted, *, account=None, on_session=None, **options):
@@ -45,13 +46,13 @@ class BuildLive(OfflineLive):
 
 
 class ParallelBuildTests(TestCase):
-    def start(self, *, enabled=True):
+    def start(self, *, enabled=True, reservations=False):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         seed = Controller(root)
         seed.telemetry.close()
-        self.live = BuildLive(seed.repo, enabled=enabled)
+        self.live = BuildLive(seed.repo, enabled=enabled, reservations=reservations)
         profiles = Profiles({"profiles": {"primary": {}, "backup": {}, "unbound": {}}})
         self.controller = Controller(root, self.live, profiles=profiles)
         self.controller.prepare_verification_storage()
@@ -95,12 +96,12 @@ class ParallelBuildTests(TestCase):
         self.controller.close_verification()
         self.controller.telemetry.close()
 
-    def approve(self, index, profile):
+    def approve(self, index, profile, source="shared-source-chat"):
         tasks = [{**demo.TASKS[index], "depends": []}]
         project = self.controller.create(
             {"title": "Fixture plan", "goal": "Exercise the approved route", "mode": "pr",
              "profile": profile, "tasks": tasks},
-            source_session="shared-source-chat",
+            source_session=source,
         )
         self.controller.project_action(project["id"], "approve", 1)
         with self.controller.connect() as db:
@@ -148,6 +149,41 @@ class ParallelBuildTests(TestCase):
         side_gate.release.set()
         side.result(timeout=3)
         self.assertEqual(self.row(first)["state"], "verify")
+
+    def test_reservation_blocks_builders_in_another_chat_until_the_writer_exits(self):
+        self.start(reservations=True)
+        first, gate, future = self.started_side()
+        second = self.approve(1, "backup", "another-source-chat")
+        self.assertFalse(self.controller.step())
+        self.assertEqual(self.controller.state()["repository_writer"], {"kind": "builder", "run_id": first})
+        self.assertEqual(self.row(second)["state"], "queued")
+        self.assertTrue(self.row(second)["repository_wait"])
+        self.assertEqual(self.live.built, [])
+        gate.release.set()
+        future.result(timeout=3)
+        self.assertNotIn("repository_wait", self.row(second))
+        for _ in range(8):
+            self.controller.step()
+            if self.controller.side_stage:
+                self.controller.side_stage.future.result(timeout=3)
+            if "names" in self.live.built:
+                break
+        self.assertEqual(self.live.built, ["totals", "names"])
+
+    def test_unconfirmed_cleanup_holds_the_reservation_until_recovery(self):
+        self.start(reservations=True)
+        first, gate, future = self.started_side(error=WorkerFenceError("Unconfirmed teardown"))
+        second = self.approve(1, "backup", "another-source-chat")
+        gate.release.set()
+        future.result(timeout=3)
+        self.assertEqual(self.row(first)["worker_fence"], "docker")
+        self.assertFalse(self.controller.step())
+        self.controller.recover_repository_writer()
+        self.assertTrue(self.row(second)["repository_wait"])
+        self.controller.recover_fences(("docker",))
+        self.controller.recover_repository_writer()
+        self.assertIsNone(self.controller.state()["repository_writer"])
+        self.assertTrue(self.controller.step())
 
     def test_shared_user_workspace_or_credentials_cannot_open_a_second_slot(self):
         self.start()

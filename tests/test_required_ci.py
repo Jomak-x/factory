@@ -505,6 +505,7 @@ class RequiredCILifecycleTests(TestCase):
         }
         profiles = Profiles({"profiles": {key: {"builder": choice} for key, choice in choices.items()}})
         self.live.parallel_builds = self.live.parallel_verification = True
+        self.live.repository_write_reservations = False
         self.controller.telemetry.close()
         self.controller = Controller(self.controller.root, self.live, profiles=profiles)
         self.controller.prepare_verification_storage()

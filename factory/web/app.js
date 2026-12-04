@@ -141,6 +141,7 @@ function profileFor(id) {
 
 function taskPosition(project, task) {
   if (!task.run) return {status: "planned"};
+  if (task.run.repository_wait) return {status: "blocked", reason: "Waiting for repository"};
   if (task.run.state !== "queued") return {status: task.run.state};
   const parents = task.depends.map(key => project.tasks.find(item => item.key === key)).filter(Boolean);
   const pending = parents.filter(parent => parent.run?.state !== "merged");
@@ -650,18 +651,20 @@ function inspectorContent() {
   const run = detail.run;
   const project = projectById(run.project_id);
   const id = `data-id="${esc(run.id)}"`;
-  const btn = (label, command, style = "secondary") => button(label, "run-action", `${id} data-action="${command}"`, style, true);
+  const btn = (label, command, style = "secondary") =>
+    button(label, "run-action", `${id} data-action="${command}" data-attempt="${esc(run.attempt ?? 0)}"`, style, true);
   const controls = [];
   if (!run.worker_fence && ["queued", "build", "verify", "review", "needs_you"].includes(run.state)) {
     controls.push(btn("Take over", "takeover"), btn("Cancel run", "cancel", "danger"));
   }
-  if (!run.worker_fence && project?.status !== "complete" && ["needs_you", "taken_over", "cancelled"].includes(run.state)) {
+  if (!run.worker_fence && !run.repository_reserved && project?.status !== "complete" && ["needs_you", "taken_over", "cancelled"].includes(run.state)) {
     controls.push(btn("Retry run", "retry"));
   }
   const workspace = !run.worker_fence && run.state === "taken_over"
     ? detail.events.findLast(event => event.kind === "taken_over" && event.data?.workspace)?.data.workspace
     : null;
   if (workspace) controls.push(btn("Verify edited workspace", "reverify", "primary"));
+  if (run.repository_reserved && !run.worker_fence) controls.push(btn("Release editing access", "release"));
   if (run.state === "draft" && state.data.backend === "demo") controls.push(btn("Demo merge", "merge", "primary"));
   if (["draft", "awaiting_ci"].includes(run.state) && state.data.backend === "live") controls.push(btn("Sync GitHub", "sync"));
   const pr = run.pr;
@@ -844,7 +847,9 @@ document.addEventListener("submit", event => {
   }
   if (form.id === "run-confirm-form") {
     change(event.submitter, async () => {
-      await api(`/api/runs/${encodeURIComponent(form.dataset.id)}/action`, "POST", {action: form.dataset.action});
+      const action = form.dataset.action;
+      const body = action === "release" ? {action, attempt: Number(form.dataset.attempt)} : {action};
+      await api(`/api/runs/${encodeURIComponent(form.dataset.id)}/action`, "POST", body);
       dialog.close();
       message("Run updated.");
     }, form);
@@ -957,13 +962,14 @@ document.addEventListener("click", event => {
       break;
     }
     case "run-action":
-      if (["cancel", "takeover", "merge"].includes(action)) {
+      if (["cancel", "takeover", "merge", "release"].includes(action)) {
         const [heading, body, label] = {
           cancel: ["Cancel this run?", "Cancellation stops this attempt. You can retry the task later.", "Cancel run"],
           takeover: ["Take over this run?", "The controller stops the agent and waits for it to release the write lease.", "Take over"],
           merge: ["Merge this demo draft?", "Simulate a human merge in the fixture repository. Eligible dependent tasks can then start.", "Demo merge"],
+          release: ["Release the repository?", "Stop editing before releasing access. Factory keeps the checkout for later review.", "Release editing access"],
         }[action];
-        openDialog(heading, "", `<form id="run-confirm-form" data-id="${esc(id)}" data-action="${action}">
+        openDialog(heading, "", `<form id="run-confirm-form" data-id="${esc(id)}" data-action="${action}" data-attempt="${esc(control.dataset.attempt)}">
           <p>${body}</p><p class="form-error" role="alert"></p><div class="form-actions">${button("Go back", "close-dialog")}
           <button type="submit" class="button button-primary">${label}</button></div></form>`);
       } else {

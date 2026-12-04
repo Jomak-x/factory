@@ -472,6 +472,9 @@ class FactoryLive:
         self.parallel_builds = config.get("parallel_builds", False)
         if type(self.parallel_builds) is not bool:
             raise ValueError("parallel_builds must be a boolean")
+        self.repository_write_reservations = config.get("repository_write_reservations", True)
+        if type(self.repository_write_reservations) is not bool:
+            raise ValueError("repository_write_reservations must be a boolean")
         self.parallel_ci_observations = config.get("parallel_ci_observations", False)
         if type(self.parallel_ci_observations) is not bool:
             raise ValueError("parallel_ci_observations must be a boolean")

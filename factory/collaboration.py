@@ -248,6 +248,9 @@ class Collaboration:
             if row["holder"] == actor:
                 return
             raise Conflict("Another actor holds this task")
+        if role == "builder" and not row["managed"] and self.controller.repository_write_reservations:
+            if self.controller.worker_fenced(db) or self.controller.repository_writer(db, now=now):
+                raise Conflict("Another task holds the repository for editing")
         fence = row["fence"] + 1
         db.execute(
             "UPDATE collaboration_tasks SET holder=?,expires=?,fence=?,updated_at=? WHERE id=?",
@@ -403,6 +406,8 @@ class Collaboration:
                     self._claim(db, owner, scope, actor, row, payload, self.clock())
                 else:
                     self._settle(db, actor, row, payload, self.clock())
+                    if row["role"] == "builder" and action in ("release", "handoff"):
+                        self.controller.wakeup.set()
             else:
                 raise ValueError("Unknown board action")
             rows = self._tasks(db, owner, scope)

@@ -98,7 +98,14 @@ class ProjectAction(BaseModel):
 
 
 class RunAction(BaseModel):
-    action: Literal["takeover", "cancel", "retry", "merge", "sync", "reverify"]
+    action: Literal["takeover", "cancel", "retry", "merge", "sync", "reverify", "release"]
+    attempt: int | None = Field(None, ge=0, strict=True)
+
+    @model_validator(mode="after")
+    def release_attempt(self):
+        if (self.action == "release") != (self.attempt is not None):
+            raise ValueError("Provide the current attempt only when releasing the repository")
+        return self
 
 
 class Intake(BaseModel):
@@ -114,13 +121,14 @@ class ChatAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["state", "stage", "queue", "send", "follow_up", "pause", "resume", "takeover",
-                    "sync", "reverify", "stop", "cancel_queue", "renew", "account_resume", "answer",
+                    "sync", "reverify", "release", "stop", "cancel_queue", "renew", "account_resume", "answer",
                     "intake", "publish_as_user"]
     plan: Project | None = None
     intake: Intake | None = None
     project_id: RecordId | None = None
     run_id: RecordId | None = None
     revision: int | None = Field(None, ge=1)
+    attempt: int | None = Field(None, ge=0, strict=True)
     request_id: RequestId | None = None
     route_id: Key | None = None
     approved_cap_cents: int | None = Field(None, gt=0)
@@ -146,6 +154,7 @@ class ChatAction(BaseModel):
             "takeover": {"project_id", "run_id"},
             "sync": {"project_id", "run_id"},
             "reverify": {"project_id", "run_id"},
+            "release": {"project_id", "run_id", "attempt"},
             "account_resume": {"project_id", "run_id"},
             "answer": {"project_id", "run_id", "question_id", "answer"},
             "publish_as_user": {"project_id", "run_id", "candidate_sha"},
@@ -228,6 +237,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 service.recover_fences(("docker", "omnigent") if live.omnigent else ("docker",))
                 service.prepare_verification_storage()
                 service.record_worker_runtime(worker_runtime, clean=False)
+            service.recover_repository_writer()
             app.state.service = service
             app.state.collaboration = collaboration = Collaboration(service)
             app.state.board_workflow = board_workflow = BoardWorkflow(collaboration)
@@ -367,7 +377,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
             chat.action(body.action, body.project_id, body.revision, body.run_id,
                         route_id=body.route_id, approved_cap_cents=body.approved_cap_cents,
                         minutes=body.minutes, question_id=body.question_id, answer=body.answer,
-                        candidate_sha=body.candidate_sha)
+                        candidate_sha=body.candidate_sha, attempt=body.attempt)
         return chat.state()
 
     @app.post("/api/factory-chat/{chat_id}/orbit-draft", dependencies=Auth)
@@ -422,7 +432,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
 
     @app.post("/api/runs/{run_id}/action", dependencies=Auth)
     def run_action(run_id: str, body: RunAction, svc: Controller = Service):
-        return svc.run_action(run_id, body.action)
+        return svc.run_action(run_id, body.action, attempt=body.attempt)
 
     @app.get("/api/drafts/{run_id}", dependencies=Auth)
     def draft(run_id: str, svc: Controller = Service):

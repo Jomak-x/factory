@@ -1,11 +1,13 @@
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
+import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from deploy.release import main_release as release
 
@@ -86,10 +88,10 @@ class ReleaseLifecycleTests(unittest.TestCase):
         self.addCleanup(workspace.cleanup)
         self.path = Path(workspace.name).resolve()
         self.root = self.path / "deployment"
-        self.root.mkdir()
-        (self.root / "backups").mkdir()
+        self.root.mkdir(mode=0o700)
+        (self.root / "backups").mkdir(mode=0o700)
         self.releases = self.root / "releases"
-        self.releases.mkdir()
+        self.releases.mkdir(mode=0o700)
         self.directory = self.releases / MAIN
         self.factory = self.path / "factory-data"
         self.omnigent = self.path / "omnigent-data"
@@ -190,6 +192,69 @@ class ReleaseLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "active dispatch"):
             release.activate(self.config, services, self.directory, self.github)
         services.stop.assert_not_called()
+
+    def test_enrollment_fetches_real_zip_and_only_switches_on_promotion(self):
+        from hashlib import sha256
+        from zipfile import ZipFile
+
+        bundle = self.bundle()
+        zip_path = self.path / "artifact.zip"
+        with ZipFile(zip_path, "w") as archive:
+            archive.write(bundle, release.BUNDLE_NAME)
+        digest = "sha256:" + sha256(zip_path.read_bytes()).hexdigest()
+        repo = {"id": REPO_ID, "full_name": "Jomak-x/factory", "default_branch": "main"}
+        run = {"id": 42, "run_attempt": 1, "path": release.WORKFLOW, "event": "push", "head_branch": "main",
+               "head_sha": MAIN, "status": "completed", "conclusion": "success",
+               "repository": repo, "head_repository": repo}
+        artifact = {"id": 11, "name": f"factory-main-{MAIN}-1", "expired": False,
+                    "size_in_bytes": zip_path.stat().st_size, "digest": digest, "workflow_run": {
+                        "id": 42, "head_branch": "main", "head_sha": MAIN,
+                        "repository_id": REPO_ID, "head_repository_id": REPO_ID,
+                    }}
+        replies = {
+            "": repo,
+            "/git/ref/heads/main": {"ref": "refs/heads/main", "object": {"sha": MAIN}},
+            "/actions/workflows/factory-ci.yml/runs": {"workflow_runs": [run]},
+            "/actions/runs/42/artifacts": {"artifacts": [artifact]},
+            "/actions/artifacts/11": artifact,
+        }
+        (self.path / "replies.json").write_text(json.dumps(replies))
+        gh = self.path / "gh"
+        gh.write_text(f"#!{sys.executable}\n" + '''
+import json
+import os
+from pathlib import Path
+import sys
+
+assert "GH_TOKEN" not in os.environ and "GITHUB_TOKEN" not in os.environ
+assert sys.argv[1:6] == ["api", "--hostname", "github.com", "--method", "GET"]
+prefix = "repos/Jomak-x/factory"
+assert sys.argv[6].startswith(prefix)
+endpoint = sys.argv[6][len(prefix):].split("?", 1)[0]
+base = Path(__file__).parent
+if endpoint == "/actions/artifacts/11/zip":
+    sys.stdout.buffer.write((base / "artifact.zip").read_bytes())
+else:
+    print(json.dumps(json.loads((base / "replies.json").read_text())[endpoint]))
+''')
+        gh.chmod(0o700)
+        config = {**self.config, "repository": "Jomak-x/factory", "repository_id": REPO_ID,
+                  "gh": gh, "gh_config_dir": self.path}
+        installer = Mock()
+        stage = release.stage
+        with (
+            patch.dict(os.environ, {"GH_TOKEN": "unused-fixture", "GITHUB_TOKEN": "unused-fixture"}),
+            patch.object(release, "stage", side_effect=lambda *args: stage(*args, installer=installer)),
+            patch.object(release, "Services") as services,
+        ):
+            release.update(config, prepare_only=True)
+            services.assert_not_called()
+            self.assertEqual(self.pin.resolve(), self.previous)
+            release.update(config)
+        installer.assert_called_once_with(self.directory)
+        self.assertEqual(self.pin.resolve(), self.directory)
+        self.assertEqual(json.loads((self.directory / "installed.json").read_text())["artifact_digest"], digest)
+        self.assertEqual([call[0] for call in services.return_value.mock_calls], ["stop", "start", "healthy"])
 
 
 if __name__ == "__main__":

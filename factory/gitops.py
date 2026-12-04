@@ -91,11 +91,16 @@ def git_prefix(path: Path, *args, byte_limit):
         except subprocess.TimeoutExpired:
             raise RuntimeError("Git comparison timed out") from None
         finally:
-            if proc.poll() is None:
+            proc.stdout.close()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                except PermissionError:
+                    proc.kill()
 
 
 def safe_ref(value: str) -> str:

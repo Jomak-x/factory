@@ -4820,7 +4820,7 @@ index 97581af..fda6d10 100644
                return;
              }
 diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index 9265c08..607f48e 100644
+index cfecd3b..456075c 100644
 --- a/web/src/pages/ChatPage.tsx
 +++ b/web/src/pages/ChatPage.tsx
 @@ -2,6 +2,7 @@ import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/l
@@ -4831,7 +4831,7 @@ index 9265c08..607f48e 100644
  import {
    EditSentMessageContext,
    useEditSentMessage,
-@@ -1293,7 +1294,14 @@ export function ChatPage() {
+@@ -1318,7 +1319,14 @@ export function ChatPage() {
  
    return (
      <SessionSharedContext.Provider value={isSessionShared}>
@@ -4847,7 +4847,7 @@ index 9265c08..607f48e 100644
        <ReconnectSessionDialog
          open={dialogOpen}
          onOpenChange={setDialogOpen}
-@@ -1337,6 +1345,7 @@ export function ChatPage() {
+@@ -1362,6 +1370,7 @@ export function ChatPage() {
  
  interface SessionLayoutProps {
    mainAgent: React.ReactNode;
@@ -4855,7 +4855,7 @@ index 9265c08..607f48e 100644
  }
  
  /**
-@@ -1348,15 +1357,18 @@ interface SessionLayoutProps {
+@@ -1373,15 +1382,18 @@ interface SessionLayoutProps {
   * tab inside the right Workspace rail (WorkspacePanel), so it never floats as a
   * mid-page column.
   */
@@ -4878,7 +4878,7 @@ index 9265c08..607f48e 100644
      </div>
    );
  }
-@@ -1942,6 +1954,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
+@@ -1980,6 +1992,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
              />
            )}
  
@@ -4888,7 +4888,7 @@ index 9265c08..607f48e 100644
            <Composer
              key={sessionUiKey}
              ref={composerRef}
-@@ -2090,6 +2105,8 @@ export function takeGadgetComposerQuote(
+@@ -2131,6 +2146,8 @@ export function takeSpaceComposerQuote(
  interface ComposerHandle {
    /** Whether the quote went in; a blocked composer refuses it. */
    appendReplyQuote: (text: string) => boolean;
@@ -4897,16 +4897,16 @@ index 9265c08..607f48e 100644
    /** Whether a quote added now stays: this session's saved draft has been restored. */
    canTakeQuote: () => boolean;
    /** Load a sent message into the composer, confirming before replacing a draft. */
-@@ -4041,7 +4058,7 @@ function ComposerImpl(
+@@ -4310,7 +4327,7 @@ function ComposerImpl(
      focusComposer: () => textareaRef.current?.focus(),
    });
  
 -  const replyQuoteInsertedRef = useRef(false);
 +  const moveDraftCaretToEndRef = useRef(false);
-   // A quote a gadget queued while this composer couldn't take one (its draft still
+   // A quote a space queued while this composer couldn't take one (its draft still
    // restoring, a Quick Answer open, the host unreachable) is tried again once it can.
    const canTakeQuoteNow = settledConversationId === conversationId && !inputDisabled;
-@@ -4063,13 +4080,33 @@ function ComposerImpl(
+@@ -4338,13 +4355,33 @@ function ComposerImpl(
        appendQuote(text);
        textareaRef.current = tailTextareaRef.current;
        dirtyRef.current = true;
@@ -4941,7 +4941,7 @@ index 9265c08..607f48e 100644
      editSentMessage(message) {
        editSentMessage(message);
      },
-@@ -4096,8 +4133,8 @@ function ComposerImpl(
+@@ -4371,8 +4408,8 @@ function ComposerImpl(
  
    // Apply the caret after the updated draft has rendered and auto-grown.
    useLayoutEffect(() => {

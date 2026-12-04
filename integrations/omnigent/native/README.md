@@ -6,7 +6,7 @@ Omnigent's web extension V1 supports sidebar pages. The chat add-on uses a small
 
 ## Prepare an Omnigent instance
 
-Use a disposable Omnigent checkout pinned at `b4d8705dd968b128a50344d66ca866643fd9ef5b`, Python 3.12, Node 22.13 or newer, and the upstream pnpm version. From the Factory root:
+Use a disposable Omnigent checkout pinned at `508ff283c2b45c501ea5875af1fdd4b9038afe8d`, Python 3.12, Node 22.13 or newer, and the upstream pnpm version. From the Factory root:
 
 ```sh
 OMNI_CHECKOUT=/absolute/path/to/omnigent

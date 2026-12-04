@@ -402,7 +402,8 @@ def main():
                     # The existing acceptance test starts the installed wheel from outside its source.
                     (candidate / ".venv").symlink_to(candidate / "venv")
                     run(sys.executable, str(candidate / "factory/integrations/omnigent/native/tests/smoke_native_pr.py"),
-                        str(candidate), "--installed-host", "--output", str(Path(scratch) / "browser"), timeout=180)
+                        str(candidate), "--installed-host", "--factory-release", args.commit,
+                        "--output", str(Path(scratch) / "browser"), timeout=180)
             print(f"Verified offline install of Factory {args.commit}")
     except (ValueError, KeyError, TypeError, OSError, RuntimeError, sqlite3.Error, tarfile.TarError,
             BadZipFile, subprocess.SubprocessError) as error:

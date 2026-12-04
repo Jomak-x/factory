@@ -354,7 +354,20 @@ def installed_assets(python):
     return Path(subprocess.check_output([str(python), "-I", "-c", inspect], text=True).strip())
 
 
-def smoke(checkout, output, *, installed_host=False):
+def smoke(checkout, output, *, installed_host=False, factory_release=None):
+    if factory_release is None:
+        omnigent_revision = subprocess.check_output(
+            ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True,
+        ).strip()
+    else:
+        if not installed_host:
+            raise ValueError("A packaged release requires the installed-host smoke mode")
+        manifest = json.loads((checkout / "manifest.json").read_text())
+        omnigent_revision = (checkout / "factory/deploy/release/omnigent.ref").read_text().strip()
+        if (manifest["schema"] != 1 or not re.fullmatch(r"[0-9a-f]{40}", factory_release)
+                or manifest["factory_commit"] != factory_release or not re.fullmatch(r"[0-9a-f]{40}", omnigent_revision)
+                or manifest["omnigent_commit"] != omnigent_revision):
+            raise ValueError("The installed smoke manifest does not match the exact Factory and Omnigent release")
     omni_python = checkout / ".venv/bin/python"
     if not omni_python.is_file():
         raise ValueError("Prepare the patched Omnigent Python environment")
@@ -605,9 +618,7 @@ def smoke(checkout, output, *, installed_host=False):
             (output / "same-chat-native-pr-review.json").write_text(json.dumps({
                 "environment": "Codex Cloud fixture",
                 "host_installation": "wheel" if installed_host else "checkout",
-                "omnigent": subprocess.check_output(
-                    ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True,
-                ).strip(),
+                "omnigent": omnigent_revision,
                 "forge": "Read-only fake GitHub CLI, PR #42",
                 "live_github": False,
                 "assertions": {
@@ -629,6 +640,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--installed-host", action="store_true", help="run against the installed host and browser assets")
+    parser.add_argument("--factory-release", help="expected Factory SHA for an installed release with its manifest")
     parser.add_argument("--output", type=Path, default=Path("/tmp/factory-native-pr-smoke"))
     args = parser.parse_args()
-    smoke(args.checkout.resolve(), args.output.resolve(), installed_host=args.installed_host)
+    smoke(args.checkout.resolve(), args.output.resolve(), installed_host=args.installed_host,
+          factory_release=args.factory_release)

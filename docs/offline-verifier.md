@@ -7,3 +7,5 @@
 3. **Verify file scope from both snapshots.** Independently compare the approved main and candidate snapshots by path. Require every existing file to retain its exact Git blob and executable mode. Reject any missing path, content or mode change, or addition other than `docs/offline-verifier.md`. Check the added guide’s content as well. The verifier has no repository history mounted, so use the trusted snapshot comparison as scope evidence.
 
 4. **Review the evidence for the exact candidate.** Match the check receipts to the approved base and candidate commits recorded by the controller. The reviewer can use the independently reproduced comparison of both snapshots to establish file scope. Rerun verification when the base or candidate changes and use the resulting receipts for review.
+
+Require the GitHub Actions `Factory acceptance (head)` check to be green on exactly the verified draft commit SHA. A green result for the base or a generated merge commit does not satisfy this gate.

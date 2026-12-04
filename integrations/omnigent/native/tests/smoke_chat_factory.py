@@ -633,7 +633,75 @@ def check_async_chat_mutations(context, origin, factory_root):
         page.close()
 
 
-def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False):
+def check_owner_publish(context, origin, output):
+    source = chat(context.request, origin, "Review before publishing")
+    path = f"/v1/extensions/factory-chat/{source}"
+    base_sha, head_sha = "a" * 40, "b" * 40
+    project_id, run_id = "7" * 12, "8" * 12
+    check = {"name": "Test application", "code": 0}
+    diff = "diff --git a/example.py b/example.py\n@@ -1 +1 @@\n-old_value\n+new_value\n"
+    review = {"login": "Jomak-x", "base_sha": base_sha, "candidate_sha": head_sha,
+              "changed_files": ["example.py"], "truncated": False, "diff": diff}
+    run = {"id": run_id, "title": "Check example output", "round": 1, "state": "ready_to_publish",
+           "base_sha": base_sha, "candidate_sha": head_sha, "publish_review": review,
+           "events": [{"kind": "verification", "message": "Independent checks passed",
+                       "data": {"base_sha": base_sha, "candidate_sha": head_sha,
+                                "passed": True, "candidate": [check]}}]}
+    project = {"id": project_id, "title": "Review example output", "goal": "Check output",
+               "revision": 1, "approved_revision": 1, "status": "paused", "mode": "pr",
+               "profile": "default", "stack": False, "max_tasks": 1, "max_rounds": 2, "max_minutes": 15,
+               "tasks": [{"key": "example", "title": run["title"], "depends": [], "run": run}]}
+    writes = []
+
+    def simulate_publisher(route):
+        action = route.request.post_data_json
+        if action.get("action") != "state":
+            writes.append(action)
+            assert action == {"action": "publish_as_user", "project_id": project_id,
+                              "run_id": run_id, "candidate_sha": head_sha}, action
+            del run["publish_review"]
+            run.update(state="draft", pr={"number": 42, "url": "https://github.com/example/repo/pull/42",
+                       "state": "open", "is_draft": True, "base_sha": base_sha, "commit": head_sha,
+                       "author_login": "Jomak-x", "ci_required": True, "ci": "passed",
+                       "ci_checks": [{"name": "Application", "app_id": 15368, "state": "passed"}]})
+        route.fulfill(json={"backend": "live", "projects": [project]})
+
+    page = context.new_page()
+    page.route("**" + path, simulate_publisher)
+    try:
+        page.goto(f"/c/{source}")
+        page.get_by_role("button", name="Review changes", exact=True).click()
+        panel = page.get_by_test_id("factory-chat-side-panel")
+        publish = panel.get_by_role("button", name="Publish as Jomak-x", exact=True)
+        expect(publish).to_have_count(0)
+        panel.get_by_text("Review diff", exact=True).press("Enter")
+        expect(panel.get_by_label("Candidate diff")).to_contain_text("+new_value")
+        expect(publish).to_be_disabled()
+        assert not writes
+
+        project["status"] = "active"
+        review["candidate_sha"] = "c" * 40
+        page.reload()
+        expect(panel.get_by_role("heading", name=run["title"])).to_be_visible()
+        expect(panel.get_by_text("Review diff", exact=True)).to_have_count(0)
+        expect(publish).to_have_count(0)
+        assert not writes
+
+        review["candidate_sha"] = head_sha
+        page.reload()
+        panel.get_by_text("Review diff", exact=True).press("Enter")
+        expect(panel.get_by_label("Candidate diff")).to_contain_text("+new_value")
+        expect(publish).to_be_enabled()
+        screenshot(page, output / "chat-owner-publish.png")
+        publish.click()
+        expect(panel.get_by_text("Draft PR #42 · By Jomak-x · CI passed", exact=False)).to_be_visible()
+        assert len(writes) == 1
+    finally:
+        page.close()
+
+
+def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,
+          owner_publish_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -694,11 +762,18 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
                 check_profile_builders(context, base, output)
                 browser.close()
                 return
+            if owner_publish_only:
+                check_owner_publish(context, base, output)
+                browser.close()
+                print("Verified exact candidate review, paused publication, and owner draft receipt.")
+                return
             if not mutations_only:
                 check_mobile_work_list(browser, context, base)
             if work_list_only:
                 browser.close()
                 return
+            if not mutations_only:
+                check_owner_publish(context, base, output)
             check_editor_focus_after_poll(context, base)
             check_async_chat_mutations(context, base, root / "factory")
             if mutations_only:
@@ -848,6 +923,8 @@ if __name__ == "__main__":
     filters.add_argument("--mutations-only", action="store_true")
     filters.add_argument("--work-list-only", action="store_true")
     filters.add_argument("--profile-routing-only", action="store_true")
+    filters.add_argument("--owner-publish-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only,
-          work_list_only=args.work_list_only, profile_routing_only=args.profile_routing_only)
+          work_list_only=args.work_list_only, profile_routing_only=args.profile_routing_only,
+          owner_publish_only=args.owner_publish_only)

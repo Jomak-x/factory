@@ -5816,7 +5816,7 @@ index 5c0c041..53ce234 100644
 
  /** Clear a draft after its write, unless the user changed it since sending. */
 diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
-index fdaff92..712dd56 100644
+index f9f9461..fbafd4f 100644
 --- a/web/src/store/chatStore.ts
 +++ b/web/src/store/chatStore.ts
 @@ -1,3 +1,4 @@
@@ -5824,7 +5824,7 @@ index fdaff92..712dd56 100644
  // Module-scope Zustand store for the active chat session.
  //
  // The streaming state lives outside the React tree so it survives
-@@ -2266,6 +2267,7 @@ export function bindConversationForTest(
+@@ -2275,6 +2276,7 @@ export function bindConversationForTest(
   * conversation is created.
   */
  export function initChatStore(client: QueryClient): void {
@@ -5832,6 +5832,18 @@ index fdaff92..712dd56 100644
    unsubscribeSettingsMutations?.();
    for (const timer of workspaceInvalidationTimers.values()) {
      clearTimeout(timer);
+@@ -9837,7 +9839,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
+       // ask the pane never took: settle the pending indicator (the chip
+       // already shows the true model). The error block itself renders
+       // through the BlockStream reducer as usual.
+-      if (event.error.code === "model_change_not_applied") {
++      if (
++        event.error.code === "model_change_not_applied" ||
++        event.error.code === "pi_model_change_failed"
++      ) {
+         applyToConversation((s) =>
+           s.pendingModelChange !== null ? { pendingModelChange: null } : {},
+         );
 diff --git a/web/src/shell/AppShell.tsx b/web/src/shell/AppShell.tsx
 index ece1dd8..a2895bb 100644
 --- a/web/src/shell/AppShell.tsx
@@ -5961,3 +5973,204 @@ index 650bc52..d9b0711 100644
 +            </div>
 +          )}
            <form
+diff --git a/web/src/components/composer/SessionHarnessPicker.test.tsx b/web/src/components/composer/SessionHarnessPicker.test.tsx
+index c2a4087..643e367 100644
+--- a/web/src/components/composer/SessionHarnessPicker.test.tsx
++++ b/web/src/components/composer/SessionHarnessPicker.test.tsx
+@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
+ import { TooltipProvider } from "@/components/ui/tooltip";
+ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+-import { useChatStore } from "@/store/chatStore";
++import { handleSessionEvent, useChatStore } from "@/store/chatStore";
+ import { conversationRegistry } from "@/store/conversationRegistry";
+ import { usePaletteCommandsStore } from "@/store/paletteCommands";
+ import {
+@@ -48,7 +48,10 @@ function renderOpenSessionPicker(paletteSettingsSource?: string) {
+   return render(openSessionPicker(paletteSettingsSource));
+ }
+
+-function openSessionPicker(paletteSettingsSource?: string) {
++function openSessionPicker(
++  paletteSettingsSource?: string,
++  props?: Partial<ComponentProps<typeof SessionHarnessPicker>>,
++) {
+   return (
+     <CapabilitiesProvider
+       info={{ ...FALLBACK_SERVER_INFO, features: { quick_pick_palette: true } }}
+@@ -72,12 +75,80 @@ function openSessionPicker(paletteSettingsSource?: string) {
+           modelPickWakesSession={false}
+           disabled={false}
+           paletteSettingsSource={paletteSettingsSource}
++          {...props}
+         />
+       </TooltipProvider>
+     </CapabilitiesProvider>
+   );
+ }
+
++it("keeps the confirmed Pi model visible until the runner reports the switch", async () => {
++  const haiku = "neon/haiku";
++  const flash = "neon/flash";
++  const options = [
++    { id: haiku, displayName: "Haiku" },
++    { id: flash, displayName: "Flash" },
++  ];
++  useChatStore.setState({
++    conversationId: "pi-chat",
++    llmModel: haiku,
++    sessionModelOverride: haiku,
++    nativeVendorOwnsModel: true,
++  });
++  const setModel = vi
++    .spyOn(useChatStore.getState(), "setModel")
++    .mockImplementation(async (model, options) => {
++      useChatStore.setState({
++        sessionModelOverride: model,
++        pendingModelChange: options?.expectConfirmation ? model : null,
++      });
++    });
++  render(
++    openSessionPicker(undefined, {
++      harnessLabel: "Pi",
++      modelPickerKind: "pi",
++      codexModelOptions: options,
++      modelLabelOptions: options,
++    }),
++  );
++
++  const picker = screen.getByTestId("composer-config-gear");
++  const chooseFlash = () => {
++    fireEvent.keyDown(picker, { key: "ArrowDown" });
++    fireEvent.click(screen.getByTestId("composer-agent-edit"));
++    fireEvent.click(screen.getByTestId(`composer-agent-model-${flash}`));
++  };
++  expect(picker).toHaveTextContent("Haiku");
++  chooseFlash();
++  await waitFor(() => expect(setModel).toHaveBeenCalledWith(flash, { expectConfirmation: true }));
++  expect(picker).toHaveTextContent("Haiku");
++
++  act(() => {
++    handleSessionEvent({
++      type: "error",
++      source: "execution",
++      toolName: null,
++      error: { code: "pi_model_change_failed", message: "Pi could not switch models." },
++    });
++  });
++  expect(useChatStore.getState().pendingModelChange).toBeNull();
++  expect(picker).toHaveTextContent("Haiku");
++
++  chooseFlash();
++  await waitFor(() => expect(setModel).toHaveBeenCalledTimes(2));
++  act(() => {
++    handleSessionEvent({ type: "session_model", conversationId: "pi-chat", model: flash });
++  });
++  expect(useChatStore.getState().pendingModelChange).toBeNull();
++  expect(picker).toHaveTextContent("Flash");
++
++  chooseFlash();
++  await waitFor(() =>
++    expect(setModel).toHaveBeenLastCalledWith(flash, { expectConfirmation: false }),
++  );
++  expect(useChatStore.getState().pendingModelChange).toBeNull();
++});
++
+ /** Markup without React's generated ids, which count every `useId` call in the tree. */
+ const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
+
+diff --git a/web/src/components/composer/SessionHarnessPicker.tsx b/web/src/components/composer/SessionHarnessPicker.tsx
+index df9c133..c063b24 100644
+--- a/web/src/components/composer/SessionHarnessPicker.tsx
++++ b/web/src/components/composer/SessionHarnessPicker.tsx
+@@ -37,6 +37,7 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+ import {
+   effortAfterModelChange,
+   selectedModelForPicker,
++  usesReportedComposerModel,
+   type NativeModelPickerKind,
+ } from "@/lib/composerCapabilities";
+ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+@@ -243,7 +244,9 @@ export function SessionHarnessPicker({
+     const sourceSessionId = currentConversationId();
+     await store.setModel(modelId, {
+       expectConfirmation:
+-        (modelPickerKind === "claude" || modelPickerKind === "codex") && !modelsFromLaunchPreview,
++        usesReportedComposerModel(modelPickerKind) &&
++        !modelsFromLaunchPreview &&
++        (modelPickerKind !== "pi" || modelId !== pickerSelectedModel),
+       ...(sessionId === undefined ? {} : { sessionId }),
+     });
+     if (currentConversationId() !== sourceSessionId) return;
+@@ -554,7 +557,7 @@ export function SessionHarnessPicker({
+         loading: modelLabelLoading && !routingOn,
+         pending:
+           (sessionModelSeeded || pendingModelChange !== null) &&
+-          (modelPickerKind === "claude" || modelPickerKind === "codex"),
++          usesReportedComposerModel(modelPickerKind),
+       }}
+       tooltip={
+         <>
+@@ -730,13 +733,8 @@ function useResolvedComposerModel(
+   }[] = usesServerModelOptions ? codexModelOptions : [];
+   const isNativeModelPicker = modelPickerKind !== null;
+
+-  // The harness's own report is the display authority for claude-/codex-
+-  // native sessions: `llmModel` carries the verbatim reported model (the
+-  // launch's own report, or an in-pane switch), and the chip, the gear
+-  // highlight, and the hover summary all resolve from it alone. The user's
+-  // request (`sessionModelOverride`) is input, never display state — rendering
+-  // a request as if it were truth is exactly how a record/pane divergence hides.
+-  const isReportedModelPicker = modelPickerKind === "claude" || modelPickerKind === "codex";
++  // The chip shows the model reported by Claude, Codex, or Pi while a pick settles.
++  const isReportedModelPicker = usesReportedComposerModel(modelPickerKind);
+   const pickerSelectedModel = selectedModelForPicker(
+     modelPickerKind,
+     codexModelOptions,
+@@ -745,10 +743,10 @@ function useResolvedComposerModel(
+   );
+   const effectiveModel = sessionModelSeeded
+     ? (sessionModelOverride ?? llmModel)
+-    : nativeVendorOwnsModel
++    : nativeVendorOwnsModel && modelPickerKind !== "pi"
+       ? modelPickerKind === "cursor" || modelPickerKind === "kiro"
+         ? sessionModelOverride
+-        : modelPickerKind === "opencode" || modelPickerKind === "pi" || modelPickerKind === "devin"
++        : modelPickerKind === "opencode" || modelPickerKind === "devin"
+           ? (sessionModelOverride ?? llmModel)
+           : null
+       : isReportedModelPicker
+diff --git a/web/src/lib/composerCapabilities.ts b/web/src/lib/composerCapabilities.ts
+index 396b3a9..ea6a18f 100644
+--- a/web/src/lib/composerCapabilities.ts
++++ b/web/src/lib/composerCapabilities.ts
+@@ -31,14 +31,18 @@ export function effortAfterModelChange(
+   return effort !== null && supportedEfforts.includes(effort) ? effort : null;
+ }
+
+-/** Claude/Codex reports win over requests that the runner may not have applied. */
++export function usesReportedComposerModel(kind: NativeModelPickerKind | null): boolean {
++  return kind === "claude" || kind === "codex" || kind === "pi";
++}
++
++/** A native model report takes precedence over a pending request. */
+ export function selectedModelForPicker(
+   kind: NativeModelPickerKind | null,
+   options: readonly NativeModelOption[],
+   requestedModel: string | null,
+   reportedModel: string | null,
+ ): string | null {
+-  if (kind === "claude" || kind === "codex") {
++  if (usesReportedComposerModel(kind)) {
+     const model = reportedModel || requestedModel;
+     return model ? (findModelLabelOption(options, model)?.id ?? model) : null;
+   }
+@@ -140,7 +144,7 @@ export function modelPickerKindForConv(
+       // (the executor types ``/model`` when a routed model changes).
+       return "devin";
+     case "pi-native-ui":
+-      // Pi applies switches through setModel and mirrors /model picks to model_override.
++      // Pi applies switches through setModel and reports the resulting model.
+       return "pi";
+     default:
+       if (conv?.inferenceConfigured) return "configured";

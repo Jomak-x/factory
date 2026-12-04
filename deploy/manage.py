@@ -44,6 +44,8 @@ def preflight_subscriptions(live, settings, data):
         directory = control.check_credential_directory(broker.credential_directory)
         if directory.is_relative_to(data) or data.is_relative_to(directory):
             raise ValueError("Keep the Codex account outside Factory controller data")
+        if live.owner_publish_login:
+            live.github.require_separate(directory)
         control.check_account_network(broker.network, broker.egress_proxy)
     if live.container_user.partition(":")[0] == "0":
         result = control.call("info", "--format", "{{json .SecurityOptions}}")
@@ -100,6 +102,8 @@ def read_live_config(config_path):
 
 def github_installation(config_path):
     live = read_live_config(config_path)["live"]
+    if "github_user" in live:
+        raise ValueError("GitHub CLI publishing uses preflight --check-github")
     github = GitHubApp(live["repository"], live, discover_installation=True)
     return check_github_installation(github)
 
@@ -112,11 +116,12 @@ def preflight(config_path, data, check_github=False, *, check_account=None):
     live = FactoryLive(config["live"], data / "repository")
     profiles = Profiles(config)
     profiles.validate_checks(live)
+    github_credential = "GitHub CLI login directory" if live.owner_publish_login else "app key permissions"
     if live.omnigent and live.omnigent.subscription_split:
         require_image(live.docker, live.verifier_image)
         accounts = preflight_subscriptions(live, config.get("accounts"), data)
         accounts.validate_profile_routing(profiles)
-        print("Split Codex configuration, app key permissions, pinned images, and isolated account networks passed")
+        print(f"Split Codex configuration, {github_credential}, pinned images, and isolated account networks passed")
         if check_account is not None:
             route = accounts.routes.get(check_account or accounts.default)
             if route is None or route.broker is None:
@@ -135,15 +140,21 @@ def preflight(config_path, data, check_github=False, *, check_account=None):
         ], timeout=15)
         if code or internal.strip() != "true":
             raise RuntimeError("The configured Goose network is missing or is not internal")
-        print("Live configuration, app key permissions, pinned images, and internal Docker network passed")
+        print(f"Live configuration, {github_credential}, pinned images, and internal Docker network passed")
     if check_github:
-        check_github_installation(live.github)
-        token = live.github.token("checkout")
+        if live.owner_publish_login:
+            token = live.github.token("publish")
+        else:
+            check_github_installation(live.github)
+            token = live.github.token("checkout")
         checked = live.github.request(
             "GET", f"{live.github.repo_api}/git/ref/heads/{quote(live.base_branch, safe='/')}", token,
         )
         sha(checked["object"]["sha"])
-        print("Single-repository GitHub App installation and read-only base branch access passed")
+        if live.owner_publish_login:
+            print(f"GitHub CLI login as {live.owner_publish_login}, repository push permission, and base branch access passed")
+        else:
+            print("Single-repository GitHub App installation and read-only base branch access passed")
 
 
 def archive_path(name):

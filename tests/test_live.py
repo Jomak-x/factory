@@ -1,8 +1,11 @@
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from io import BytesIO
 import json
+import os
 from pathlib import Path
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 from threading import Event
 from unittest import TestCase
@@ -10,7 +13,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from factory.gitops import Interrupted, git
-from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited, copy_tree
+from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited, GitHubUser, copy_tree
 
 
 class MockGitHub:
@@ -65,6 +68,79 @@ class MockGitHub:
                 raise RuntimeError("Connection dropped after saving")
             return pr
         raise AssertionError((method, path))
+
+
+class UserPublisherTest(TestCase):
+    token = b"gho_fixture_user_token_0123456789"
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        binary = self.root / "gh"
+        binary.write_text("fixture binary never executed\n")
+        binary.chmod(0o700)
+        login = self.root / "private-login"
+        login.mkdir(mode=0o700)
+        self.config = {"github_user": {"login": "fixture-owner", "id": 8, "repository_id": 9,
+                                       "gh_binary": str(binary), "config_dir": str(login)}}
+        self.author = {"login": "fixture-owner", "id": 8, "type": "User"}
+        self.repository = {"id": 9, "full_name": "test-org/sample", "permissions": {"push": True}}
+        self.client = GitHubUser("test-org/sample", self.config)
+
+    def test_login_environment_and_repository_scoped_git_auth(self):
+        process = CompletedProcess([], 0, stdout=self.token + b"\n", stderr=b"")
+        with (patch("factory.live.subprocess.run", return_value=process) as run,
+              patch.object(self.client, "request", side_effect=[self.author, self.repository]) as request,
+              patch.dict(os.environ, {"GH_TOKEN": "inherited-token", "GH_DEBUG": "api", "GIT_TRACE": "1"})):
+            env = self.client.git_env("publish")
+        self.assertEqual(run.call_args.args[0], [str(self.client.gh_binary), "auth", "token", "--hostname",
+                                                "github.com", "--user", "fixture-owner"])
+        self.assertEqual(run.call_args.kwargs["cwd"], self.client.config_dir)
+        cli_env = run.call_args.kwargs["env"]
+        self.assertEqual(cli_env["GH_CONFIG_DIR"], str(self.client.config_dir))
+        for name in ("GH_TOKEN", "GH_DEBUG", "GIT_TRACE"):
+            self.assertNotIn(name, cli_env)
+            self.assertNotIn(name, env)
+        self.assertEqual([args[:2] for args, _ in request.call_args_list],
+                         [("GET", "/user"), ("GET", "/repos/test-org/sample")])
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://github.com/test-org/sample.git.extraheader")
+        self.assertEqual(base64.b64decode(env["GIT_CONFIG_VALUE_0"].split()[-1]), b"fixture-owner:" + self.token)
+        self.assertEqual(env["GIT_CONFIG_VALUE_1"], "false")
+        self.assertNotIn("GH_CONFIG_DIR", env)
+
+    def test_publisher_rejects_another_user_repository_or_missing_push_permission(self):
+        scenarios = (
+            ([{**self.author, "type": "Bot"}], "different user"),
+            ([{**self.author, "id": 10}], "different user"),
+            ([self.author, {**self.repository, "id": 10}], "different repository"),
+            ([self.author, {**self.repository, "permissions": {"push": False}}], "lacks push access"),
+        )
+        for responses, error in scenarios:
+            with (self.subTest(error=error),
+                  patch("factory.live.subprocess.run", return_value=CompletedProcess([], 0, stdout=self.token)),
+                  patch.object(self.client, "request", side_effect=responses),
+                  self.assertRaisesRegex(RuntimeError, error)):
+                self.client.token("publish")
+
+    def test_cli_errors_hide_output_and_login_permissions_are_rechecked(self):
+        with (patch("factory.live.subprocess.run", return_value=CompletedProcess([], 1, stdout=self.token)) as run,
+              patch.object(self.client, "request") as request):
+            with self.assertRaisesRegex(RuntimeError, "dedicated GitHub CLI login") as error:
+                self.client.token("checkout")
+            self.assertNotIn(self.token.decode(), str(error.exception))
+            request.assert_not_called()
+            self.client.config_dir.chmod(0o750)
+            with self.assertRaisesRegex(ValueError, "private and controller-owned"):
+                self.client.token("checkout")
+            run.assert_called_once()
+
+    def test_login_directory_cannot_overlap_worker_mounts_or_use_app_fallback(self):
+        for directory in (self.root, self.client.config_dir / "spool"):
+            with self.subTest(directory=directory), self.assertRaisesRegex(ValueError, "separate"):
+                self.client.require_separate(directory)
+        with self.assertRaisesRegex(ValueError, "either GitHub user authentication or a GitHub App"):
+            GitHubUser("test-org/sample", {**self.config, "github_app_id": "1"})
 
 
 class LivePublishTest(TestCase):
@@ -151,6 +227,67 @@ class LivePublishTest(TestCase):
             self.repo, "factory/project/item", base, candidate or self.candidate,
             "Sample draft", "Demo body", "run-1", base_sha=self.base, previous_sha=previous_sha, **options,
         )
+
+    def use_owner_publisher(self):
+        binary = self.root / "gh"
+        binary.write_text("fixture binary never executed\n")
+        binary.chmod(0o700)
+        login = self.root / "private-login"
+        login.mkdir(mode=0o700)
+        config = {key: value for key, value in self.live.config.items()
+                  if key not in ("github_app_id", "github_installation_id", "github_private_key_file")}
+        config["github_user"] = {"login": "fixture-owner", "id": 8, "repository_id": 9,
+                                 "gh_binary": str(binary.resolve()), "config_dir": str(login.resolve())}
+        self.live = FactoryLive(config, self.root / "factory-data" / "repository")
+        publisher = self.live.github
+        author = {"login": publisher.login, "id": publisher.user_id, "type": "User"}
+
+        def request(method, path, token, data=None):
+            if path == "/user":
+                return author
+            if path == publisher.repo_api:
+                return {"id": publisher.repository_id, "full_name": publisher.repository, "permissions": {"push": True}}
+            try:
+                return self.remote.request(method, path, token, data)
+            finally:
+                if method in ("POST", "PATCH"):
+                    for entry in self.remote.entries:
+                        entry["user"] = dict(author)
+                        for side in ("base", "head"):
+                            entry[side]["repo"]["id"] = publisher.repository_id
+
+        self.enterContext(patch.object(publisher, "request", side_effect=request))
+        self.enterContext(patch("factory.live.subprocess.run",
+                                return_value=CompletedProcess([], 0, stdout=UserPublisherTest.token)))
+
+    def test_user_authored_draft_recovers_after_github_saved_response(self):
+        self.use_owner_publisher()
+        self.remote.lose_response = True
+        intents = []
+        with self.assertRaisesRegex(RuntimeError, "requires approval"):
+            self.publish()
+        self.assertIsNone(self.remote.head)
+        draft = self.publish(on_intent=intents.append, before_write=lambda: None)
+        self.assertEqual((draft["author_login"], draft["author_id"], draft["commit"]),
+                         ("fixture-owner", 8, self.candidate))
+        self.assertEqual(intents[0]["owner_publish"], {"login": "fixture-owner", "id": 8, "repository_id": 9})
+        self.assertEqual(self.live.recover_published_draft(intents[0], "run-1"), draft)
+        resumed = self.publish(prior_intent=intents[0], on_intent=intents.append, before_write=lambda: None)
+        self.assertEqual(resumed, draft)
+        self.assertEqual(self.remote.created, 1)
+        self.assertEqual(self.live.status(draft)["ci"], "passed")
+
+    def test_user_publisher_refuses_or_marks_a_foreign_draft_stale(self):
+        self.use_owner_publisher()
+        intents = []
+        draft = self.publish(on_intent=intents.append, before_write=lambda: None)
+        self.remote.entries[0]["user"]["type"] = "Bot"
+        with self.assertRaisesRegex(RuntimeError, "Existing draft author"):
+            self.publish(on_intent=intents.append, before_write=lambda: None)
+        self.assertEqual(self.remote.patched, 0)
+        self.assertEqual(self.live.status(draft)["ci"], "stale")
+        self.assertEqual(self.live.required_status(draft, [], "run-1")["ci"], "stale")
+        self.assertIsNone(self.live.recover_published_draft(intents[0], "run-1"))
 
     def test_sync_preserves_only_explicit_github_draft_flags(self):
         receipt = self.publish()

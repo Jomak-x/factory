@@ -94,6 +94,27 @@ class DeploymentPreflightTests(unittest.TestCase):
         self.request.assert_not_called()
         self.probe.assert_not_called()
 
+    def test_owner_publisher_preflight_checks_auth_and_base_without_writes(self):
+        config = self.split()
+        for key in ("github_app_id", "github_installation_id", "github_private_key_file"):
+            del config["live"][key]
+        login = self.root / "github-user"
+        login.mkdir(mode=0o700)
+        executable = self.root / "gh"
+        executable.touch(mode=0o700)
+        config["live"]["github_user"] = {"login": "fixture-user", "id": 8, "repository_id": 9,
+                                        "gh_binary": str(executable.resolve()), "config_dir": str(login.resolve())}
+        with (patch("factory.live.GitHubUser.token", return_value="user-token") as token,
+              patch("factory.live.GitHubUser.request", return_value={"object": {"sha": "d" * 40}}) as request,
+              patch("factory.omnigent_runner.OmnigentRunner", return_value=SimpleNamespace(
+                  subscription_split=True, control=self.control, spool=(self.root / "spool").resolve()))):
+            preflight(self.write(config), self.data, check_github=True)
+        token.assert_called_once_with("publish")
+        request.assert_called_once_with("GET", "/repos/fixture/repository/git/ref/heads/main", "user-token")
+        self.jwt.assert_not_called()
+        self.token.assert_not_called()
+        self.assertIn("GitHub CLI login as fixture-user", self.output.getvalue())
+
     def test_split_preflight_rejects_unavailable_broker_image(self):
         self.execute.side_effect = [(0, ""), (0, ""), (1, "private daemon detail")]
         with self.assertRaisesRegex(RuntimeError, f"Preload this pinned image.*{BACKUP}"):

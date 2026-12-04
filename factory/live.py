@@ -1,10 +1,11 @@
-"""Managed model and GitHub App integration for one operator-configured repo.
+"""Managed model and GitHub integration for one operator-configured repo.
 
 Configuration keys: repository, base_branch, github_app_id, github_installation_id,
 github_private_key_file, goose_image, goose_model, goose_gateway, goose_network,
 verifier_image, checks. Images are pinned by digest and preloaded. Checks are a list
 of {"name": str, "command": [str, ...]} supplied by the operator and kept outside
-the repo under test. The private key must be readable only by the controller.
+the repo under test. The controller owns either a private App key or a dedicated
+GitHub CLI login specified by github_user.
 The standalone Goose route uses a usage-capped internal gateway which injects
 provider auth without sharing raw keys with containers. A split Codex deployment
 uses its separately configured subscription broker for all model stages.
@@ -40,6 +41,7 @@ from .required_ci import check_receipt, combined_state, required_checks
 SHA = re.compile(r"[0-9a-f]{40}")
 IMAGE = re.compile(r"(?:[a-z0-9][a-zA-Z0-9_./:@-]*@)?sha256:[0-9a-f]{64}")
 REPO = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}")
+GITHUB_LOGIN = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?")
 MAX_FILES = 20_000
 MAX_BYTES = 160 * 1024 * 1024
 PROXY_VARS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY",
@@ -116,24 +118,16 @@ def _github_id(value, label, *, allow_unset=False):
     return canonical
 
 
-class GitHubApp:
-    def __init__(self, repository, config, *, discover_installation=False):
+class GitHubRepository:
+    git_username = "x-access-token"
+    git_auth_url = "https://github.com/"
+
+    def __init__(self, repository, config):
         if not isinstance(repository, str) or not REPO.fullmatch(repository):
             raise ValueError("Live mode requires a single allowlisted GitHub owner/repo")
         self.repository = repository
         self.owner, self.name = repository.split("/")
         self.repo_api = f"/repos/{repository}"
-        self.app = _github_id(config.get("github_app_id"), "ID")
-        self.installation = _github_id(
-            config.get("github_installation_id", "0" if discover_installation else None),
-            "installation ID", allow_unset=discover_installation,
-        )
-        key_path = config.get("github_private_key_file")
-        if not isinstance(key_path, (str, Path)):
-            raise ValueError("Configure the GitHub App private key file")
-        self.key_path = Path(key_path).expanduser().resolve()
-        if not self.key_path.is_file() or self.key_path.stat().st_mode & 0o077:
-            raise ValueError("GitHub App key must be a private file with mode 0600")
         self.issue_label = config.get("github_issue_label")
         if self.issue_label is not None and (
             not isinstance(self.issue_label, str) or not self.issue_label.strip()
@@ -141,23 +135,8 @@ class GitHubApp:
         ):
             raise ValueError("Issue intake requires an exact GitHub label")
         self.http = build_opener(NoRedirect())
-        self.tokens = {}
-        self.token_locks = {purpose: Lock() for purpose in TOKEN_PERMISSIONS}
         self.rate_limit_lock = Lock()
         self.rate_limit_until = 0
-
-    def jwt(self):
-        now = int(time.time())
-        header = b64url(b'{"alg":"RS256","typ":"JWT"}')
-        payload = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": self.app}).encode())
-        message = f"{header}.{payload}"
-        proc = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", str(self.key_path)],
-            input=message.encode(), capture_output=True, timeout=10,
-        )
-        if proc.returncode:
-            raise RuntimeError("Could not sign the GitHub App JWT")
-        return f"{message}.{b64url(proc.stdout)}"
 
     def request(self, method, path, token, data=None):
         with self.rate_limit_lock:
@@ -214,29 +193,15 @@ class GitHubApp:
             self.rate_limit_until = max(self.rate_limit_until, now + delay)
             return ceil(self.rate_limit_until - now)
 
-    def token(self, purpose):
-        if self.installation is None:
-            raise ValueError("Configure a GitHub App installation ID before requesting a repository token")
-        with self.token_locks[purpose]:
-            cached = self.tokens.get(purpose)
-            if cached and cached[0] > time.monotonic():
-                return cached[1]
-            result = self.request(
-                "POST", f"/app/installations/{self.installation}/access_tokens", self.jwt(),
-                {"repositories": [self.name], "permissions": TOKEN_PERMISSIONS[purpose]},
-            )
-            token = result["token"]
-            self.tokens[purpose] = (time.monotonic() + 35 * 60, token)
-            return token
-
-    def git_env(self, purpose):
+    def git_env(self, purpose, *, token=None):
         # HTTP Basic requires standard base64 and padding.
-        credentials = base64.b64encode(f"x-access-token:{self.token(purpose)}".encode()).decode()
+        token = self.token(purpose) if token is None else token
+        credentials = base64.b64encode(f"{self.git_username}:{token}".encode()).decode()
         return {
             **{k: os.environ[k] for k in PROXY_VARS if k in os.environ},
             "PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": "3",
-            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+            "GIT_CONFIG_KEY_0": f"http.{self.git_auth_url}.extraheader",
             "GIT_CONFIG_VALUE_0": f"Authorization: Basic {credentials}",
             "GIT_CONFIG_KEY_1": "http.followRedirects", "GIT_CONFIG_VALUE_1": "false",
             "GIT_CONFIG_KEY_2": "credential.helper", "GIT_CONFIG_VALUE_2": "",
@@ -257,6 +222,150 @@ class GitHubApp:
             "commit": raw["head"]["sha"], "ci": "unknown",
             "merge_commit_sha": raw.get("merge_commit_sha") if raw.get("merged") else None,
         }
+
+
+class GitHubApp(GitHubRepository):
+    def __init__(self, repository, config, *, discover_installation=False):
+        super().__init__(repository, config)
+        self.app = _github_id(config.get("github_app_id"), "ID")
+        self.installation = _github_id(
+            config.get("github_installation_id", "0" if discover_installation else None),
+            "installation ID", allow_unset=discover_installation,
+        )
+        key_path = config.get("github_private_key_file")
+        if not isinstance(key_path, (str, Path)):
+            raise ValueError("Configure the GitHub App private key file")
+        self.key_path = Path(key_path).expanduser().resolve()
+        if not self.key_path.is_file() or self.key_path.stat().st_mode & 0o077:
+            raise ValueError("GitHub App key must be a private file with mode 0600")
+        self.tokens = {}
+        self.token_locks = {purpose: Lock() for purpose in TOKEN_PERMISSIONS}
+
+    def jwt(self):
+        now = int(time.time())
+        header = b64url(b'{"alg":"RS256","typ":"JWT"}')
+        payload = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": self.app}).encode())
+        message = f"{header}.{payload}"
+        proc = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(self.key_path)],
+            input=message.encode(), capture_output=True, timeout=10,
+        )
+        if proc.returncode:
+            raise RuntimeError("Could not sign the GitHub App JWT")
+        return f"{message}.{b64url(proc.stdout)}"
+
+    def token(self, purpose):
+        if self.installation is None:
+            raise ValueError("Configure a GitHub App installation ID before requesting a repository token")
+        with self.token_locks[purpose]:
+            cached = self.tokens.get(purpose)
+            if cached and cached[0] > time.monotonic():
+                return cached[1]
+            result = self.request(
+                "POST", f"/app/installations/{self.installation}/access_tokens", self.jwt(),
+                {"repositories": [self.name], "permissions": TOKEN_PERMISSIONS[purpose]},
+            )
+            token = result["token"]
+            self.tokens[purpose] = (time.monotonic() + 35 * 60, token)
+            return token
+
+
+class GitHubUser(GitHubRepository):
+    """Read the pinned user credential only inside the trusted controller."""
+
+    def __init__(self, repository, config):
+        super().__init__(repository, config)
+        if any(key in config for key in ("github_app_id", "github_installation_id", "github_private_key_file")):
+            raise ValueError("Configure either GitHub user authentication or a GitHub App")
+        binding = config["github_user"]
+        if (not isinstance(binding, dict) or set(binding) != {"login", "id", "repository_id", "gh_binary", "config_dir"}
+                or not isinstance(binding["login"], str) or not GITHUB_LOGIN.fullmatch(binding["login"])
+                or any(type(binding[key]) is not int or binding[key] <= 0 for key in ("id", "repository_id"))):
+            raise ValueError("Pin the GitHub login, user ID, repository ID, CLI path, and login directory")
+        self.login = self.git_username = binding["login"]
+        self.user_id = binding["id"]
+        self.repository_id = binding["repository_id"]
+        self.git_auth_url = f"https://github.com/{repository}.git"
+        self.gh_binary = self.absolute_path(binding["gh_binary"])
+        self.config_dir = self.absolute_path(binding["config_dir"])
+        self.auth_lock = Lock()
+        self.check_private_login()
+
+    @staticmethod
+    def absolute_path(value):
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            raise ValueError("Use absolute paths for the GitHub CLI and login directory")
+        path = Path(value)
+        if path != path.resolve():
+            raise ValueError("GitHub CLI and login directory paths must be canonical and symlink-free")
+        return path
+
+    def check_private_login(self):
+        try:
+            binary = self.gh_binary.lstat()
+            directory = self.config_dir.lstat()
+        except OSError:
+            raise ValueError("Install GitHub CLI and create the dedicated login directory") from None
+        if (not stat.S_ISREG(binary.st_mode) or binary.st_uid not in (0, os.getuid())
+                or binary.st_mode & 0o022 or not os.access(self.gh_binary, os.X_OK)):
+            raise ValueError("Use a trusted, executable GitHub CLI binary")
+        if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
+                or stat.S_IMODE(directory.st_mode) != 0o700):
+            raise ValueError("GitHub CLI login directory must be private and controller-owned (0700)")
+
+    def require_separate(self, directory):
+        directory = directory.resolve()
+        if self.config_dir.is_relative_to(directory) or directory.is_relative_to(self.config_dir):
+            raise ValueError("Keep the GitHub CLI login separate from Factory data and worker mounts")
+
+    def matches_user(self, user):
+        return (isinstance(user, dict) and user.get("type") == "User"
+                and type(user.get("id")) is int and user["id"] == self.user_id
+                and isinstance(user.get("login"), str) and user["login"].casefold() == self.login.casefold())
+
+    def matches_repository(self, repo):
+        return (isinstance(repo, dict) and type(repo.get("id")) is int and repo["id"] == self.repository_id
+                and isinstance(repo.get("full_name"), str)
+                and repo["full_name"].casefold() == self.repository.casefold())
+
+    def token(self, purpose):
+        if purpose not in TOKEN_PERMISSIONS:
+            raise ValueError("Unknown GitHub operation")
+        with self.auth_lock:
+            self.check_private_login()
+            env = {**{key: os.environ[key] for key in PROXY_VARS if key in os.environ},
+                   "PATH": os.defpath, "HOME": str(self.config_dir), "GH_CONFIG_DIR": str(self.config_dir),
+                   "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1"}
+            try:
+                proc = subprocess.run(
+                    [str(self.gh_binary), "auth", "token", "--hostname", "github.com", "--user", self.login],
+                    cwd=self.config_dir, env=env, capture_output=True, timeout=20,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                raise RuntimeError("Could not read the dedicated GitHub CLI login") from None
+            token = proc.stdout.strip()
+            if proc.returncode or not re.fullmatch(rb"[A-Za-z0-9_]{20,512}", token):
+                raise RuntimeError("Sign in through the dedicated GitHub CLI login on the VPS")
+            credential = token.decode("ascii")
+            if not self.matches_user(self.request("GET", "/user", credential)):
+                raise RuntimeError("GitHub CLI returned a different user from the pinned publisher")
+            repo = self.request("GET", self.repo_api, credential)
+            if not self.matches_repository(repo):
+                raise RuntimeError("GitHub returned a different repository from the pinned publisher target")
+            permissions = repo.get("permissions")
+            if purpose == "publish" and (not isinstance(permissions, dict) or permissions.get("push") is not True):
+                raise RuntimeError("The pinned GitHub user lacks push access to the configured repository")
+            return credential
+
+    def matches_pr(self, raw):
+        return (isinstance(raw, dict) and self.matches_user(raw.get("user"))
+                and all(isinstance(raw.get(side), dict) and self.matches_repository(raw[side].get("repo"))
+                        for side in ("head", "base")))
+
+    def pr(self, raw):
+        if not self.matches_pr(raw):
+            raise RuntimeError("The draft author or repository differs from the pinned publisher")
+        return {**super().pr(raw), "author_login": raw["user"]["login"], "author_id": self.user_id}
 
 
 def copy_tree(source: Path, destination: Path):
@@ -327,12 +436,26 @@ def bounded_runner(command, timeout, interrupted):
 
 
 class FactoryLive:
+    owner_publish_login = None
+    owner_publish_user_id = None
+    owner_publish_repository_id = None
+    owner_publish_identity = None
+
     def __init__(self, config: dict, repo_path: Path):
         self.config = config
         self.repo_path = repo_path.resolve()
         self.container_label = f"private-factory={hashlib.sha256(os.fsencode(self.repo_path)).hexdigest()[:32]}"
         self.repository = self.repo_name = config["repository"]
-        self.github = GitHubApp(self.repository, config)
+        if "github_user" in config:
+            self.github = GitHubUser(self.repository, config)
+            self.github.require_separate(self.repo_path.parent)
+            self.owner_publish_login = self.github.login
+            self.owner_publish_user_id = self.github.user_id
+            self.owner_publish_repository_id = self.github.repository_id
+            self.owner_publish_identity = {"login": self.github.login, "id": self.github.user_id,
+                                           "repository_id": self.github.repository_id}
+        else:
+            self.github = GitHubApp(self.repository, config)
         self.remote = f"https://github.com/{self.repository}.git"
         self.base_branch = safe_ref(config.get("base_branch", "main"))
         if self.base_branch.startswith("factory/"):
@@ -408,6 +531,8 @@ class FactoryLive:
         if omnigent_config:
             from .omnigent_runner import OmnigentRunner
             self.omnigent = OmnigentRunner(omnigent_config, self)
+            if self.owner_publish_login:
+                self.github.require_separate(self.omnigent.spool)
 
     @staticmethod
     def pinned_image(image):
@@ -669,6 +794,11 @@ class FactoryLive:
             raise ValueError("Draft target is outside the configured base scope")
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", run_id):
             raise ValueError("Invalid run ID")
+        owner_publish = self.owner_publish_identity
+        if owner_publish and (not callable(before_write) or not callable(on_intent)):
+            raise RuntimeError("User-authenticated publication requires approval and a recorded intent")
+        if prior_intent and prior_intent.get("owner_publish") != owner_publish:
+            raise RuntimeError("Publication intent has a different GitHub publisher identity")
         previous_sha = sha(previous_sha) if previous_sha else None
         owned_heads = {candidate_sha}
         expected_number = None
@@ -690,6 +820,8 @@ class FactoryLive:
         self.require_publish_base(base_branch, verified_base, token)
         if found:
             entry = found[0]
+            if owner_publish and (not self.github.matches_pr(entry) or entry["head"].get("ref") != branch):
+                raise RuntimeError("Existing draft author, repository, or branch differs from the approved publication")
             if marker not in (entry.get("body") or "").splitlines():
                 raise RuntimeError("Factory branch is already associated with another pull request")
             if previous_sha is not None:
@@ -723,23 +855,26 @@ class FactoryLive:
                 "repository": self.repository, "branch": branch, "candidate_sha": candidate_sha,
                 "base": base_branch, "base_sha": verified_base, "observed_head": actual_head,
                 "number": entry["number"] if found else None,
+                **({"owner_publish": owner_publish} if owner_publish else {}),
             })
         def authorize_write(expected_head):
             if strict_previous:
                 current = self.github.request("GET", f"{endpoint}/{entry['number']}", token)
                 if (current.get("draft") is not True or current["state"] != "open"
+                        or (owner_publish and not self.github.matches_pr(current))
                         or marker not in (current.get("body") or "").splitlines()
                         or current["base"]["ref"] != base_branch or current["head"]["ref"] != branch
                         or current["head"]["sha"] != expected_head
                         or any((current[key].get("repo") or {}).get("full_name", "").lower() != self.repository.lower()
                                for key in ("head", "base"))):
                     raise RuntimeError("CI repair draft changed before publication")
+            if strict_previous or owner_publish:
                 self.require_publish_base(base_branch, verified_base, token)
             if before_write:
                 before_write()
 
         if actual_head != candidate_sha:
-            publish_env = self.github.git_env("publish")
+            publish_env = self.github.git_env("publish", token=token) if owner_publish else self.github.git_env("publish")
             authorize_write(actual_head)
             git(
                 workspace, "push", f"--force-with-lease=refs/heads/{branch}:{actual_head or ''}",
@@ -759,6 +894,7 @@ class FactoryLive:
             # GitHub may have saved the update before its response was lost.
             for entry in self.github.request("GET", f"{endpoint}?{query}", token):
                 if (entry["state"] == "open" and entry.get("draft")
+                        and (not owner_publish or self.github.matches_pr(entry))
                         and marker in (entry.get("body") or "").splitlines() and
                         entry["head"]["sha"] == candidate_sha and entry["base"]["ref"] == base_branch):
                     result = entry
@@ -767,12 +903,18 @@ class FactoryLive:
                 raise
         if result["head"]["sha"] != candidate_sha or result["base"]["ref"] != base_branch:
             raise RuntimeError("GitHub did not report the verified head and requested base")
+        if owner_publish and (not self.github.matches_pr(result) or result.get("draft") is not True
+                or result.get("state") != "open" or result["head"].get("ref") != branch
+                or marker not in (result.get("body") or "").splitlines()):
+            raise RuntimeError("GitHub did not report the approved user-authored draft")
         self.require_publish_base(base_branch, verified_base, token)
         return {**self.github.pr(result), "base_sha": verified_base}
 
     def recover_published_draft(self, intent, run_id):
         """Find an already-written draft without restoring publication authority."""
         if not isinstance(intent, dict) or intent.get("repository") != self.repository:
+            return None
+        if intent.get("owner_publish") != self.owner_publish_identity:
             return None
         if not isinstance(run_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", run_id):
             return None
@@ -798,6 +940,8 @@ class FactoryLive:
                 return None
             draft = found[0]
             if draft.get("state") != "open" or draft.get("draft") is not True:
+                return None
+            if self.owner_publish_login and not self.github.matches_pr(draft):
                 return None
             body = draft.get("body")
             if not isinstance(body, str) or marker not in body.splitlines():
@@ -833,6 +977,8 @@ class FactoryLive:
 
         def observe():
             raw = self.github.request("GET", endpoint, token)
+            if self.owner_publish_login and not self.github.matches_pr(raw):
+                return {**pr, "ci": "stale"}
             current = self.github.pr(raw)
             current["ci_required"] = True
             if (marker not in (raw.get("body") or "").splitlines()
@@ -844,7 +990,7 @@ class FactoryLive:
                 return current
             if current["state"] != "open" or raw.get("draft") is not True:
                 return {**current, "ci": "stale"}
-            ref_token = self.github.token("checkout")
+            ref_token = token if self.owner_publish_login else self.github.token("checkout")
             try:
                 base = self.branch_sha(current["base"], ref_token)
                 head = self.branch_sha(current["head"], ref_token)
@@ -878,6 +1024,8 @@ class FactoryLive:
             raise ValueError("Invalid pull request number")
         token = self.github.token("status")
         raw = self.github.request("GET", f"{self.github.repo_api}/pulls/{number}", token)
+        if self.owner_publish_login and not self.github.matches_pr(raw):
+            return {**pr, "ci": "stale"}
         result = self.github.pr(raw)
         if result["state"] == "open":
             try:

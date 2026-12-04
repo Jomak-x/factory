@@ -275,7 +275,7 @@ class LivePublishTest(TestCase):
         resumed = self.publish(prior_intent=intents[0], on_intent=intents.append, before_write=lambda: None)
         self.assertEqual(resumed, draft)
         self.assertEqual(self.remote.created, 1)
-        self.assertEqual(self.live.status(draft)["ci"], "passed")
+        self.assertEqual(self.live.status(draft, run_id="run-1")["ci"], "passed")
 
     def test_user_publisher_refuses_or_marks_a_foreign_draft_stale(self):
         self.use_owner_publisher()
@@ -285,9 +285,52 @@ class LivePublishTest(TestCase):
         with self.assertRaisesRegex(RuntimeError, "Existing draft author"):
             self.publish(on_intent=intents.append, before_write=lambda: None)
         self.assertEqual(self.remote.patched, 0)
-        self.assertEqual(self.live.status(draft)["ci"], "stale")
+        self.assertEqual(self.live.status(draft, run_id="run-1")["ci"], "stale")
         self.assertEqual(self.live.required_status(draft, [], "run-1")["ci"], "stale")
         self.assertIsNone(self.live.recover_published_draft(intents[0], "run-1"))
+
+    def test_user_legacy_status_checks_marker_before_reading_ci(self):
+        self.use_owner_publisher()
+        draft = self.publish(on_intent=lambda _: None, before_write=lambda: None)
+        self.remote.entries[0]["body"] = "Marker removed"
+        self.live.github.request.reset_mock()
+        observed = self.live.status(draft, run_id="run-1")
+        self.assertEqual(observed["ci"], "stale")
+        self.assertFalse(any("check-runs?" in call.args[1] for call in self.live.github.request.call_args_list))
+
+    def test_user_legacy_status_withholds_green_when_draft_changes_during_check_read(self):
+        self.use_owner_publisher()
+        draft = self.publish(on_intent=lambda _: None, before_write=lambda: None)
+        saved = deepcopy(self.remote.entries[0])
+        request = self.live.github.request.side_effect
+        exact_check_path = f"/repos/test-org/sample/commits/{self.candidate}/check-runs?filter=latest&per_page=100"
+        for scenario in ("marker", "ready", "head", "base"):
+            with self.subTest(scenario=scenario):
+                self.remote.entries[0] = deepcopy(saved)
+                self.remote.head = self.candidate
+                self.remote.base = self.base
+                checks_seen = []
+
+                def changed(method, path, token, data=None):
+                    result = request(method, path, token, data)
+                    if path == exact_check_path:
+                        checks_seen.append(result)
+                        if scenario == "marker":
+                            self.remote.entries[0]["body"] = "Marker removed"
+                        elif scenario == "ready":
+                            self.remote.entries[0]["draft"] = False
+                        elif scenario == "head":
+                            self.remote.head = "1" * 40
+                        else:
+                            self.remote.base = "2" * 40
+                    return result
+
+                with patch.object(self.live.github, "request", side_effect=changed):
+                    observed = self.live.status(draft, run_id="run-1")
+                self.assertEqual(len(checks_seen), 1)
+                self.assertEqual(checks_seen[0]["check_runs"][0]["conclusion"], "success")
+                self.assertEqual(observed["ci"], "stale")
+                self.assertNotIn("ci_required", observed)
 
     def test_sync_preserves_only_explicit_github_draft_flags(self):
         receipt = self.publish()

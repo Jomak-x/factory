@@ -968,7 +968,10 @@ class FactoryLive:
         return {**self.github.pr(draft), "base_sha": verified_base}
 
     def required_status(self, pr, rules, run_id):
-        """Read required checks between two observations of the owned draft and its refs."""
+        return self.verified_draft_status(pr, run_id, rules=rules)
+
+    def verified_draft_status(self, pr, run_id, *, rules=None):
+        """Read checks between two observations of the owned draft and its refs."""
         number = pr["number"]
         if type(number) is not int or number < 1:
             raise ValueError("Invalid pull request number")
@@ -981,7 +984,8 @@ class FactoryLive:
             if self.owner_publish_login and not self.github.matches_pr(raw):
                 return {**pr, "ci": "stale"}
             current = self.github.pr(raw)
-            current["ci_required"] = True
+            if rules is not None:
+                current["ci_required"] = True
             if (marker not in (raw.get("body") or "").splitlines()
                     or any(current[key] != pr[key] for key in ("url", "number", "base", "head", "commit"))
                     or any((raw[key].get("repo") or {}).get("full_name", "").lower() != self.repository.lower()
@@ -1009,24 +1013,30 @@ class FactoryLive:
         if current["state"] != "open" or current["ci"] == "stale":
             return current
         commit = sha(current["commit"])
-        checks = []
-        for rule in rules:
-            query = urlencode({"filter": "latest", "per_page": 100, "check_name": rule["name"], "app_id": rule["app_id"]})
-            page = self.github.request("GET", f"{self.github.repo_api}/commits/{commit}/check-runs?{query}", token)
-            checks.append(check_receipt(rule, page, commit))
+        if rules is None:
+            checks = {"ci": self.checks_rollup(commit, token)}
+        else:
+            receipts = []
+            for rule in rules:
+                query = urlencode({"filter": "latest", "per_page": 100, "check_name": rule["name"], "app_id": rule["app_id"]})
+                page = self.github.request("GET", f"{self.github.repo_api}/commits/{commit}/check-runs?{query}", token)
+                receipts.append(check_receipt(rule, page, commit))
+            checks = {"ci": combined_state(receipts), "ci_checks": receipts}
         current = observe()
         if current["state"] == "open" and current["ci"] != "stale":
-            current.update(ci=combined_state(checks), ci_checks=checks)
+            current.update(checks)
         return current
 
-    def status(self, pr: dict):
+    def status(self, pr: dict, *, run_id=None):
+        if self.owner_publish_login:
+            if not isinstance(run_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", run_id):
+                raise ValueError("User-authored draft status requires its Factory run ID")
+            return self.verified_draft_status(pr, run_id)
         number = pr.get("number")
         if type(number) is not int or number < 1:
             raise ValueError("Invalid pull request number")
         token = self.github.token("status")
         raw = self.github.request("GET", f"{self.github.repo_api}/pulls/{number}", token)
-        if self.owner_publish_login and not self.github.matches_pr(raw):
-            return {**pr, "ci": "stale"}
         result = self.github.pr(raw)
         if result["state"] == "open":
             try:
@@ -1035,22 +1045,23 @@ class FactoryLive:
                 if error.status != 404:
                     raise
                 result["base_sha"] = None
-        check_commit = sha(result["commit"])
+        result["ci"] = self.checks_rollup(sha(result["commit"]), token)
+        return result
+
+    def checks_rollup(self, commit, token):
         checks = self.github.request(
-            "GET", f"{self.github.repo_api}/commits/{check_commit}/check-runs?filter=latest&per_page=100",
+            "GET", f"{self.github.repo_api}/commits/{commit}/check-runs?filter=latest&per_page=100",
             token,
         )
         runs = checks.get("check_runs", [])
         conclusions = [check.get("conclusion") for check in runs]
         if any(value not in (None, "success", "skipped", "neutral") for value in conclusions):
-            result["ci"] = "failed"
-        elif any(check.get("status") != "completed" for check in runs) or checks.get("total_count", 0) > len(runs):
-            result["ci"] = "pending"
-        elif runs:
-            result["ci"] = "passed" if "success" in conclusions else "skipped"
-        else:
-            result["ci"] = "unreported"
-        return result
+            return "failed"
+        if any(check.get("status") != "completed" for check in runs) or checks.get("total_count", 0) > len(runs):
+            return "pending"
+        if runs:
+            return "passed" if "success" in conclusions else "skipped"
+        return "unreported"
 
     def intake_issues(self):
         if not self.issue_label:

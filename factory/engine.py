@@ -2045,6 +2045,8 @@ class Controller:
     def draft_status(self, run, project):
         if project["required_ci"]:
             return self.observe_ci(run, project)
+        if self.user_publisher():
+            return self.live.status(run["pr"], run_id=run["id"])
         return self.live.status(run["pr"])
 
     def sync_stale_draft(self, run, project, receipt, message, error, *, active_only=False):

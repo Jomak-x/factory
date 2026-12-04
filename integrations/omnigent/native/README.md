@@ -4,6 +4,10 @@ Start from an owned Omnigent chat. Select **Plan work** above the composer. Save
 
 Omnigent's web extension V1 supports sidebar pages. The chat add-on uses a small pinned React host overlay for the native placement, with Omnigent controls and its existing mobile drawer. Its authenticated bridge checks the configured Factory owner, browser origin and native chat owner grant before accessing chat work. The sidebar uses the existing opaque, network-disabled extension iframe. [Omnigent browser boundary](https://github.com/omnigent-ai/omnigent/blob/b4d8705dd968b128a50344d66ca866643fd9ef5b/docs/extending/browser_extensions.md)
 
+## Choose a chat mode
+
+The **Chat** menu appears on the new-session composer, including new sessions inside a project. **Chat** is the default. **Orbit** saves `factory_chat_mode=orbit` on the new session. Integrations can read this label to opt into their own workflow. Add additional choices in `web/src/shell/ChatModePicker.tsx` in the host overlay and handle their labels in the corresponding integration.
+
 ## Prepare an Omnigent instance
 
 Use a disposable Omnigent checkout pinned at `508ff283c2b45c501ea5875af1fdd4b9038afe8d`, Python 3.12, Node 22.13 or newer, and the upstream pnpm version. From the Factory root:

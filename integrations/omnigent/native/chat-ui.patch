@@ -5880,3 +5880,84 @@ index 0000000..b54292d
 +import { createContext } from "react";
 +
 +export const ShellSkipLinkSlot = createContext<HTMLElement | null>(null);
+diff --git a/web/src/shell/ChatModePicker.tsx b/web/src/shell/ChatModePicker.tsx
+new file mode 100644
+index 0000000..0bd4496
+--- /dev/null
++++ b/web/src/shell/ChatModePicker.tsx
+@@ -0,0 +1,46 @@
++import { ChevronDownIcon } from "lucide-react";
++
++import { Button } from "@/components/ui/button";
++import {
++  DropdownMenu,
++  DropdownMenuContent,
++  DropdownMenuRadioGroup,
++  DropdownMenuRadioItem,
++  DropdownMenuTrigger,
++} from "@/components/ui/dropdown-menu";
++
++export const CHAT_MODE_LABEL = "factory_chat_mode";
++
++const CHAT_MODES = [
++  { id: "chat", label: "Chat" },
++  { id: "orbit", label: "Orbit" },
++] as const;
++
++export type ChatMode = (typeof CHAT_MODES)[number]["id"];
++
++export function ChatModePicker({ mode, onModeChange }: {
++  mode: ChatMode;
++  onModeChange: (mode: ChatMode) => void;
++}) {
++  const current = CHAT_MODES.find(({ id }) => id === mode);
++  return (
++    <DropdownMenu>
++      <DropdownMenuTrigger asChild>
++        <Button type="button" size="sm" variant="ghost" aria-label={`Chat mode: ${current?.label}`}>
++          {current?.label}
++          <ChevronDownIcon className="size-3 text-muted-foreground" />
++        </Button>
++      </DropdownMenuTrigger>
++      <DropdownMenuContent align="start">
++        <DropdownMenuRadioGroup value={mode} onValueChange={(value) => {
++          const next = CHAT_MODES.find(({ id }) => id === value);
++          if (next) onModeChange(next.id);
++        }}>
++          {CHAT_MODES.map(({ id, label }) => (
++            <DropdownMenuRadioItem key={id} value={id}>{label}</DropdownMenuRadioItem>
++          ))}
++        </DropdownMenuRadioGroup>
++      </DropdownMenuContent>
++    </DropdownMenu>
++  );
++}
+diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
+index 650bc52..d9b0711 100644
+--- a/web/src/shell/NewChatDialog.tsx
++++ b/web/src/shell/NewChatDialog.tsx
+@@ -1 +1,2 @@
++import { ChatModePicker, CHAT_MODE_LABEL, type ChatMode } from "./ChatModePicker";
+ import {
+@@ -2402,2 +2403,3 @@ function NewChatLandingContent({
+   const [searchParams] = useSearchParams();
++  const [chatMode, setChatMode] = useState<ChatMode>("chat");
+   const linkedPrompt = searchParams.get("prompt");
+@@ -6524,2 +6526,5 @@ function NewChatLandingContent({
+ 
++      // Mode belongs to the new session, including when settings were copied from another chat.
++      delete createLabels[CHAT_MODE_LABEL];
++      if (!siblingSourceId && chatMode !== "chat") createLabels[CHAT_MODE_LABEL] = chatMode;
+       if (siblingSource) createLabels[CLIENT_CREATE_TOKEN_LABEL] = nestedProvisional.token;
+@@ -6738,2 +6743,3 @@ function NewChatLandingContent({
+             ...(smartRoutingHarnessSelected ? {} : createLabels),
++            ...(createLabels[CHAT_MODE_LABEL] ? { [CHAT_MODE_LABEL]: createLabels[CHAT_MODE_LABEL] } : {}),
+             [CLIENT_CREATE_TOKEN_LABEL]: createToken,
+@@ -7669,2 +7675,7 @@ function NewChatLandingContent({
+           {!isMobileViewport && workspaceControls}
++          {!siblingSourceId && (
++            <div className="mb-2 flex justify-start">
++              <ChatModePicker mode={chatMode} onModeChange={setChatMode} />
++            </div>
++          )}
+           <form

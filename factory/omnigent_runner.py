@@ -330,7 +330,9 @@ class OmnigentRunner:
             raise RuntimeError("Omnigent did not confirm the approved split Codex agent profile")
 
     async def create_and_run(self, host_id, prompt, on_session, account=None, role="builder",
-                             *, interrupted=lambda: False):
+                             *, interrupted=lambda: False, source_chat=None, task_title=None):
+        from httpx import HTTPError
+
         if self.accounts_credential:
             if interrupted():
                 raise Interrupted()
@@ -348,9 +350,32 @@ class OmnigentRunner:
             agent_id = account.route.agent_id if account else self.agent_id
             if interrupted():
                 raise Interrupted()
+            placement = {}
+            project_id = None
+            if source_chat and re.fullmatch(r"(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})", source_chat):
+                from omnigent_client import OmnigentError
+
+                labels = {"factory_source_chat": source_chat, "factory_worker_role": role}
+                try:
+                    async with asyncio.timeout(5):
+                        source = await client.sessions.get(
+                            source_chat, include_items=False, include_usage=False,
+                            include_liveness=False, include_live_status=False,
+                        )
+                except (OmnigentError, HTTPError, TimeoutError):
+                    # Source metadata is optional and must not stop an approved run.
+                    source = None
+                if source is not None:
+                    project_id = getattr(source, "project_id", None)
+                    if not project_id and (source.labels or {}).get("omni_project"):
+                        labels["omni_project"] = source.labels["omni_project"]
+                placement["labels"] = labels
+            if interrupted():
+                raise Interrupted()
             session = await client.sessions.create_from_agent_id(
-                agent_id, title=f"Factory {role}", host_id=host_id,
-                host_type="managed", sandbox_provider="factorycodex" if split else "factorydocker",
+                agent_id, title=(f"{role.title()} · {task_title}"[:100] if task_title else f"Factory {role}"),
+                host_id=host_id, host_type="managed",
+                sandbox_provider="factorycodex" if split else "factorydocker", **placement,
             )
             if not re.fullmatch(r"[a-zA-Z0-9_-]{1,180}", session.id):
                 raise RuntimeError("Omnigent returned an invalid session ID")
@@ -383,6 +408,17 @@ class OmnigentRunner:
                 raise RuntimeError("The trusted account runner did not attest this Codex job")
             if split:
                 await self.confirm_split_profile(session.id, agent_id, headers)
+            if interrupted():
+                raise Interrupted()
+            if project_id:
+                # Attach after host validation so project launch defaults can never
+                # override Factory's approved workspace. A distinct automation
+                # account may be allowed to read the source without owning its project.
+                try:
+                    async with asyncio.timeout(5):
+                        await client.sessions.set_project(session.id, project_id)
+                except (OmnigentError, HTTPError, TimeoutError):
+                    pass
             turn = await self.complete_turn(client, session.id, prompt, account,
                                             native_codex=subscription and not split, split_codex=split,
                                             interrupted=interrupted)
@@ -391,9 +427,9 @@ class OmnigentRunner:
             return {**turn, "session_id": session.id, "session_url": session_url, "rebuttal": rebuttal,
                     "message": "Omnigent finished on its fenced disposable workspace."}
 
-    async def cancellable(self, host_id, prompt, interrupted, on_session, account=None, role="builder"):
+    async def cancellable(self, host_id, prompt, interrupted, on_session, account=None, role="builder", **placement):
         task = asyncio.create_task(self.create_and_run(
-            host_id, prompt, on_session, account, role, interrupted=interrupted,
+            host_id, prompt, on_session, account, role, interrupted=interrupted, **placement,
         ))
         next_check = time.monotonic() + 20
         try:
@@ -421,7 +457,7 @@ class OmnigentRunner:
                     await task
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
-              role="builder", read_only=False, capture_interrupted=None):
+              role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None):
         if interrupted():
             raise Interrupted()
         host_id = uuid.uuid4().hex
@@ -435,10 +471,10 @@ class OmnigentRunner:
         lock = account.broker_turn_lock() if marker else nullcontext()
         with lock:
             return self._build(host_id, workspace, instructions, interrupted, on_session, account,
-                               role, read_only, capture_interrupted, binding)
+                               role, read_only, capture_interrupted, binding, source_chat, task_title)
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
-               role, read_only, capture_interrupted, binding):
+               role, read_only, capture_interrupted, binding, source_chat, task_title):
         from .live import copy_tree
 
         if interrupted():
@@ -453,6 +489,8 @@ class OmnigentRunner:
                 copy_tree(workspace, job / "snapshot")
                 seeded = True
                 options = {"account": account, "role": role} if account or role != "builder" else {}
+                if source_chat:
+                    options.update(source_chat=source_chat, task_title=task_title)
                 result = asyncio.run(self.cancellable(host_id, instructions, interrupted, on_session, **options))
             except AccountPause as error:
                 pause = error

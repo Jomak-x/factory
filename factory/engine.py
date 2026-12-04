@@ -166,6 +166,7 @@ class Controller:
                     kind TEXT NOT NULL, created_at TEXT NOT NULL, message TEXT NOT NULL,
                     data TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS events_run ON events(run_id);
                 CREATE TABLE IF NOT EXISTS demo_drafts (
                     number INTEGER PRIMARY KEY, run_id TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL
                 );
@@ -185,6 +186,10 @@ class Controller:
                     id INTEGER PRIMARY KEY, stage TEXT NOT NULL, elapsed_ms INTEGER NOT NULL
                 );
             """)
+            stage_cols = {row["name"] for row in db.execute("PRAGMA table_info(stage_samples)")}
+            if "run_id" not in stage_cols:
+                db.execute("ALTER TABLE stage_samples ADD COLUMN run_id TEXT REFERENCES runs(id)")
+            db.execute("CREATE INDEX IF NOT EXISTS stage_samples_run ON stage_samples(run_id)")
             project_cols = {row["name"] for row in db.execute("PRAGMA table_info(projects)")}
             for field, declaration in (
                 ("issue_intake", "INTEGER NOT NULL DEFAULT 0"),
@@ -193,6 +198,10 @@ class Controller:
                 ("required_ci", "TEXT"),
                 ("approved_checks_sha256", "TEXT"),
                 ("routing", "TEXT"),
+                ("model_account", "TEXT"),
+                ("model_accounts", "TEXT"),
+                ("queued_at", "REAL"),
+                ("queue_error", "TEXT"),
                 ("budget_renewed_at", "REAL"),
                 ("chat_snapshot", "TEXT"),
                 ("parent_project_id", "TEXT REFERENCES projects(id)"),
@@ -246,19 +255,35 @@ class Controller:
         row = db.execute(f"SELECT * FROM {table} WHERE id=?", (item_id,)).fetchone()
         if not row:
             raise KeyError("Unknown project or run")
-        return decode(row, *("tasks", "chat_snapshot", "required_ci", "routing") if table == "projects" else ("pr",))
+        fields = ("tasks", "chat_snapshot", "required_ci", "routing", "model_accounts") if table == "projects" else ("pr",)
+        return decode(row, *fields)
 
     def event(self, db, run_id, kind, message, **data):
         db.execute("INSERT INTO events(run_id,kind,created_at,message,data) VALUES(?,?,?,?,?)",
                    (run_id, kind, iso(), message, json_dump(data)))
 
-    def routing_receipt(self, profile):
+    def routing_receipt(self, profile, model_account=None, *, model_accounts=None):
         endpoint = getattr(getattr(self.live, "omnigent", None), "url", None)
         builder = self.profiles.require(profile).get("builder")
-        return self.accounts.routing_receipt(self.profiles.signature(profile), endpoint, builder=builder)
+        return self.accounts.routing_receipt(self.profiles.signature(profile), endpoint, builder=builder,
+                                             model_account=model_account, model_accounts=model_accounts)
 
-    def draft_routing(self, profile):
-        receipt = self.routing_receipt(profile)
+    def routing_is_current(self, project):
+        try:
+            return project["routing"] == self.project_routing(project)
+        except ValueError:
+            return False
+
+    def project_routing(self, project):
+        profile = project["profile"]
+        if project.get("model_accounts"):
+            return self.routing_receipt(profile, model_accounts=project["model_accounts"])
+        if project.get("model_account") is not None:
+            return self.routing_receipt(profile, project["model_account"])
+        return self.routing_receipt(profile)
+
+    def draft_routing(self, project):
+        receipt = self.project_routing(project)
         return json_dump(receipt) if receipt else None
 
     def prepare_plan(self, payload):
@@ -267,6 +292,15 @@ class Controller:
         issue_intake = payload.get("issue_intake", False)
         profile = payload.get("profile", "default")
         self.profiles.require(profile)
+        model_account = payload.get("model_account")
+        model_accounts = payload.get("model_accounts") or None
+        if model_account is not None and model_accounts:
+            raise ValueError("Select one model account or a pool of accounts")
+        if model_accounts and len(model_accounts) != len(set(model_accounts)):
+            raise ValueError("Select distinct model accounts")
+        selection = model_accounts or ([model_account] if model_account is not None else [])
+        if selection and not set(selection) <= set(self.accounts.selectable_model_accounts()):
+            raise ValueError("Choose only configured included Codex accounts for this plan")
         if issue_intake and (mode != "auto" or not self.issue_intake_available()):
             raise ValueError("Labeled issue intake requires Auto mode and a configured GitHub issue label")
         tasks = payload.get("tasks")
@@ -279,13 +313,15 @@ class Controller:
                 tasks = [demo.TASKS[0], demo.TASKS[2]]
         tasks = plan_tasks(tasks, max_tasks)
         self.validate_mode(mode, stack, tasks)
-        return {**payload, "tasks": tasks, "profile": profile, "max_tasks": max_tasks}
+        return {**payload, "tasks": tasks, "profile": profile, "max_tasks": max_tasks, "model_accounts": model_accounts}
 
     def create(self, payload, source_session=None, *, snapshot=None, parent_id=None, request_id=None):
         payload = self.prepare_plan(payload)
         project_id = uuid4().hex[:12]
         intent = hashlib.sha256(json.dumps(
-            [parent_id, payload], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            [parent_id, {key: value for key, value in payload.items()
+                         if key not in {"model_account", "model_accounts"} or value is not None}],
+            sort_keys=True, ensure_ascii=False, separators=(",", ":"),
         ).encode()).hexdigest() if request_id is not None else None
         with self.connect(True) as db:
             if request_id is not None:
@@ -301,14 +337,15 @@ class Controller:
             db.execute("""
                 INSERT INTO projects(id,title,goal,mode,stack,status,revision,max_tasks,
                     max_rounds,max_minutes,tasks,source_session,created_at,issue_intake,profile,
-                    chat_snapshot,parent_project_id,chat_request_id,chat_intent_sha,routing)
-                VALUES(?,?,?,?,?,'planning',1,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    chat_snapshot,parent_project_id,chat_request_id,chat_intent_sha,routing,model_account,model_accounts)
+                VALUES(?,?,?,?,?,'planning',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """, (project_id, payload["title"], payload["goal"], payload["mode"],
                       payload.get("stack", False), payload["max_tasks"],
                       payload.get("max_rounds", 3), payload.get("max_minutes", 30),
                       json_dump(payload["tasks"]), source_session, iso(), payload.get("issue_intake", False),
                       payload["profile"], json_dump(snapshot) if snapshot else None, parent_id, request_id, intent,
-                      self.draft_routing(payload["profile"])))
+                      self.draft_routing(payload), payload.get("model_account"),
+                      json_dump(payload["model_accounts"]) if payload["model_accounts"] else None))
         return {"id": project_id, "revision": 1, "url": f"/?project={project_id}"}
 
     def validate_mode(self, mode, stack, tasks):
@@ -325,7 +362,7 @@ class Controller:
             tasks = plan_tasks(payload["tasks"], project["max_tasks"])
             self.validate_mode(project["mode"], project["stack"], tasks)
             db.execute("UPDATE projects SET title=?,goal=?,tasks=?,routing=?,revision=revision+1 WHERE id=?",
-                       (payload["title"], payload["goal"], json_dump(tasks), self.draft_routing(project["profile"]), project_id))
+                       (payload["title"], payload["goal"], json_dump(tasks), self.draft_routing(project), project_id))
             return {"id": project_id, "revision": project["revision"] + 1}
 
     def edit_chat_plan(self, chat_id, project_id, revision, payload, snapshot):
@@ -334,15 +371,20 @@ class Controller:
             project = self.row(db, "projects", project_id)
             if project["source_session"] != chat_id:
                 raise KeyError("Plan is not in this chat")
-            if project["approved_revision"] is not None or project["revision"] != revision:
+            if (project["status"] != "planning" or project["approved_revision"] is not None
+                    or project["revision"] != revision):
                 raise Conflict("The draft changed. Reload it before saving your revision.")
             if snapshot.get("base_sha"):
                 self.retain_plan_base(project_id, revision + 1, snapshot["base_sha"])
             db.execute("""UPDATE projects SET title=?,goal=?,mode=?,stack=?,max_tasks=?,max_rounds=?,
-                max_minutes=?,issue_intake=?,profile=?,tasks=?,chat_snapshot=?,routing=?,revision=revision+1 WHERE id=?""",
+                max_minutes=?,issue_intake=?,profile=?,tasks=?,chat_snapshot=?,routing=?,model_account=?,model_accounts=?,
+                revision=revision+1 WHERE id=?""",
                 (payload["title"], payload["goal"], payload["mode"], payload["stack"], payload["max_tasks"],
                  payload["max_rounds"], payload["max_minutes"], payload["issue_intake"], payload["profile"],
-                 json_dump(payload["tasks"]), json_dump(snapshot), self.draft_routing(payload["profile"]), project_id))
+                 json_dump(payload["tasks"]), json_dump(snapshot),
+                 self.draft_routing(payload), payload.get("model_account"),
+                 json_dump(payload["model_accounts"]) if payload["model_accounts"] else None, project_id))
+            return {"id": project_id, "revision": revision + 1}
 
     def retain_plan_base(self, project_id, revision, commit):
         git(self.repo, "update-ref", f"refs/factory/plans/{project_id}/{revision}", commit)
@@ -434,14 +476,53 @@ class Controller:
         self.event(db, run_id, "queued", "Task queued", dependencies=task["depends"])
         return run_id
 
-    def check_issue_consumer(self, db, project):
-        if project["issue_intake"] and db.execute("""
+    def issue_consumer_in_use(self, db, project):
+        return project["issue_intake"] and db.execute("""
             SELECT 1 FROM projects WHERE id!=? AND issue_intake=1 AND status IN ('active','paused')
             AND COALESCE(budget_renewed_at,approved_at) + max_minutes*60 > ? LIMIT 1
-        """, (project["id"], time.time())).fetchone():
+        """, (project["id"], time.time())).fetchone() is not None
+
+    def check_issue_consumer(self, db, project):
+        if self.issue_consumer_in_use(db, project):
             raise Conflict("Labeled issues already feed an approved Auto project")
 
-    def project_action(self, project_id, action, revision=None, minutes=None, *, repeat=False):
+    def validate_project_approval(self, project):
+        if not self.routing_is_current(project):
+            raise Conflict("Routing or skills changed. Save and review a new plan revision before sending.")
+        snapshot = project["chat_snapshot"]
+        executing = project["mode"] != "plan"
+        if executing and self.user_publisher() and (not snapshot or not project["source_session"]):
+            raise Conflict("Save and approve this plan in an Omnigent chat to publish as your GitHub user")
+        if snapshot and executing and self.live and self.accounts.fixture and not self.chat_fixture_model:
+            raise Conflict("Connect the approved subscription route before sending live work")
+        profile = project["profile"]
+        current = self.repository_receipt(profile=profile) if self.live or snapshot else {}
+        signature = current["profile_sha256"] if current else self.profiles.signature(profile)
+        rules = current.get("required_ci", [])
+        if snapshot and snapshot.get("required_ci", []) != rules:
+            raise Conflict("Save the plan again to approve the current required GitHub checks")
+        if snapshot and (
+            self.repository_context_changed(snapshot, current)
+            or snapshot.get("profile_sha256", signature) != signature
+        ):
+            raise Conflict("The repository, checks or skill profile changed. Save the plan again before approving.")
+        if executing:
+            self.require_check_coverage(profile, [task["key"] for task in project["tasks"]])
+        return signature, current["checks_sha256"] if self.live else None, rules
+
+    def start_queued_project(self, db, project):
+        if project["approved_revision"] != project["revision"]:
+            raise Conflict("Review the current plan revision before starting")
+        signature, checks, rules = self.validate_project_approval(project)
+        if (signature != project["profile_signature"] or checks != project["approved_checks_sha256"]
+                or rules != (project["required_ci"] or [])):
+            raise Conflict("The approved checks or skill profile changed. Review a new plan before starting.")
+        db.execute("""UPDATE projects SET status='active',approved_at=?,queue_error=NULL WHERE id=?""",
+                   (time.time(), project["id"]))
+
+    def project_action(self, project_id, action, revision=None, minutes=None, *, repeat=False, hold=False):
+        if action == "cancel_queue":
+            return self.stop_project(project_id, queued_only=True)
         if action == "stop":
             # Serialize the last external write with a project stop.
             with self.publish_guard:
@@ -449,43 +530,32 @@ class Controller:
         with self.connect(True) as db:
             project = self.row(db, "projects", project_id)
             if action == "approve":
-                if repeat and revision is not None and project["approved_revision"] == revision:
+                approved = repeat and revision is not None and project["approved_revision"] == revision
+                starting_queued = approved and project["status"] in {"queued", "queue_blocked"} and not hold
+                if approved and not starting_queued:
                     return {"id": project_id}
-                if project["status"] != "planning" or project["approved_revision"] is not None:
-                    raise Conflict("The project is already approved")
                 if revision != project["revision"]:
                     raise Conflict("Review the current plan revision before approving")
-                if project["routing"] != self.routing_receipt(project["profile"]):
-                    raise Conflict("Routing or skills changed. Save and review a new plan revision before sending.")
-                snapshot = project["chat_snapshot"]
-                if project["mode"] != "plan" and self.user_publisher() and (not snapshot or not project["source_session"]):
-                    raise Conflict("Save and approve this plan in an Omnigent chat to publish as your GitHub user")
-                if (snapshot and project["mode"] != "plan" and self.live
-                        and self.accounts.fixture and not self.chat_fixture_model):
-                    raise Conflict("Connect the approved subscription route before sending live work")
-                self.check_issue_consumer(db, project)
-                status = "planning" if project["mode"] == "plan" else "active"
-                profile = project["profile"]
-                current = self.repository_receipt(profile=profile) if self.live or snapshot else {}
-                signature = current["profile_sha256"] if current else self.profiles.signature(profile)
-                rules = current.get("required_ci", [])
-                if snapshot and snapshot.get("required_ci", []) != rules:
-                    raise Conflict("Save the plan again to approve the current required GitHub checks")
-                if snapshot and (
-                    self.repository_context_changed(snapshot, current)
-                    or snapshot.get("profile_sha256", signature) != signature
-                ):
-                    raise Conflict("The repository, checks or skill profile changed. Save the plan again before approving.")
-                if status == "active":
-                    self.require_check_coverage(profile, [task["key"] for task in project["tasks"]])
-                db.execute("""UPDATE projects SET approved_revision=?,approved_at=?,status=?,profile_signature=?,
-                    approved_checks_sha256=?,required_ci=? WHERE id=?""", (
-                    revision, time.time(), status, signature,
-                    current["checks_sha256"] if self.live else None, json_dump(rules) if rules else None, project_id,
-                ))
-                if status == "active":
-                    for task in project["tasks"]:
-                        self.queue(db, project_id, task)
+                if not starting_queued and (project["status"] != "planning" or project["approved_revision"] is not None):
+                    raise Conflict("The project is already approved")
+                if hold and project["mode"] == "plan":
+                    raise Conflict("Choose a run mode before queueing this plan")
+                if not hold:
+                    self.check_issue_consumer(db, project)
+                if starting_queued:
+                    self.start_queued_project(db, project)
+                else:
+                    signature, checks, rules = self.validate_project_approval(project)
+                    status = "planning" if project["mode"] == "plan" else "queued" if hold else "active"
+                    now = time.time()
+                    db.execute("""UPDATE projects SET approved_revision=?,approved_at=?,status=?,profile_signature=?,
+                        approved_checks_sha256=?,required_ci=?,queued_at=? WHERE id=?""", (
+                        revision, None if hold else now, status, signature, checks,
+                        json_dump(rules) if rules else None, now if hold else None, project_id,
+                    ))
+                    if status != "planning":
+                        for task in project["tasks"]:
+                            self.queue(db, project_id, task)
             elif action == "renew":
                 if project["status"] not in {"active", "paused"} or type(minutes) is not int or not 1 <= minutes <= 1440:
                     raise Conflict("Choose a 1–1440 minute window for an active or paused project")
@@ -508,12 +578,14 @@ class Controller:
             self.request_github_sync(project_id=project_id)
         return {"id": project_id}
 
-    def stop_project(self, project_id):
+    def stop_project(self, project_id, *, queued_only=False):
         with self.connect(True) as db:
             project = self.row(db, "projects", project_id)
-            if project["status"] not in {"active", "paused"}:
-                raise Conflict("Only active or paused projects may be stopped")
-            db.execute("UPDATE projects SET status='complete' WHERE id=?", (project_id,))
+            if queued_only and project["status"] not in {"queued", "queue_blocked"}:
+                raise Conflict("This Send off is no longer queued")
+            if project["status"] not in {"queued", "queue_blocked", "active", "paused"}:
+                raise Conflict("Only queued, active or paused projects may be stopped")
+            db.execute("UPDATE projects SET status='complete',queue_error=NULL WHERE id=?", (project_id,))
             for entry in db.execute("SELECT id,state FROM runs WHERE project_id=?", (project_id,)):
                 if entry["state"] in {"queued", "ready_to_publish"}:
                     db.execute("UPDATE runs SET state='cancelled' WHERE id=?", (entry["id"],))
@@ -552,13 +624,13 @@ class Controller:
 
     def state(self):
         with self.connect() as db:
-            projects = [decode(row, "tasks", "required_ci", "routing") for row in db.execute(
+            projects = [decode(row, "tasks", "required_ci", "routing", "model_accounts") for row in db.execute(
                 "SELECT * FROM projects ORDER BY created_at DESC, rowid DESC")]
             for project in projects:
                 project["deadline_at"] = (datetime.fromtimestamp(
                     deadline(project), timezone.utc
                 ).isoformat() if project["approved_at"] is not None else None)
-                runs = {row["task_key"]: decode(row, "pr") for row in db.execute(
+                runs = {row["task_key"]: self.run_with_duration(db, row) for row in db.execute(
                     "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
@@ -661,6 +733,13 @@ class Controller:
             except (Conflict, ValueError):
                 break
 
+    def run_with_duration(self, db, row):
+        run = decode(row, "pr")
+        run["processing_ms"] = db.execute(
+            "SELECT SUM(elapsed_ms) FROM stage_samples WHERE run_id=?", (run["id"],)
+        ).fetchone()[0]
+        return run
+
     def run_record(self, run_id):
         with self.connect() as db:
             run = self.row(db, "runs", run_id)
@@ -732,7 +811,7 @@ class Controller:
             and publisher == (project["chat_snapshot"] or {}).get("user_publisher")
             and project["profile"] in self.profiles.items
             and not self.approval_context_changed(project)
-            and project["routing"] == self.routing_receipt(project["profile"])
+            and self.routing_is_current(project)
             and project["profile_signature"] == self.profiles.signature(project["profile"])
             and self.accepted_exact_candidate(db, run)
         )
@@ -818,14 +897,15 @@ class Controller:
             return None
         selection = {}
         if project is not None:
-            if project["routing"] != self.routing_receipt(project["profile"]):
+            if not self.routing_is_current(project):
                 raise Conflict("Start a new plan to approve the current routing and skill profile")
             role = "reviewer" if run["state"] == "review" else "builder"
             if (role == "builder" and run["repair_round"] == run["round"]
                     and run["repair_attempt"] == run["attempt"]):
                 role = "repair"
             builder = self.profiles.require(project["profile"]).get("builder")
-            account = self.accounts.bind_role(role, run_id=run["id"], builder=builder)
+            account = self.accounts.bind_role(role, run_id=run["id"], builder=builder,
+                                              model_account=project["model_account"], model_accounts=project["model_accounts"])
             selection = {"role": role, "model": account.model, "round": run["round"]}
         else:
             options = history.get("account_resume") or history.get("account_route") or history.get("account_pause") or {}
@@ -894,7 +974,7 @@ class Controller:
         if prior_resume > pause["event_id"]:
             raise Conflict("This account checkpoint has already been resumed")
         selected = route_id or pause["route_id"]
-        if project["routing"] != self.routing_receipt(project["profile"]):
+        if not self.routing_is_current(project):
             raise Conflict("Start a new plan to approve the current routing and skill profile")
         if project["routing"] and (selected != pause["route_id"] or approved_cap_cents is not None):
             raise Conflict("This revision pins the included model route. Approve a new plan to change it.")
@@ -935,6 +1015,9 @@ class Controller:
             return self.reverify_takeover(run_id)
         with self.connect(True) as db:
             run = self.row(db, "runs", run_id)
+            project = self.row(db, "projects", run["project_id"])
+            if project["status"] in {"queued", "queue_blocked"}:
+                raise Conflict("Start or stop this queued Send off")
             if run["worker_fence"]:
                 raise Conflict("Restart the controller and confirm worker termination before operating this run")
             state = run["state"]
@@ -946,7 +1029,6 @@ class Controller:
                 if (state == "needs_you" and pause
                         and history.get("account_resume", {}).get("event_id", 0) < pause["event_id"]):
                     raise Conflict("Resume this paused model route to preserve its checkpoint")
-                project = self.row(db, "projects", run["project_id"])
                 if project["status"] == "complete":
                     raise Conflict("Create a new plan to restart a completed project")
                 if run["pr"] and project["required_ci"] and run["candidate_sha"] == run["pr"]["commit"]:
@@ -1042,7 +1124,7 @@ class Controller:
         if (previous and previous.get("ci") == "failed" and previous.get("commit") == run["candidate_sha"]):
             return None
         routing = project["routing"]
-        if not routing or routing != self.routing_receipt(project["profile"]):
+        if not routing or not self.routing_is_current(project):
             return None
         route_id = routing.get("roles", {}).get("builder", {}).get("route")
         route = self.accounts.routes.get(route_id)
@@ -1094,6 +1176,55 @@ class Controller:
                 if run["state"] != "queued" or dep:
                     return run, project, task, dep
         return None
+
+    def chat_has_pending_work(self, db, chat_id):
+        # Human review, unresolved questions, and manually paused work do not hold the queue.
+        for row in db.execute("""SELECT runs.* FROM runs JOIN projects ON runs.project_id=projects.id
+            WHERE projects.source_session=? AND (runs.state='stopping' OR
+                (projects.status='active' AND runs.state IN ('queued','build','verify','review','publish')))""",
+            (chat_id,)):
+            run = decode(row, "pr")
+            if run["state"] != "queued":
+                return True
+            project = self.row(db, "projects", run["project_id"])
+            task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
+            if self.dependencies(db, project, task):
+                return True
+        return False
+
+    def promote_queued(self, side):
+        with self.connect(True) as db:
+            if self.worker_fenced(db):
+                return False
+            side_chat = self.row(db, "projects", side.project_id)["source_session"] if side else None
+            checked_chats = set()
+            changed = False
+            for row in db.execute("""SELECT id,source_session FROM projects
+                WHERE status='queued' ORDER BY queued_at,rowid""").fetchall():
+                chat_id = row["source_session"]
+                if chat_id in checked_chats or (side and chat_id == side_chat):
+                    continue
+                checked_chats.add(chat_id)
+                if self.chat_has_pending_work(db, chat_id):
+                    continue
+                project = self.row(db, "projects", row["id"])
+                if self.issue_consumer_in_use(db, project):
+                    continue
+                if side and side.route:
+                    first = db.execute("SELECT * FROM runs WHERE project_id=? ORDER BY rowid LIMIT 1",
+                                       (project["id"],)).fetchone()
+                    route = self.parallel_builder_route(decode(first, "pr"), {**project, "status": "active"})
+                    if not route or not self.different_brokers(side.route, route):
+                        continue
+                try:
+                    self.start_queued_project(db, project)
+                except Conflict as exc:
+                    db.execute("UPDATE projects SET status='queue_blocked',queue_error=? WHERE id=?",
+                               (str(exc), project["id"]))
+                    changed = True
+                else:
+                    return True
+            return changed
 
     def stage_obsolete(self, db, run, current, approved_project):
         project = self.row(db, "projects", run["project_id"])
@@ -1262,6 +1393,10 @@ class Controller:
             return False
         side = self.active_side_stage()
         item = self.next_run() if side is None else self.next_run(side=side)
+        if not item and self.promote_queued(side):
+            item = self.next_run() if side is None else self.next_run(side=side)
+            if not item:
+                return True
         if not item:
             return False
         run, project, _, _ = item
@@ -1320,8 +1455,8 @@ class Controller:
                     self.telemetry.stage_result(span, current, project, outcome)
         finally:
             with self.connect(True) as db:
-                db.execute("INSERT INTO stage_samples(stage,elapsed_ms) VALUES(?,?)",
-                           (run["state"], round((time.monotonic() - started) * 1000)))
+                db.execute("INSERT INTO stage_samples(stage,elapsed_ms,run_id) VALUES(?,?,?)",
+                           (run["state"], round((time.monotonic() - started) * 1000), run["id"]))
 
     def quarantine_worker(self, run, error):
         # Fence admissions before waiting for SQLite. The stage still owns its slot.
@@ -1361,7 +1496,7 @@ class Controller:
         elif project["profile"] not in self.profiles.items:
             self.update(run, "profile_changed", "The approved Factory profile is unavailable", fields={
                 "state": "needs_you", "error": "Start a new plan to approve an available Factory profile"})
-        elif project["routing"] != self.routing_receipt(project["profile"]):
+        elif not self.routing_is_current(project):
             self.update(run, "routing_changed", "Approved model routing or skill profile changed", fields={
                 "state": "needs_you", "error": "Start a new plan to approve the current routing and skill profile"})
         elif self.profiles.signature(project["profile"]) != (
@@ -1553,12 +1688,15 @@ class Controller:
                 def on_session(url):
                     self.update(run, "session", "Opened a native Omnigent worker session",
                                 fields={"session_url": url}, url=url,
-                                round=run["round"], attempt=run["attempt"], stage_project=stage_project)
+                                round=run["round"], attempt=run["attempt"], stage_project=stage_project,
+                                role="builder", stage="build", model=account.model if account else None)
 
                 try:
                     options = {"account": account} if account else {}
                     if managed:
                         options["capture_interrupted"] = lambda: self.takeover_requested(run)
+                    if managed and project["source_session"]:
+                        options["source_chat"] = project["source_session"]
                     if ci_repair_reservation is not None:
                         ci_repair_dispatch = self.recheck_ci_repair(run, project, admit=ci_repair_reservation)
                         if ci_repair_dispatch is None:
@@ -1709,9 +1847,12 @@ class Controller:
                 ) + render_worker_evidence(evidence)
                 def on_session(url):
                     self.update(run, "session", "Opened a read-only Omnigent reviewer session",
-                                url=url, role="reviewer", round=run["round"], attempt=run["attempt"])
+                                url=url, role="reviewer", stage="review", model=account.model,
+                                round=run["round"], attempt=run["attempt"])
 
                 options = {"account": account, "on_session": on_session} if account else {}
+                if account and project["source_session"]:
+                    options["source_chat"] = project["source_session"]
                 finding = self.live.critique(work, task, prompt, lambda: self.interrupted(run), **options)
                 self.record_model_usage(run, account, finding.pop("usage", None))
         else:

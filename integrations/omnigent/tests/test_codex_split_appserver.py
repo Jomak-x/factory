@@ -325,7 +325,9 @@ class CodexSplitAppServerTests(unittest.TestCase):
                 with patch.object(server, "_request", wraps=server._request) as requests:
                     if scenario == "account_model_ok":
                         self.assertEqual(server.start(), "factory-thread")
-                        self.assertEqual(server.turn("prompt 1").text, "Result 1")
+                        turn = server.turn("prompt 1")
+                        self.assertEqual(turn.text, "Result 1")
+                        self.assertEqual(turn.model, "fixture-repair")
                     else:
                         with self.assertRaisesRegex(CodexProtocolError, "model"):
                             server.start()

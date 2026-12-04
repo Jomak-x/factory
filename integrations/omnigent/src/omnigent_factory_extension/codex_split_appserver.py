@@ -118,6 +118,7 @@ class CodexTurnResult:
     text: str
     usage: dict[str, int]
     tool_events: tuple[CodexToolEvent, ...]
+    model: str | None = None
 
 
 def _identifier(value):
@@ -317,6 +318,7 @@ class CodexSplitAppServer:
         self._request_id = 0
         self._closed = False
         self._thread_id = None
+        self._thread_model: str | None = None
         self._turn_policy_confirmed = False
         self._previous_usage = dict.fromkeys(USAGE_FIELDS.values(), 0)
         for descriptor in (self._input, self._output):
@@ -586,6 +588,8 @@ class CodexSplitAppServer:
             ):
                 raise CodexProtocolError("Codex returned an unexpected thread configuration")
             self._thread_id = thread["id"]
+            confirmed_model = result.get("model")
+            self._thread_model = confirmed_model if _identifier(confirmed_model) else None
         return self._thread_id
 
     def _turn_event(self, raw):
@@ -682,4 +686,5 @@ class CodexSplitAppServer:
         self._previous_usage = totals
         return CodexTurnResult(
             self._thread_id, turn_id, text if final_text is None else final_text, usage, tuple(tool_events),
+            model=self._thread_model,
         )

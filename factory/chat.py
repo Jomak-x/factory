@@ -6,7 +6,7 @@ from .engine import Conflict, deadline, decode
 
 RUN_FIELDS = (
     "id", "task_key", "title", "state", "round", "base_sha", "candidate_sha", "base_branch",
-    "session_url", "attempt", "created_at", "worker_fence",
+    "session_url", "attempt", "created_at", "worker_fence", "processing_ms",
 )
 PR_FIELDS = (
     "url", "number", "title", "state", "is_draft", "base", "base_sha", "head", "commit", "ci",
@@ -15,14 +15,14 @@ PR_FIELDS = (
     "review_session_id", "review_session_url", "review_error",
 )
 EVENT_FIELDS = (
-    "candidate_sha", "base_sha", "base_branch", "plan_revision", "round", "passed", "url",
+    "candidate_sha", "base_sha", "base_branch", "plan_revision", "round", "attempt", "passed", "url",
     "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "role", "model", "route_pinned", "resume",
     "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage",
 )
 PROJECT_FIELDS = (
     "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
     "max_rounds", "max_minutes", "issue_intake", "profile", "source_session", "created_at",
-    "parent_project_id", "chat_snapshot", "routing",
+    "parent_project_id", "chat_snapshot", "routing", "model_account", "model_accounts", "queued_at", "queue_error",
 )
 
 
@@ -89,10 +89,114 @@ class ChatFactory:
         plan = self.svc.prepare_plan(plan)
         snapshot = self.svc.plan_receipt(plan)
         if project_id and not follow_up:
-            self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot)
-        else:
-            self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
-                            request_id=request_id)
+            return self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot)
+        return self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
+                               request_id=request_id)
+
+    def editable_drafts(self, project_id=None):
+        with self.svc.connect() as db:
+            rows = db.execute("""SELECT id, revision, title, goal, mode, stack, profile, tasks
+                FROM projects WHERE source_session=? AND approved_revision IS NULL AND status='planning'
+                AND (? IS NULL OR id=?) ORDER BY rowid DESC""", (self.chat_id, project_id, project_id))
+            drafts = [decode(row, "tasks") for row in rows]
+        if project_id and not drafts:
+            raise KeyError("Editable draft not found in this chat")
+        return drafts
+
+    def control_status(self, project_id=None):
+        with self.svc.connect() as db:
+            db.execute("BEGIN")
+            drafts = [dict(row) for row in db.execute("""SELECT id,title,revision,substr(goal,1,240) AS goal,
+                COUNT(*) OVER () AS total FROM projects
+                WHERE source_session=? AND approved_revision IS NULL AND status='planning'
+                AND (? IS NULL OR id=?) ORDER BY rowid DESC LIMIT 12""", (self.chat_id, project_id, project_id))]
+            counts = {"drafts": drafts[0]["total"] if drafts else 0, "in_flight": 0, "review": 0}
+            for draft in drafts:
+                draft.pop("total")
+            projects = db.execute("""SELECT projects.id,title,status,approved_revision,queue_error,queued_at,
+                (status IN ('queued','queue_blocked','paused') OR EXISTS (
+                    SELECT 1 FROM runs WHERE project_id=projects.id AND state NOT IN (
+                        'ready_to_publish','draft','merged','stopped','failed','taken_over','cancelled','stale'
+                    )
+                )) AS in_flight
+                FROM projects WHERE source_session=? AND approved_revision IS NOT NULL AND mode!='plan'
+                AND (? IS NULL OR projects.id=?)
+                ORDER BY in_flight DESC, (status='queued'),
+                    CASE WHEN status='queued' THEN queued_at END, projects.rowid DESC""",
+                (self.chat_id, project_id, project_id)).fetchall()
+            send_offs = []
+            for project in projects:
+                section = "in_flight" if project["in_flight"] else "review"
+                counts[section] += 1
+                if counts[section] > 12:
+                    continue
+                runs = []
+                for row in db.execute("""SELECT id,title,state,pr,base_sha,candidate_sha,attempt FROM runs WHERE project_id=?
+                    ORDER BY rowid LIMIT 30""", (project["id"],)):
+                    run = decode(row, "pr")
+                    pr = run["pr"]
+                    if pr:
+                        fields = ("number", "url", "state", "ci") if self.svc.live else ("number", "state", "ci")
+                        run["pr"] = pick(pr, fields)
+                    stale = run["state"] == "stale" or bool(pr and pr.get("ci") == "stale")
+                    activity = db.execute("""SELECT kind,created_at,
+                        CASE WHEN kind='verification' THEN json_extract(data,'$.passed') END AS passed
+                        FROM events WHERE run_id=? AND kind IN (
+                            'candidate','verification','challenge','question','account_pause',
+                            'ci_blocked','draft','merged','cancelled','stale'
+                        ) ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+                    if activity:
+                        run["activity"] = {key: value for key, value in dict(activity).items() if value is not None}
+                    if stale:
+                        run["candidate_sha"] = None
+                    elif run["candidate_sha"] and run["base_sha"]:
+                        run.update(self.control_evidence(db, run))
+                    if run["state"] == "needs_you":
+                        question = db.execute("""SELECT kind,data FROM events
+                            WHERE run_id=? AND kind IN ('question','answer')
+                            AND json_extract(data,'$.attempt')=? ORDER BY idx DESC LIMIT 1""",
+                            (run["id"], run["attempt"])).fetchone()
+                        if question and question["kind"] == "question":
+                            run["question"] = str(decode(question, "data")["data"].get("question", ""))[:240]
+                    run.pop("attempt")
+                    run.pop("base_sha")
+                    runs.append(run)
+                fields = dict(project)
+                fields.pop("in_flight")
+                send_offs.append({**fields, "section": section, "runs": runs})
+            if project_id and not drafts and not send_offs:
+                raise KeyError("Draft or Send off not found in this chat")
+            return {
+                "backend": "live" if self.svc.live else "demo", "project_id": project_id,
+                "counts": counts, "drafts": drafts, "send_offs": send_offs,
+            }
+
+    @staticmethod
+    def control_evidence(db, run):
+        latest = {}
+        for event in db.execute("""SELECT kind,data FROM events
+            WHERE run_id=? AND kind IN ('verification','review','challenge')
+            AND json_extract(data,'$.candidate_sha')=?
+            AND json_extract(data,'$.base_sha')=?
+            AND json_extract(data,'$.attempt')=? ORDER BY idx DESC""",
+            (run["id"], run["candidate_sha"], run["base_sha"], run["attempt"])):
+            section = "verification" if event["kind"] == "verification" else "review"
+            if section in latest:
+                continue
+            data = decode(event, "data")["data"]
+            if section == "verification":
+                latest[section] = {
+                    "passed": data.get("passed"),
+                    "checks": [check_receipt(check) for check in data.get("candidate", [])][:12],
+                }
+            else:
+                latest[section] = {
+                    "verdict": data.get("verdict"),
+                    "finding": str(data.get("finding", ""))[:240],
+                }
+            if len(latest) == 2:
+                break
+        return latest
 
     def intake(self, project_id, source, task):
         self.project(project_id)
@@ -100,11 +204,11 @@ class ChatFactory:
 
     def action(self, action, project_id, revision=None, run_id=None, **options):
         project = self.project(project_id, run_id)
-        if action == "send":
+        if action in {"queue", "send"}:
             if not project["chat_snapshot"]:
                 raise Conflict("Save the plan in this chat to review the exact base and checks before sending")
-            self.svc.project_action(project_id, "approve", revision, repeat=True)
-        elif action in {"pause", "resume", "stop"}:
+            self.svc.project_action(project_id, "approve", revision, repeat=True, hold=action == "queue")
+        elif action in {"pause", "resume", "stop", "cancel_queue"}:
             self.svc.project_action(project_id, action)
         elif action == "renew":
             self.svc.project_action(project_id, action, minutes=options["minutes"])
@@ -118,7 +222,7 @@ class ChatFactory:
             self.svc.run_action(run_id, action)
 
     def run_receipt(self, db, row, project):
-        run = decode(row, "pr")
+        run = self.svc.run_with_duration(db, row)
         output = pick(run, RUN_FIELDS)
         output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
         if run["pr"]:
@@ -131,7 +235,9 @@ class ChatFactory:
             SELECT MAX(idx) FROM events WHERE run_id=? AND kind IN (
                 'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume'
             ) GROUP BY kind
-        ) ORDER BY idx""", (run["id"], run["id"])).fetchall()
+        ) OR idx IN (
+            SELECT idx FROM events WHERE run_id=? AND kind='session' ORDER BY idx DESC LIMIT 16
+        ) ORDER BY idx""", (run["id"], run["id"], run["id"])).fetchall()
         output["events"] = [event_receipt(self.svc.run_event(run["id"], event)) for event in rows]
         totals = {}
         for row in db.execute("SELECT data FROM events WHERE run_id=? AND kind='model_usage'", (run["id"],)):
@@ -151,7 +257,7 @@ class ChatFactory:
             rows = db.execute("""SELECT * FROM projects WHERE source_session=?
                 ORDER BY rowid DESC""", (self.chat_id,))
             for row in rows:
-                project = decode(row, "tasks", "chat_snapshot", "routing")
+                project = decode(row, "tasks", "chat_snapshot", "routing", "model_accounts")
                 expires = deadline(project)
                 runs = {run["task_key"]: self.run_receipt(db, run, project) for run in db.execute(
                     "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
@@ -171,4 +277,5 @@ class ChatFactory:
             "backend": "live" if self.svc.live else "demo", "projects": projects,
             "repository": self.svc.repository_receipt(), "profiles": self.svc.public_profiles(),
             "accounts": self.svc.account_catalog(active_run_id),
+            "model_accounts": self.svc.accounts.selectable_model_accounts(),
         }

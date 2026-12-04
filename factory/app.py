@@ -33,6 +33,7 @@ Key = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,31}$")]
 NATIVE_CHAT_PATTERN = r"(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})"
 ChatId = Annotated[str, StringConstraints(pattern=rf"^{NATIVE_CHAT_PATTERN}$")]
 RecordId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{12}$")]
+RequestId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f-]{16,48}$")]
 
 
 class Task(BaseModel):
@@ -56,6 +57,8 @@ class Project(Plan):
     stack: bool = False
     issue_intake: bool = False
     profile: Key = "default"
+    model_account: Key | None = None
+    model_accounts: list[Key] | None = None
     max_tasks: int = Field(6, ge=1, le=30)
     max_rounds: int = Field(3, ge=0, le=8)
     max_minutes: int = Field(30, ge=1, le=1440)
@@ -64,6 +67,28 @@ class Project(Plan):
 
 class StagedProject(Project):
     source_session: str | None = Field(None, max_length=200)
+
+
+class OrbitDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    view: Literal["drafts", "control"] = "drafts"
+    plan: Edit | None = None
+    project_id: RecordId | None = None
+    revision: int | None = Field(None, ge=1)
+    request_id: RequestId | None = None
+    stack: bool = False
+
+    @model_validator(mode="after")
+    def edit_target(self):
+        if self.view == "control" and self.model_fields_set - {"view", "project_id"}:
+            raise ValueError("Control only reads Send off status")
+        editing = self.plan is not None and self.project_id is not None
+        if editing != (self.revision is not None):
+            raise ValueError("Provide the draft ID and its current revision together when updating a plan")
+        if (self.plan is None or self.project_id is not None) and self.model_fields_set & {"stack", "request_id"}:
+            raise ValueError("Set stacking or a request ID only when creating a plan")
+        return self
 
 
 class ProjectAction(BaseModel):
@@ -88,14 +113,15 @@ class Replay(BaseModel):
 class ChatAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["state", "stage", "send", "follow_up", "pause", "resume", "takeover",
-                    "sync", "reverify", "stop", "renew", "account_resume", "answer", "intake", "publish_as_user"]
+    action: Literal["state", "stage", "queue", "send", "follow_up", "pause", "resume", "takeover",
+                    "sync", "reverify", "stop", "cancel_queue", "renew", "account_resume", "answer",
+                    "intake", "publish_as_user"]
     plan: Project | None = None
     intake: Intake | None = None
     project_id: RecordId | None = None
     run_id: RecordId | None = None
     revision: int | None = Field(None, ge=1)
-    request_id: str | None = Field(None, pattern=r"^[0-9a-f-]{16,48}$")
+    request_id: RequestId | None = None
     route_id: Key | None = None
     approved_cap_cents: int | None = Field(None, gt=0)
     minutes: int | None = Field(None, ge=1, le=1440)
@@ -110,11 +136,13 @@ class ChatAction(BaseModel):
             "stage": {"plan", "project_id", "revision"} if self.project_id else {"plan"},
             "follow_up": {"plan", "project_id"},
             "intake": {"project_id", "intake"},
+            "queue": {"project_id", "revision"},
             "send": {"project_id", "revision"},
             "renew": {"project_id", "minutes"},
             "pause": {"project_id"},
             "resume": {"project_id"},
             "stop": {"project_id"},
+            "cancel_queue": {"project_id"},
             "takeover": {"project_id", "run_id"},
             "sync": {"project_id", "run_id"},
             "reverify": {"project_id", "run_id"},
@@ -329,8 +357,9 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service):
         chat = ChatFactory(svc, chat_id)
         if body.action in {"stage", "follow_up"}:
-            chat.stage(body.plan.model_dump(), body.project_id, body.revision, body.request_id,
-                       follow_up=body.action == "follow_up")
+            receipt = chat.stage(body.plan.model_dump(), body.project_id, body.revision, body.request_id,
+                                 follow_up=body.action == "follow_up")
+            return {**chat.state(), "draft_receipt": {"id": receipt["id"], "revision": receipt["revision"]}}
         elif body.action == "intake":
             receipt = chat.intake(body.project_id, body.intake.source, body.intake.task.model_dump())
             return {**chat.state(), "intake_receipt": receipt}
@@ -340,6 +369,26 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                         minutes=body.minutes, question_id=body.question_id, answer=body.answer,
                         candidate_sha=body.candidate_sha)
         return chat.state()
+
+    @app.post("/api/factory-chat/{chat_id}/orbit-draft", dependencies=Auth)
+    def orbit_draft(chat_id: ChatId, body: OrbitDraft, svc: Controller = Service):
+        chat = ChatFactory(svc, chat_id)
+        if body.view == "control":
+            return chat.control_status(body.project_id)
+        if body.plan is None:
+            return {"drafts": chat.editable_drafts(body.project_id)}
+        fields = body.plan.model_dump()
+        if body.project_id:
+            existing = chat.project(body.project_id)
+            plan = {key: existing[key] for key in (
+                "mode", "stack", "issue_intake", "profile", "model_account", "model_accounts",
+                "max_tasks", "max_rounds", "max_minutes",
+            )}
+        else:
+            plan = Project(**fields, mode="pr", stack=body.stack).model_dump()
+        receipt = chat.stage({**plan, **fields}, body.project_id, body.revision, body.request_id)
+        status = chat.project(receipt["id"])["status"] if body.request_id else "planning"
+        return {"id": receipt["id"], "revision": receipt["revision"], "state": status}
 
     @app.post("/api/factory-chat/{chat_id}/board", dependencies=Auth)
     def factory_chat_board(chat_id: ChatId, body: dict, request: Request,

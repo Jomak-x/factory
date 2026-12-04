@@ -1,9 +1,11 @@
 """Prove the chat-first handoff using the compiled host and the Factory fixture."""
 import argparse
 import contextlib
+import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -13,12 +15,12 @@ from playwright.sync_api import expect, sync_playwright
 from smoke_real_omnigent import FACTORY_ROOT, free_port, readiness, service
 
 
-def chat(request, origin, title):
+def chat(request, origin, title, **session_fields):
     agents = request.get("/v1/agents")
     assert agents.ok and agents.json()["data"]
     created = request.post(
         "/v1/sessions", headers={"Origin": origin},
-        data={"agent_id": agents.json()["data"][0]["id"], "title": title},
+        data={"agent_id": agents.json()["data"][0]["id"], "title": title, **session_fields},
     )
     assert created.ok, created.status
     return created.json()["id"]
@@ -700,8 +702,176 @@ def check_owner_publish(context, origin, output):
         page.close()
 
 
+def check_orbit(browser, context, origin, checkout, output):
+    page = context.new_page()
+    page.goto("/")
+    picker = page.get_by_role("button", name="Chat mode: Chat")
+    try:
+        picker.click(timeout=10_000)
+    except Exception:
+        screenshot(page, output / "orbit-selector-unavailable.png")
+        raise
+    page.get_by_role("menuitemradio", name="Orbit", exact=True).click()
+    expect(page.get_by_role("button", name="Chat mode: Orbit")).to_be_visible()
+    screenshot(page, output / "orbit-new-chat.png")
+
+    normal = chat(context.request, origin, "Regular chat")
+    source = chat(context.request, origin, "Orbit totals", labels={
+        "factory_chat_mode": "orbit", "omni_project": "Orbit sample",
+    })
+    page.goto(f"/c/{source}")
+    page.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
+    panel = page.get_by_test_id("factory-orbit-cockpit")
+    expect(panel.get_by_role("heading", name="No drafts yet")).to_be_visible()
+    expect(panel.get_by_role("button", name="Send off")).to_have_count(0)
+
+    def tool(session, payload):
+        script = """
+import asyncio
+import json
+import sys
+from omnigent.cli_auth import open_server_client
+from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
+from omnigent.runner.tool_dispatch import execute_tool
+from omnigent.spec.types import AgentSpec
+from omnigent.tools.factory_orbit import ORBIT_TOOL, orbit_relay_tools
+
+async def main():
+    request = json.load(sys.stdin)
+    async with open_server_client(
+        request["origin"], bearer_token=request["token"], headers={"Origin": OMNIGENT_INTERNAL_WS_ORIGIN},
+    ) as client:
+        schemas = await orbit_relay_tools(request["session"], client)
+        result = await execute_tool(tool_name=ORBIT_TOOL, arguments=json.dumps(request["payload"]),
+                                    conversation_id=request["session"], server_client=client,
+                                    agent_spec=AgentSpec(spec_version=1, name="orbit-smoke-planner"),
+                                    effective_harness="codex-native")
+    print(json.dumps({"schemas": [schema["name"] for schema in schemas], "result": json.loads(result)}))
+
+asyncio.run(main())
+"""
+        token = next(cookie["value"] for cookie in context.cookies(origin)
+                     if cookie["name"] in {"ap_session", "__Host-ap_session"})
+        data = {"origin": origin, "session": session, "payload": payload,
+                "token": token}
+        result = subprocess.run([str(checkout / ".venv/bin/python"), "-c", script], cwd=checkout,
+                                input=json.dumps(data), capture_output=True, text=True, check=True, timeout=25)
+        return json.loads(result.stdout)
+
+    regular = tool(normal, {})
+    assert regular["schemas"] == [] and "error" in regular["result"]
+    plan = {"title": "Fix order totals", "goal": "Handle empty orders while preserving normal totals.", "tasks": [
+        {"key": "totals", "title": "Handle missing totals",
+         "description": "Check empty orders and preserve non-empty totals."}
+    ]}
+    created = tool(source, {"plan": plan})
+    assert created["schemas"] == ["sys_factory_plan"], created
+    draft = created["result"]
+    assert draft.get("state") == "planning" and draft.get("revision") == 1, draft
+    follow_up_plan = {
+        **plan, "title": "Check order formatting", "goal": "**Verify order labels** after the totals change."
+    }
+    follow_up = tool(source, {"plan": follow_up_plan})["result"]
+    assert follow_up["id"] != draft["id"] and follow_up["state"] == "planning"
+    expect(panel.get_by_role("button", name="Fix order totals", exact=True)).to_be_visible(timeout=15_000)
+    expect(panel.get_by_role("button", name="Check order formatting", exact=True)).to_be_visible()
+    screenshot(page, output / "orbit-drafts-list.png")
+    panel.get_by_role("button", name="Check order formatting", exact=True).click()
+    expect(panel.get_by_role("heading", name=follow_up_plan["title"])).to_be_visible()
+    expect(panel.get_by_text("Verify order labels after the totals change.", exact=True)).to_be_visible()
+    expect(panel.get_by_role("button", name="Previous draft")).to_be_disabled()
+    panel.get_by_role("button", name="Next draft").click()
+    expect(panel.get_by_role("heading", name=plan["title"])).to_be_visible()
+    expect(panel.get_by_role("button", name="Next draft")).to_be_disabled()
+    panel.get_by_role("button", name="Previous draft").click()
+    expect(panel.get_by_role("heading", name=follow_up_plan["title"])).to_be_visible()
+    panel.get_by_role("button", name="All drafts", exact=True).click()
+    panel.get_by_role("button", name="Fix order totals", exact=True).click()
+    expect(panel.get_by_role("heading", name=plan["title"])).to_be_visible()
+    latest = tool(source, {"project_id": draft["id"]})["result"]["drafts"]
+    assert len(latest) == 1 and latest[0]["id"] == draft["id"] and latest[0]["revision"] == 1
+    updated = tool(source, {"project_id": draft["id"], "revision": 1,
+                            "plan": {**plan, "goal": "Cover empty orders and preserve valid totals."}})
+    assert updated["result"]["revision"] == 2, updated
+
+    expect(panel.get_by_text("Cover empty orders and preserve valid totals.")).to_be_visible(timeout=15_000)
+    untouched = tool(source, {"project_id": follow_up["id"]})["result"]["drafts"][0]
+    assert untouched["goal"] == follow_up_plan["goal"] and untouched["revision"] == 1
+    screenshot(page, output / "orbit-review-plan.png")
+
+    phone_context = browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                         viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    phone = phone_context.new_page()
+    phone.goto(f"/c/{source}")
+    phone.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
+    drawer = phone.get_by_test_id("factory-orbit-cockpit")
+    drawer.get_by_role("button", name="Fix order totals", exact=True).click()
+    expect(drawer.get_by_role("button", name="Send off", exact=True)).to_be_visible()
+    screenshot(phone, output / "orbit-mobile-plan.png")
+    phone_context.close()
+
+    panel.get_by_role("button", name="Send off").click()
+    expect(page.get_by_test_id("factory-chat-phase")).to_have_text("Draft ready", timeout=45_000)
+    composer = page.get_by_test_id("factory-chat-cockpit")
+    composer.get_by_role("button", name="Control", exact=True).click()
+    expect(composer.get_by_role("button", name=re.compile(r"Check status|Discuss run"))).to_be_visible()
+    panel.get_by_role("button", name=re.compile(r"^Review")).click()
+    panel.get_by_role("button", name=re.compile(r"^Fix order totals")).click()
+    expect(panel.get_by_role("heading", name="Fix order totals")).to_be_visible()
+    screenshot(page, output / "orbit-review-run.png")
+    cockpit = tool(source, {"view": "control"})["result"]
+    assert cockpit["counts"] == {"drafts": 1, "in_flight": 0, "review": 1}, cockpit
+    assert cockpit["drafts"][0]["id"] == follow_up["id"]
+    returned = tool(source, {"view": "control", "project_id": draft["id"]})["result"]["send_offs"]
+    assert len(returned) == 1 and returned[0]["id"] == draft["id"]
+    assert returned[0]["runs"][0]["state"] == "draft"
+    assert returned[0]["runs"][0]["verification"]["passed"]
+    assert returned[0]["runs"][0]["review"]["verdict"] == "accept"
+    response = context.request.post(
+        f"/v1/extensions/factory-chat/{source}",
+        headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"}, data={"action": "state"},
+    )
+    assert response.ok, response.text()
+    state = next(project for project in response.json()["projects"] if project["id"] == draft["id"])
+    assert state["approved_revision"] == 2
+    run = state["tasks"][0]["run"]
+    assert run["pr"]["commit"] == run["candidate_sha"]
+
+    composer.get_by_role("button", name="Plan", exact=True).click()
+    panel.get_by_role("button", name="New draft", exact=True).click()
+    panel.get_by_role("textbox", name="Title", exact=True).fill("Manual shipping draft")
+    panel.get_by_role("textbox", name="Brief", exact=True).fill("Keep shipping labels concise.")
+    expect(panel.get_by_text("Run settings", exact=True)).to_be_visible()
+    expect(panel.get_by_text("Output", exact=True)).to_be_hidden()
+    panel.get_by_role("button", name="Save draft", exact=True).click()
+    expect(panel.get_by_role("heading", name="Manual shipping draft")).to_be_visible()
+    panel.get_by_role("button", name="All drafts", exact=True).click()
+    expect(panel.get_by_role("button", name="Manual shipping draft", exact=True)).to_be_visible()
+    panel.get_by_role("button", name="Check order formatting", exact=True).click()
+    expect(panel.get_by_role("heading", name="Check order formatting")).to_be_visible()
+    panel.get_by_role("button", name="Queue", exact=True).click()
+    def check_returned():
+        return any(entry["id"] == follow_up["id"] and entry["runs"] and
+                   entry["runs"][0]["state"] == "draft"
+                   for entry in tool(source, {"view": "control"})["result"]["send_offs"])
+
+    for _ in range(12):
+        if check_returned():
+            break
+        page.wait_for_timeout(1000)
+    else:
+        raise AssertionError("Queued Send off did not start automatically")
+
+    page.goto("/extensions/jomak.factory-board/home?view=projects")
+    board = page.get_by_test_id("factory-board-surface")
+    expect(board.get_by_role("heading", name="Orbit sample", exact=True)).to_be_visible()
+    expect(board.get_by_role("link", name=plan["title"], exact=True)).to_be_visible()
+    screenshot(page, output / "orbit-factory-board.png")
+    print("Orbit selector, two isolated drafts, manual draft creation, mobile draft selection, Control, and automatic queue passed.")
+
+
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,
-          owner_publish_only=False):
+          owner_publish_only=False, orbit_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -757,6 +927,10 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
             request = context.request
             auth = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert auth.ok, auth.status
+            if orbit_only:
+                check_orbit(browser, context, base, checkout, output)
+                browser.close()
+                return
             if profile_routing_only:
                 from smoke_profile_builder import check_profile_builders
                 check_profile_builders(context, base, output)
@@ -924,7 +1098,8 @@ if __name__ == "__main__":
     filters.add_argument("--work-list-only", action="store_true")
     filters.add_argument("--profile-routing-only", action="store_true")
     filters.add_argument("--owner-publish-only", action="store_true")
+    filters.add_argument("--orbit-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only,
           work_list_only=args.work_list_only, profile_routing_only=args.profile_routing_only,
-          owner_publish_only=args.owner_publish_only)
+          owner_publish_only=args.owner_publish_only, orbit_only=args.orbit_only)

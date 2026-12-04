@@ -769,7 +769,7 @@ asyncio.run(main())
     draft = created["result"]
     assert draft.get("state") == "planning" and draft.get("revision") == 1, draft
     follow_up_plan = {
-        **plan, "title": "Check order formatting", "goal": "Verify order labels after the totals change."
+        **plan, "title": "Check order formatting", "goal": "**Verify order labels** after the totals change."
     }
     follow_up = tool(source, {"plan": follow_up_plan})["result"]
     assert follow_up["id"] != draft["id"] and follow_up["state"] == "planning"
@@ -777,6 +777,13 @@ asyncio.run(main())
     expect(panel.get_by_role("button", name="Check order formatting", exact=True)).to_be_visible()
     screenshot(page, output / "orbit-drafts-list.png")
     panel.get_by_role("button", name="Check order formatting", exact=True).click()
+    expect(panel.get_by_role("heading", name=follow_up_plan["title"])).to_be_visible()
+    expect(panel.get_by_text("Verify order labels after the totals change.", exact=True)).to_be_visible()
+    expect(panel.get_by_role("button", name="Previous draft")).to_be_disabled()
+    panel.get_by_role("button", name="Next draft").click()
+    expect(panel.get_by_role("heading", name=plan["title"])).to_be_visible()
+    expect(panel.get_by_role("button", name="Next draft")).to_be_disabled()
+    panel.get_by_role("button", name="Previous draft").click()
     expect(panel.get_by_role("heading", name=follow_up_plan["title"])).to_be_visible()
     panel.get_by_role("button", name="All drafts", exact=True).click()
     panel.get_by_role("button", name="Fix order totals", exact=True).click()

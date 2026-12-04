@@ -1,0 +1,6 @@
+{
+  "node_dir": "/usr",
+  "credential_dir": "~/.config/factory/neon",
+  "host_config_dir": "~/.omnigent",
+  "host_data_dir": "~/.omnigent"
+}

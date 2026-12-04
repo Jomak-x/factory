@@ -11,6 +11,7 @@ RUN_FIELDS = (
 PR_FIELDS = (
     "url", "number", "title", "state", "is_draft", "base", "base_sha", "head", "commit", "ci",
     "ci_required", "ci_checks",
+    "author_login", "author_id",
     "review_session_id", "review_session_url", "review_error",
 )
 EVENT_FIELDS = (
@@ -111,10 +112,12 @@ class ChatFactory:
             self.svc.resume_account(run_id, options["route_id"], options["approved_cap_cents"])
         elif action == "answer":
             self.svc.answer_question(run_id, options["question_id"], options["answer"])
+        elif action == "publish_as_user":
+            self.svc.approve_user_publication(self.chat_id, project_id, run_id, options["candidate_sha"])
         elif action in {"takeover", "sync", "reverify"}:
             self.svc.run_action(run_id, action)
 
-    def run_receipt(self, db, row):
+    def run_receipt(self, db, row, project):
         run = decode(row, "pr")
         output = pick(run, RUN_FIELDS)
         output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
@@ -137,6 +140,8 @@ class ChatFactory:
                 totals[name] = totals.get(name, 0) + count
         if totals:
             output["model_usage"] = {name: count for name, count in totals.items() if count < 2**53}
+        if run["state"] == "ready_to_publish":
+            output["publish_review"] = self.svc.user_publication_preview(db, run, project)
         return output
 
     def state(self):
@@ -148,19 +153,19 @@ class ChatFactory:
             for row in rows:
                 project = decode(row, "tasks", "chat_snapshot", "routing")
                 expires = deadline(project)
+                runs = {run["task_key"]: self.run_receipt(db, run, project) for run in db.execute(
+                    "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
                 project = {
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],
                     "approved_profile": approved_profile_receipt(project),
                     "time_window_expired": expires is not None and expires <= now,
                 }
-                runs = {run["task_key"]: self.run_receipt(db, run) for run in db.execute(
-                    "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
                 projects.append(project)
         active_run_id = next((task["run"]["id"] for project in projects for task in project["tasks"]
                               if task["run"] and task["run"]["state"] in {
-                                  "build", "review", "verify", "publish", "needs_you", "draft",
+                                  "build", "review", "verify", "ready_to_publish", "publish", "needs_you", "draft",
                               }), None)
         return {
             "backend": "live" if self.svc.live else "demo", "projects": projects,

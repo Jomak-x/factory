@@ -89,7 +89,7 @@ class ChatAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["state", "stage", "send", "follow_up", "pause", "resume", "takeover",
-                    "sync", "reverify", "stop", "renew", "account_resume", "answer", "intake"]
+                    "sync", "reverify", "stop", "renew", "account_resume", "answer", "intake", "publish_as_user"]
     plan: Project | None = None
     intake: Intake | None = None
     project_id: RecordId | None = None
@@ -101,6 +101,7 @@ class ChatAction(BaseModel):
     minutes: int | None = Field(None, ge=1, le=1440)
     question_id: RecordId | None = None
     answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2500)] | None = None
+    candidate_sha: str | None = Field(None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
     @model_validator(mode="after")
     def shape(self):
@@ -119,6 +120,7 @@ class ChatAction(BaseModel):
             "reverify": {"project_id", "run_id"},
             "account_resume": {"project_id", "run_id"},
             "answer": {"project_id", "run_id", "question_id", "answer"},
+            "publish_as_user": {"project_id", "run_id", "candidate_sha"},
         }[self.action]
         optional = {
             "stage": {"request_id"} if not self.project_id else set(),
@@ -188,6 +190,10 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 if not live or not live.omnigent:
                     raise ValueError("Named account routes require a managed Omnigent deployment")
                 service.accounts = AccountRoutes(config["accounts"], broker_probe=broker_probe)
+                if getattr(live, "owner_publish_login", None):
+                    for route in service.accounts.routes.values():
+                        if route.broker:
+                            live.github.require_separate(route.broker.credential_directory)
             service.accounts.validate_profile_routing(profiles)
             if live:
                 live.clean_orphan_containers()
@@ -331,7 +337,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         elif body.action != "state":
             chat.action(body.action, body.project_id, body.revision, body.run_id,
                         route_id=body.route_id, approved_cap_cents=body.approved_cap_cents,
-                        minutes=body.minutes, question_id=body.question_id, answer=body.answer)
+                        minutes=body.minutes, question_id=body.question_id, answer=body.answer,
+                        candidate_sha=body.candidate_sha)
         return chat.state()
 
     @app.post("/api/factory-chat/{chat_id}/board", dependencies=Auth)

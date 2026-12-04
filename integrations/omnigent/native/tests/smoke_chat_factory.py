@@ -720,9 +720,9 @@ def check_orbit(browser, context, origin, checkout, output):
         "factory_chat_mode": "orbit", "omni_project": "Orbit sample",
     })
     page.goto(f"/c/{source}")
-    page.get_by_role("button", name="Orbit plan").click()
-    panel = page.get_by_test_id("factory-chat-side-panel")
-    expect(panel.get_by_text("Ask the agent to draft a plan here.", exact=False)).to_be_visible()
+    page.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
+    panel = page.get_by_test_id("factory-orbit-cockpit")
+    expect(panel.get_by_role("heading", name="Plan your next Send off")).to_be_visible()
     expect(panel.get_by_role("button", name="Send off")).to_have_count(0)
 
     def tool(session, payload):
@@ -772,8 +772,7 @@ asyncio.run(main())
                             "plan": {**plan, "goal": "Cover empty orders and preserve valid totals."}})
     assert updated["result"]["revision"] == 2, updated
 
-    expect(panel.get_by_text("Revision 2")).to_be_visible(timeout=15_000)
-    expect(panel.get_by_text("Cover empty orders and preserve valid totals.")).to_be_visible()
+    expect(panel.get_by_text("Cover empty orders and preserve valid totals.")).to_be_visible(timeout=15_000)
     assert receipt(context.request, origin, source)["tasks"][0]["run"] is None
     screenshot(page, output / "orbit-review-plan.png")
 
@@ -781,28 +780,54 @@ asyncio.run(main())
                                          viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
     phone = phone_context.new_page()
     phone.goto(f"/c/{source}")
-    phone.get_by_role("button", name="Review plan").click()
-    drawer = phone.get_by_test_id("factory-chat-drawer")
-    settled_mobile_drawer(phone, drawer)
-    expect(drawer.get_by_role("button", name="Send off")).to_be_visible()
+    phone.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
+    drawer = phone.get_by_test_id("factory-orbit-cockpit")
+    expect(drawer.get_by_role("button", name="Send off", exact=True)).to_be_visible()
     screenshot(phone, output / "orbit-mobile-plan.png")
     phone_context.close()
 
     panel.get_by_role("button", name="Send off").click()
-    expect(page.get_by_test_id("factory-chat-phase")).to_have_text(
-        re.compile(r"Draft ready · Verified [0-9a-f]{12}"), timeout=45_000,
-    )
+    expect(page.get_by_test_id("factory-chat-phase")).to_have_text("Draft ready", timeout=45_000)
+    composer = page.get_by_test_id("factory-chat-cockpit")
+    composer.get_by_role("button", name="Control", exact=True).click()
+    expect(composer.get_by_role("button", name=re.compile(r"Check status|Discuss run"))).to_be_visible()
+    panel.get_by_role("button", name=re.compile(r"^Review")).click()
+    panel.get_by_role("button", name=re.compile(r"^Fix order totals")).click()
+    expect(panel.get_by_role("heading", name="Fix order totals")).to_be_visible()
+    screenshot(page, output / "orbit-review-run.png")
+    returned = tool(source, {"view": "control"})["result"]["send_offs"]
+    assert len(returned) == 1 and returned[0]["id"] == draft["id"]
+    assert returned[0]["runs"][0]["state"] == "draft"
     state = receipt(context.request, origin, source)
     assert state["approved_revision"] == 2
     run = state["tasks"][0]["run"]
     assert run["pr"]["commit"] == run["candidate_sha"]
+
+    follow_up = tool(source, {"plan": {
+        **plan, "title": "Check order formatting", "goal": "Verify order labels after the totals change."
+    }})["result"]
+    assert follow_up["id"] != draft["id"] and follow_up["state"] == "planning"
+    composer.get_by_role("button", name="Plan", exact=True).click()
+    expect(panel.get_by_role("heading", name="Check order formatting")).to_be_visible()
+    panel.get_by_role("button", name="Queue", exact=True).click()
+    def check_returned():
+        return any(entry["id"] == follow_up["id"] and entry["runs"] and
+                   entry["runs"][0]["state"] == "draft"
+                   for entry in tool(source, {"view": "control"})["result"]["send_offs"])
+
+    for _ in range(12):
+        if check_returned():
+            break
+        page.wait_for_timeout(1000)
+    else:
+        raise AssertionError("Queued Send off did not start automatically")
 
     page.goto("/extensions/jomak.factory-board/home?view=projects")
     board = page.get_by_test_id("factory-board-surface")
     expect(board.get_by_role("heading", name="Orbit sample", exact=True)).to_be_visible()
     expect(board.get_by_role("link", name=plan["title"], exact=True)).to_be_visible()
     screenshot(page, output / "orbit-factory-board.png")
-    print("Orbit selector, runner plan tool, revision 2 Send off, mobile approval, and project grouping passed.")
+    print("Orbit selector, editable plan, native rail, mobile approval, Control status, and automatic second Send off passed.")
 
 
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,

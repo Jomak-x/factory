@@ -1,4 +1,5 @@
 """Run Send off and its recovery paths without an account or model service."""
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,8 +7,11 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from fastapi.testclient import TestClient
+
 from factory import demo
 from factory.accounts import AccountRoutes
+from factory.app import make_app
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.omnigent_runner import OmnigentRunner
@@ -233,6 +237,82 @@ class RoutingTests(unittest.TestCase):
             run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
             run = self.engine.row(db, "runs", run_id)
         self.assertEqual(self.engine.account_binding(run).route.id, "codex-alt")
+
+    def test_model_pool_persists_pins_when_releasing_queued_work(self):
+        self.add_alternate_profile()
+        backup = deepcopy(self.config["routes"][0])
+        backup.update(id="backup", workspace_id="backup-workspace", user_id="backup-user")
+        backup["codex_broker"]["credential_directory"] = "/private/fake-backup"
+        self.config["routes"].append(backup)
+        self.configure()
+        chat = ChatFactory(self.engine, "conv_pool")
+        plan = {"title": "Totals", "goal": "Fix missing orders", "mode": "pr",
+                "model_accounts": ["alternate", "backup"]}
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            chat.stage({**plan, "model_accounts": ["alternate", "alternate"]})
+        with self.assertRaisesRegex(ValueError, "included Codex"):
+            chat.stage({**plan, "model_accounts": ["paid"]})
+        with self.assertRaisesRegex(ValueError, "or a pool"):
+            chat.stage({**plan, "model_account": "codex"})
+        project_id = chat.stage(plan)["id"]
+        chat.action("queue", project_id, 1)
+        project = chat.state()["projects"][0]
+        self.assertEqual(project["model_accounts"], ["alternate", "backup"])
+        roles = project["routing"]["roles"]
+        self.assertEqual(roles["builder"]["route"], "alternate")
+        self.assertEqual(roles["reviewer"]["route"], "backup")
+        self.assertEqual(roles["planner"]["route"], "codex")
+
+        self.config["routes"][-1]["user_id"] = "switched-backup-user"
+        self.configure()
+        with self.assertRaisesRegex(Conflict, "new plan revision"):
+            chat.action("send", project_id, 1)
+        self.assertTrue(self.engine.step())
+        self.assertIsNone(self.engine.next_run())
+        blocked = chat.state()["projects"][0]
+        self.assertEqual(blocked["status"], "queue_blocked")
+        self.assertIn("Routing or skills changed", blocked["queue_error"])
+        self.assertFalse(self.engine.step())
+        self.config["routes"][-1]["user_id"] = "backup-user"
+        self.configure()
+        with ThreadPoolExecutor(max_workers=2) as requests:
+            actions = [requests.submit(chat.action, "send", project_id, 1) for _ in range(2)]
+            for action in actions:
+                action.result()
+        run, released, *_ = self.engine.next_run()
+        self.assertEqual(released["routing"], project["routing"])
+        self.assertIsNone(released["queue_error"])
+        with self.engine.connect() as db:
+            count = db.execute("SELECT COUNT(*) FROM runs WHERE project_id=?", (project_id,)).fetchone()[0]
+        self.assertEqual(count, 1)
+        self.engine.parallel_builds = True
+        self.assertEqual(self.engine.parallel_builder_route(run, released).id, "alternate")
+        self.assertEqual(self.engine.account_binding(run).route.id, "alternate")
+
+    def test_orbit_agent_edit_preserves_the_selected_model_accounts(self):
+        self.add_alternate_profile()
+        with patch.dict("os.environ", {"FACTORY_PASSWORD": ""}):
+            app = make_app(self.root / "api", config={}, worker=False)
+        with TestClient(app) as client:
+            app.state.service.accounts = self.engine.accounts
+            path = "/api/factory-chat/conv_model_pool"
+            plan = {"title": "Totals", "goal": "Fix missing totals", "tasks": [demo.TASKS[0]]}
+            response = client.post(path, json={"action": "stage", "plan": {
+                **plan, "mode": "pr", "model_accounts": ["alternate", "codex"],
+            }})
+            self.assertEqual(response.status_code, 200, response.text)
+            draft = response.json()["projects"][0]
+            revision = {"project_id": draft["id"], "revision": 1}
+            edited = client.post(f"{path}/orbit-draft", json={
+                **revision, "plan": {**plan, "title": "Keep valid totals"},
+            })
+            self.assertEqual(edited.status_code, 200, edited.text)
+            staged = client.post(path, json={"action": "state"}).json()["projects"][0]
+            self.assertEqual(staged["model_accounts"], ["alternate", "codex"])
+            self.assertEqual(staged["routing"], draft["routing"])
+            revision["revision"] = 2
+            self.assertEqual(client.post(path, json={"action": "queue", **revision}).status_code, 200)
+            self.assertEqual(client.post(f"{path}/orbit-draft", json={**revision, "plan": plan}).status_code, 409)
 
     def test_model_choice_is_exact_and_rejects_paid_and_unknown_routes(self):
         for route in ("paid", "missing"):

@@ -216,6 +216,96 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(agent({**updated, "revision": 2}).status_code, 409)
         self.assertEqual(agent({}).json(), {"drafts": []})
 
+    def test_same_orbit_chat_holds_one_send_off_while_another_starts(self):
+        orbit = "/v1/extensions/factory-orbit/conv_first/draft"
+        chat = "/v1/extensions/factory-chat/conv_first"
+        other = "/v1/extensions/factory-chat/" + "d" * 32
+        agent_headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        browser_headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        plan = {"title": "Fix totals", "goal": "Preserve valid totals", "tasks": [
+            {"key": "totals", "title": "Check totals", "description": "Cover missing and nonempty totals."}
+        ]}
+
+        def agent(**body):
+            return self.client.post(orbit, headers=agent_headers, json=body)
+
+        def browser(action, path=chat, **body):
+            return self.client.post(path, headers=browser_headers, json={"action": action, **body})
+
+        first = agent(plan=plan).json()["id"]
+        self.assertEqual(browser("queue", project_id=first, revision=2).status_code, 409)
+        ready = browser("queue", project_id=first, revision=1).json()["projects"][0]
+        run = ready["tasks"][0]["run"]["id"]
+        self.assertEqual((ready["status"], ready["approved_revision"]), ("queued", 1))
+        self.assertEqual(browser("queue", project_id=first, revision=1).json()["projects"][0]["tasks"][0]["run"]["id"], run)
+        self.assertIsNone(self.factory.state.service.next_run())
+        self.assertIsNone(self.call("state").json()["projects"][0]["deadline_at"])
+        self.assertEqual(browser("send", path=other, project_id=first, revision=1).status_code, 404)
+        self.assertEqual(agent(plan=plan, project_id=first, revision=1).status_code, 409)
+
+        second = agent(plan={**plan, "title": "Fix totals edge cases"}).json()["id"]
+        sent = browser("send", project_id=second, revision=1).json()["projects"][0]
+        self.assertEqual((sent["status"], sent["approved_revision"]), ("active", 1))
+        self.assertEqual(self.factory.state.service.next_run()[1]["id"], second)
+        control = agent(view="control").json()["send_offs"]
+        self.assertEqual({entry["id"]: entry["status"] for entry in control}, {first: "queued", second: "active"})
+        self.assertEqual(agent(view="control", plan=plan).status_code, 422)
+        self.assertEqual(agent(view="control", action="send").status_code, 422)
+        self.assertEqual(len(browser("stage", path=other, plan={**plan, "mode": "pr"}).json()["projects"]), 1)
+        self.assertEqual(len(agent(view="control").json()["send_offs"]), 2)
+
+        released = browser("send", project_id=first, revision=1).json()["projects"][1]
+        self.assertEqual(released["status"], "active")
+        self.assertEqual(released["tasks"][0]["run"]["id"], run)
+        repeated = browser("send", project_id=first, revision=1).json()["projects"][1]
+        self.assertEqual(repeated["tasks"][0]["run"]["id"], run)
+        self.assertEqual(browser("cancel_queue", project_id=first).status_code, 409)
+        self.assertEqual(browser("state").json()["projects"][1]["status"], "active")
+        self.assertTrue(all(project["deadline_at"] for project in self.call("state").json()["projects"]
+                            if project["id"] in {first, second}))
+        third = agent(plan={**plan, "title": "Check totals again"}).json()["id"]
+        browser("queue", project_id=third, revision=1)
+        cancelled = browser("cancel_queue", project_id=third).json()["projects"][0]
+        self.assertEqual((cancelled["status"], cancelled["tasks"][0]["run"]["state"]), ("complete", "cancelled"))
+
+    def test_queue_releases_in_order_when_the_current_send_off_is_ready_to_review(self):
+        service = self.factory.state.service
+        service.demo_delay = 0
+        path = "/v1/extensions/factory-chat/conv_first"
+        headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+
+        def submit(action, **body):
+            response = self.client.post(path, headers=headers, json={"action": action, **body})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()["projects"]
+
+        def stage(title):
+            return submit("stage", plan={"title": title, "goal": "Fix orders", "mode": "pr"})[0]["id"]
+
+        running = stage("In progress")
+        submit("send", project_id=running, revision=1)
+        earlier = stage("First queued")
+        submit("queue", project_id=earlier, revision=1)
+        later = stage("Second queued")
+        submit("queue", project_id=later, revision=1)
+
+        for _ in range(12):
+            self.assertTrue(service.step())
+            items = {item["id"]: item for item in submit("state")}
+            if items[earlier]["status"] == "active":
+                break
+        self.assertEqual(items[earlier]["status"], "active")
+        self.assertEqual(items[later]["status"], "queued")
+        self.assertEqual(items[running]["tasks"][0]["run"]["state"], "draft")
+
+        for _ in range(12):
+            self.assertTrue(service.step())
+            items = {item["id"]: item for item in submit("state")}
+            if items[later]["status"] == "active":
+                break
+        self.assertEqual(items[later]["status"], "active")
+        self.assertEqual(items[earlier]["tasks"][0]["run"]["state"], "draft")
+
     def test_native_board_uses_server_actor_and_chat_scope(self):
         headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1", "X-Factory-Actor": "spoofed"}
         first = "/v1/extensions/factory-chat/conv_first/board"

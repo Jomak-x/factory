@@ -57,6 +57,7 @@ class Project(Plan):
     issue_intake: bool = False
     profile: Key = "default"
     model_account: Key | None = None
+    model_accounts: list[Key] | None = None
     max_tasks: int = Field(6, ge=1, le=30)
     max_rounds: int = Field(3, ge=0, le=8)
     max_minutes: int = Field(30, ge=1, le=1440)
@@ -70,12 +71,15 @@ class StagedProject(Project):
 class OrbitDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    view: Literal["drafts", "control"] = "drafts"
     plan: Edit | None = None
     project_id: RecordId | None = None
     revision: int | None = Field(None, ge=1)
 
     @model_validator(mode="after")
     def edit_target(self):
+        if self.view == "control" and self.plan is not None:
+            raise ValueError("Control only reads Send off status")
         if (self.project_id is None) != (self.revision is None) or (self.project_id and self.plan is None):
             raise ValueError("Provide the draft ID and its current revision together when updating a plan")
         return self
@@ -103,8 +107,9 @@ class Replay(BaseModel):
 class ChatAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["state", "stage", "send", "follow_up", "pause", "resume", "takeover",
-                    "sync", "reverify", "stop", "renew", "account_resume", "answer", "intake", "publish_as_user"]
+    action: Literal["state", "stage", "queue", "send", "follow_up", "pause", "resume", "takeover",
+                    "sync", "reverify", "stop", "cancel_queue", "renew", "account_resume", "answer",
+                    "intake", "publish_as_user"]
     plan: Project | None = None
     intake: Intake | None = None
     project_id: RecordId | None = None
@@ -125,11 +130,13 @@ class ChatAction(BaseModel):
             "stage": {"plan", "project_id", "revision"} if self.project_id else {"plan"},
             "follow_up": {"plan", "project_id"},
             "intake": {"project_id", "intake"},
+            "queue": {"project_id", "revision"},
             "send": {"project_id", "revision"},
             "renew": {"project_id", "minutes"},
             "pause": {"project_id"},
             "resume": {"project_id"},
             "stop": {"project_id"},
+            "cancel_queue": {"project_id"},
             "takeover": {"project_id", "run_id"},
             "sync": {"project_id", "run_id"},
             "reverify": {"project_id", "run_id"},
@@ -360,13 +367,16 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     @app.post("/api/factory-chat/{chat_id}/orbit-draft", dependencies=Auth)
     def orbit_draft(chat_id: ChatId, body: OrbitDraft, svc: Controller = Service):
         chat = ChatFactory(svc, chat_id)
+        if body.view == "control":
+            return {"send_offs": chat.control_status()}
         if body.plan is None:
             return {"drafts": chat.editable_drafts()}
         fields = body.plan.model_dump()
         if body.project_id:
             existing = chat.project(body.project_id)
             plan = {key: existing[key] for key in (
-                "mode", "stack", "issue_intake", "profile", "model_account", "max_tasks", "max_rounds", "max_minutes",
+                "mode", "stack", "issue_intake", "profile", "model_account", "model_accounts",
+                "max_tasks", "max_rounds", "max_minutes",
             )}
         else:
             plan = Project(**fields, mode="pr", stack=len(fields["tasks"]) > 1).model_dump()

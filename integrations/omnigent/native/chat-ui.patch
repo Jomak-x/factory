@@ -59,10 +59,10 @@ index 0000000..cd434b6
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..f7ce213
+index 0000000..fa14d69
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1034 @@
+@@ -0,0 +1,1055 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -129,9 +129,11 @@ index 0000000..f7ce213
 +  hasVerifiedDraft,
 +  needsRunDecision,
 +  nativeSessionPath,
++  publicationForCandidate,
 +  verificationForCandidate,
 +  type ChatProject,
 +  type FactoryAction,
++  type FactoryChatState,
 +  type FactoryRun,
 +  type PlanDraft,
 +} from "./factoryChatApi";
@@ -318,7 +320,7 @@ index 0000000..f7ce213
 +            onClick={(event) => show(event.currentTarget.id, run?.id)}
 +            className="min-h-9 md:min-h-0"
 +          >
-+            {run ? "Run details" : "Open plan"}
++            {run ? (publicationForCandidate(run) && !refreshFailed ? "Review changes" : "Run details") : "Open plan"}
 +          </Button>
 +        </div>
 +      )}
@@ -596,6 +598,23 @@ index 0000000..f7ce213
 +
 +  function act(action: FactoryAction) {
 +    command.mutate(action);
++  }
++
++  function publishCandidate(projectId: string, displayed: FactoryRun) {
++    const displayedReview = publicationForCandidate(displayed);
++    const snapshot = queryClient.getQueryState<FactoryChatState>(queryKey);
++    const currentProject = snapshot?.data?.projects.find((entry) => entry.id === projectId);
++    const currentRun = currentProject?.tasks.find((task) => task.run?.id === displayed.id)?.run;
++    const currentReview = currentRun && publicationForCandidate(currentRun);
++    if (activeRoute.current.route !== route || snapshot?.status !== "success" || snapshot.fetchFailureCount ||
++        currentProject?.status !== "active" || currentProject.time_window_expired ||
++        !displayedReview || !currentReview || currentReview.login !== displayedReview.login ||
++        currentReview.base_sha !== displayedReview.base_sha ||
++        currentReview.candidate_sha !== displayedReview.candidate_sha) {
++      toast.error("Factory status changed. Review the current candidate before publishing.");
++      return;
++    }
++    act({ action: "publish_as_user", project_id: projectId, run_id: displayed.id, candidate_sha: displayedReview.candidate_sha });
 +  }
 +
 +  function savePlan(event: FormEvent<HTMLFormElement>) {
@@ -876,6 +895,8 @@ index 0000000..f7ce213
 +                            chatId={chatId}
 +                            demo={demo}
 +                            busy={command.isPending || answeringRuns.includes(run.id)}
++                            publishDisabled={project.status !== "active" || !!project.time_window_expired}
++                            onPublish={() => publishCandidate(project.id, run)}
 +                            accounts={supported.accounts}
 +                            answerDraft={answerDrafts[run.id]}
 +                            onAnswerDraftChange={(questionId, answer) =>
@@ -1099,10 +1120,10 @@ index 0000000..f7ce213
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..123b063
+index 0000000..4279a01
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,549 @@
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
 +import {
@@ -1133,6 +1154,7 @@ index 0000000..123b063
 +  githubDraftUrl,
 +  hasVerifiedDraft,
 +  nativeSessionPath,
++  publicationForCandidate,
 +  verificationForCandidate,
 +} from "./factoryChatApi";
 +
@@ -1141,6 +1163,7 @@ index 0000000..123b063
 +  build: "Building",
 +  verify: "Verifying",
 +  review: "In review",
++  ready_to_publish: "Ready to publish",
 +  publish: "Preparing draft",
 +  awaiting_ci: "Awaiting required CI",
 +  draft: "Draft ready",
@@ -1389,6 +1412,8 @@ index 0000000..123b063
 +  onAccountResume,
 +  onSync,
 +  onReverify,
++  publishDisabled,
++  onPublish,
 +}: {
 +  run: FactoryRun;
 +  projectId: string;
@@ -1406,6 +1431,8 @@ index 0000000..123b063
 +  onSync: () => void;
 +  onReverify: () => void;
 +  onReview: () => void;
++  publishDisabled: boolean;
++  onPublish: () => void;
 +}) {
 +  const [confirmTakeover, setConfirmTakeover] = useState(false);
 +  const draftIssue = useFactoryDraftIssue(demo ? undefined : chatId, run);
@@ -1441,6 +1468,7 @@ index 0000000..123b063
 +    (event) => reviewEvents.includes(event) && event.data?.candidate_sha === run.candidate_sha,
 +  );
 +  const checks = candidate?.data?.candidate ?? [];
++  const publication = demo ? undefined : publicationForCandidate(run);
 +  const merged = run.state === "merged";
 +  const ci = run.pr?.ci;
 +  const ciLabel =
@@ -1569,11 +1597,37 @@ index 0000000..123b063
 +          )}
 +        </div>
 +      )}
++      {publication && (
++        <details key={JSON.stringify([publication.base_sha, publication.candidate_sha, publication.login])}
++          className="min-w-0 space-y-2 rounded-lg border border-border p-2 text-sm">
++          <summary className="w-fit cursor-pointer font-medium">Review diff</summary>
++          <p className="break-all text-muted-foreground">
++            Base <code className="font-mono text-xs">{publication.base_sha}</code>
++          </p>
++          <p className="break-all text-muted-foreground">
++            Commit <code className="font-mono text-xs">{publication.candidate_sha}</code>
++          </p>
++          <ul className="space-y-0.5 wrap-anywhere text-muted-foreground" aria-label="Changed files">
++            {publication.changed_files.map((file) => <li key={file}><code>{file}</code></li>)}
++          </ul>
++          {publication.truncated && (
++            <p className="text-muted-foreground">Only part of this diff is shown.</p>
++          )}
++          <pre tabIndex={0} aria-label="Candidate diff"
++            className="max-h-80 max-w-full overflow-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-xs">
++            {publication.diff}
++          </pre>
++          <Button type="button" size="sm" loading={busy} disabled={publishDisabled} onClick={onPublish}>
++            Publish as {publication.login}
++          </Button>
++        </details>
++      )}
 +      {run.pr && (
 +        <p className="text-sm text-muted-foreground">
 +          {demo && !merged
 +            ? "Fixture draft"
 +            : `${merged ? "PR" : "Draft PR"}${run.pr.number ? ` #${run.pr.number}` : ""}`}
++          {!demo && run.pr.author_login ? ` · By ${run.pr.author_login}` : ""}
 +          {ciLabel ? ` · CI ${ciLabel.replaceAll("_", " ")}` : ""}
 +          {ciLabel && run.pr.ci_checks?.map(check => ` · ${check.name} (${check.state})`).join("")}
 +        </p>
@@ -4236,10 +4290,10 @@ index 0000000..658a3ab
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..78daae6
+index 0000000..29ade6a
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,300 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -4300,6 +4354,15 @@ index 0000000..78daae6
 +  };
 +}
 +
++export interface PublishReview {
++  login: string;
++  base_sha: string;
++  candidate_sha: string;
++  diff: string;
++  changed_files: string[];
++  truncated: boolean;
++}
++
 +export interface FactoryRun {
 +  id: string;
 +  title: string;
@@ -4312,6 +4375,7 @@ index 0000000..78daae6
 +  worker_fence?: string | null;
 +  session_url?: string | null;
 +  review_session_id?: string | null;
++  publish_review?: PublishReview | null;
 +  model_usage?: {
 +    input_tokens?: number;
 +    output_tokens?: number;
@@ -4324,6 +4388,7 @@ index 0000000..78daae6
 +    state?: string;
 +    url?: string;
 +    commit?: string;
++    author_login?: string;
 +    review_session_id?: string;
 +    ci_required?: boolean;
 +    ci_checks?: Array<{ name: string; state: string; app_id: number; run_id?: number }>;
@@ -4407,6 +4472,7 @@ index 0000000..78daae6
 +  | { action: "intake"; project_id: string; intake: TaskIntake }
 +  | { action: "pause" | "resume"; project_id: string }
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
++  | { action: "publish_as_user"; project_id: string; run_id: string; candidate_sha: string }
 +  | { action: "renew"; project_id: string; minutes: number }
 +  | {
 +      action: "account_resume";
@@ -4467,12 +4533,20 @@ index 0000000..78daae6
 +}
 +
 +export function needsRunDecision(run: FactoryRun) {
-+  return ["needs_you", "quota_paused", "stale"].includes(run.state);
++  return ["needs_you", "quota_paused", "ready_to_publish", "stale"].includes(run.state);
++}
++
++export function publicationForCandidate(run: FactoryRun) {
++  const review = run.publish_review;
++  if (run.state !== "ready_to_publish" || !review || !review.login || !run.base_sha || !run.candidate_sha ||
++      review.base_sha !== run.base_sha || review.candidate_sha !== run.candidate_sha) return undefined;
++  return review;
 +}
 +
 +export function verificationForCandidate(run: FactoryRun): RunEvent | undefined {
 +  if (run.state === "stale") return undefined;
-+  if ((run.pr || run.state === "draft" || run.state === "merged") && !draftMatchesRun(run))
++  if (run.state !== "ready_to_publish" &&
++      (run.pr || run.state === "draft" || run.state === "merged") && !draftMatchesRun(run))
 +    return undefined;
 +  if (!run.base_sha || !run.candidate_sha) return undefined;
 +  const latest = run.events?.findLast((event) => event.kind === "verification");

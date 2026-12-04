@@ -805,7 +805,7 @@ class Controller:
             and publisher == (project["chat_snapshot"] or {}).get("user_publisher")
             and project["profile"] in self.profiles.items
             and not self.approval_context_changed(project)
-            and project["routing"] == self.routing_receipt(project["profile"])
+            and self.routing_is_current(project)
             and project["profile_signature"] == self.profiles.signature(project["profile"])
             and self.accepted_exact_candidate(db, run)
         )

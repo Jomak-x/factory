@@ -9,11 +9,13 @@ from unittest.mock import Mock
 from pydantic import ValidationError
 
 from factory import demo
+from factory.accounts import AccountRoutes
 from factory.app import ChatAction
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import DraftBaseMoved, git
 from factory.live import FactoryLive
+from test_send_off_routing import configuration
 
 
 class OwnerPublicationTest(unittest.TestCase):
@@ -116,6 +118,31 @@ class OwnerPublicationTest(unittest.TestCase):
         self.chat.action("sync", project, run_id=candidate["id"])
         self.assertEqual(self.current()["state"], "draft")
         self.assertEqual(self.current()["pr"]["ci"], "passed")
+        self.assertEqual(self.live.publish.call_count, 1)
+
+    def test_publication_uses_the_selected_account_receipt_and_rejects_drift(self):
+        config = configuration()
+        self.controller.accounts = accounts = AccountRoutes(config, broker_probe=lambda *_: {
+            "status": "connected", "observed_at": int(time.time()), "ordinary_usage_allowed": True,
+            "limit_status": "reported", "limits": [{"name": "primary", "used_percent": 15}],
+        })
+        self.addCleanup(accounts.close)
+        self.plan["model_accounts"] = ["codex"]
+        project, run = self.start()
+        self.assertEqual(run["publish_review"]["candidate_sha"], run["candidate_sha"])
+
+        builder = accounts.role_routes["builder"]
+        original = builder["model"]
+        builder["model"] = "changed-builder"
+        self.assertIsNone(self.current()["publish_review"])
+        with self.assertRaisesRegex(Conflict, "Review the current verified candidate"):
+            self.approve(project, run)
+        self.live.publish.assert_not_called()
+
+        builder["model"] = original
+        self.approve(project, run)
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["pr"]["commit"], run["candidate_sha"])
         self.assertEqual(self.live.publish.call_count, 1)
 
     def test_wrong_chat_sha_and_concurrent_clicks_cannot_dispatch_extra_writes(self):

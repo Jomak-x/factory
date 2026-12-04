@@ -333,6 +333,20 @@ class RouterTests(unittest.TestCase):
         submit("queue", project_id=earlier, revision=1)
         later = stage("Second queued")
         submit("queue", project_id=later, revision=1)
+        unsent = stage("Unsent draft")
+
+        def control(**selection):
+            return self.client.post(
+                "/v1/extensions/factory-orbit/conv_first/draft",
+                headers={"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"},
+                json={"view": "control", **selection},
+            )
+
+        before = control().json()
+        self.assertEqual(before["counts"], {"drafts": 1, "in_flight": 3, "review": 0})
+        self.assertEqual([item["id"] for item in before["send_offs"]], [running, earlier, later])
+        self.assertEqual(control(project_id=unsent).json()["drafts"][0]["title"], "Unsent draft")
+        self.assertEqual(control(project_id="f" * 12).status_code, 404)
 
         for _ in range(12):
             self.assertTrue(service.step())
@@ -342,6 +356,17 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(items[earlier]["status"], "active")
         self.assertEqual(items[later]["status"], "queued")
         self.assertEqual(items[running]["tasks"][0]["run"]["state"], "draft")
+        overview = control().json()
+        self.assertEqual(overview["backend"], "demo")
+        self.assertEqual(overview["counts"], {"drafts": 1, "in_flight": 2, "review": 1})
+        selected = control(project_id=running).json()
+        result = selected["send_offs"][0]
+        self.assertEqual(result["section"], "review")
+        run = result["runs"][0]
+        self.assertTrue(run["verification"]["passed"])
+        self.assertTrue(all(check["code"] == 0 for check in run["verification"]["checks"]))
+        self.assertEqual(run["review"]["verdict"], "accept")
+        self.assertNotIn("url", run["pr"])
 
         for _ in range(12):
             self.assertTrue(service.step())
@@ -350,6 +375,16 @@ class RouterTests(unittest.TestCase):
                 break
         self.assertEqual(items[later]["status"], "active")
         self.assertEqual(items[earlier]["tasks"][0]["run"]["state"], "draft")
+
+        extra = [stage(f"Queued follow-up {index + 1}") for index in range(12)]
+        for project_id in extra:
+            submit("queue", project_id=project_id, revision=1)
+        crowded = control().json()
+        self.assertEqual(crowded["counts"], {"drafts": 1, "in_flight": 13, "review": 2})
+        self.assertEqual(len(crowded["send_offs"]), 14)
+        self.assertIn(running, {entry["id"] for entry in crowded["send_offs"]})
+        self.assertNotIn(extra[-1], {entry["id"] for entry in crowded["send_offs"]})
+        self.assertEqual(control(project_id=extra[-1]).json()["send_offs"][0]["id"], extra[-1])
 
     def test_native_board_uses_server_actor_and_chat_scope(self):
         headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1", "X-Factory-Actor": "spoofed"}

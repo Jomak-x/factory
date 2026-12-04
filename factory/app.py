@@ -81,7 +81,7 @@ class OrbitDraft(BaseModel):
 
     @model_validator(mode="after")
     def edit_target(self):
-        if self.view == "control" and self.model_fields_set - {"view"}:
+        if self.view == "control" and self.model_fields_set - {"view", "project_id"}:
             raise ValueError("Control only reads Send off status")
         editing = self.plan is not None and self.project_id is not None
         if editing != (self.revision is not None):
@@ -374,7 +374,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     def orbit_draft(chat_id: ChatId, body: OrbitDraft, svc: Controller = Service):
         chat = ChatFactory(svc, chat_id)
         if body.view == "control":
-            return {"send_offs": chat.control_status()}
+            return chat.control_status(body.project_id)
         if body.plan is None:
             return {"drafts": chat.editable_drafts(body.project_id)}
         fields = body.plan.model_dump()

@@ -61,10 +61,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..8b3bc6e
+index 0000000..7678c4f
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1379 @@
+@@ -0,0 +1,1384 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -210,7 +210,7 @@ index 0000000..8b3bc6e
 +      } else if (!onDiscuss(discussion)) toast.error("The chat draft is unavailable.");
 +      return;
 +    }
-+    if (!onDiscuss("What’s the status of my Send offs? Summarize progress, review results, and anything that needs my input.")) {
++    if (!onDiscuss("What’s in Drafts, In flight, and Review? Summarize progress and anything that needs my input.")) {
 +      toast.error("The chat draft is unavailable.");
 +    }
 +  }
@@ -247,6 +247,7 @@ index 0000000..8b3bc6e
 +            </Button>
 +          )}
 +          <Button type="button" size="sm" variant="ghost" id={`factory-open-${chatId}`} aria-expanded={open}
++            title={inFlight ? `${inFlight} in flight, including queued and paused Send offs` : "Open Send offs"}
 +            className="h-8 text-xs" onClick={openSendOffs}>
 +            <WorkflowIcon className="size-4" strokeWidth={1.7} aria-hidden />
 +            Send offs
@@ -608,8 +609,12 @@ index 0000000..8b3bc6e
 +  const sendOffs = projects.filter((entry) => entry.mode !== "plan" || entry.approved_revision === null);
 +  const drafts = sendOffs.filter((entry) => entry.approved_revision === null);
 +  const orbitDraft = inspecting && project?.approved_revision === null ? project : undefined;
-+  const draftId = state.isError || orbitMode !== "plan" ? undefined : orbitDraft?.id;
-+  const orbitContext = useMemo(() => ({ mode: orbitMode, draftId }), [orbitMode, draftId]);
++  const orbitProjectId = !state.isError && inspecting
++    ? (orbitMode === "plan" ? orbitDraft : project)?.id
++    : undefined;
++  const orbitContext = useMemo(
++    () => ({ mode: orbitMode, projectId: orbitProjectId }), [orbitMode, orbitProjectId],
++  );
 +  const hasRail = orbit && !!supported && !!chatId;
 +  useLayoutEffect(() => registerRail?.(hasRail), [hasRail, registerRail]);
 +  const railOpenedForRoute = useRef<string | undefined>(undefined);
@@ -6477,7 +6482,7 @@ index 552ceaf..8a238f7 100644
 
  /** Clear a draft after its write, unless the user changed it since sending. */
 diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
-index f9f9461..6047284 100644
+index f9f9461..0a19f68 100644
 --- a/web/src/store/chatStore.ts
 +++ b/web/src/store/chatStore.ts
 @@ -1,3 +1,4 @@
@@ -6543,7 +6548,7 @@ index f9f9461..6047284 100644
                stable_id: stableId,
 +              ...(opts?.orbitContext ? {
 +                factory_orbit_mode: opts.orbitContext.mode,
-+                ...(opts.orbitContext.draftId ? { factory_orbit_draft_id: opts.orbitContext.draftId } : {}),
++                ...(opts.orbitContext.projectId ? { factory_orbit_project_id: opts.orbitContext.projectId } : {}),
 +              } : {}),
              },
            },
@@ -6991,7 +6996,7 @@ index c19d3e8..4b021a2 100644
          _logger.warning(
              "Failed to build pi-native tool schemas for session %s; "
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index 5d1ff4d..bcba38f 100644
+index 5d1ff4d..db346b2 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
 @@ -123,6 +123,7 @@ from omnigent.tools.builtins.session_projects import (
@@ -7010,7 +7015,19 @@ index 5d1ff4d..bcba38f 100644
      | _PROJECT_TOOLS
      | _UI_TOOLS
      | _WEB_FETCH_TOOLS
-@@ -8766,6 +8768,8 @@ async def execute_tool(
+@@ -8619,8 +8621,9 @@ async def execute_tool(
+         return json.dumps({"error": error})
+     assert args is not None
+     # MCP dispatch resolves the target against the spec inside the MCP
+-    # manager; every other branch is gated on the spec's granted surface.
+-    if mcp_manager is None:
++    # manager. The Orbit endpoint grants its single tool only to the owner of
++    # the exact top-level Orbit session bound to this call.
++    if mcp_manager is None and tool_name != ORBIT_TOOL:
+         refusal = _ungranted_tool_reason(tool_name, agent_spec, effective_harness)
+         if refusal is not None:
+             return json.dumps({"error": refusal})
+@@ -8766,6 +8769,8 @@ async def execute_tool(
              )
          elif tool_name in _UI_TOOLS:
              output = await _open_file_via_rest(args, conversation_id, server_client)
@@ -7040,7 +7057,7 @@ index 2d7b94e..99bf85b 100644
          # META item (persisted_items[1]), not the user-visible item.
          # Hand the runner that id so a cold-cache reload drops the
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 7dcfe9f..e7231a9 100644
+index 7dcfe9f..057c53e 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
 @@ -1860,6 +1860,7 @@ def _build_session_response(
@@ -7051,24 +7068,49 @@ index 7dcfe9f..e7231a9 100644
          harness=harness,
          permission_mode=session_permission_mode(conv, harness) if harness else None,
          model_override=conv.model_override,
-@@ -8638,6 +8639,8 @@ async def _forward_event_to_runner(
+@@ -7879,10 +7880,22 @@ def _build_native_terminal_message_event(
+             f"{display_name} terminal sessions accept only user message events",
+             code=ErrorCode.INVALID_INPUT,
+         )
++    from omnigent.inner.native_attachments import framework_instruction_block
++    from omnigent.tools.factory_orbit import orbit_message_instruction, orbit_mode
++
++    content = data.content
++    if (
++        harness in {"claude-native", "codex-native"}
++        and conv.parent_conversation_id is None
++        and orbit_mode(conv.labels)
++    ):
++        instruction = orbit_message_instruction(body.data)
++        if instruction:
++            content = [*content, framework_instruction_block(instruction)]
+     event: dict[str, Any] = {
+         "type": "message",
+         "role": "user",
+-        "content": data.content,
++        "content": content,
+         "model": model,
+         "harness": harness,
+         # The runner resolves the harness from the agent spec keyed by
+@@ -8638,6 +8651,9 @@ async def _forward_event_to_runner(
      # harness don't have access to the server's file store — the
      # LLM endpoint needs the actual content, not an internal ID.
      forwarded_data = dict(body.data)
-+    selected_orbit_mode = forwarded_data.pop("factory_orbit_mode", None)
-+    selected_orbit_draft_id = forwarded_data.pop("factory_orbit_draft_id", None)
++    forwarded_data.pop("factory_orbit_mode", None)
++    forwarded_data.pop("factory_orbit_draft_id", None)
++    forwarded_data.pop("factory_orbit_project_id", None)
      if (
          file_store is not None
          and artifact_store is not None
-@@ -8676,6 +8679,15 @@ async def _forward_event_to_runner(
+@@ -8676,6 +8692,15 @@ async def _forward_event_to_runner(
                  )
  
      from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
-+    from omnigent.tools.factory_orbit import orbit_mode, orbit_turn_instruction
++    from omnigent.tools.factory_orbit import orbit_message_instruction, orbit_mode
 +
 +    is_orbit = conv.parent_conversation_id is None and orbit_mode(conv.labels)
 +    if is_orbit and body.type == "message" and forwarded_data.get("role") == "user":
-+        instruction = orbit_turn_instruction(selected_orbit_mode, selected_orbit_draft_id)
++        instruction = orbit_message_instruction(body.data)
 +        content = forwarded_data.get("content")
 +        if instruction and isinstance(content, list):
 +            # The typed message is the only item stored in the transcript.
@@ -7076,7 +7118,7 @@ index 7dcfe9f..e7231a9 100644
  
      # Flatten SessionEventInput {type, data} into the runner's
      # discriminated-union shape {type, ...data_fields}. The runner's
-@@ -8705,6 +8717,7 @@ async def _forward_event_to_runner(
+@@ -8705,6 +8730,7 @@ async def _forward_event_to_runner(
          # — no worse than the pre-hint behavior.
          "browser_renderer_available": session_stream.has_subscribers(session_id),
          **browser_agent_tools_turn_flag(conv.labels),
@@ -7086,10 +7128,10 @@ index 7dcfe9f..e7231a9 100644
          runner_body["agent_revision"] = agent_revision
 diff --git a/omnigent/tools/factory_orbit.py b/omnigent/tools/factory_orbit.py
 new file mode 100644
-index 0000000..d5d9450
+index 0000000..65a6c25
 --- /dev/null
 +++ b/omnigent/tools/factory_orbit.py
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,167 @@
 +"""Orbit's session-bound plan tool for Omnigent runners."""
 +
 +import json
@@ -7109,11 +7151,20 @@ index 0000000..d5d9450
 +
 +def orbit_turn_instruction(mode: object, draft_id: object = None) -> str | None:
 +    if mode == "control":
-+        return (
-+            'Orbit Control mode. Use sys_factory_plan with {"view":"control"} to check Send offs. '
-+            "Help the user supervise and review work. Leave draft and repository changes to a "
-+            "subsequent Plan turn or an approved Send off."
++        instruction = (
++            'Orbit Control mode. Call sys_factory_plan with {"view":"control"} for fresh cockpit status '
++            "across Drafts, In flight, and Review. Use the section counts, recent entries, and run "
++            "states to distinguish work waiting for approval, queued work, active work, and review. "
++            "For full draft details, read the requested draft by project_id. Report status and "
++            "review feedback in Control. A demo receipt represents local simulated publication. "
++            "Save edits in Plan and leave execution to approved Send offs."
 +        )
++        if isinstance(draft_id, str) and re.fullmatch(r"[0-9a-f]{12}", draft_id):
++            instruction += (
++                f" If the user asks about the open item, read it with "
++                f'sys_factory_plan({{"view":"control","project_id":"{draft_id}"}}).'
++            )
++        return instruction
 +    if mode == "plan":
 +        instruction = (
 +            "Orbit Plan mode. Collaborate on briefs and save agreed work with sys_factory_plan. "
@@ -7129,13 +7180,32 @@ index 0000000..d5d9450
 +    return None
 +
 +
++def orbit_message_instruction(data: Mapping[str, Any]) -> str | None:
++    """Resolve the selected Orbit view for a conversational turn."""
++    content = data.get("content")
++    if not isinstance(content, list):
++        return None
++    for block in content:
++        if isinstance(block, dict) and block.get("type") == "input_text":
++            text = block.get("text")
++            if isinstance(text, str) and text.strip():
++                if text.lstrip().startswith(("/", "!")):
++                    return None
++                break
++    mode = "control" if data.get("factory_orbit_mode") == "control" else "plan"
++    project_id = data.get("factory_orbit_project_id", data.get("factory_orbit_draft_id"))
++    return orbit_turn_instruction(mode, project_id)
++
++
 +def orbit_tool_schema() -> dict[str, Any]:
 +    return {
 +        "name": ORBIT_TOOL,
 +        "description": (
 +            "Read and save Factory drafts for this Orbit chat. Call with no arguments to list "
 +            "editable drafts, or with just project_id to read one. In Orbit Control mode or "
-+            'when asked about existing work, call with {"view":"control"} for Send off status. '
++            'when asked about existing work, call with {"view":"control"} to inspect Drafts, In flight, '
++            "and Review. It gives total counts and up to 12 entries in each section. "
++            "Supply project_id with the control view to read one known item, including its checks and review. "
 +            "For a new draft, send a concise goal and one task with the implementation and "
 +            "verification steps in its description. Use stack=true with several dependent "
 +            "tasks only when the user asks for stacked PRs. To edit, read the specific draft "
@@ -7151,9 +7221,9 @@ index 0000000..d5d9450
 +                "view": {
 +                    "type": "string",
 +                    "enum": ["control"],
-+                    "description": "Read recent Send offs and run status for this Orbit chat.",
++                    "description": "Read draft, in-flight, and review status for this Orbit chat.",
 +                },
-+                "project_id": {"type": "string", "description": "Existing editable draft ID."},
++                "project_id": {"type": "string", "description": "An existing draft or Send off ID in this chat."},
 +                "revision": {"type": "integer", "description": "Existing draft revision."},
 +                "stack": {"type": "boolean", "description": "Choose stacked PRs when creating a draft."},
 +                "request_id": {
@@ -7677,7 +7747,7 @@ index ba4c2a6..b482a54 100644
            <span
              className={cn(
 diff --git a/web/src/lib/messageQueue.ts b/web/src/lib/messageQueue.ts
-index b7169e8..fbedddc 100644
+index b7169e8..72e72d5 100644
 --- a/web/src/lib/messageQueue.ts
 +++ b/web/src/lib/messageQueue.ts
 @@ -1,10 +1,18 @@
@@ -7688,7 +7758,7 @@ index b7169e8..fbedddc 100644
 +
 +export interface OrbitComposerContext {
 +  mode: OrbitComposerMode;
-+  draftId?: string;
++  projectId?: string;
 +}
 +
  /** How the composer asks for one message to be dispatched. */
@@ -8598,6 +8668,458 @@ index 07c527d..503968d 100644
    /**
     * Effective brain harness for the session, e.g. ``"claude-sdk"`` or
     * ``"pi"``. Reflects a create-time ``harness_override`` when one was
+diff --git a/omnigent/inner/claude_native_executor.py b/omnigent/inner/claude_native_executor.py
+index 9117983..581f669 100644
+--- a/omnigent/inner/claude_native_executor.py
++++ b/omnigent/inner/claude_native_executor.py
+@@ -154,6 +154,10 @@ class ClaudeNativeExecutor(Executor):
+         """:returns: ``True`` because messages can be injected mid-turn."""
+         return True
+
++    def preserves_message_content_blocks(self) -> bool:
++        """Keep framework context separate from the text typed into Claude."""
++        return True
++
+     async def enqueue_session_message(self, session_key: str, content: EnqueuedContent) -> bool:
+         """
+         Inject a live steering message into the Claude terminal.
+diff --git a/omnigent/inner/codex_native_executor.py b/omnigent/inner/codex_native_executor.py
+index f2ccff5..cb0db0b 100644
+--- a/omnigent/inner/codex_native_executor.py
++++ b/omnigent/inner/codex_native_executor.py
+@@ -89,6 +89,7 @@ from omnigent.inner.native_attachments import (
+     FRAMEWORK_NOTICE_BLOCK_TYPE,
+     attachment_reference_line,
+     codex_resize_metadata_path,
++    framework_notices,
+     materialize_attachment,
+     parse_data_uri,
+     unresolved_attachment_marker,
+@@ -617,6 +618,7 @@ async def _start_codex_turn(
+     state: CodexNativeBridgeState,
+     input_items: list[dict[str, object]],
+     settings_overrides: Mapping[str, object],
++    turn_context: str = "",
+ ) -> NativeTurnAcceptance | None:
+     """Apply optional settings and start one Codex turn on an idle thread."""
+     settings_overrides = dict(settings_overrides)
+@@ -673,7 +675,7 @@ async def _start_codex_turn(
+     acknowledged = asyncio.Event()
+     _TURN_STARTS_IN_FLIGHT[bridge_dir] = acknowledged
+     try:
+-        turn_id = await _request_codex_turn_start(client, bridge_dir, state, input_items)
++        turn_id = await _request_codex_turn_start(client, bridge_dir, state, input_items, turn_context)
+     finally:
+         acknowledged.set()
+         if _TURN_STARTS_IN_FLIGHT.get(bridge_dir) is acknowledged:
+@@ -692,6 +694,7 @@ async def _request_codex_turn_start(
+     bridge_dir: Path,
+     state: CodexNativeBridgeState,
+     input_items: list[dict[str, object]],
++    turn_context: str = "",
+ ) -> str | None:
+     """
+     Send ``turn/start`` and record the turn id Codex acknowledges.
+@@ -700,6 +703,7 @@ async def _request_codex_turn_start(
+     :param bridge_dir: Native Codex bridge directory.
+     :param state: Bridge state the turn starts on.
+     :param input_items: Codex input items, e.g. ``[{"type": "text", "text": "hi"}]``.
++    :param turn_context: Framework context supplied separately from user input.
+     :returns: The acknowledged turn id, e.g. ``"turn_123"``, or ``None`` without one.
+     """
+     response = await _native_delivery_request(
+@@ -708,6 +712,7 @@ async def _request_codex_turn_start(
+         {
+             "threadId": state.thread_id,
+             "input": input_items,
++            **_codex_turn_context_params(turn_context),
+             "environments": [
+                 {
+                     "environmentId": "local",
+@@ -739,6 +744,7 @@ async def _steer_codex_turn(
+     bridge_dir: Path,
+     state: CodexNativeBridgeState,
+     input_items: list[dict[str, object]],
++    turn_context: str = "",
+ ) -> NativeTurnAcceptance | None:
+     """Steer one bridge-recorded active Codex turn."""
+     assert state.active_turn_id is not None
+@@ -749,6 +755,7 @@ async def _steer_codex_turn(
+             "threadId": state.thread_id,
+             "expectedTurnId": state.active_turn_id,
+             "input": input_items,
++            **_codex_turn_context_params(turn_context),
+         },
+         state,
+         bridge_dir=bridge_dir,
+@@ -772,6 +779,12 @@ async def _steer_codex_turn(
+     return None
+
+
++def _codex_turn_context_params(instruction: str) -> CodexParams:
++    if not instruction:
++        return {}
++    return {"additionalContext": {"omnigent": {"kind": "application", "value": instruction}}}
++
++
+ # Bound reconciliation after shell submission before releasing the injection lock.
+ _SHELL_TURN_WAIT_SECONDS = 2.0
+ _SHELL_TURN_POLL_SECONDS = 0.25
+@@ -923,6 +936,7 @@ async def _inject_codex_turn(
+     state: CodexNativeBridgeState,
+     input_items: list[dict[str, object]],
+     settings_overrides: Mapping[str, object],
++    turn_context: str = "",
+ ) -> NativeTurnAcceptance | None:
+     """Retain input while a standalone shell or explicitly refused compaction settles."""
+     state = await _wait_for_shell_completion(client, bridge_dir, state)
+@@ -933,6 +947,7 @@ async def _inject_codex_turn(
+             state=state,
+             input_items=input_items,
+             settings_overrides=settings_overrides,
++            turn_context=turn_context,
+         )
+     except CodexAppServerResponseError as error:
+         if state.active_turn_id is None or not is_compaction_steer_refusal(error):
+@@ -945,6 +960,7 @@ async def _inject_codex_turn(
+             state=recovered_state,
+             input_items=input_items,
+             settings_overrides=settings_overrides,
++            turn_context=turn_context,
+         )
+     except (CodexAppServerResponseError, _CodexNativeInputUndelivered):
+         raise
+@@ -1010,6 +1026,7 @@ async def _inject_codex_turn_once(
+     state: CodexNativeBridgeState,
+     input_items: list[dict[str, object]],
+     settings_overrides: Mapping[str, object],
++    turn_context: str = "",
+ ) -> NativeTurnAcceptance | None:
+     """Steer an active turn or start one, recovering one proven stale steer."""
+     if state.active_turn_id is None:
+@@ -1019,6 +1036,7 @@ async def _inject_codex_turn_once(
+             state=state,
+             input_items=input_items,
+             settings_overrides=settings_overrides,
++            turn_context=turn_context,
+         )
+
+     expected_turn_id = state.active_turn_id
+@@ -1028,6 +1046,7 @@ async def _inject_codex_turn_once(
+             bridge_dir=bridge_dir,
+             state=state,
+             input_items=input_items,
++            turn_context=turn_context,
+         )
+     except CodexAppServerResponseError as error:
+         if not is_stale_active_turn_error(error):
+@@ -1050,6 +1069,7 @@ async def _inject_codex_turn_once(
+             bridge_dir=bridge_dir,
+             state=recovered_state,
+             input_items=input_items,
++            turn_context=turn_context,
+         )
+     _logger.info("Codex native reconciled completed stale turn: turn_id=%s", expected_turn_id)
+     return await _start_codex_turn(
+@@ -1058,6 +1078,7 @@ async def _inject_codex_turn_once(
+         state=recovered_state,
+         input_items=input_items,
+         settings_overrides=settings_overrides,
++        turn_context=turn_context,
+     )
+
+
+@@ -1139,6 +1160,7 @@ class CodexNativeExecutor(Executor):
+                         state=state,
+                         input_items=input_items,
+                         settings_overrides={},
++                        turn_context="\n\n".join(framework_notices(content, include_resize=False)),
+                     )
+             except Exception as exc:
+                 ambiguous = isinstance(exc, InjectionDeliveryAmbiguous)
+@@ -1482,6 +1504,9 @@ class CodexNativeExecutor(Executor):
+                                 state=state,
+                                 input_items=input_items,
+                                 settings_overrides=settings_overrides,
++                                turn_context="\n\n".join(
++                                    framework_notices(latest_user_content, include_resize=False)
++                                ),
+                             )
+                     except Exception as exc:
+                         settings_update_failed = isinstance(exc, _CodexNativeSettingsUpdateFailed)
+diff --git a/omnigent/inner/native_attachments.py b/omnigent/inner/native_attachments.py
+index c3dc774..89fa9f3 100644
+--- a/omnigent/inner/native_attachments.py
++++ b/omnigent/inner/native_attachments.py
+@@ -588,7 +588,7 @@ def reject_authored_framework_notices(content: object) -> object:
+     """Reject reserved context blocks in authored message content."""
+     if isinstance(content, dict):
+         if content.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE:
+-            raise ValueError("Framework notice blocks are reserved for attachment resolution")
++            raise ValueError("Framework notice blocks are reserved for internal context")
+         for value in content.values():
+             reject_authored_framework_notices(value)
+     elif isinstance(content, list):
+@@ -602,7 +602,12 @@ def framework_notice_block(source_metadata: Mapping[str, object]) -> dict[str, o
+     return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "source_metadata": dict(source_metadata)}
+
+
+-def framework_notices(content: object) -> list[str]:
++def framework_instruction_block(instruction: str) -> dict[str, object]:
++    """Build internal turn instructions without changing user content."""
++    return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "instruction": instruction}
++
++
++def framework_notices(content: object, *, include_resize: bool = True) -> list[str]:
+     """Extract transient framework notices from structured content."""
+     if not isinstance(content, list):
+         return []
+@@ -610,7 +615,9 @@ def framework_notices(content: object) -> list[str]:
+     for block in content:
+         if not isinstance(block, dict) or block.get("type") != FRAMEWORK_NOTICE_BLOCK_TYPE:
+             continue
+-        text = resize_notice(block.get("source_metadata"))
++        text = block.get("instruction")
++        if not isinstance(text, str):
++            text = resize_notice(block.get("source_metadata")) if include_resize else None
+         if text:
+             notices.append(text)
+     return notices
+diff --git a/tests/inner/test_claude_native_executor.py b/tests/inner/test_claude_native_executor.py
+index c982f8d..1a596e4 100644
+--- a/tests/inner/test_claude_native_executor.py
++++ b/tests/inner/test_claude_native_executor.py
+@@ -794,31 +794,38 @@ async def test_resize_notice_uses_hidden_hook_context(
+     tmp_path: Path,
+ ) -> None:
+     """Claude terminal input excludes the framework notice."""
+-    from omnigent.inner.native_attachments import framework_notice_block, resize_notice
++    from omnigent.inner.native_attachments import (
++        framework_instruction_block,
++        framework_notice_block,
++        resize_notice,
++    )
++    from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
+
+     dimensions = {"width": 6000, "height": 4000}
+     sent: list[dict[str, Any]] = []
+     monkeypatch.setattr(claude_native_executor, "inject_user_message", _stub_inject(sent))
+     executor = ClaudeNativeExecutor(tmp_path)
+-
+-    async for _ in executor.run_turn(
++    instruction = "Orbit Plan mode. Revise draft abcdef012345."
++    messages = _translate_input_to_messages(
+         [
+-            {
+-                "role": "user",
+-                "content": [
+-                    {"type": "input_text", "text": "inspect this"},
+-                    framework_notice_block(dimensions),
+-                ],
+-            },
+-            {"role": "developer", "content": "unrelated context"},
++            {"type": "input_text", "text": "inspect this"},
++            framework_notice_block(dimensions),
++            framework_instruction_block(instruction),
+         ],
++        preserve_content_blocks=executor.preserves_message_content_blocks(),
++    )
++
++    async for _ in executor.run_turn(
++        [*messages, {"role": "developer", "content": "unrelated context"}],
+         [],
+         "",
+     ):
+         pass
+
+     assert sent[0]["content"] == "inspect this"
+-    assert (tmp_path / "pending_framework_context.txt").read_text() == resize_notice(dimensions)
++    assert (tmp_path / "pending_framework_context.txt").read_text() == (
++        f"{resize_notice(dimensions)}\n\n{instruction}"
++    )
+
+
+ @pytest.mark.asyncio
+diff --git a/tests/inner/test_codex_native_executor.py b/tests/inner/test_codex_native_executor.py
+index 0d105a2..d0974ff 100644
+--- a/tests/inner/test_codex_native_executor.py
++++ b/tests/inner/test_codex_native_executor.py
+@@ -1368,6 +1368,43 @@ def test_codex_delivery_records_input_and_accepted_native_turn(
+     assert "private prompt" not in json.dumps(attrs)
+
+
++@pytest.mark.parametrize("steering", [False, True])
++def test_codex_orbit_context_does_not_change_rpc_user_input(
++    steering: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    from omnigent.inner.native_attachments import framework_instruction_block
++
++    _FakeCodexNativeClient.requests = []
++    monkeypatch.setattr(
++        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _FakeCodexNativeClient
++    )
++    _seed_bridge(tmp_path, active_turn_id="turn_active" if steering else None)
++    executor = CodexNativeExecutor(bridge_dir=tmp_path)
++    context = "Orbit Control mode. Read Send off abcdef012345."
++    content = [
++        {"type": "input_text", "text": "How is this doing?"},
++        framework_instruction_block(context),
++    ]
++
++    async def deliver() -> None:
++        if steering:
++            assert await executor.enqueue_session_message("conv_123", content)
++        else:
++            events = [
++                event
++                async for event in executor.run_turn(
++                    [{"role": "user", "content": content}], [], ""
++                )
++            ]
++            assert isinstance(events[-1], TurnComplete)
++
++    asyncio.run(deliver())
++    method, params = _FakeCodexNativeClient.requests[-1]
++    assert method == ("turn/steer" if steering else "turn/start")
++    assert params["input"] == [{"type": "text", "text": "How is this doing?"}]
++    assert params["additionalContext"] == {"omnigent": {"kind": "application", "value": context}}
++
++
+ def test_web_started_codex_turn_returns_without_waiting_for_terminal_event(
+     monkeypatch: pytest.MonkeyPatch,
+     tmp_path: Path,
+diff --git a/tests/runner/test_tool_groups_surface.py b/tests/runner/test_tool_groups_surface.py
+index 06f7aa4..5c5c831 100644
+--- a/tests/runner/test_tool_groups_surface.py
++++ b/tests/runner/test_tool_groups_surface.py
+@@ -7,11 +7,20 @@ from both — not just from ``ToolManager``.
+
+ from __future__ import annotations
+
++import asyncio
++import json
++
++import httpx
++import pytest
++
+ from omnigent.runner.tool_dispatch import (
+     _ungranted_tool_reason,
+     build_native_relay_tool_schemas,
++    dispatch_tool_locally,
++    execute_tool,
+ )
+ from omnigent.spec.types import MEMORY_TOOL_NAMES, AgentSpec, ToolGroupsConfig
++from omnigent.tools.factory_orbit import ORBIT_TOOL
+ from omnigent.tools.manager import ToolManager
+
+ _ALL_OFF = ToolGroupsConfig(
+@@ -99,3 +108,62 @@ def test_spec_less_relay_and_dispatch_leave_the_file_tools_off() -> None:
+         reason = _ungranted_tool_reason(name, None)
+         assert reason is not None and "is not enabled" in reason, name
+     assert _ungranted_tool_reason("sys_session_get_info", None) is None
++
++
++@pytest.mark.parametrize("harness", ["codex-native", "openai-agents"])
++@pytest.mark.parametrize("owned_orbit", [True, False])
++def test_orbit_tool_uses_the_authenticated_session_grant(harness: str, owned_orbit: bool) -> None:
++    spec = _spec(_ALL_OFF)
++    session_id = "owned-orbit" if owned_orbit else "regular-chat"
++    tool_payload = {"view": "control", "project_id": "a" * 12}
++    receipt = {"send_offs": []}
++    calls: list[httpx.Request] = []
++
++    def handle(request: httpx.Request) -> httpx.Response:
++        calls.append(request)
++        if request.url.host == "harness.example.test":
++            return httpx.Response(200, json={})
++        if request.url.path == "/v1/extensions/factory-orbit/owned-orbit/draft":
++            return httpx.Response(200, json=receipt)
++        return httpx.Response(404, json={"detail": "This session is not an owned Orbit chat"})
++
++    async def call_tool() -> str:
++        async with (
++            httpx.AsyncClient(
++                base_url="https://server.example.test", transport=httpx.MockTransport(handle)
++            ) as server_client,
++            httpx.AsyncClient(
++                base_url="https://harness.example.test", transport=httpx.MockTransport(handle)
++            ) as harness_client,
++        ):
++            if harness == "codex-native":
++                return await execute_tool(
++                    tool_name=ORBIT_TOOL,
++                    arguments=json.dumps(tool_payload),
++                    conversation_id=session_id,
++                    agent_spec=spec,
++                    effective_harness=harness,
++                    server_client=server_client,
++                )
++            return await dispatch_tool_locally(
++                tool_name=ORBIT_TOOL,
++                arguments=json.dumps(tool_payload),
++                conversation_id=session_id,
++                agent_spec=spec,
++                effective_harness=harness,
++                server_client=server_client,
++                call_id="orbit-call",
++                response_id="turn",
++                harness_client=harness_client,
++            )
++
++    output = asyncio.run(call_tool())
++    assert calls[0].url.path == f"/v1/extensions/factory-orbit/{session_id}/draft"
++    assert calls[0].headers["X-Omnigent-Factory-Orbit"] == "1"
++    assert json.loads(calls[0].content) == tool_payload
++    if owned_orbit:
++        assert json.loads(output) == receipt
++    else:
++        assert json.loads(output) == {"error": "Factory planning is unavailable in this session."}
++    if harness == "openai-agents":
++        assert json.loads(calls[1].content)["output"] == output
+diff --git a/tests/test_sessions_native_messages.py b/tests/test_sessions_native_messages.py
+index 3f23522..2f82e98 100644
+--- a/tests/test_sessions_native_messages.py
++++ b/tests/test_sessions_native_messages.py
+@@ -82,6 +82,39 @@ def test_kiro_native_session_uses_kiro_harness_for_web_messages() -> None:
+     }
+
+
++@pytest.mark.parametrize(
++    ("fields", "text", "expected"),
++    [
++        ({}, "hello", "Orbit Plan mode"),
++        ({"factory_orbit_project_id": "a" * 12}, "revise this", f"opened draft {'a' * 12}"),
++        (
++            {"factory_orbit_mode": "control", "factory_orbit_project_id": "b" * 12},
++            "check this",
++            '"project_id":"bbbbbbbbbbbb"',
++        ),
++        ({"factory_orbit_mode": "plan"}, "/model", None),
++        ({"factory_orbit_mode": "control"}, "!ls", None),
++    ],
++)
++def test_native_orbit_messages_keep_user_content_separate_from_turn_instructions(
++    fields: dict[str, str], text: str, expected: str | None
++) -> None:
++    from omnigent.inner.native_attachments import framework_notices
++    from omnigent.server.routes import sessions as sessions_routes
++
++    conv = _conversation_with_wrapper("codex-native-ui")
++    conv.labels["factory_chat_mode"] = "orbit"
++    original = [{"type": "input_text", "text": text}]
++    body = SessionEventInput(type="message", data={"role": "user", "content": original, **fields})
++    event = sessions_routes._build_native_terminal_message_event(conv, body)
++    assert event["content"][:1] == original == body.data["content"]
++    notices = framework_notices(event["content"])
++    if expected:
++        assert len(notices) == 1 and expected in notices[0]
++    else:
++        assert event["content"] == original
++
++
+ def test_antigravity_native_session_uses_antigravity_harness_for_web_messages() -> None:
+     """
+     Antigravity-native sessions use the native bypass and dispatch web
 diff --git a/web/src/components/factory/OrbitCockpit.tsx b/web/src/components/factory/OrbitCockpit.tsx
 new file mode 100644
 index 0000000..74dcf37

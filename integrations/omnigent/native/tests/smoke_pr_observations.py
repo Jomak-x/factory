@@ -5,6 +5,11 @@ from playwright.sync_api import expect
 def check_pr_observations(page, source, project, url, head, base, other_source):
     path = "/c/" + source
     run = {**project["tasks"][0]["run"], "project_id": project["id"]}
+    catalog = page.request.get("/v1/extensions")
+    assert catalog.ok, f"Extension catalog returned {catalog.status}"
+    enabled = {entry["id"] for entry in catalog.json()["data"] if entry["status"] == "enabled"}
+    assert "jomak.factory-board" in enabled, "Native Factory board is missing from the catalog"
+    board_extensions = [name for name in ("jomak.factory", "jomak.factory-board") if name in enabled]
     # A real browser navigation creates a fresh document. Seed the app's actual query client
     # on another route, then navigate within the app so the source chat sees existing reads.
     def navigate(destination):
@@ -237,7 +242,7 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
             route.fulfill(json=state)
     page.route(board_api, board_read)
     try:
-        for extension in ("jomak.factory", "jomak.factory-board"):
+        for extension in board_extensions:
             seed([changed_head, base_only])
             navigate("/extensions/" + extension + "/home?view=overview")
             link = page.locator(f'a[href*="view=projects&project={project["id"]}&run={run["id"]}"]').first
@@ -259,7 +264,7 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
             expect(selected.get_by_text(changed, exact=True)).to_be_visible()
             seed([changed_head, base_only, matched])
             expect(selected.get_by_text("Draft ready", exact=True)).to_be_visible()
-        for extension in ("jomak.factory", "jomak.factory-board"):
+        for extension in board_extensions:
             target = f'/extensions/{extension}/home?project={project["id"]}&run={run["id"]}'
             navigate(target)
             claim = page.get_by_text("Verified commit " + head, exact=True)
@@ -291,7 +296,7 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
             for action in ("Open review", "Discuss in chat"):
                 expect(activity.get_by_role("button", name=action, exact=True)).to_have_count(0)
             expect(activity.get_by_role("link", name="Open separate review chat")).to_have_count(0)
-            for extension in ("jomak.factory", "jomak.factory-board"):
+            for extension in board_extensions:
                 navigate(f'/extensions/{extension}/home?project={project["id"]}&run={run["id"]}')
                 selected = page.get_by_role("heading", name=run["title"], exact=True).last.locator("..")
                 expect(selected.get_by_text(label, exact=True)).to_be_visible()
@@ -424,7 +429,7 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
         listing["source_session"] = None
         run["pr"]["is_draft"] = False
         try:
-            for extension in ("jomak.factory", "jomak.factory-board"):
+            for extension in board_extensions:
                 page.goto(f'/extensions/{extension}/home?project={project["id"]}&run={run["id"]}')
                 selected = page.get_by_role("heading", name=run["title"], exact=True).last.locator("..")
                 expect(selected.get_by_text("PR marked ready", exact=True)).to_be_visible()
@@ -475,7 +480,7 @@ def check_pr_observations(page, source, project, url, head, base, other_source):
             check_discussion("Merged PR", merged_ci_label)
             seed([changed_base, head_only])
             expect(activity.get_by_role("button", name="Discuss in chat", exact=True)).to_have_count(0)
-            for extension in ("jomak.factory", "jomak.factory-board"):
+            for extension in board_extensions:
                 navigate(f'/extensions/{extension}/home?project={project["id"]}&run={run["id"]}')
                 selected = page.get_by_role("heading", name=run["title"], exact=True).last.locator("..")
                 expect(selected.get_by_text("Merged", exact=True)).to_be_visible()

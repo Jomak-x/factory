@@ -733,6 +733,7 @@ import sys
 from omnigent.cli_auth import open_server_client
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runner.tool_dispatch import execute_tool
+from omnigent.spec.types import AgentSpec
 from omnigent.tools.factory_orbit import ORBIT_TOOL, orbit_relay_tools
 
 async def main():
@@ -742,7 +743,9 @@ async def main():
     ) as client:
         schemas = await orbit_relay_tools(request["session"], client)
         result = await execute_tool(tool_name=ORBIT_TOOL, arguments=json.dumps(request["payload"]),
-                                    conversation_id=request["session"], server_client=client)
+                                    conversation_id=request["session"], server_client=client,
+                                    agent_spec=AgentSpec(spec_version=1, name="orbit-smoke-planner"),
+                                    effective_harness="codex-native")
     print(json.dumps({"schemas": [schema["name"] for schema in schemas], "result": json.loads(result)}))
 
 asyncio.run(main())
@@ -809,9 +812,14 @@ asyncio.run(main())
     panel.get_by_role("button", name=re.compile(r"^Fix order totals")).click()
     expect(panel.get_by_role("heading", name="Fix order totals")).to_be_visible()
     screenshot(page, output / "orbit-review-run.png")
-    returned = tool(source, {"view": "control"})["result"]["send_offs"]
+    cockpit = tool(source, {"view": "control"})["result"]
+    assert cockpit["counts"] == {"drafts": 1, "in_flight": 0, "review": 1}, cockpit
+    assert cockpit["drafts"][0]["id"] == follow_up["id"]
+    returned = tool(source, {"view": "control", "project_id": draft["id"]})["result"]["send_offs"]
     assert len(returned) == 1 and returned[0]["id"] == draft["id"]
     assert returned[0]["runs"][0]["state"] == "draft"
+    assert returned[0]["runs"][0]["verification"]["passed"]
+    assert returned[0]["runs"][0]["review"]["verdict"] == "accept"
     response = context.request.post(
         f"/v1/extensions/factory-chat/{source}",
         headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"}, data={"action": "state"},

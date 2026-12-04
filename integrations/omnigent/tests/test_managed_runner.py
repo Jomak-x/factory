@@ -169,6 +169,28 @@ class RunnerTests(unittest.TestCase):
             "review_session_id": "conv_review",
         }
 
+    def test_ui_can_use_plain_http_only_at_the_same_loopback_origin(self):
+        url = "http://127.0.0.1:13012"
+        for ui_url in (None, url, url + "/"):
+            options = {"url": url}
+            if ui_url is not None:
+                options["ui_url"] = ui_url
+            runner = OmnigentRunner({**self.config, **options}, self.live, client_factory=object())
+            self.assertEqual(runner.ui_url, url)
+        for ui_url in ("http://localhost:13012", "http://127.0.0.1:13013", "http://omni.example:13012"):
+            with self.subTest(ui_url=ui_url), self.assertRaisesRegex(ValueError, "private HTTPS"):
+                OmnigentRunner({**self.config, "url": url, "ui_url": ui_url}, self.live, client_factory=object())
+        public = "https://omni.example"
+        runner = OmnigentRunner({**self.config, "url": url, "ui_url": public}, self.live, client_factory=object())
+        self.assertEqual(runner.ui_url, public)
+
+    def test_omni_accounts_does_not_fall_back_to_static_token(self):
+        config = {**self.config, "url": "http://127.0.0.1:13012",
+                  "accounts_credentials_file": str(self.spool.parent / "accounts.json")}
+        with patch.dict(os.environ, {"FACTORY_OMNIGENT_API_TOKEN": "test-token"}):
+            with self.assertRaisesRegex(ValueError, "either.*credential file or.*static token"):
+                OmnigentRunner(config, self.live, client_factory=object())
+
     def test_sdk_managed_builder_binds_exact_host_and_hands_back_fenced_snapshot(self):
         try:
             from omnigent_client import OmnigentClient

@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
+from threading import Lock
 import time
 from urllib.parse import quote, urlsplit
 import uuid
@@ -35,6 +37,92 @@ def endpoint(value, *, local=False):
     return value.rstrip("/")
 
 
+class AccountsCredential:
+    """Keep renewable Accounts credentials in the controller only."""
+
+    def __init__(self, url, credential_file, data_root, spool):
+        url = endpoint(url, local=True)
+        origin = urlsplit(url)
+        if origin.hostname not in {"127.0.0.1", "::1"} or origin.path not in {"", "/"}:
+            raise ValueError("Omnigent Accounts login requires a literal loopback API origin")
+        if not isinstance(credential_file, str):
+            raise ValueError("Use an absolute private Omnigent Accounts credential file")
+        self.path = Path(credential_file)
+        if not self.path.is_absolute() or any(self.path.is_relative_to(root) for root in (data_root, spool)):
+            raise ValueError("Keep the absolute Omnigent Accounts credential file outside controller data and spool")
+        self.login_url = f"{url}/auth/login"
+        self.username = self.read()["username"]
+        self.lock = Lock()
+        self.bearer = None
+        self.expires_at = 0
+        self.refresh_margin = 0
+
+    def read(self):
+        message = "Use a controller-owned mode-0600 Omnigent Accounts credential file in a private directory"
+        try:
+            directory = self.path.parent.stat()
+            if (self.path.resolve(strict=True) != self.path or directory.st_uid != os.getuid()
+                    or stat.S_IMODE(directory.st_mode) & 0o077):
+                raise ValueError(message)
+            with os.fdopen(os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                    raise ValueError(message)
+                raw = stream.read(8193)
+            if len(raw) > 8192:
+                raise ValueError(message)
+            login = json.loads(raw)
+        except (OSError, RuntimeError, ValueError):
+            raise ValueError(message) from None
+        if (not isinstance(login, dict) or set(login) != {"username", "password"}
+                or not isinstance(login["username"], str) or not 1 <= len(login["username"]) <= 128
+                or not re.fullmatch(r"[a-z0-9][a-z0-9._@-]*", login["username"])
+                or not isinstance(login["password"], str) or not 1 <= len(login["password"]) <= 1024):
+            raise ValueError("Configure a canonical username and password in the Omnigent Accounts credential file")
+        return login
+
+    def token(self, minimum_lifetime=0):
+        import httpx
+
+        with self.lock:
+            if self.bearer and self.expires_at - time.monotonic() > minimum_lifetime + self.refresh_margin:
+                return self.bearer
+            login = self.read()
+            if login["username"] != self.username:
+                raise RuntimeError("Omnigent Accounts credential principal changed")
+            issued_after = time.monotonic()
+            message = "Could not renew the controller's Omnigent Accounts token"
+            try:
+                with httpx.Client(timeout=5, follow_redirects=False, trust_env=False,
+                                  headers={"Accept-Encoding": "identity"}) as client:
+                    with client.stream("POST", self.login_url, json=login) as response:
+                        if response.status_code != 200:
+                            raise RuntimeError(message)
+                        raw = bytearray()
+                        for chunk in response.iter_raw():
+                            if len(raw) + len(chunk) > 16384 or time.monotonic() > issued_after + 10:
+                                raise RuntimeError(message)
+                            raw.extend(chunk)
+                result = json.loads(raw)
+            except (httpx.HTTPError, ValueError):
+                raise RuntimeError(message) from None
+            if not isinstance(result, dict) or not isinstance(result.get("user"), dict):
+                raise RuntimeError(message)
+            token = result.get("token")
+            lifetime = result.get("expires_in")
+            if (result["user"].get("id") != self.username or not isinstance(token, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}", token)
+                    or type(lifetime) is not int or lifetime <= 0):
+                raise RuntimeError(message)
+            expires_at = issued_after + min(lifetime, 86400)
+            if expires_at - time.monotonic() <= minimum_lifetime:
+                raise RuntimeError("The Omnigent Accounts token expires before the required operation can finish")
+            self.bearer = token
+            self.expires_at = expires_at
+            self.refresh_margin = min(300, lifetime / 10)
+            return token
+
+
 def response_json(output):
     messages = [
         block["text"]
@@ -59,7 +147,11 @@ class OmnigentRunner:
         self.repository = live.repository
         self.client_factory = client_factory
         self.url = endpoint(config["url"], local=True)
-        self.ui_url = endpoint(config.get("ui_url", config["url"]))
+        ui_url = config.get("ui_url", self.url)
+        api, ui = urlsplit(self.url), urlsplit(ui_url)
+        same_local_origin = (api.scheme == ui.scheme == "http" and api.hostname == ui.hostname
+                             and (api.port or 80) == (ui.port or 80))
+        self.ui_url = endpoint(ui_url, local=same_local_origin)
         self.agent_id = config["agent_id"]
         if not isinstance(self.agent_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,150}", self.agent_id):
             raise ValueError("Invalid registered Omnigent agent ID")
@@ -83,13 +175,25 @@ class OmnigentRunner:
         data_root = live.repo_path.parent.resolve()
         if self.spool.is_relative_to(data_root) or data_root.is_relative_to(self.spool):
             raise ValueError("Use an Omnigent worker spool separate from controller data")
+        self.accounts_credential = None
+        credential_file = config.get("accounts_credentials_file")
+        static_token = os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "").strip()
+        if credential_file is not None:
+            if static_token:
+                raise ValueError("Choose either the Omnigent Accounts credential file or the static token")
+            self.accounts_credential = AccountsCredential(self.url, credential_file, data_root, self.spool)
         self.control = WorkerControl(self.spool, live.docker)
         if not client_factory:
             from omnigent_client import OmnigentClient
 
             self.client_factory = OmnigentClient
-            if not os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "").strip():
+            if not static_token and self.accounts_credential is None:
                 raise ValueError("Bind the dedicated Omnigent account token to the Factory controller")
+
+    def api_token(self, minimum_lifetime=0):
+        if self.accounts_credential is not None:
+            return self.accounts_credential.token(minimum_lifetime)
+        return os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "")
 
     def fence(self, host_id):
         try:
@@ -227,7 +331,14 @@ class OmnigentRunner:
 
     async def create_and_run(self, host_id, prompt, on_session, account=None, role="builder",
                              *, interrupted=lambda: False):
-        token = os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "")
+        if self.accounts_credential:
+            if interrupted():
+                raise Interrupted()
+            token = await asyncio.to_thread(self.api_token, self.timeout)
+            if interrupted():
+                raise Interrupted()
+        else:
+            token = self.api_token()
         headers = {"Authorization": f"Bearer {token}"} if token else None
         async with self.client_factory(self.url, headers=headers) as client:
             info = await client.info()
@@ -418,7 +529,7 @@ class OmnigentRunner:
         import httpx
 
         session = f"{self.url}/v1/sessions/{quote(self.review_session_id, safe='')}"
-        headers = {"Authorization": "Bearer " + os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "")}
+        headers = {"Authorization": "Bearer " + self.api_token(30)}
         try:
             with httpx.Client(headers=headers, timeout=12, transport=self.review_transport) as client:
                 request = client.post(f"{session}/resources/github/prs", json={"url": pr_url, "action": "attach"})

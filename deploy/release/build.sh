@@ -14,7 +14,7 @@ test "$(python --version | cut -d' ' -f2 | cut -d. -f1-2)" = 3.12
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 payload="$scratch/payload"
-mkdir -p "$payload/factory" "$payload/host-wheels" "$payload/controller-wheels"
+mkdir -p "$payload/factory" "$payload/host-wheels" "$payload/controller-wheels" "$payload/bootstrap"
 git archive "$revision" | tar -x -C "$payload/factory"
 # Systemd and the controller's startup check invoke this launcher directly.
 chmod 0755 "$payload/factory/deploy/omnigent/relay.sh"
@@ -49,6 +49,8 @@ python -m pip download --only-binary=:all: --no-deps --require-hashes \
     --dest "$payload/host-wheels" -r "$scratch/host.requirements"
 python -m pip download --only-binary=:all: --no-deps --require-hashes \
     --dest "$payload/controller-wheels" -r "$payload/factory/deploy/controller.requirements.lock"
+python -m pip download --only-binary=:all: --no-deps --require-hashes \
+    --dest "$payload/bootstrap" -r "$payload/factory/deploy/release/pip.requirements.lock"
 
 python - "$payload" "$revision" "$host_revision" "$patched_tree" <<'PY'
 import json
@@ -67,7 +69,7 @@ manifest = {
 (root / "manifest.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
 PY
 mkdir -p "$(dirname "$output")"
-tar -C "$payload" -czf "$output" manifest.json factory host-wheels controller-wheels
+tar -C "$payload" -czf "$output" manifest.json factory host-wheels controller-wheels bootstrap
 # Reinstall the exact offline payload before publishing it.
 verify=(verify-bundle "$output" "$revision")
 if [[ "${FACTORY_RELEASE_BROWSER:-0}" == 1 ]]; then

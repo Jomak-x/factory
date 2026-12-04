@@ -26,7 +26,7 @@ WORKFLOW = ".github/workflows/factory-ci.yml"
 BUNDLE_NAME = "factory-release.tar.gz"
 MAX_DOWNLOAD = 768 * 1024**2
 MAX_UNPACKED = 2 * 1024**3
-ALLOWED_ROOTS = {"factory", "host-wheels", "controller-wheels", "manifest.json"}
+ALLOWED_ROOTS = {"factory", "host-wheels", "controller-wheels", "bootstrap", "manifest.json"}
 
 
 def require(condition, message):
@@ -184,10 +184,13 @@ def install_runtime(destination):
             "The release wheelhouse requires CPython 3.12 on Linux x86_64")
     host = sorted((destination / "host-wheels").glob("*.whl"))
     controller = sorted((destination / "controller-wheels").glob("*.whl"))
-    require(host and controller, "The release is missing its offline dependency wheels")
+    seed = list((destination / "bootstrap").glob("pip-*.whl"))
+    require(host and controller and len(seed) == 1, "The release is missing its offline dependency or installer wheels")
     venv = destination / "venv"
-    run(sys.executable, "-m", "venv", str(venv))
+    run(sys.executable, "-m", "venv", "--without-pip", str(venv))
     python = venv / "bin/python"
+    run(python, "-Ic", "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module('pip', run_name='__main__')",
+        seed[0], "install", "--no-index", "--no-deps", seed[0])
     run(python, "-Im", "pip", "install", "--no-index", "--no-deps", *host)
     run(python, "-Im", "pip", "install", "--no-index", "--no-deps", *controller)
     run(python, "-Im", "pip", "check")

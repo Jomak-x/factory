@@ -8,7 +8,7 @@ The timer uses a private GitHub CLI configuration with read access to the select
 
 ## Enroll a stack
 
-Use Linux x86-64, CPython 3.12 with venv support, and a persistent systemd user manager. Build and verify a releasable commit on main before enrolling a running stack.
+Use Linux x86-64, CPython 3.12, and a persistent systemd user manager. The artifact contains its installer wheel for an offline virtual environment setup. Build and verify a releasable commit on main before enrolling a running stack.
 
 1. Use the [config example](config.example.json) to create a mode-0600 `~/.config/factory/main-release.json`. Create the release root and GitHub CLI configuration directories with mode 0700. Set the exact repository ID, units, loopback health URLs and existing data directories. Include every mutable state directory required for a matched rollback. Use paths outside the release root.
 2. Install the reviewed `main_release.py` in the release root. Stage the current main with the command below. It fetches, verifies and installs the complete runtime into `releases/<Factory SHA>` without restarting the running stack. Test that runtime in an isolated staging stack first.

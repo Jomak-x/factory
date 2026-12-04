@@ -21,4 +21,6 @@ Start a new Omnigent chat on the connected VPS and select **Pi**, then select a 
 
 The user timer refreshes model metadata every six hours. To refresh sooner, run `systemctl --user start omnigent-pi-neon-catalog.service`. The refresh reads model metadata. Chat turns consume Neon credits.
 
-Pi can write to the selected workspace and its per-session runtime state. Its launcher masks the VPS user's other home paths and mounts the Neon credential read-only for the provider. Verify the setup in a disposable repo by selecting a Neon model, editing a file, and running its tests. Use a sibling fixture to verify the write boundary. Switch models in the same chat to check another provider API.
+Pi can write to the selected workspace and its per-session runtime state. Its launcher masks the VPS user's other home paths and mounts the Neon credential read-only for the provider. Verify the setup in a disposable repo by selecting a Neon model, editing a file, and running its tests. Use a sibling fixture to verify the write boundary.
+
+To switch models in an existing Pi chat, open the model picker beside the message box and choose another model. The picker keeps showing the last confirmed model while Pi applies the switch. If the switch fails, the chat shows an error and the picker keeps showing the model Pi is running.

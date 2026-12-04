@@ -33,6 +33,7 @@ Key = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,31}$")]
 NATIVE_CHAT_PATTERN = r"(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})"
 ChatId = Annotated[str, StringConstraints(pattern=rf"^{NATIVE_CHAT_PATTERN}$")]
 RecordId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{12}$")]
+RequestId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f-]{16,48}$")]
 
 
 class Task(BaseModel):
@@ -75,13 +76,18 @@ class OrbitDraft(BaseModel):
     plan: Edit | None = None
     project_id: RecordId | None = None
     revision: int | None = Field(None, ge=1)
+    request_id: RequestId | None = None
+    stack: bool = False
 
     @model_validator(mode="after")
     def edit_target(self):
-        if self.view == "control" and self.plan is not None:
+        if self.view == "control" and self.model_fields_set - {"view"}:
             raise ValueError("Control only reads Send off status")
-        if (self.project_id is None) != (self.revision is None) or (self.project_id and self.plan is None):
+        editing = self.plan is not None and self.project_id is not None
+        if editing != (self.revision is not None):
             raise ValueError("Provide the draft ID and its current revision together when updating a plan")
+        if (self.plan is None or self.project_id is not None) and self.model_fields_set & {"stack", "request_id"}:
+            raise ValueError("Set stacking or a request ID only when creating a plan")
         return self
 
 
@@ -115,7 +121,7 @@ class ChatAction(BaseModel):
     project_id: RecordId | None = None
     run_id: RecordId | None = None
     revision: int | None = Field(None, ge=1)
-    request_id: str | None = Field(None, pattern=r"^[0-9a-f-]{16,48}$")
+    request_id: RequestId | None = None
     route_id: Key | None = None
     approved_cap_cents: int | None = Field(None, gt=0)
     minutes: int | None = Field(None, ge=1, le=1440)
@@ -348,12 +354,12 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         return svc.create(plan, body.source_session, snapshot=snapshot)
 
     @app.post("/api/factory-chat/{chat_id}", dependencies=Auth)
-    def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service,
-                     orbit: Annotated[str | None, Header(alias="X-Factory-Orbit")] = None):
+    def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service):
         chat = ChatFactory(svc, chat_id)
         if body.action in {"stage", "follow_up"}:
-            chat.stage(body.plan.model_dump(), body.project_id, body.revision, body.request_id,
-                       follow_up=body.action == "follow_up", exclusive_draft=orbit == "1")
+            receipt = chat.stage(body.plan.model_dump(), body.project_id, body.revision, body.request_id,
+                                 follow_up=body.action == "follow_up")
+            return {**chat.state(), "draft_receipt": {"id": receipt["id"], "revision": receipt["revision"]}}
         elif body.action == "intake":
             receipt = chat.intake(body.project_id, body.intake.source, body.intake.task.model_dump())
             return {**chat.state(), "intake_receipt": receipt}
@@ -370,7 +376,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         if body.view == "control":
             return {"send_offs": chat.control_status()}
         if body.plan is None:
-            return {"drafts": chat.editable_drafts()}
+            return {"drafts": chat.editable_drafts(body.project_id)}
         fields = body.plan.model_dump()
         if body.project_id:
             existing = chat.project(body.project_id)
@@ -379,11 +385,10 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 "max_tasks", "max_rounds", "max_minutes",
             )}
         else:
-            plan = Project(**fields, mode="pr", stack=len(fields["tasks"]) > 1).model_dump()
-        if plan["mode"] == "pr" and len(fields["tasks"]) > 1:
-            plan["stack"] = True
-        receipt = chat.stage({**plan, **fields}, body.project_id, body.revision, exclusive_draft=True)
-        return {"id": receipt["id"], "revision": receipt["revision"], "state": "planning"}
+            plan = Project(**fields, mode="pr", stack=body.stack).model_dump()
+        receipt = chat.stage({**plan, **fields}, body.project_id, body.revision, body.request_id)
+        status = chat.project(receipt["id"])["status"] if body.request_id else "planning"
+        return {"id": receipt["id"], "revision": receipt["revision"], "state": status}
 
     @app.post("/api/factory-chat/{chat_id}/board", dependencies=Auth)
     def factory_chat_board(chat_id: ChatId, body: dict, request: Request,

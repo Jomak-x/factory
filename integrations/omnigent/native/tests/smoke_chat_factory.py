@@ -722,7 +722,7 @@ def check_orbit(browser, context, origin, checkout, output):
     page.goto(f"/c/{source}")
     page.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
     panel = page.get_by_test_id("factory-orbit-cockpit")
-    expect(panel.get_by_role("heading", name="Plan your next Send off")).to_be_visible()
+    expect(panel.get_by_role("heading", name="No drafts yet")).to_be_visible()
     expect(panel.get_by_role("button", name="Send off")).to_have_count(0)
 
     def tool(session, payload):
@@ -765,15 +765,28 @@ asyncio.run(main())
     assert created["schemas"] == ["sys_factory_plan"], created
     draft = created["result"]
     assert draft.get("state") == "planning" and draft.get("revision") == 1, draft
-    expect(panel.get_by_role("heading", name=plan["title"])).to_be_visible(timeout=15_000)
-    latest = tool(source, {})["result"]["drafts"][0]
-    assert latest["id"] == draft["id"] and latest["revision"] == 1
+    follow_up_plan = {
+        **plan, "title": "Check order formatting", "goal": "Verify order labels after the totals change."
+    }
+    follow_up = tool(source, {"plan": follow_up_plan})["result"]
+    assert follow_up["id"] != draft["id"] and follow_up["state"] == "planning"
+    expect(panel.get_by_role("button", name="Fix order totals", exact=True)).to_be_visible(timeout=15_000)
+    expect(panel.get_by_role("button", name="Check order formatting", exact=True)).to_be_visible()
+    screenshot(page, output / "orbit-drafts-list.png")
+    panel.get_by_role("button", name="Check order formatting", exact=True).click()
+    expect(panel.get_by_role("heading", name=follow_up_plan["title"])).to_be_visible()
+    panel.get_by_role("button", name="All drafts", exact=True).click()
+    panel.get_by_role("button", name="Fix order totals", exact=True).click()
+    expect(panel.get_by_role("heading", name=plan["title"])).to_be_visible()
+    latest = tool(source, {"project_id": draft["id"]})["result"]["drafts"]
+    assert len(latest) == 1 and latest[0]["id"] == draft["id"] and latest[0]["revision"] == 1
     updated = tool(source, {"project_id": draft["id"], "revision": 1,
                             "plan": {**plan, "goal": "Cover empty orders and preserve valid totals."}})
     assert updated["result"]["revision"] == 2, updated
 
     expect(panel.get_by_text("Cover empty orders and preserve valid totals.")).to_be_visible(timeout=15_000)
-    assert receipt(context.request, origin, source)["tasks"][0]["run"] is None
+    untouched = tool(source, {"project_id": follow_up["id"]})["result"]["drafts"][0]
+    assert untouched["goal"] == follow_up_plan["goal"] and untouched["revision"] == 1
     screenshot(page, output / "orbit-review-plan.png")
 
     phone_context = browser.new_context(base_url=origin, storage_state=context.storage_state(),
@@ -782,6 +795,7 @@ asyncio.run(main())
     phone.goto(f"/c/{source}")
     phone.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
     drawer = phone.get_by_test_id("factory-orbit-cockpit")
+    drawer.get_by_role("button", name="Fix order totals", exact=True).click()
     expect(drawer.get_by_role("button", name="Send off", exact=True)).to_be_visible()
     screenshot(phone, output / "orbit-mobile-plan.png")
     phone_context.close()
@@ -798,16 +812,27 @@ asyncio.run(main())
     returned = tool(source, {"view": "control"})["result"]["send_offs"]
     assert len(returned) == 1 and returned[0]["id"] == draft["id"]
     assert returned[0]["runs"][0]["state"] == "draft"
-    state = receipt(context.request, origin, source)
+    response = context.request.post(
+        f"/v1/extensions/factory-chat/{source}",
+        headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"}, data={"action": "state"},
+    )
+    assert response.ok, response.text()
+    state = next(project for project in response.json()["projects"] if project["id"] == draft["id"])
     assert state["approved_revision"] == 2
     run = state["tasks"][0]["run"]
     assert run["pr"]["commit"] == run["candidate_sha"]
 
-    follow_up = tool(source, {"plan": {
-        **plan, "title": "Check order formatting", "goal": "Verify order labels after the totals change."
-    }})["result"]
-    assert follow_up["id"] != draft["id"] and follow_up["state"] == "planning"
     composer.get_by_role("button", name="Plan", exact=True).click()
+    panel.get_by_role("button", name="New draft", exact=True).click()
+    panel.get_by_role("textbox", name="Title", exact=True).fill("Manual shipping draft")
+    panel.get_by_role("textbox", name="Brief", exact=True).fill("Keep shipping labels concise.")
+    expect(panel.get_by_text("Run settings", exact=True)).to_be_visible()
+    expect(panel.get_by_text("Output", exact=True)).to_be_hidden()
+    panel.get_by_role("button", name="Save draft", exact=True).click()
+    expect(panel.get_by_role("heading", name="Manual shipping draft")).to_be_visible()
+    panel.get_by_role("button", name="All drafts", exact=True).click()
+    expect(panel.get_by_role("button", name="Manual shipping draft", exact=True)).to_be_visible()
+    panel.get_by_role("button", name="Check order formatting", exact=True).click()
     expect(panel.get_by_role("heading", name="Check order formatting")).to_be_visible()
     panel.get_by_role("button", name="Queue", exact=True).click()
     def check_returned():
@@ -827,7 +852,7 @@ asyncio.run(main())
     expect(board.get_by_role("heading", name="Orbit sample", exact=True)).to_be_visible()
     expect(board.get_by_role("link", name=plan["title"], exact=True)).to_be_visible()
     screenshot(page, output / "orbit-factory-board.png")
-    print("Orbit selector, editable plan, native rail, mobile approval, Control status, and automatic second Send off passed.")
+    print("Orbit selector, two isolated drafts, manual draft creation, mobile draft selection, Control, and automatic queue passed.")
 
 
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,

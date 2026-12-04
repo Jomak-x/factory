@@ -169,7 +169,7 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(follow_up["parent_project_id"], staged["id"])
         self.assertIsNone(follow_up["approved_revision"])
 
-    def test_orbit_tool_edits_only_the_current_owned_unapproved_draft(self):
+    def test_orbit_tool_scopes_multiple_drafts_and_edits_only_the_target_revision(self):
         orbit = "/v1/extensions/factory-orbit/conv_first/draft"
         chat = "/v1/extensions/factory-chat/conv_first"
         headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
@@ -194,27 +194,72 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(agent({}).status_code, 403)
         self.client.cookies.set("actor", OWNER)
         self.assertEqual(agent({"action": "send"}).status_code, 422)
-        first = agent({"plan": plan})
+        request_id = "aaaaaaaaaaaaaaaa"
+        first = agent({"plan": plan, "request_id": request_id})
         self.assertEqual(first.status_code, 200, first.text)
         project = first.json()["id"]
-        self.assertEqual(agent({"plan": plan}).status_code, 409)
-        self.assertEqual(self.client.post(chat, headers=owner_browser, json={
+        self.assertEqual(agent({"plan": plan, "request_id": request_id}).json(), first.json())
+        self.assertEqual(agent({"plan": {**plan, "goal": "A different request"}, "request_id": request_id}).status_code, 409)
+        second = agent({"plan": plan}).json()["id"]
+        self.assertNotEqual(second, project)
+        browser = self.client.post(chat, headers=owner_browser, json={
             "action": "stage", "plan": {**plan, "mode": "pr"}
-        }).status_code, 409)
-        self.assertEqual(agent({}).json()["drafts"][0]["revision"], 1)
+        })
+        self.assertEqual(browser.status_code, 200, browser.text)
+        third = browser.json()["draft_receipt"]["id"]
+        self.assertEqual({draft["id"] for draft in agent({}).json()["drafts"]}, {project, second, third})
+        self.assertEqual([draft["id"] for draft in agent({"project_id": project}).json()["drafts"]], [project])
+
+        other = self.client.post("/v1/extensions/factory-chat/" + "d" * 32, headers=owner_browser, json={
+            "action": "stage", "plan": {**plan, "mode": "pr"}
+        }).json()["draft_receipt"]["id"]
+        self.assertEqual(agent({"project_id": other}).status_code, 404)
+        self.assertEqual(agent({"project_id": other, "revision": 1, "plan": plan}).status_code, 404)
+        self.assertEqual(agent({"plan": plan, "project_id": project}).status_code, 422)
 
         updated = {"plan": {**plan, "goal": "Keep positive and empty cases"}, "project_id": project, "revision": 1}
         self.assertEqual(agent(updated).json()["revision"], 2)
         self.assertEqual(agent(updated).status_code, 409)
-        before = self.client.post(chat, headers=owner_browser, json={"action": "state"}).json()["projects"][0]
+        self.assertEqual(agent({"project_id": second}).json()["drafts"][0]["revision"], 1)
+        before = next(item for item in self.client.post(
+            chat, headers=owner_browser, json={"action": "state"}
+        ).json()["projects"] if item["id"] == project)
         self.assertIsNone(before["tasks"][0]["run"])
         sent = self.client.post(chat, headers=owner_browser, json={
             "action": "send", "project_id": project, "revision": 2
         })
         self.assertEqual(sent.status_code, 200, sent.text)
-        self.assertEqual(sent.json()["projects"][0]["approved_revision"], 2)
+        accepted = next(item for item in sent.json()["projects"] if item["id"] == project)
+        self.assertEqual(accepted["approved_revision"], 2)
         self.assertEqual(agent({**updated, "revision": 2}).status_code, 409)
-        self.assertEqual(agent({}).json(), {"drafts": []})
+        self.assertEqual(agent({"project_id": project}).status_code, 404)
+        self.assertEqual(agent({"plan": plan, "request_id": request_id}).json()["state"], "active")
+        self.assertEqual({draft["id"] for draft in agent({}).json()["drafts"]}, {second, third})
+
+    def test_orbit_tool_defaults_to_one_pr_and_uses_deliberate_stacks(self):
+        orbit = "/v1/extensions/factory-orbit/conv_first/draft"
+        headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        tasks = [
+            {"key": "totals", "title": "Check totals", "description": "Cover empty totals."},
+            {"key": "names", "title": "Check names", "description": "Cover empty names.", "depends": ["totals"]},
+        ]
+        plan = {"title": "Fix order details", "goal": "Preserve valid order details", "tasks": tasks[:1]}
+
+        def agent(**body):
+            return self.client.post(orbit, headers=headers, json=body)
+
+        plain = agent(plan=plan).json()["id"]
+        stacked_plan = {**plan, "tasks": tasks}
+        self.assertEqual(agent(plan=stacked_plan).status_code, 422)
+        stacked = agent(plan=stacked_plan, stack=True)
+        self.assertEqual(stacked.status_code, 200, stacked.text)
+        project_id = stacked.json()["id"]
+        self.assertEqual(agent(plan=stacked_plan, project_id=plain, revision=1).status_code, 422)
+        self.assertEqual(agent(plan=stacked_plan, project_id=plain, revision=1, stack=True).status_code, 422)
+        self.assertEqual(agent(plan=stacked_plan, project_id=project_id, revision=1).status_code, 200)
+        drafts = {item["id"]: item for item in agent().json()["drafts"]}
+        self.assertEqual((drafts[plain]["mode"], drafts[plain]["stack"], drafts[plain]["revision"]), ("pr", 0, 1))
+        self.assertEqual((drafts[project_id]["mode"], drafts[project_id]["stack"]), ("pr", 1))
 
     def test_same_orbit_chat_holds_one_send_off_while_another_starts(self):
         orbit = "/v1/extensions/factory-orbit/conv_first/draft"

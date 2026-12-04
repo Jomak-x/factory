@@ -314,8 +314,7 @@ class Controller:
         self.validate_mode(mode, stack, tasks)
         return {**payload, "tasks": tasks, "profile": profile, "max_tasks": max_tasks, "model_accounts": model_accounts}
 
-    def create(self, payload, source_session=None, *, snapshot=None, parent_id=None, request_id=None,
-               exclusive_draft=False):
+    def create(self, payload, source_session=None, *, snapshot=None, parent_id=None, request_id=None):
         payload = self.prepare_plan(payload)
         project_id = uuid4().hex[:12]
         intent = hashlib.sha256(json.dumps(
@@ -332,11 +331,6 @@ class Controller:
                         raise Conflict("This request ID already belongs to an existing plan. Reload or start a new draft.")
                     return {"id": previous["id"], "revision": previous["revision"],
                             "url": f"/?project={previous['id']}"}
-            if exclusive_draft and db.execute(
-                "SELECT 1 FROM projects WHERE source_session=? AND approved_revision IS NULL AND status='planning'",
-                (source_session,),
-            ).fetchone():
-                raise Conflict("A draft already exists in this Orbit chat. Read its latest revision before editing.")
             if snapshot and snapshot.get("base_sha"):
                 self.retain_plan_base(project_id, 1, snapshot["base_sha"])
             db.execute("""
@@ -1688,7 +1682,7 @@ class Controller:
                     self.update(run, "session", "Opened a native Omnigent worker session",
                                 fields={"session_url": url}, url=url,
                                 round=run["round"], attempt=run["attempt"], stage_project=stage_project,
-                                role="builder", stage="build")
+                                role="builder", stage="build", model=account.model if account else None)
 
                 try:
                     options = {"account": account} if account else {}
@@ -1846,7 +1840,8 @@ class Controller:
                 ) + json_dump(evidence)
                 def on_session(url):
                     self.update(run, "session", "Opened a read-only Omnigent reviewer session",
-                                url=url, role="reviewer", stage="review", round=run["round"], attempt=run["attempt"])
+                                url=url, role="reviewer", stage="review", model=account.model,
+                                round=run["round"], attempt=run["attempt"])
 
                 options = {"account": account, "on_session": on_session} if account else {}
                 if account and project["source_session"]:

@@ -152,12 +152,10 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
         sources = dict.fromkeys(source for source in candidates if isinstance(source, str) and CHAT_ID.fullmatch(source))
         return [source for source in sources if owns_chat(actor, source)]
 
-    async def forward(method, path, body=None, *, timeout=12, actor=None, orbit=False):
+    async def forward(method, path, body=None, *, timeout=12, actor=None):
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if actor is not None:
             headers["X-Factory-Actor"] = actor
-        if orbit:
-            headers["X-Factory-Orbit"] = "1"
         try:
             async with httpx.AsyncClient(
                 base_url=settings.factory_origin,
@@ -232,10 +230,7 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
         timeout = 45 if body.get("action") in ("stage", "follow_up", "stage_task") else 12
         if body.get("action") == "account_resume":
             timeout = 150
-        orbit = (not board and body.get("action") in {"stage", "follow_up"} and owns_orbit is not None
-                 and await asyncio.to_thread(owns_orbit, actor, chat_id))
-        return await forward("POST", f"/api/factory-chat/{chat_id}{suffix}", body, timeout=timeout, actor=actor,
-                             orbit=orbit)
+        return await forward("POST", f"/api/factory-chat/{chat_id}{suffix}", body, timeout=timeout, actor=actor)
 
     if owns_orbit is not None:
         @router.post("/extensions/factory-orbit/{chat_id}/draft", include_in_schema=False)

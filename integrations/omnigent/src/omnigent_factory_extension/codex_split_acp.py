@@ -15,8 +15,9 @@ from uuid import uuid4
 from acp import run_agent
 from acp.exceptions import RequestError
 from acp.schema import (
-    AgentCapabilities, AgentMessageChunk, Implementation, InitializeResponse,
-    NewSessionResponse, PromptResponse, TextContentBlock, ToolCallProgress, ToolCallStart, Usage,
+    AgentCapabilities, AgentMessageChunk, ConfigOptionUpdate, Implementation, InitializeResponse,
+    NewSessionResponse, PromptResponse, SessionConfigOptionSelect, SessionConfigSelectOption,
+    TextContentBlock, ToolCallProgress, ToolCallStart, Usage,
 )
 from .codex_credentials import (
     CODEX_BINARY, CREDENTIALS_DIRECTORY, FILE_STORE_CONFIG, CodexCredentialsBusy,
@@ -214,6 +215,11 @@ class FactoryCodexAgent:
         await self.connection.session_update(self.session_id, AgentMessageChunk(
             session_update="agent_message_chunk", content=TextContentBlock(type="text", text=result.text),
         ))
+        if result.model is not None:
+            await self.connection.session_update(self.session_id, ConfigOptionUpdate(config_options=[
+                SessionConfigOptionSelect(id="model", category="model", name="Model", current_value=result.model,
+                                          options=[SessionConfigSelectOption(value=result.model, name=result.model)]),
+            ]))
         usage = None
         if {"input_tokens", "output_tokens", "total_tokens"} <= result.usage.keys():
             usage = Usage(input_tokens=result.usage["input_tokens"], output_tokens=result.usage["output_tokens"],

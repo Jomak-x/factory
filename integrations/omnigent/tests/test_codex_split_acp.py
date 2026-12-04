@@ -17,7 +17,9 @@ if RequestError:
         CODEX_BINARY, FILE_STORE_CONFIG, CodexCredentialsBusy, credential_store_lease,
     )
     from omnigent_factory_extension.codex_split_acp import Binding, FactoryCodexAgent
-    from omnigent_factory_extension.codex_split_appserver import CodexAccountExpectation, CodexAccountPreflightFailed
+    from omnigent_factory_extension.codex_split_appserver import (
+        CodexAccountExpectation, CodexAccountPreflightFailed, CodexTurnResult,
+    )
     from omnigent_factory_extension.codex_split_pause import read_account_pause
 
 
@@ -52,7 +54,9 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(text, self.prompt)
             on_event(SimpleNamespace(item_id="tool-1", kind="commandExecution",
                                      event="completed", status="completed"))
-            return SimpleNamespace(text='{"message":"done"}', usage=dict(input_tokens=7, output_tokens=4, total_tokens=11))
+            return CodexTurnResult("thread", "turn", '{"message":"done"}',
+                                   dict(input_tokens=7, output_tokens=4, total_tokens=11), (),
+                                   model="confirmed-model")
 
         self.client.turn.side_effect = complete
         result = await self.agent.prompt(self.session, self.text(self.prompt))
@@ -60,8 +64,10 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client_factory.call_args.args[1], f"factory-{'d' * 32}")
         updates = [entry.args[1] for entry in self.connection.session_update.await_args_list]
         self.assertEqual([update.session_update for update in updates],
-                         ["tool_call", "tool_call_update", "agent_message_chunk"])
-        self.assertEqual(updates[-1].content.text, '{"message":"done"}')
+                         ["tool_call", "tool_call_update", "agent_message_chunk", "config_option_update"])
+        self.assertEqual(updates[-2].content.text, '{"message":"done"}')
+        model, = updates[-1].config_options
+        self.assertEqual(model.current_value, "confirmed-model")
         with self.assertRaises(RequestError):
             await self.agent.prompt(self.session, self.text(self.prompt))
         self.process.assert_called_once()
@@ -180,7 +186,7 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
                 return False
 
             self.client.__exit__.side_effect = check_locked
-            self.client.turn.return_value = SimpleNamespace(text="fixture result", usage={})
+            self.client.turn.return_value = CodexTurnResult("thread", "turn", "fixture result", {}, ())
             with patch.multiple(
                 "omnigent_factory_extension.codex_split_acp",
                 CONTROL=directory, CREDENTIALS_DIRECTORY=store,

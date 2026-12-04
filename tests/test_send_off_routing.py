@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from factory import demo
 from factory.accounts import AccountRoutes
-from factory.app import make_app
+from factory.app import Project, make_app
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.omnigent_runner import OmnigentRunner
@@ -166,6 +166,22 @@ class RoutingTests(unittest.TestCase):
         self.assert_state(run_id, "needs_you")
         self.assertEqual(self.engine.detail(run_id)["run"]["repair_attempt"], 0)
 
+    def test_chat_receipt_keeps_the_worker_model_after_newer_events(self):
+        run_id = self.send()
+        with self.engine.connect(True) as db:
+            self.engine.event(db, run_id, "session", "Worker started", url="/c/worker-one",
+                              role="builder", model="fixture-builder", round=0, attempt=1)
+            self.engine.event(db, run_id, "session", "Reviewer started", url="/c/worker-two",
+                              role="reviewer", model="fixture-reviewer", round=0, attempt=1)
+            for _ in range(9):
+                self.engine.event(db, run_id, "note", "Later activity")
+        project, = ChatFactory(self.engine, "conv_test").state()["projects"]
+        events = project["tasks"][0]["run"]["events"]
+        self.assertEqual([event["data"] for event in events if event["kind"] == "session"], [
+            {"role": "builder", "url": "/c/worker-one", "model": "fixture-builder", "round": 0, "attempt": 1},
+            {"role": "reviewer", "url": "/c/worker-two", "model": "fixture-reviewer", "round": 0, "attempt": 1},
+        ])
+
     def test_non_reproducible_failure_stops_before_repair(self):
         run_id = self.send()
         for _ in range(3):
@@ -313,6 +329,36 @@ class RoutingTests(unittest.TestCase):
             revision["revision"] = 2
             self.assertEqual(client.post(path, json={"action": "queue", **revision}).status_code, 200)
             self.assertEqual(client.post(f"{path}/orbit-draft", json={**revision, "plan": plan}).status_code, 409)
+
+    def test_orbit_drafts_keep_independent_revisions_and_retry_ids(self):
+        chat = ChatFactory(self.engine, "conv_many_drafts")
+        plan = Project(title="Totals", goal="Fix missing totals", mode="pr", tasks=[demo.TASKS[0]]).model_dump()
+        with ThreadPoolExecutor(max_workers=4) as requests:
+            same = [requests.submit(chat.stage, plan, request_id="a" * 16) for _ in range(2)]
+            independent = [requests.submit(chat.stage, {**plan, "title": f"Totals {index}"},
+                                           request_id=f"{index + 1:016x}") for index in range(11)]
+            first, repeated = (request.result() for request in same)
+            others = [request.result() for request in independent]
+        self.assertEqual(first, repeated)
+        self.assertEqual(len(chat.editable_drafts()), 12)
+        second = others[0]
+        with ThreadPoolExecutor(max_workers=3) as requests:
+            changes = [
+                requests.submit(chat.stage, {**plan, "goal": goal}, draft["id"], 1)
+                for draft, goal in ((first, "Cover zero totals"), (first, "Cover empty totals"),
+                                    (second, "Cover positive totals"))
+            ]
+            self.assertEqual(changes[2].result()["revision"], 2)
+            conflicts = 0
+            for change in changes[:2]:
+                try:
+                    self.assertEqual(change.result()["revision"], 2)
+                except Conflict:
+                    conflicts += 1
+        self.assertEqual(conflicts, 1)
+        self.assertEqual(chat.editable_drafts(first["id"])[0]["revision"], 2)
+        self.assertEqual(chat.editable_drafts(second["id"])[0]["goal"], "Cover positive totals")
+        self.assertEqual(chat.editable_drafts(others[1]["id"])[0]["revision"], 1)
 
     def test_model_choice_is_exact_and_rejects_paid_and_unknown_routes(self):
         for route in ("paid", "missing"):

@@ -79,8 +79,7 @@ class ChatFactory:
                 raise KeyError("Run is not in this plan")
         return project
 
-    def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False,
-              exclusive_draft=False):
+    def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False):
         if project_id:
             project = self.project(project_id)
             if follow_up and project["approved_revision"] is None:
@@ -92,14 +91,17 @@ class ChatFactory:
         if project_id and not follow_up:
             return self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot)
         return self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
-                               request_id=request_id, exclusive_draft=exclusive_draft)
+                               request_id=request_id)
 
-    def editable_drafts(self):
+    def editable_drafts(self, project_id=None):
         with self.svc.connect() as db:
             rows = db.execute("""SELECT id, revision, title, goal, mode, stack, profile, tasks
                 FROM projects WHERE source_session=? AND approved_revision IS NULL AND status='planning'
-                ORDER BY rowid DESC LIMIT 10""", (self.chat_id,))
-            return [decode(row, "tasks") for row in rows]
+                AND (? IS NULL OR id=?) ORDER BY rowid DESC""", (self.chat_id, project_id, project_id))
+            drafts = [decode(row, "tasks") for row in rows]
+        if project_id and not drafts:
+            raise KeyError("Editable draft not found in this chat")
+        return drafts
 
     def control_status(self):
         with self.svc.connect() as db:

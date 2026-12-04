@@ -61,10 +61,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..a0abc0e
+index 0000000..8b3bc6e
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1374 @@
+@@ -0,0 +1,1379 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -81,6 +81,7 @@ index 0000000..a0abc0e
 +  useContext,
 +  useEffect,
 +  useLayoutEffect,
++  useMemo,
 +  useRef,
 +  useState,
 +  type FormEvent,
@@ -101,11 +102,11 @@ index 0000000..a0abc0e
 +} from "@/components/ui/select";
 +import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 +import { Link, useSearchParams } from "@/lib/routing";
-+import type { OrbitComposerMode } from "@/lib/messageQueue";
++import type { OrbitComposerContext, OrbitComposerMode } from "@/lib/messageQueue";
 +import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
 +import { useFactoryWorkspaceRail } from "@/shell/FactoryWorkspaceRail";
 +import {
-+  OrbitJobHeader, OrbitPlanPreview, OrbitTabs, OrbitTaskPicker, OrbitWorkList, orbitRuns, orbitTabFor, type OrbitTab,
++  OrbitDraftList, OrbitJobHeader, OrbitPlanPreview, OrbitTabs, OrbitTaskPicker, OrbitWorkList, orbitRuns, orbitTabFor, type OrbitTab,
 +} from "./OrbitCockpit";
 +import { FactoryMobileDrawer } from "./FactoryMobileDrawer";
 +
@@ -161,7 +162,7 @@ index 0000000..a0abc0e
 +  unavailable?: string;
 +  refreshFailed: boolean;
 +  retryState: () => void;
-+  mode: OrbitComposerMode;
++  orbitContext: OrbitComposerContext;
 +  switchMode: (mode: OrbitComposerMode) => void;
 +  openSendOffs: () => void;
 +}
@@ -176,9 +177,9 @@ index 0000000..a0abc0e
 +
 +const ChatActivityContext = createContext<ChatActivity | null>(null);
 +
-+export function useOrbitComposerMode() {
++export function useOrbitComposerContext() {
 +  const activity = useContext(ChatActivityContext);
-+  return activity?.orbit ? activity.mode : undefined;
++  return activity?.orbit ? activity.orbitContext : undefined;
 +}
 +
 +function OrbitChatControls({ activity, onDiscuss }: {
@@ -186,7 +187,8 @@ index 0000000..a0abc0e
 +  onDiscuss: (receipt: string) => boolean;
 +}) {
 +  const client = useQueryClient();
-+  const { chatId, open, openSendOffs, projects, refreshFailed, mode, switchMode } = activity;
++  const { chatId, open, openSendOffs, projects, refreshFailed, orbitContext, switchMode } = activity;
++  const { mode } = orbitContext;
 +  const returned = refreshFailed ? [] : projects.flatMap((project) =>
 +    orbitRuns(project).filter((run) =>
 +      ["draft", "ready_to_publish"].includes(run.state) || needsRunDecision(run),
@@ -604,7 +606,10 @@ index 0000000..a0abc0e
 +  const savedProfile = draft ? project?.chat_snapshot?.approval_preview : project?.approved_profile;
 +  const error = command.error ?? state.error;
 +  const sendOffs = projects.filter((entry) => entry.mode !== "plan" || entry.approved_revision === null);
-+  const orbitDraft = sendOffs.find((entry) => entry.approved_revision === null);
++  const drafts = sendOffs.filter((entry) => entry.approved_revision === null);
++  const orbitDraft = inspecting && project?.approved_revision === null ? project : undefined;
++  const draftId = state.isError || orbitMode !== "plan" ? undefined : orbitDraft?.id;
++  const orbitContext = useMemo(() => ({ mode: orbitMode, draftId }), [orbitMode, draftId]);
 +  const hasRail = orbit && !!supported && !!chatId;
 +  useLayoutEffect(() => registerRail?.(hasRail), [hasRail, registerRail]);
 +  const railOpenedForRoute = useRef<string | undefined>(undefined);
@@ -757,9 +762,15 @@ index 0000000..a0abc0e
 +    if (rail) openRail?.();
 +  }
 +
-+  function inspectOrbit(id: string, nextRun?: string) {
++  function inspectOrbit(id: string, nextRun?: string, tab?: OrbitTab) {
 +    chooseProject(id, nextRun);
++    if (tab) setOrbitTab(tab);
 +    setInspecting(true);
++  }
++
++  function inspectDraft(id: string) {
++    setOrbitMode("plan");
++    inspectOrbit(id, undefined, "draft");
 +  }
 +
 +  function editProject(current: ChatProject, followUp = false) {
@@ -837,13 +848,12 @@ index 0000000..a0abc0e
 +          : { action: "stage", plan: normalized, request_id: requestId };
 +    command.mutate(action, {
 +      onSuccess: (next) => {
-+        const nextProject =
-+          !followUp && projectId
-+            ? next?.projects.find(({ id }) => id === projectId)
-+            : next?.projects[0];
-+        if (!nextProject) return;
-+        if (sameInteraction(started) && !orbit) chooseProject(nextProject.id);
-+        else setEditing((current) => current?.requestId === requestId ? null : current);
++        const savedId = next?.draft_receipt?.id ??
++          (!followUp && projectId ? projectId : !orbit ? next?.projects[0]?.id : undefined);
++        setEditing((current) => current?.requestId === requestId ? null : current);
++        if (!savedId || !sameInteraction(started)) return;
++        if (orbit) inspectDraft(savedId);
++        else chooseProject(savedId);
 +      },
 +    });
 +  }
@@ -1274,7 +1284,7 @@ index 0000000..a0abc0e
 +    supported.model_accounts?.includes(id),
 +  ) ?? [];
 +  const orbitDetail = inspecting && project && project.approved_revision !== null ? project : undefined;
-+  const visibleTab = orbitDetail ? orbitTabFor(orbitDetail) : orbitTab;
++  const visibleTab = orbitDetail ? orbitTabFor(orbitDetail) : orbitDraft ? "draft" : orbitTab;
 +  const orbitBody = orbit && chatId && (
 +    <section ref={formSurface} data-testid="factory-orbit-cockpit"
 +      aria-label="Send off cockpit" className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-card">
@@ -1307,7 +1317,7 @@ index 0000000..a0abc0e
 +                  </div>
 +                )}
 +              </>
-+            ) : orbitTab === "draft" ? (
++            ) : visibleTab === "draft" ? (
 +              editing ? (
 +                <form id="factory-chat-plan-form" onSubmit={savePlan}>
 +                  <FactoryPlanEditor chatId={chatId} plan={editing.plan} demo={demo} orbit
@@ -1315,20 +1325,15 @@ index 0000000..a0abc0e
 +                    setPlan={(plan) => setEditing({ ...editing, plan, requestId: crypto.randomUUID() })} />
 +                </form>
 +              ) : orbitDraft ? (
-+                <OrbitPlanPreview project={orbitDraft} accounts={accounts} demo={demo} />
++                <OrbitPlanPreview project={orbitDraft} back={() => chooseOrbitTab("draft")} />
 +              ) : (
-+                <div className="rounded-lg border border-border bg-muted/40 p-4">
-+                  <h3 className="text-sm font-medium">Plan your next Send off</h3>
-+                  <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-+                    Draft with your agent in Plan mode or write the brief here.
-+                  </p>
-+                  <Button type="button" variant="outline" size="sm" className="mt-3" onClick={newPlan}>
-+                    <FileTextIcon className="size-4" strokeWidth={1.6} /> Write a plan
-+                  </Button>
-+                </div>
++                <OrbitDraftList drafts={drafts} onOpen={inspectDraft} onNew={() => {
++                  setOrbitMode("plan");
++                  newPlan();
++                }} />
 +              )
 +            ) : (
-+              <OrbitWorkList projects={sendOffs} tab={orbitTab} onOpen={inspectOrbit} chatId={demo ? undefined : chatId} />
++              <OrbitWorkList projects={sendOffs} tab={visibleTab} onOpen={inspectOrbit} chatId={demo ? undefined : chatId} />
 +            )}
 +          </FactoryChatEditorBody>
 +          {error && <p role="alert" className="border-t border-border px-4 py-2 text-sm text-destructive wrap-anywhere">{error.message}</p>}
@@ -1354,7 +1359,7 @@ index 0000000..a0abc0e
 +                )}
 +              </footer>
 +            )
-+          ) : orbitTab === "draft" && (editing || orbitDraft) && (
++          ) : visibleTab === "draft" && (editing || orbitDraft) && (
 +            <footer className="flex flex-wrap items-center gap-2 border-t border-border p-3">
 +              {editing ? (
 +                <>
@@ -1382,7 +1387,7 @@ index 0000000..a0abc0e
 +
 +  const activity: ChatActivity | null = supported && chatId ? {
 +    chatId, orbit, demo, open: panelOpen, show, project, projects: supported.projects, run, unavailable,
-+    mode: orbitMode,
++    orbitContext,
 +    switchMode: (mode) => {
 +      setOrbitMode(mode);
 +      showOrbit(mode === "plan" ? "draft" : "flight");
@@ -1441,10 +1446,10 @@ index 0000000..a0abc0e
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..81d6242
+index 0000000..fa5b591
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,599 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1578,6 +1583,7 @@ index 0000000..81d6242
 +  demo,
 +  draftIssue,
 +  onReview,
++  cockpit = false,
 +}: {
 +  run: FactoryRun;
 +  projectId: string;
@@ -1585,30 +1591,35 @@ index 0000000..81d6242
 +  demo: boolean;
 +  draftIssue: DraftIssue;
 +  onReview?: () => void;
++  cockpit?: boolean;
 +}) {
 +  const client = useQueryClient();
 +  const openGithub = useOpenGithubTab();
 +  const attach = useAttachSessionPullRequest(chatId);
 +  const reviewPath = nativeSessionPath(run.review_session_id ?? run.pr?.review_session_id);
 +  const prUrl = githubDraftUrl(run);
-+  const reviewable = !draftIssue && run.state === "draft" && hasVerifiedDraft(run);
++  const expectedState =
++    run.state === "draft" ? "OPEN" : cockpit && run.state === "merged" ? "MERGED" : null;
++  const reviewable = !draftIssue && expectedState !== null && hasVerifiedDraft(run);
 +  // Invalidate pending navigation if its rendered owner/selection changes or unmounts.
 +  const selection = useRef<object | null>(null);
 +  useLayoutEffect(() => {
 +    selection.current = {};
 +    return () => { selection.current = null; };
-+  }, [chatId, projectId, run.id, run.base_sha, run.candidate_sha, prUrl]);
++  }, [chatId, projectId, run.id, run.base_sha, run.candidate_sha, prUrl, expectedState]);
 +
 +  function stillReviewable(target: object | null) {
 +    if (!target || target !== selection.current || !prUrl || useChatStore.getState().conversationId !== chatId)
 +      return false;
-+    return run.state === "draft" && !!currentFactoryReceipt(client, chatId, projectId, run);
++    return reviewable && !!currentFactoryReceipt(client, chatId, projectId, run);
 +  }
 +  const review = useMutation({
 +    mutationKey: ["factory-native-review", chatId, run.id, run.candidate_sha, run.base_sha],
 +    mutationFn: async (target: object | null) => {
 +      if (!prUrl || !stillReviewable(target))
-+        throw new FactoryReviewRevisionError("This draft has no current Factory evidence.");
++        throw new FactoryReviewRevisionError(
++          cockpit ? "This PR has no current Factory evidence." : "This draft has no current Factory evidence.",
++        );
 +      // Both requests use the signed-in chat owner's native session permissions.
 +      const linked = (await attach.mutateAsync(prUrl)) ?? prUrl;
 +      if (linked.toLowerCase() !== prUrl.toLowerCase()) {
@@ -1636,18 +1647,21 @@ index 0000000..81d6242
 +      if ((client.getQueryState(key)?.dataUpdatedAt ?? 0) < started)
 +        client.setQueryData(key, info, { updatedAt: started });
 +      const state = prState(pr.state);
-+      if (state !== "OPEN") {
++      if (state !== expectedState) {
 +        throw new FactoryReviewRevisionError(
 +          state === "CLOSED" ? "The pull request is closed." :
 +          state === "MERGED" ? "The pull request is merged." :
++          expectedState === "MERGED" ? "The connected GitHub host could not confirm the merge." :
 +          "The connected GitHub host could not confirm an open pull request.",
 +        );
 +      }
-+      if (pr.is_draft === false) {
++      if (expectedState === "OPEN" && pr.is_draft === false) {
 +        throw new FactoryReviewRevisionError("The pull request is marked ready for review.");
 +      }
 +      if (!pr.head_sha || (run.base_sha && !pr.base_sha)) {
-+        throw new FactoryReviewRevisionError("The connected GitHub host could not confirm the draft commit.");
++        throw new FactoryReviewRevisionError(expectedState === "MERGED"
++          ? "The connected GitHub host could not confirm the merged commit."
++          : "The connected GitHub host could not confirm the draft commit.");
 +      }
 +      if (pr.head_sha !== run.candidate_sha || (run.base_sha && pr.base_sha !== run.base_sha)) {
 +        throw new FactoryReviewRevisionError(
@@ -1660,9 +1674,15 @@ index 0000000..81d6242
 +      return linked;
 +    },
 +  });
-+  if (demo || !prUrl) return null;
++  if (demo || !prUrl) {
++    return cockpit && run.pr ? (
++      <p className="text-sm text-muted-foreground">
++        {demo ? "This demo run has no GitHub pull request." : "No GitHub pull request is linked."}
++      </p>
++    ) : null;
++  }
 +  const otherReview =
-+    reviewable &&
++    expectedState === "OPEN" && reviewable &&
 +    reviewPath &&
 +    reviewPath !== nativeSessionPath(chatId) &&
 +    (!openGithub || (review.isError && !(review.error instanceof FactoryReviewRevisionError)))
@@ -1674,20 +1694,20 @@ index 0000000..81d6242
 +        <Button
 +          type="button"
 +          size="sm"
-+          variant="outline"
++          variant={cockpit ? "default" : "outline"}
 +          loading={review.isPending}
 +          onClick={() =>
 +            review.mutate(selection.current, {
 +              onSuccess: (url, target) => {
 +                if (!stillReviewable(target)) return;
 +                openGithub(url);
-+                onReview?.();
++                if (!cockpit) onReview?.();
 +              },
 +            })
 +          }
 +        >
 +          <GitPullRequestIcon className="size-3.5" />
-+          Open review
++          {cockpit ? "Open PR" : "Open review"}
 +        </Button>
 +      )}
 +      {otherReview && (
@@ -1702,7 +1722,7 @@ index 0000000..81d6242
 +      )}
 +      <Button asChild size="sm" variant="ghost">
 +        <a href={prUrl} target="_blank" rel="noreferrer">
-+          GitHub <ArrowUpRightIcon className="size-3.5" />
++          {cockpit ? "View on GitHub" : "GitHub"} <ArrowUpRightIcon className="size-3.5" />
 +        </a>
 +      </Button>
 +      {review.isError && (
@@ -1714,8 +1734,14 @@ index 0000000..81d6242
 +  );
 +}
 +
-+export type AnswerDraft = { questionId: string; answer: string };
-+export type CheckpointDraft = { checkpoint: string; draft: AccountDraft };
++export interface AnswerDraft {
++  questionId: string;
++  answer: string;
++}
++export interface CheckpointDraft {
++  checkpoint: string;
++  draft: AccountDraft;
++}
 +
 +export function FactoryChatRun({
 +  run,
@@ -1793,6 +1819,7 @@ index 0000000..81d6242
 +  );
 +  const checks = candidate?.data?.candidate ?? [];
 +  const publication = !demo || cockpit ? publicationForCandidate(run) : undefined;
++  const CandidateReview = cockpit ? "section" : "details";
 +  const merged = run.state === "merged";
 +  const ci = run.pr?.ci;
 +  const ciLabel =
@@ -1802,6 +1829,28 @@ index 0000000..81d6242
 +        : (ci?.conclusion ?? ci?.status)
 +      : null;
 +
++  const prDetails = run.pr && (
++    <p className="text-sm text-muted-foreground">
++      {demo && !merged
++        ? "Fixture draft"
++        : `${merged ? "PR" : "Draft PR"}${run.pr.number ? ` #${run.pr.number}` : ""}`}
++      {!demo && run.pr.author_login ? ` · By ${run.pr.author_login}` : ""}
++      {ciLabel ? ` · CI ${ciLabel.replaceAll("_", " ")}` : ""}
++      {ciLabel && run.pr.ci_checks?.map(check => ` · ${check.name} (${check.state})`).join("")}
++    </p>
++  );
++  const reviewLink = (
++    <FactoryReviewLink
++      run={run}
++      projectId={projectId}
++      chatId={chatId}
++      demo={demo}
++      draftIssue={draftIssue}
++      onReview={onReview}
++      cockpit={cockpit}
++    />
++  );
++
 +  return (
 +    <li className="space-y-2 border-border/70 border-t py-3 first:border-t-0 first:pt-0">
 +      {!cockpit && <div className="flex items-start justify-between gap-3">
@@ -1810,6 +1859,15 @@ index 0000000..81d6242
 +          {factoryRunLabel(run, draftIssue)}
 +        </span>
 +      </div>}
++      {cockpit && run.pr && (
++        <div className="space-y-2">
++          {prDetails}
++          {reviewLink}
++        </div>
++      )}
++      {cockpit && !run.pr && run.state === "ready_to_publish" && (
++        <p className="text-sm text-muted-foreground">No pull request has been published.</p>
++      )}
 +      {attention?.kind === "question" && (
 +        <FactoryRunQuestion
 +          key={attention.data?.question_id}
@@ -1922,9 +1980,15 @@ index 0000000..81d6242
 +        </div>
 +      )}
 +      {publication && (
-+        <details key={JSON.stringify([publication.base_sha, publication.candidate_sha, publication.login])}
-+          className="min-w-0 space-y-2 rounded-lg border border-border p-2 text-sm">
-+          <summary className="w-fit cursor-pointer font-medium">Review diff</summary>
++        <CandidateReview
++          key={JSON.stringify([publication.base_sha, publication.candidate_sha, publication.login])}
++          className="min-w-0 space-y-2 rounded-lg border border-border p-2 text-sm"
++        >
++          {cockpit ? (
++            <h4 className="font-medium">Review candidate changes</h4>
++          ) : (
++            <summary className="w-fit cursor-pointer font-medium">Review diff</summary>
++          )}
 +          <p className="break-all text-muted-foreground">
 +            Base <code className="font-mono text-xs">{publication.base_sha}</code>
 +          </p>
@@ -1944,27 +2008,11 @@ index 0000000..81d6242
 +          {!demo && <Button type="button" size="sm" loading={busy} disabled={publishDisabled} onClick={onPublish}>
 +            Publish as {publication.login}
 +          </Button>}
-+        </details>
++        </CandidateReview>
 +      )}
-+      {run.pr && (
-+        <p className="text-sm text-muted-foreground">
-+          {demo && !merged
-+            ? "Fixture draft"
-+            : `${merged ? "PR" : "Draft PR"}${run.pr.number ? ` #${run.pr.number}` : ""}`}
-+          {!demo && run.pr.author_login ? ` · By ${run.pr.author_login}` : ""}
-+          {ciLabel ? ` · CI ${ciLabel.replaceAll("_", " ")}` : ""}
-+          {ciLabel && run.pr.ci_checks?.map(check => ` · ${check.name} (${check.state})`).join("")}
-+        </p>
-+      )}
++      {!cockpit && prDetails}
 +      <div className="flex flex-wrap items-center gap-1.5">
-+        <FactoryReviewLink
-+          run={run}
-+          projectId={projectId}
-+          chatId={chatId}
-+          demo={demo}
-+          draftIssue={draftIssue}
-+          onReview={onReview}
-+        />
++        {!cockpit && reviewLink}
 +        {["draft", "awaiting_ci"].includes(run.state) && !demo && (
 +          <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onSync}>
 +            Refresh CI
@@ -3129,10 +3177,10 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..38cf86c
+index 0000000..b52c0e1
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,635 @@
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -3149,7 +3197,14 @@ index 0000000..38cf86c
 +import { Textarea } from "@/components/ui/textarea";
 +import { useChatStore } from "@/store/chatStore";
 +
-+import type { ChatProject, FactoryAccount, FactoryProfile, PlanDraft, PlanTask, ProfilePreview } from "./factoryChatApi";
++import type {
++  ChatProject,
++  FactoryAccount,
++  FactoryProfile,
++  PlanDraft,
++  PlanTask,
++  ProfilePreview,
++} from "./factoryChatApi";
 +
 +export type PlanMode = "plan" | "pr" | "stack" | "auto";
 +
@@ -3235,10 +3290,15 @@ index 0000000..38cf86c
 +
 +export function ProfileDetails({ preview, tasks }: { preview: ProfilePreview; tasks: PlanTask[] }) {
 +  const keys = new Set(tasks.map((task) => task.key));
-+  const checks = preview.checks.filter((check) =>
-+    !keys.size || check.task_keys === null || check.task_keys.some((key) => keys.has(key)),
++  const checks = preview.checks.filter(
++    (check) =>
++      !keys.size || check.task_keys === null || check.task_keys.some((key) => keys.has(key)),
 +  );
-+  const checkLabel = { fixture: "Fixture checks", inherited: "Repository checks", selected: "Profile checks" };
++  const checkLabel = {
++    fixture: "Fixture checks",
++    inherited: "Repository checks",
++    selected: "Profile checks",
++  };
 +  const showTaskScopes = !keys.size && checks.some((check) => check.task_keys !== null);
 +  return (
 +    <dl className="min-w-0 space-y-2 text-sm wrap-anywhere">
@@ -3246,18 +3306,38 @@ index 0000000..38cf86c
 +        <dt className="font-medium">Role skills</dt>
 +        <dd className="text-muted-foreground">
 +          {preview.skills.length ? (
-+            <ul>{preview.skills.map((skill) => <li key={skill.name}>{skill.name} · {skill.roles.join(", ")}</li>)}</ul>
-+          ) : "No skills assigned."}
++            <ul>
++              {preview.skills.map((skill) => (
++                <li key={skill.name}>
++                  {skill.name} · {skill.roles.join(", ")}
++                </li>
++              ))}
++            </ul>
++          ) : (
++            "No skills assigned."
++          )}
 +        </dd>
 +      </div>
 +      <div>
-+        <dt className="font-medium">{checkLabel[preview.check_source]}{showTaskScopes && " by task"}</dt>
++        <dt className="font-medium">
++          {checkLabel[preview.check_source]}
++          {showTaskScopes && " by task"}
++        </dt>
 +        <dd className="text-muted-foreground">
 +          {checks.length ? (
-+            <ul>{checks.map((check, index) => (
-+              <li key={index}>{check.name} · {check.task_keys === null ? "all tasks" : check.task_keys.join(", ")}</li>
-+            ))}</ul>
-+          ) : preview.checks.length ? "No local checks match these tasks." : "No local checks configured."}
++            <ul>
++              {checks.map((check, index) => (
++                <li key={index}>
++                  {check.name} ·{" "}
++                  {check.task_keys === null ? "all tasks" : check.task_keys.join(", ")}
++                </li>
++              ))}
++            </ul>
++          ) : preview.checks.length ? (
++            "No local checks match these tasks."
++          ) : (
++            "No local checks configured."
++          )}
 +        </dd>
 +      </div>
 +    </dl>
@@ -3292,6 +3372,17 @@ index 0000000..38cf86c
 +  const mode = planMode(plan);
 +  const selectedAccounts = plan.model_accounts ?? (plan.model_account ? [plan.model_account] : []);
 +  const TaskSection = orbit ? "section" : "details";
++  const singlePullRequest = orbit && mode === "pr";
++  const singleTask = singlePullRequest && tasks.length === 1 ? tasks[0] : undefined;
++
++  function updateBrief(field: "title" | "goal", value: string) {
++    const taskField = field === "title" ? "title" : "description";
++    if (singleTask?.[taskField] === plan[field]) {
++      setPlan({ ...plan, [field]: value, tasks: [{ ...singleTask, [taskField]: value }] });
++    } else {
++      update(field, value);
++    }
++  }
 +  const updateTask = (editorId: string, patch: Partial<PlanTask>) => {
 +    const currentKey = tasks.find((task) => task.editorId === editorId)?.key;
 +    const nextKey = patch.key;
@@ -3342,6 +3433,81 @@ index 0000000..38cf86c
 +    ]);
 +  }
 +
++  const outputFields = (
++    <div className="space-y-1.5">
++      <label htmlFor={`${formId}-mode`} className="font-medium text-ui">
++        {orbit ? "Output" : "Mode"}
++      </label>
++      <Select value={mode} onValueChange={(next: PlanMode) => updateMode(next)} disabled={disabled}>
++        <SelectTrigger id={`${formId}-mode`} className="w-full max-md:h-10">
++          <SelectValue />
++        </SelectTrigger>
++        <SelectContent position="popper">
++          {Object.entries(MODE_LABEL).map(([key, label]) => (
++            <SelectItem key={key} value={key} disabled={orbit && key === "pr" && tasks.length > 1}>
++              {orbit && key === "pr"
++                ? "Draft PR"
++                : orbit && key === "stack"
++                  ? "Stacked PRs"
++                  : label}
++            </SelectItem>
++          ))}
++        </SelectContent>
++      </Select>
++      {orbit && tasks.length > 1 && (
++        <p className="text-xs text-muted-foreground">
++          A single PR uses one task. Remove extra tasks to switch.
++        </p>
++      )}
++      {mode === "auto" && (
++        <label className="flex min-h-8 items-center gap-2 text-sm">
++          <Checkbox
++            checked={plan.stack}
++            disabled={disabled}
++            onCheckedChange={(checked) => update("stack", checked === true)}
++          />
++          Stack dependent drafts
++        </label>
++      )}
++    </div>
++  );
++  const accountFields = (
++    <fieldset className="space-y-1.5 pt-1">
++      <legend className="font-medium text-ui">Model accounts</legend>
++      <div className="divide-y divide-border rounded-md border border-border">
++        {modelAccounts.map((account) => (
++          <label
++            key={account.id}
++            className="flex min-h-9 cursor-pointer items-center gap-2.5 px-2.5 text-sm hover:bg-muted/60"
++          >
++            <Checkbox
++              checked={selectedAccounts.includes(account.id)}
++              disabled={disabled}
++              onCheckedChange={(checked) => {
++                const next =
++                  checked === true
++                    ? [...selectedAccounts, account.id]
++                    : selectedAccounts.filter((id) => id !== account.id);
++                setPlan({
++                  ...plan,
++                  model_account: null,
++                  model_accounts: next.length ? next : null,
++                });
++              }}
++            />
++            <span className="min-w-0 flex-1 break-words">{account.label}</span>
++          </label>
++        ))}
++      </div>
++      <p className="text-xs text-muted-foreground">
++        {selectedAccounts.length > 1
++          ? "Factory routes worker roles across these accounts."
++          : selectedAccounts.length === 1
++            ? "Workers use this account."
++            : "Uses the project defaults."}
++      </p>
++    </fieldset>
++  );
 +  return (
 +    <div className="space-y-4">
 +      <label className="block space-y-1.5">
@@ -3353,37 +3519,43 @@ index 0000000..38cf86c
 +          disabled={disabled}
 +          className="max-md:h-10"
 +          placeholder="Name the work"
-+          onChange={(event) => update("title", event.target.value)}
++          onChange={(event) => updateBrief("title", event.target.value)}
 +        />
 +      </label>
 +      <div className="space-y-1.5">
 +        <div className="flex flex-wrap items-center justify-between gap-1.5">
 +          <label htmlFor={`${formId}-plan`} className="font-medium text-ui">
-+            Plan
++            {orbit ? "Brief" : "Plan"}
 +          </label>
-+          {!orbit && <Button
-+            type="button"
-+            variant="ghost"
-+            size="sm"
-+            disabled={disabled || !!plan.goal}
-+            onClick={importLatest}
-+          >
-+            Use chat response <ArrowUpRightIcon className="size-3.5" />
-+          </Button>}
++          {!orbit && (
++            <Button
++              type="button"
++              variant="ghost"
++              size="sm"
++              disabled={disabled || !!plan.goal}
++              onClick={importLatest}
++            >
++              Use chat response <ArrowUpRightIcon className="size-3.5" />
++            </Button>
++          )}
 +        </div>
 +        <Textarea
 +          required
 +          id={`${formId}-plan`}
 +          data-factory-editor-focus="plan"
-+          rows={6}
-+          className="field-sizing-fixed max-h-[45dvh] min-h-36 resize-y"
++          rows={orbit ? 4 : 6}
++          className={
++            orbit
++              ? "field-sizing-fixed max-h-[45dvh] min-h-24 resize-y"
++              : "field-sizing-fixed max-h-[45dvh] min-h-36 resize-y"
++          }
 +          value={plan.goal}
 +          maxLength={4000}
 +          disabled={disabled}
 +          placeholder="What should change, and how will you know it works?"
 +          onChange={(event) => {
 +            setImportMessage(null);
-+            update("goal", event.target.value);
++            updateBrief("goal", event.target.value);
 +          }}
 +        />
 +        {importMessage && (
@@ -3393,237 +3565,224 @@ index 0000000..38cf86c
 +        )}
 +      </div>
 +
-+      <div className="space-y-1.5">
-+        <label htmlFor={`${formId}-mode`} className="font-medium text-ui">
-+          Mode
-+        </label>
-+        <Select
-+          value={mode}
-+          onValueChange={(next: PlanMode) => updateMode(next)}
-+          disabled={disabled}
-+        >
-+          <SelectTrigger id={`${formId}-mode`} className="w-full max-md:h-10">
-+            <SelectValue />
-+          </SelectTrigger>
-+          <SelectContent position="popper">
-+            {Object.entries(MODE_LABEL).map(([key, label]) => (
-+              <SelectItem key={key} value={key}>
-+                {label}
-+              </SelectItem>
-+            ))}
-+          </SelectContent>
-+        </Select>
-+        {mode === "auto" && (
-+          <label className="flex min-h-8 items-center gap-2 text-sm">
-+            <Checkbox
-+              checked={plan.stack}
-+              disabled={disabled}
-+              onCheckedChange={(checked) => update("stack", checked === true)}
-+            />
-+            Stack dependent drafts
-+          </label>
-+        )}
-+      </div>
++      {orbit ? (
++        <details className="border-t border-border pt-3">
++          <summary className="cursor-pointer text-sm font-medium">Run settings</summary>
++          <div className="mt-3 space-y-4">
++            {outputFields}
++            {modelAccounts.length > 0 && accountFields}
++          </div>
++        </details>
++      ) : (
++        outputFields
++      )}
 +
-+      <TaskSection
-+        className="border-border border-t pt-3"
-+        {...(!orbit && !demo && plan.mode !== "plan" ? { open: true } : {})}
-+      >
-+        {orbit ? <h3 className="font-medium text-ui">Tasks</h3> : (
-+          <summary className="cursor-pointer font-medium text-ui">
-+            Tasks {tasks.length > 0 ? `(${tasks.length})` : ""}
-+          </summary>
-+        )}
-+        <div className="mt-3 space-y-3">
-+          {tasks.length === 0 && demo && (
-+            <p className="text-sm text-muted-foreground">Factory will use its fixture tasks.</p>
++      {singleTask && singleTask.description.trim() !== plan.goal.trim() && (
++        <label className="block space-y-1.5">
++          <span className="text-sm font-medium">Implementation notes</span>
++          <Textarea
++            required
++            rows={3}
++            maxLength={4000}
++            disabled={disabled}
++            value={singleTask.description}
++            onChange={(event) =>
++              updateTask(singleTask.editorId, { description: event.target.value })
++            }
++          />
++        </label>
++      )}
++
++      {!singlePullRequest && (
++        <TaskSection
++          className="border-border border-t pt-3"
++          {...(!orbit && !demo && plan.mode !== "plan" ? { open: true } : {})}
++        >
++          {orbit ? (
++            <h3 className="font-medium text-ui">Tasks</h3>
++          ) : (
++            <summary className="cursor-pointer font-medium text-ui">
++              Tasks {tasks.length > 0 ? `(${tasks.length})` : ""}
++            </summary>
 +          )}
-+          {tasks.map((task, index) => (
-+            <fieldset key={task.editorId} className="space-y-2 rounded-lg border border-border p-3">
-+              <legend className="px-1.5 text-sm text-muted-foreground">Task {index + 1}</legend>
-+              <label className="block space-y-1">
-+                <span className="text-sm">Task name</span>
-+                <Input
-+                  required
-+                  value={task.title}
-+                  maxLength={100}
++          <div className="mt-3 space-y-3">
++            {tasks.length === 0 && demo && (
++              <p className="text-sm text-muted-foreground">Factory will use its fixture tasks.</p>
++            )}
++            {tasks.map((task, index) => (
++              <fieldset
++                key={task.editorId}
++                className="space-y-2 rounded-lg border border-border p-3"
++              >
++                <legend className="px-1.5 text-sm text-muted-foreground">Task {index + 1}</legend>
++                <label className="block space-y-1">
++                  <span className="text-sm">Task name</span>
++                  <Input
++                    required
++                    value={task.title}
++                    maxLength={100}
++                    disabled={disabled}
++                    onChange={(event) => updateTask(task.editorId, { title: event.target.value })}
++                  />
++                </label>
++                <label className="block space-y-1">
++                  <span className="text-sm">Task instructions</span>
++                  <Textarea
++                    required
++                    value={task.description}
++                    maxLength={4000}
++                    disabled={disabled}
++                    onChange={(event) =>
++                      updateTask(task.editorId, { description: event.target.value })
++                    }
++                  />
++                </label>
++                <label className="block space-y-1">
++                  <span className="text-sm">Task key</span>
++                  <Input
++                    required
++                    value={task.key}
++                    pattern={"[a-z][a-z0-9\\-]{0,31}"}
++                    maxLength={32}
++                    disabled={disabled}
++                    onChange={(event) => updateTask(task.editorId, { key: event.target.value })}
++                  />
++                </label>
++                {demo && (
++                  <p className="text-sm text-muted-foreground">
++                    Fixture keys are totals, names, and tags.
++                  </p>
++                )}
++                {tasks.length > 1 && (
++                  <fieldset className="space-y-1">
++                    <legend className="text-sm">Depends on</legend>
++                    {tasks.map((other, otherIndex) =>
++                      index === otherIndex || !other.key ? null : (
++                        <label key={other.editorId} className="flex items-center gap-2 text-sm">
++                          <input
++                            type="checkbox"
++                            checked={task.depends.includes(other.key)}
++                            disabled={disabled}
++                            onChange={(event) =>
++                              updateTask(task.editorId, {
++                                depends: event.target.checked
++                                  ? [...task.depends, other.key]
++                                  : task.depends.filter((key) => key !== other.key),
++                              })
++                            }
++                          />
++                          <span>{other.title || other.key}</span>
++                        </label>
++                      ),
++                    )}
++                  </fieldset>
++                )}
++                <Button
++                  type="button"
++                  size="sm"
++                  variant="ghost"
 +                  disabled={disabled}
-+                  onChange={(event) => updateTask(task.editorId, { title: event.target.value })}
-+                />
-+              </label>
-+              <label className="block space-y-1">
-+                <span className="text-sm">Task instructions</span>
-+                <Textarea
-+                  required
-+                  value={task.description}
-+                  maxLength={4000}
-+                  disabled={disabled}
-+                  onChange={(event) =>
-+                    updateTask(task.editorId, { description: event.target.value })
++                  onClick={() =>
++                    update(
++                      "tasks",
++                      tasks
++                        .filter((_, position) => position !== index)
++                        .map((taskToKeep) => ({
++                          ...taskToKeep,
++                          depends: taskToKeep.depends.filter((key) => key !== task.key),
++                        })),
++                    )
 +                  }
-+                />
-+              </label>
-+              <label className="block space-y-1">
-+                <span className="text-sm">Task key</span>
++                >
++                  <XIcon className="size-3.5" /> Remove task
++                </Button>
++              </fieldset>
++            ))}
++            <Button
++              type="button"
++              variant="outline"
++              size="sm"
++              disabled={disabled || tasks.length >= plan.max_tasks}
++              onClick={addTask}
++            >
++              <PlusIcon className="size-3.5" /> Add task
++            </Button>
++          </div>
++        </TaskSection>
++      )}
++      {!orbit && (
++        <details className="border-border border-t pt-3">
++          <summary className="cursor-pointer font-medium text-ui">Budget and profile</summary>
++          <div className="mt-3 grid grid-cols-3 gap-2">
++            {(
++              [
++                ["max_minutes", "Minutes", 1, 1440],
++                ["max_rounds", "Review rounds", 0, 8],
++                ["max_tasks", "Task limit", 1, 30],
++              ] as const
++            ).map(([key, label, min, max]) => (
++              <label key={key} className="space-y-1">
++                <span className="block text-sm">{label}</span>
 +                <Input
++                  type="number"
 +                  required
-+                  value={task.key}
-+                  pattern={"[a-z][a-z0-9\\-]{0,31}"}
-+                  maxLength={32}
++                  value={Number.isNaN(plan[key]) ? "" : plan[key]}
++                  min={min}
++                  max={max}
 +                  disabled={disabled}
-+                  onChange={(event) => updateTask(task.editorId, { key: event.target.value })}
++                  onChange={(event) => update(key, event.target.valueAsNumber)}
 +                />
 +              </label>
-+              {demo && (
-+                <p className="text-sm text-muted-foreground">
-+                  Fixture keys are totals, names, and tags.
++            ))}
++            {profiles.length > 1 && (
++              <div className="col-span-full space-y-1">
++                <label htmlFor={`${formId}-profile`} className="text-sm">
++                  Execution profile
++                </label>
++                <Select
++                  value={plan.profile}
++                  onValueChange={(profile) => update("profile", profile)}
++                  disabled={disabled}
++                >
++                  <SelectTrigger id={`${formId}-profile`} className="w-full">
++                    <SelectValue />
++                  </SelectTrigger>
++                  <SelectContent position="popper">
++                    {profiles.map((profile) => (
++                      <SelectItem key={profile.id} value={profile.id}>
++                        {profile.title}
++                      </SelectItem>
++                    ))}
++                  </SelectContent>
++                </Select>
++              </div>
++            )}
++            <div className="col-span-full min-w-0 space-y-2">
++              {profiles.length <= 1 && (
++                <p className="text-sm">
++                  Execution profile · {selectedProfile?.title ?? plan.profile}
 +                </p>
 +              )}
-+              {tasks.length > 1 && (
-+                <fieldset className="space-y-1">
-+                  <legend className="text-sm">Depends on</legend>
-+                  {tasks.map((other, otherIndex) =>
-+                    index === otherIndex || !other.key ? null : (
-+                      <label key={other.editorId} className="flex items-center gap-2 text-sm">
-+                        <input
-+                          type="checkbox"
-+                          checked={task.depends.includes(other.key)}
-+                          disabled={disabled}
-+                          onChange={(event) =>
-+                            updateTask(task.editorId, {
-+                              depends: event.target.checked
-+                                ? [...task.depends, other.key]
-+                                : task.depends.filter((key) => key !== other.key),
-+                            })
-+                          }
-+                        />
-+                        <span>{other.title || other.key}</span>
-+                      </label>
-+                    ),
-+                  )}
-+                </fieldset>
++              {selectedProfile?.approval_preview?.profile === plan.profile ? (
++                <ProfileDetails preview={selectedProfile.approval_preview} tasks={tasks} />
++              ) : (
++                <p className="text-sm text-muted-foreground">Profile details unavailable.</p>
 +              )}
-+              <Button
-+                type="button"
-+                size="sm"
-+                variant="ghost"
-+                disabled={disabled}
-+                onClick={() =>
-+                  update(
-+                    "tasks",
-+                    tasks
-+                      .filter((_, position) => position !== index)
-+                      .map((taskToKeep) => ({
-+                        ...taskToKeep,
-+                        depends: taskToKeep.depends.filter((key) => key !== task.key),
-+                      })),
-+                  )
-+                }
-+              >
-+                <XIcon className="size-3.5" /> Remove task
-+              </Button>
-+            </fieldset>
-+          ))}
-+          <Button
-+            type="button"
-+            variant="outline"
-+            size="sm"
-+            disabled={disabled || tasks.length >= plan.max_tasks}
-+            onClick={addTask}
-+          >
-+            <PlusIcon className="size-3.5" /> Add task
-+          </Button>
-+        </div>
-+      </TaskSection>
-+
-+      {orbit && modelAccounts.length > 0 && (
-+        <fieldset className="space-y-1.5 pt-1">
-+          <legend className="font-medium text-ui">Model accounts</legend>
-+          <div className="divide-y divide-border rounded-md border border-border">
-+            {modelAccounts.map((account) => (
-+              <label key={account.id} className="flex min-h-9 cursor-pointer items-center gap-2.5 px-2.5 text-sm hover:bg-muted/60">
-+                <Checkbox
-+                  checked={selectedAccounts.includes(account.id)}
-+                  disabled={disabled}
-+                  onCheckedChange={(checked) => {
-+                    const next = checked === true
-+                      ? [...selectedAccounts, account.id]
-+                      : selectedAccounts.filter((id) => id !== account.id);
-+                    setPlan({ ...plan, model_account: null, model_accounts: next.length ? next : null });
-+                  }}
-+                />
-+                <span className="min-w-0 flex-1 break-words">{account.label}</span>
-+              </label>
-+            ))}
-+          </div>
-+          <p className="text-xs text-muted-foreground">
-+            {selectedAccounts.length > 1
-+              ? "Factory routes worker roles across these accounts."
-+              : selectedAccounts.length === 1 ? "Workers use this account." : "Uses the project defaults."}
-+          </p>
-+        </fieldset>
-+      )}
-+      {!orbit && <details className="border-border border-t pt-3">
-+        <summary className="cursor-pointer font-medium text-ui">Budget and profile</summary>
-+        <div className="mt-3 grid grid-cols-3 gap-2">
-+          {(
-+            [
-+              ["max_minutes", "Minutes", 1, 1440],
-+              ["max_rounds", "Review rounds", 0, 8],
-+              ["max_tasks", "Task limit", 1, 30],
-+            ] as const
-+          ).map(([key, label, min, max]) => (
-+            <label key={key} className="space-y-1">
-+              <span className="block text-sm">{label}</span>
-+              <Input
-+                type="number"
-+                required
-+                value={Number.isNaN(plan[key]) ? "" : plan[key]}
-+                min={min}
-+                max={max}
-+                disabled={disabled}
-+                onChange={(event) => update(key, event.target.valueAsNumber)}
-+              />
-+            </label>
-+          ))}
-+          {profiles.length > 1 && (
-+            <div className="col-span-full space-y-1">
-+              <label htmlFor={`${formId}-profile`} className="text-sm">
-+                Execution profile
-+              </label>
-+              <Select
-+                value={plan.profile}
-+                onValueChange={(profile) => update("profile", profile)}
-+                disabled={disabled}
-+              >
-+                <SelectTrigger id={`${formId}-profile`} className="w-full">
-+                  <SelectValue />
-+                </SelectTrigger>
-+                <SelectContent position="popper">
-+                  {profiles.map((profile) => (
-+                    <SelectItem key={profile.id} value={profile.id}>
-+                      {profile.title}
-+                    </SelectItem>
-+                  ))}
-+                </SelectContent>
-+              </Select>
 +            </div>
-+          )}
-+          <div className="col-span-full min-w-0 space-y-2">
-+            {profiles.length <= 1 && (
-+              <p className="text-sm">Execution profile · {selectedProfile?.title ?? plan.profile}</p>
-+            )}
-+            {selectedProfile?.approval_preview?.profile === plan.profile ? (
-+              <ProfileDetails preview={selectedProfile.approval_preview} tasks={tasks} />
-+            ) : <p className="text-sm text-muted-foreground">Profile details unavailable.</p>}
 +          </div>
-+        </div>
-+      </details>}
++        </details>
++      )}
 +    </div>
 +  );
 +}
 +
-+export function PlanSummary({ project, compact = false }: { project: ChatProject; compact?: boolean }) {
++export function PlanSummary({
++  project,
++  compact = false,
++}: {
++  project: ChatProject;
++  compact?: boolean;
++}) {
 +  return (
 +    <>
 +      <div className="space-y-1">
@@ -3633,7 +3792,8 @@ index 0000000..38cf86c
 +      <p className="text-sm text-muted-foreground">
 +        {MODE_LABEL[planMode(project)]}
 +        {project.mode === "auto" && project.stack && " · stacks enabled"}
-+        {!compact && ` · ${project.max_minutes} min · ${project.max_rounds} review ${project.max_rounds === 1 ? "round" : "rounds"}`}
++        {!compact &&
++          ` · ${project.max_minutes} min · ${project.max_rounds} review ${project.max_rounds === 1 ? "round" : "rounds"}`}
 +      </p>
 +      {project.tasks.length > 0 && (
 +        <ol className="list-decimal space-y-1 pl-4 text-sm text-muted-foreground">
@@ -3641,10 +3801,14 @@ index 0000000..38cf86c
 +            <li key={task.key}>
 +              {compact ? (
 +                <details className="min-w-0">
-+                  <summary className="cursor-pointer break-words font-medium text-foreground">{task.title}</summary>
++                  <summary className="cursor-pointer break-words font-medium text-foreground">
++                    {task.title}
++                  </summary>
 +                  <p className="mt-1 whitespace-pre-wrap break-words">{task.description}</p>
 +                </details>
-+              ) : task.title}
++              ) : (
++                task.title
++              )}
 +            </li>
 +          ))}
 +        </ol>
@@ -4693,10 +4857,10 @@ index 0000000..136fbc1
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..47870d7
+index 0000000..b4da814
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,309 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -4867,6 +5031,7 @@ index 0000000..47870d7
 +  accounts?: FactoryAccounts;
 +  model_accounts?: string[];
 +  intake_receipt?: IntakeReceipt;
++  draft_receipt?: { id: string; revision: number };
 +}
 +
 +export type FactoryAction =
@@ -5231,14 +5396,14 @@ index 97581af..fda6d10 100644
                return;
              }
 diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index 42af180..45395a6 100644
+index 42af180..698f2d5 100644
 --- a/web/src/pages/ChatPage.tsx
 +++ b/web/src/pages/ChatPage.tsx
 @@ -2,6 +2,8 @@ import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/l
  import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
  import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
  import { SelectionPopup } from "@/components/chat/SelectionPopup";
-+import { FactoryChatActivity, FactoryChatFrame, useOrbitComposerMode } from "@/components/factory/FactoryChatFrame";
++import { FactoryChatActivity, FactoryChatFrame, useOrbitComposerContext } from "@/components/factory/FactoryChatFrame";
 +import { CHAT_MODE_LABEL } from "@/shell/ChatModePicker";
  import {
    EditSentMessageContext,
@@ -5248,7 +5413,7 @@ index 42af180..45395a6 100644
    usesNativeSideChatFork,
  } from "@/lib/sideChat";
 -import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
-+import { type ComposerSendOptions, type OrbitComposerMode, shouldQueueSend } from "@/lib/messageQueue";
++import { type ComposerSendOptions, type OrbitComposerContext, shouldQueueSend } from "@/lib/messageQueue";
  import { formatLoopInterval, looksLikeCommand, parseLoopCommand } from "@/lib/loopCommand";
  import {
    cancelSessionTimer,
@@ -5256,7 +5421,7 @@ index 42af180..45395a6 100644
      text: string;
      files: File[];
      replyDraft?: StoredReplyDraft;
-+    orbitMode?: OrbitComposerMode;
++    orbitContext?: OrbitComposerContext;
    } | null>(null);
 
    // Replay the queued message once the picker's bind brings the runner
@@ -5265,12 +5430,12 @@ index 42af180..45395a6 100644
      if (pendingResumePrompt.sessionId !== effectiveConvId) return;
      if (runnerOnline !== true) return;
 -    const { text, files, replyDraft } = pendingResumePrompt;
-+    const { text, files, replyDraft, orbitMode } = pendingResumePrompt;
++    const { text, files, replyDraft, orbitContext } = pendingResumePrompt;
      setPendingResumePrompt(null);
      void useChatStore
        .getState()
 -      .send(text, agentId, files, { replyDraft, pinnedConversationId: effectiveConvId });
-+      .send(text, agentId, files, { replyDraft, orbitMode, pinnedConversationId: effectiveConvId });
++      .send(text, agentId, files, { replyDraft, orbitContext, pinnedConversationId: effectiveConvId });
    }, [pendingResumePrompt, runnerOnline, agentId, effectiveConvId]);
 
    // A pending blocking card parks the turn, so suppress shimmer. Must sit before the
@@ -5278,7 +5443,7 @@ index 42af180..45395a6 100644
            text,
            files: files ?? [],
            replyDraft,
-+          orbitMode: options?.orbitMode,
++          orbitContext: options?.orbitContext,
          });
          setResumeDirDialogOpen(true);
          return;
@@ -5287,7 +5452,7 @@ index 42af180..45395a6 100644
            useChatStore
              .getState()
 -            .enqueueMessage(text, files, replyDraft, effectiveConvId, { waitingForHost: true });
-+            .enqueueMessage(text, files, replyDraft, effectiveConvId, { waitingForHost: true, orbitMode: options?.orbitMode });
++            .enqueueMessage(text, files, replyDraft, effectiveConvId, { waitingForHost: true, orbitContext: options?.orbitContext });
          }
          return;
        }
@@ -5296,13 +5461,13 @@ index 42af180..45395a6 100644
          )
        ) {
 -        chat.enqueueMessage(text, files, replyDraft, effectiveConvId);
-+        chat.enqueueMessage(text, files, replyDraft, effectiveConvId, { orbitMode: options?.orbitMode });
++        chat.enqueueMessage(text, files, replyDraft, effectiveConvId, { orbitContext: options?.orbitContext });
          return;
        }
        void useChatStore.getState().send(text, agentId, files, {
          pinnedConversationId: effectiveConvId,
          replyDraft,
-+        orbitMode: options?.orbitMode,
++        orbitContext: options?.orbitContext,
          onConversationCreated: (newId) => {
            // Eager URL update: the moment the server tells us this
            // conversation's id, promote `/` → `/c/:newId`. Replace (not
@@ -5361,15 +5526,15 @@ index 42af180..45395a6 100644
    const [sendScrollNonce, setSendScrollNonce] = useState(0);
 -  const handleSend = useCallback(
 -    (...args: Parameters<MainAgentSurfaceProps["onSend"]>) => {
-+  const orbitMode = useOrbitComposerMode();
++  const orbitContext = useOrbitComposerContext();
 +  const handleSend = useCallback<MainAgentSurfaceProps["onSend"]>(
 +    (text, files, replyDraft, options) => {
        setSendScrollNonce((n) => n + 1);
 -      onSend(...args);
-+      onSend(text, files, replyDraft, orbitMode ? { ...options, orbitMode } : options);
++      onSend(text, files, replyDraft, orbitContext ? { ...options, orbitContext } : options);
      },
 -    [onSend],
-+    [onSend, orbitMode],
++    [onSend, orbitContext],
    );
    // Wrap the slash-command sender the same way (scroll to bottom on send).
    // Gated off for native-wrapper sessions (claude-native / codex-native):
@@ -6312,7 +6477,7 @@ index 552ceaf..8a238f7 100644
 
  /** Clear a draft after its write, unless the user changed it since sending. */
 diff --git a/web/src/store/chatStore.ts b/web/src/store/chatStore.ts
-index f9f9461..7c73b40 100644
+index f9f9461..6047284 100644
 --- a/web/src/store/chatStore.ts
 +++ b/web/src/store/chatStore.ts
 @@ -1,3 +1,4 @@
@@ -6324,10 +6489,10 @@ index f9f9461..7c73b40 100644
    type StoredReplyDraft,
  } from "@/lib/replyDraft";
  import { toast } from "sonner";
-+import type { OrbitComposerMode } from "@/lib/messageQueue";
++import type { OrbitComposerContext } from "@/lib/messageQueue";
 
  export interface SendOptions {
-+  orbitMode?: OrbitComposerMode;
++  orbitContext?: OrbitComposerContext;
    /** Compact is a control event, not a user-message turn. */
    command?: "compact";
    /** Client-only quote provenance, retained if the composer needs to retry. */
@@ -6335,7 +6500,7 @@ index f9f9461..7c73b40 100644
   * directly (no serialization concern).
   */
  export interface QueuedMessage {
-+  orbitMode?: OrbitComposerMode;
++  orbitContext?: OrbitComposerContext;
    /** Captured at enqueue time so background dispatch preserves the control. */
    command?: "compact";
    /** Client-only id, e.g. `q_1`. */
@@ -6344,7 +6509,7 @@ index f9f9461..7c73b40 100644
      replyDraft?: StoredReplyDraft,
      conversationId?: string,
 -    opts?: { waitingForHost?: boolean; drainInStore?: boolean },
-+    opts?: { waitingForHost?: boolean; drainInStore?: boolean; orbitMode?: OrbitComposerMode },
++    opts?: { waitingForHost?: boolean; drainInStore?: boolean; orbitContext?: OrbitComposerContext },
    ) => void;
    /** Let a conversation's messages held for an offline host flush again. */
    releaseHostHeldMessages: (conversationId: string) => void;
@@ -6360,7 +6525,7 @@ index f9f9461..7c73b40 100644
      ) {
        void get().send(text, boundAgentId, files, {
          replyDraft,
-+        orbitMode: opts?.orbitMode,
++        orbitContext: opts?.orbitContext,
          pinnedConversationId: conversationId,
        });
        return;
@@ -6368,36 +6533,39 @@ index f9f9461..7c73b40 100644
            ...(files && files.length > 0 ? { files } : {}),
            ...(replyDraft ? { replyDraft } : {}),
            ...(waitingForHost ? { waitingForHost } : {}),
-+          ...(opts?.orbitMode ? { orbitMode: opts.orbitMode } : {}),
++          ...(opts?.orbitContext ? { orbitContext: opts.orbitContext } : {}),
            ...(offScreen ? { offScreen } : {}),
          },
        ],
-@@ -3379,6 +3386,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+@@ -3379,6 +3386,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                role: "user",
                content: serverContent,
                stable_id: stableId,
-+              ...(opts?.orbitMode ? { factory_orbit_mode: opts.orbitMode } : {}),
++              ...(opts?.orbitContext ? {
++                factory_orbit_mode: opts.orbitContext.mode,
++                ...(opts.orbitContext.draftId ? { factory_orbit_draft_id: opts.orbitContext.draftId } : {}),
++              } : {}),
              },
            },
            { holdWhenHostOffline: true },
-@@ -3506,6 +3514,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
+@@ -3506,6 +3517,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
            ...(agentId ? { agentId } : {}),
            ...(files && files.length > 0 ? { files } : {}),
            ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
-+          ...(opts?.orbitMode ? { orbitMode: opts.orbitMode } : {}),
++          ...(opts?.orbitContext ? { orbitContext: opts.orbitContext } : {}),
            ...(sentOnScreen ? {} : { offScreen: true }),
          });
        }
-@@ -4752,6 +4761,7 @@ function queuedSendOptions(
+@@ -4752,6 +4764,7 @@ function queuedSendOptions(
    return {
      command: message.command,
      replyDraft: message.replyDraft,
-+    orbitMode: message.orbitMode,
++    orbitContext: message.orbitContext,
      stableId,
      pinnedConversationId: message.conversationId,
      onError: (error) => {
 diff --git a/web/src/shell/AppShell.tsx b/web/src/shell/AppShell.tsx
-index c2c1b69..d4ce54d 100644
+index c2c1b69..b5399fd 100644
 --- a/web/src/shell/AppShell.tsx
 +++ b/web/src/shell/AppShell.tsx
 @@ -214,6 +214,8 @@ import { AppShellOverlays } from "./AppShellOverlays";
@@ -6543,7 +6711,15 @@ index c2c1b69..d4ce54d 100644
    const closeWorkspacePanel = useCallback(
      (tab: DefaultWorkspaceTab) => {
        // Functional updates, so closing several panels in one pass drops them all.
-@@ -3523,6 +3596,27 @@ function AppShellImpl() {
+@@ -3066,6 +3139,7 @@ function AppShellImpl() {
+     setTasksPanelOpen(false); // close mobile tasks drawer
+     setSideChatsPanelOpen(false); // close mobile side-chats drawer
+     setContentSearchPanelOpen(false); // close mobile content-search drawer
++    setFactoryDrawerSession(null);
+     setGithubPanelOpen(true);
+   }, [clearFileViewerUrl, setPanelInitialKey]);
+
+@@ -3523,6 +3597,27 @@ function AppShellImpl() {
      focusWorkspaceTabs();
    }, [workspacePanelVisible, focusWorkspaceTabs]);
 
@@ -6571,7 +6747,7 @@ index c2c1b69..d4ce54d 100644
    return (
      <AppShellRootProviders
        command={{
-@@ -3532,6 +3626,7 @@ function AppShellImpl() {
+@@ -3532,6 +3627,7 @@ function AppShellImpl() {
          filePath: selectedFilePath,
        }}
        fileViewer={fileViewerContextValue}
@@ -6579,7 +6755,7 @@ index c2c1b69..d4ce54d 100644
      >
        <AppShellListObservers conversationId={conversationId} />
        {/* Covers the page until the user chooses to stay in the browser. */}
-@@ -3598,6 +3693,7 @@ function AppShellImpl() {
+@@ -3598,6 +3694,7 @@ function AppShellImpl() {
              data-ios-native={isIOSShell() ? "true" : undefined}
              data-android-native={isAndroidShell() ? "true" : undefined}
            >
@@ -6587,7 +6763,7 @@ index c2c1b69..d4ce54d 100644
              <TasksTabOnOpen
                conversationId={serverConversationId}
                skip={canvasMode || hasWorkspaceUrlSignal(searchParams)}
-@@ -3817,6 +3913,7 @@ function AppShellImpl() {
+@@ -3817,6 +3914,7 @@ function AppShellImpl() {
                          : openSubagentsPanel,
                        onOpenGithub: tabsSidebar ? () => showTabsPage("github") : openGithubPanel,
                        showTasks: railTabsAvailable.tasks,
@@ -6595,7 +6771,7 @@ index c2c1b69..d4ce54d 100644
                        onOpenTasks: tabsSidebar ? () => showTabsPage("tasks") : openTasksPanel,
                        showContentSearch: railTabsAvailable["content-search"],
                        onOpenContentSearch: tabsSidebar
-@@ -3846,7 +3943,9 @@ function AppShellImpl() {
+@@ -3846,7 +3944,9 @@ function AppShellImpl() {
                        <ShellCommandContext.Provider value={shellCommandAction}>
                          {/* A lazy page loading its chunk must not suspend the whole shell. */}
                          <Suspense fallback={<PaneLoading />}>
@@ -6606,7 +6782,7 @@ index c2c1b69..d4ce54d 100644
                          </Suspense>
                        </ShellCommandContext.Provider>
                      </RenderErrorBoundary>
-@@ -3918,6 +4017,8 @@ function AppShellImpl() {
+@@ -3918,6 +4018,8 @@ function AppShellImpl() {
                          showFilesPanel={showFilesPanel}
                          showGithubTab={railTabsAvailable.github}
                          showTasksTab={railTabsAvailable.tasks}
@@ -6615,7 +6791,7 @@ index c2c1b69..d4ce54d 100644
                          showContentSearch={railTabsAvailable["content-search"]}
                          showBrowserTab={railTabsAvailable.browser}
                          onReveal={revealRightPanel}
-@@ -3970,6 +4071,8 @@ function AppShellImpl() {
+@@ -3970,6 +4072,8 @@ function AppShellImpl() {
                      animateVisibility={rightPanelVisibilityAnimating}
                      handleProps={inlinePanelHandleProps}
                      rightRailTab={rightRailTab}
@@ -6624,7 +6800,7 @@ index c2c1b69..d4ce54d 100644
                      tabListRef={workspaceTabListRef}
                      onRightRailTabChange={handleRightRailTabChange}
                      openPanels={openPanels}
-@@ -4048,6 +4151,16 @@ function AppShellImpl() {
+@@ -4048,6 +4152,16 @@ function AppShellImpl() {
                    <div ref={setTabsDrawerTarget} className="contents" />
                  </MobilePanelDrawer>
                )}
@@ -6864,18 +7040,27 @@ index 2d7b94e..99bf85b 100644
          # META item (persisted_items[1]), not the user-visible item.
          # Hand the runner that id so a cold-cache reload drops the
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 7dcfe9f..12a72f3 100644
+index 7dcfe9f..e7231a9 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
-@@ -8638,6 +8638,7 @@ async def _forward_event_to_runner(
+@@ -1860,6 +1860,7 @@ def _build_session_response(
+         parent_session_id=conv.parent_conversation_id,
+         root_conversation_id=conv.root_conversation_id,
+         llm_model=llm_model,
++        reported_model=concrete_reported_model(conv.reported_model),
+         harness=harness,
+         permission_mode=session_permission_mode(conv, harness) if harness else None,
+         model_override=conv.model_override,
+@@ -8638,6 +8639,8 @@ async def _forward_event_to_runner(
      # harness don't have access to the server's file store — the
      # LLM endpoint needs the actual content, not an internal ID.
      forwarded_data = dict(body.data)
 +    selected_orbit_mode = forwarded_data.pop("factory_orbit_mode", None)
++    selected_orbit_draft_id = forwarded_data.pop("factory_orbit_draft_id", None)
      if (
          file_store is not None
          and artifact_store is not None
-@@ -8676,6 +8677,15 @@ async def _forward_event_to_runner(
+@@ -8676,6 +8679,15 @@ async def _forward_event_to_runner(
                  )
  
      from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
@@ -6883,7 +7068,7 @@ index 7dcfe9f..12a72f3 100644
 +
 +    is_orbit = conv.parent_conversation_id is None and orbit_mode(conv.labels)
 +    if is_orbit and body.type == "message" and forwarded_data.get("role") == "user":
-+        instruction = orbit_turn_instruction(selected_orbit_mode)
++        instruction = orbit_turn_instruction(selected_orbit_mode, selected_orbit_draft_id)
 +        content = forwarded_data.get("content")
 +        if instruction and isinstance(content, list):
 +            # The typed message is the only item stored in the transcript.
@@ -6891,7 +7076,7 @@ index 7dcfe9f..12a72f3 100644
  
      # Flatten SessionEventInput {type, data} into the runner's
      # discriminated-union shape {type, ...data_fields}. The runner's
-@@ -8705,6 +8715,7 @@ async def _forward_event_to_runner(
+@@ -8705,6 +8717,7 @@ async def _forward_event_to_runner(
          # — no worse than the pre-hint behavior.
          "browser_renderer_available": session_stream.has_subscribers(session_id),
          **browser_agent_tools_turn_flag(conv.labels),
@@ -6901,13 +7086,14 @@ index 7dcfe9f..12a72f3 100644
          runner_body["agent_revision"] = agent_revision
 diff --git a/omnigent/tools/factory_orbit.py b/omnigent/tools/factory_orbit.py
 new file mode 100644
-index 0000000..93a6621
+index 0000000..d5d9450
 --- /dev/null
 +++ b/omnigent/tools/factory_orbit.py
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,139 @@
 +"""Orbit's session-bound plan tool for Omnigent runners."""
 +
 +import json
++import re
 +from collections.abc import Mapping
 +from typing import Any
 +
@@ -6921,7 +7107,7 @@ index 0000000..93a6621
 +    return (labels or {}).get(ORBIT_LABEL) == "orbit"
 +
 +
-+def orbit_turn_instruction(mode: object) -> str | None:
++def orbit_turn_instruction(mode: object, draft_id: object = None) -> str | None:
 +    if mode == "control":
 +        return (
 +            'Orbit Control mode. Use sys_factory_plan with {"view":"control"} to check Send offs. '
@@ -6929,10 +7115,17 @@ index 0000000..93a6621
 +            "subsequent Plan turn or an approved Send off."
 +        )
 +    if mode == "plan":
-+        return (
-+            "Orbit Plan mode. Collaborate on the brief and save agreed work in the editable "
-+            "plan with sys_factory_plan. Repository implementation belongs to a Send off."
++        instruction = (
++            "Orbit Plan mode. Collaborate on briefs and save agreed work with sys_factory_plan. "
++            "Repository implementation belongs to a Send off."
 +        )
++        if isinstance(draft_id, str) and re.fullmatch(r"[0-9a-f]{12}", draft_id):
++            instruction += (
++                f" The user has opened draft {draft_id}. If asked to revise it, read it with "
++                f'sys_factory_plan({{"project_id":"{draft_id}"}}) first and edit that ID and revision. '
++                "If asked for a separate draft, leave the selected draft alone and create one."
++            )
++        return instruction
 +    return None
 +
 +
@@ -6940,14 +7133,16 @@ index 0000000..93a6621
 +    return {
 +        "name": ORBIT_TOOL,
 +        "description": (
-+            "Read or save the editable Factory plan in this Orbit chat. Call with no arguments "
-+            "to read the latest draft. In Orbit Control mode or when asked about existing work, "
-+            'call with {"view":"control"} for live Send off status before answering. In Plan mode, '
-+            "as the user agrees on implementation, save a concise goal "
-+            "and ordered tasks with verification criteria in each description. To revise a draft, "
-+            "send its ID and latest revision with the complete updated plan. This only saves a draft. "
-+            "Tell the user it is ready to review and use Send off. If a revision conflicts, read again "
-+            "and preserve the other editor's changes. Never approve or launch work from this tool."
++            "Read and save Factory drafts for this Orbit chat. Call with no arguments to list "
++            "editable drafts, or with just project_id to read one. In Orbit Control mode or "
++            'when asked about existing work, call with {"view":"control"} for Send off status. '
++            "For a new draft, send a concise goal and one task with the implementation and "
++            "verification steps in its description. Use stack=true with several dependent "
++            "tasks only when the user asks for stacked PRs. To edit, read the specific draft "
++            "by ID, then send its ID and current revision with the complete revised plan. "
++            "If the intended draft is ambiguous, ask which one. If the revision conflicts, "
++            "read the draft again and preserve the other editor's changes. The user reviews "
++            "and starts work in the Send offs panel."
 +        ),
 +        "parameters": {
 +            "type": "object",
@@ -6960,6 +7155,12 @@ index 0000000..93a6621
 +                },
 +                "project_id": {"type": "string", "description": "Existing editable draft ID."},
 +                "revision": {"type": "integer", "description": "Existing draft revision."},
++                "stack": {"type": "boolean", "description": "Choose stacked PRs when creating a draft."},
++                "request_id": {
++                    "type": "string",
++                    "pattern": "^[0-9a-f-]{16,48}$",
++                    "description": "Optional unique key to retry the same draft creation.",
++                },
 +                "plan": {
 +                    "type": "object",
 +                    "additionalProperties": False,
@@ -7069,10 +7270,10 @@ index 948ab8a..ab07b9e 100644
          session_id: str,
 diff --git a/web/src/components/factory/FactoryWorkers.test.tsx b/web/src/components/factory/FactoryWorkers.test.tsx
 new file mode 100644
-index 0000000..7be12c7
+index 0000000..7fd3c7f
 --- /dev/null
 +++ b/web/src/components/factory/FactoryWorkers.test.tsx
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,165 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, within } from "@testing-library/react";
 +import type { ComponentPropsWithoutRef } from "react";
@@ -7099,7 +7300,7 @@ index 0000000..7be12c7
 +  vi.resetAllMocks();
 +});
 +
-+it("shows both roles for the task and keeps context when usage is unavailable", async () => {
++it("prefers the model reported by each worker and labels its configured fallback", async () => {
 +  let total = 5;
 +  let stage = "review";
 +  vi.mocked(identity.authenticatedFetch).mockImplementation(async (input) => {
@@ -7118,11 +7319,15 @@ index 0000000..7be12c7
 +        factory_source_chat: "source",
 +        factory_worker_role: builder ? "builder" : "reviewer",
 +      },
-+      llm_model: "reported-model",
++      llm_model: "agent-default",
++      reported_model: builder ? null : "reviewer-model",
 +      model_override: "requested-model",
 +      context_window: builder ? 1024 : 64,
 +      last_total_tokens: builder ? 100 : 20,
-+      usage_by_model: { "reported-model": { total_tokens: total } },
++      usage_by_model: {
++        "reviewer-model": { total_tokens: total },
++        "child-model": { total_tokens: 100 },
++      },
 +    });
 +  });
 +  const source = { id: "source", owner: "operator", project_id: "main-project" } as Conversation;
@@ -7154,6 +7359,7 @@ index 0000000..7be12c7
 +      data: {
 +        url: `/c/${worker.id}`,
 +        role: worker.labels!.factory_worker_role,
++        model: worker === builder ? "builder-route" : "reviewer-route",
 +        round: 0,
 +        attempt: 0,
 +      },
@@ -7170,17 +7376,21 @@ index 0000000..7be12c7
 +  const reviewerLink = screen.getByRole("link", { name: "Reviewer" });
 +  expect(builderLink).toHaveAttribute("href", "/c/build-session");
 +  expect(reviewerLink).toHaveAttribute("href", "/c/review-session");
-+  expect(await within(builderLink.closest("li")!).findByText("100 / 1,024 context")).toBeVisible();
++  const builderRow = within(builderLink.closest("li")!);
++  expect(await builderRow.findByText("builder-route · configured")).toBeVisible();
++  expect(await builderRow.findByText("100 / 1,024 context")).toBeVisible();
 +  const reviewerRow = within(reviewerLink.closest("li")!);
 +  expect(await reviewerRow.findByText("Running")).toBeVisible();
-+  expect(await reviewerRow.findByText("reported-model")).toBeVisible();
-+  expect(await reviewerRow.findByText("5 tokens")).toBeVisible();
++  expect(await reviewerRow.findByText("reviewer-model")).toBeVisible();
++  expect(reviewerRow.queryByText("reviewer-route · configured")).toBeNull();
++  expect(reviewerRow.queryByText("child-model")).toBeNull();
++  expect(await reviewerRow.findByText("105 tokens")).toBeVisible();
 +  expect(await reviewerRow.findByText("20 / 64 context")).toBeVisible();
 +
 +  total = 12;
 +  stage = "verify";
 +  rerender(view(stage));
-+  expect(await reviewerRow.findByText("12 tokens")).toBeVisible();
++  expect(await reviewerRow.findByText("112 tokens")).toBeVisible();
 +  expect(reviewerRow.queryByText("Running")).toBeNull();
 +});
 +
@@ -7226,11 +7436,12 @@ index 0000000..7be12c7
 +  );
 +  const reviewer = within(screen.getByRole("link", { name: "Reviewer" }).closest("li")!);
 +  expect(await reviewer.findByText("1,024 context window")).toBeVisible();
++  expect(await reviewer.findByText("Model unavailable")).toBeVisible();
 +  expect(reviewer.queryByRole("meter")).toBeNull();
 +});
 diff --git a/web/src/components/factory/FactoryWorkers.tsx b/web/src/components/factory/FactoryWorkers.tsx
 new file mode 100644
-index 0000000..9d701d5
+index 0000000..f9819da
 --- /dev/null
 +++ b/web/src/components/factory/FactoryWorkers.tsx
 @@ -0,0 +1,209 @@
@@ -7309,7 +7520,14 @@ index 0000000..9d701d5
 +      : null;
 +  const failed = session?.status === "failed";
 +  const duration = useElapsed(active && !failed ? event.created_at : undefined);
-+  const model = session?.llmModel ?? session?.modelOverride;
++  const configuredModel = event.data?.model || session?.modelOverride || session?.llmModel;
++  const modelLabel =
++    session?.reportedModel ??
++    (configuredModel
++      ? `${configuredModel} · configured`
++      : sessionQuery.isPending
++        ? "Reading model…"
++        : "Model unavailable");
 +  const reviewer = event.data?.role === "reviewer";
 +  const role = reviewer ? "Reviewer" : "Builder";
 +  const RoleIcon = reviewer ? ScanEyeIcon : CodeXmlIcon;
@@ -7322,8 +7540,6 @@ index 0000000..9d701d5
 +        : active && session?.status === "launching"
 +          ? "Starting"
 +          : null;
-+  const telemetryUnavailable =
-+    sessionQuery.isError && usageQuery.isError && !session && total === null;
 +
 +  return (
 +    <li className={cn("min-w-0 rounded-lg border border-border bg-card", active && "bg-muted/35")}>
@@ -7371,44 +7587,39 @@ index 0000000..9d701d5
 +          className="text-muted-foreground group-hover/worker:text-foreground"
 +        />
 +      </Link>
-+      {(model || total !== null || contextText || telemetryUnavailable) && (
-+        <div className="grid min-w-0 gap-2 px-3 pb-3 pl-14 text-xs text-muted-foreground tabular-nums">
-+          {(model || total !== null || telemetryUnavailable) && (
-+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-+              {model && <span className="min-w-0 grow break-words">{model}</span>}
-+              {total !== null && <span className="shrink-0">{total.toLocaleString()} tokens</span>}
-+              {telemetryUnavailable && <span>Session telemetry unavailable</span>}
-+            </div>
-+          )}
-+          {contextText && (
-+            <div className="grid gap-1">
-+              <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
-+                <span>{contextText}</span>
-+                {contextPercent !== null && <span>{contextPercent}%</span>}
-+              </div>
-+              {contextFraction !== null && (
-+                <div
-+                  aria-label={`${role} context`}
-+                  aria-valuemax={100}
-+                  aria-valuemin={0}
-+                  aria-valuenow={contextFraction * 100}
-+                  aria-valuetext={contextText}
-+                  role="meter"
-+                  className="h-1 w-full overflow-hidden rounded-full bg-muted"
-+                >
-+                  <div
-+                    className={cn(
-+                      "h-full origin-left rounded-full motion-safe:transition-transform motion-safe:duration-200",
-+                      active ? "bg-brand-accent" : "bg-foreground/45",
-+                    )}
-+                    style={{ transform: `scaleX(${contextFraction})` }}
-+                  />
-+                </div>
-+              )}
-+            </div>
-+          )}
++      <div className="grid min-w-0 gap-2 px-3 pb-3 pl-14 text-xs text-muted-foreground tabular-nums">
++        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
++          <span className="min-w-0 grow break-words">{modelLabel}</span>
++          {total !== null && <span className="shrink-0">{total.toLocaleString()} tokens</span>}
 +        </div>
-+      )}
++        {contextText && (
++          <div className="grid gap-1">
++            <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
++              <span>{contextText}</span>
++              {contextPercent !== null && <span>{contextPercent}%</span>}
++            </div>
++            {contextFraction !== null && (
++              <div
++                aria-label={`${role} context`}
++                aria-valuemax={100}
++                aria-valuemin={0}
++                aria-valuenow={contextFraction * 100}
++                aria-valuetext={contextText}
++                role="meter"
++                className="h-1 w-full overflow-hidden rounded-full bg-muted"
++              >
++                <div
++                  className={cn(
++                    "h-full origin-left rounded-full motion-safe:transition-transform motion-safe:duration-200",
++                    active ? "bg-brand-accent" : "bg-foreground/45",
++                  )}
++                  style={{ transform: `scaleX(${contextFraction})` }}
++                />
++              </div>
++            )}
++          </div>
++        )}
++      </div>
 +    </li>
 +  );
 +}
@@ -7466,19 +7677,25 @@ index ba4c2a6..b482a54 100644
            <span
              className={cn(
 diff --git a/web/src/lib/messageQueue.ts b/web/src/lib/messageQueue.ts
-index b7169e8..68c6608 100644
+index b7169e8..fbedddc 100644
 --- a/web/src/lib/messageQueue.ts
 +++ b/web/src/lib/messageQueue.ts
-@@ -2,9 +2,12 @@ import type { SessionStatus } from "@/lib/types";
+@@ -1,10 +1,18 @@
+ import type { SessionStatus } from "@/lib/types";
  import type { QueuedMessage } from "@/store/chatStore";
 
- /** How the composer asks for one message to be dispatched. */
 +export type OrbitComposerMode = "plan" | "control";
 +
++export interface OrbitComposerContext {
++  mode: OrbitComposerMode;
++  draftId?: string;
++}
++
+ /** How the composer asks for one message to be dispatched. */
  export interface ComposerSendOptions {
    /** Queue behind the running turn even with Always steer on (Mod+Enter's override). */
    queue?: boolean;
-+  orbitMode?: OrbitComposerMode;
++  orbitContext?: OrbitComposerContext;
  }
 
  // Preserve FIFO even with always-steer enabled or a transient idle status.
@@ -8057,12 +8274,336 @@ index cd9de2d..236d096 100644
    "content-search": { kind: "search" },
  } as const satisfies Record<string, WorkspacePlace>;
 
+diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
+index f80b56b..c738ee7 100644
+--- a/omnigent/server/schemas.py
++++ b/omnigent/server/schemas.py
+@@ -2460,6 +2460,8 @@ class SessionResponse(BaseModel):
+         bound agent spec's model, e.g.
+         ``"anthropic/claude-sonnet-4-6"``. ``None`` when neither
+         exists.
++    :param reported_model: Model reported by the session's harness, when
++        available. Unlike ``llm_model``, this has no configured-model fallback.
+     :param harness: The bound agent's canonical harness, e.g.
+         ``"claude-sdk"`` or ``"openai-agents"``. Lets the client
+         render the active credential for the correct provider
+@@ -2666,6 +2668,7 @@ class SessionResponse(BaseModel):
+     parent_session_id: str | None = None
+     root_conversation_id: str | None = None
+     llm_model: str | None = None
++    reported_model: str | None = None
+     harness: str | None = None
+     permission_mode: str | None = None
+     model_override: str | None = None
+diff --git a/tests/server/routes/test_sessions_snapshot.py b/tests/server/routes/test_sessions_snapshot.py
+index 30b3c2e..541aee2 100644
+--- a/tests/server/routes/test_sessions_snapshot.py
++++ b/tests/server/routes/test_sessions_snapshot.py
+@@ -3910,3 +3910,20 @@ def test_native_terminal_fallback_respects_child_ownership(agent, ownership: str
+     response = _build_session_response(conversation, [], "running", agent_name=agent.agent_name)
+     assert response.labels.get("omnigent.ui") == (None if ownership == "mirror" else "terminal")
+     assert conversation.labels == labels
++
++
++def test_session_snapshot_distinguishes_reported_model_from_configuration() -> None:
++    conversation = Conversation(
++        id="session",
++        root_conversation_id="session",
++        agent_id="agent",
++        created_at=0,
++        updated_at=0,
++        model_override="requested-model",
++    )
++    configured = _build_session_response(conversation, [], "idle", llm_model="configured-model")
++    assert configured.reported_model is None
++    conversation.reported_model = "harness-model"
++    observed = _build_session_response(conversation, [], "running", llm_model="harness-model")
++    assert observed.reported_model == "harness-model"
++    assert observed.model_override == "requested-model"
+diff --git a/web/src/components/factory/FactoryChatRuns.test.tsx b/web/src/components/factory/FactoryChatRuns.test.tsx
+new file mode 100644
+index 0000000..86c7552
+--- /dev/null
++++ b/web/src/components/factory/FactoryChatRuns.test.tsx
+@@ -0,0 +1,239 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
++import type { ReactNode } from "react";
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++
++import type * as PullRequests from "@/hooks/usePullRequests";
++import { FileViewerContext } from "@/shell/FileViewerContext";
++import { useChatStore } from "@/store/chatStore";
++
++import { FactoryChatRun, FactoryReviewLink } from "./FactoryChatRuns";
++import type { ChatProject, FactoryChatState, FactoryRun } from "./factoryChatApi";
++
++const mocks = vi.hoisted(() => ({
++  attach: vi.fn(),
++  info: vi.fn(),
++  open: vi.fn(),
++  onReview: vi.fn(),
++}));
++
++vi.mock("@/hooks/useAttachSessionPullRequest", () => ({
++  useAttachSessionPullRequest: () => ({ mutateAsync: mocks.attach }),
++}));
++
++vi.mock("@/hooks/usePullRequests", async (importOriginal) => ({
++  ...(await importOriginal<typeof PullRequests>()),
++  fetchPullRequestInfo: mocks.info,
++}));
++
++const SOURCE = "orbit-source";
++const PROJECT = "checkout";
++const URL = "https://github.com/fixture/orders/pull/42";
++const HEAD = "a".repeat(40);
++const BASE = "b".repeat(40);
++const FILE_VIEWER = {
++  openFile: vi.fn(),
++  openGithubTab: mocks.open,
++  isChangedPath: () => false,
++  conversationId: SOURCE,
++  workspaceRoot: null,
++  workspaceHome: null,
++};
++
++function runFor(state: "draft" | "merged" = "draft"): FactoryRun {
++  return {
++    id: "totals",
++    title: "Fix order totals",
++    state,
++    round: 0,
++    base_sha: BASE,
++    candidate_sha: HEAD,
++    pr: { number: 42, url: URL, commit: HEAD, base_sha: BASE, is_draft: state === "draft" },
++    events: [
++      {
++        kind: "verification",
++        message: "Checks passed",
++        data: { base_sha: BASE, candidate_sha: HEAD, passed: true },
++      },
++    ],
++  };
++}
++
++function snapshot(
++  run: FactoryRun,
++  backend: FactoryChatState["backend"] = "live",
++): FactoryChatState {
++  const project: ChatProject = {
++    id: PROJECT,
++    title: "Checkout",
++    goal: "Handle empty orders",
++    mode: "pr",
++    stack: false,
++    max_tasks: 1,
++    max_rounds: 3,
++    max_minutes: 30,
++    profile: "default",
++    revision: 1,
++    approved_revision: 1,
++    status: "active",
++    tasks: [{ key: "totals", title: run.title, description: "Fix empty orders", depends: [], run }],
++  };
++  return { backend, projects: [project] };
++}
++
++function renderRun(
++  run: FactoryRun,
++  component: ReactNode,
++  backend: FactoryChatState["backend"] = "live",
++) {
++  const client = new QueryClient();
++  client.setQueryData(["factory-chat", SOURCE], snapshot(run, backend));
++  render(
++    <QueryClientProvider client={client}>
++      <FileViewerContext.Provider value={FILE_VIEWER}>{component}</FileViewerContext.Provider>
++    </QueryClientProvider>,
++  );
++  return client;
++}
++
++function renderReview(run: FactoryRun, demo = false) {
++  return renderRun(
++    run,
++    <FactoryReviewLink
++      run={run}
++      projectId={PROJECT}
++      chatId={SOURCE}
++      draftIssue={undefined}
++      demo={demo}
++      onReview={mocks.onReview}
++      cockpit
++    />,
++    demo ? "demo" : "live",
++  );
++}
++
++const CHAT_BEFORE_TESTS = useChatStore.getState().conversationId;
++beforeEach(() => {
++  useChatStore.setState({ conversationId: SOURCE });
++  mocks.attach.mockResolvedValue(URL);
++});
++afterEach(() => {
++  cleanup();
++  useChatStore.setState({ conversationId: CHAT_BEFORE_TESTS });
++  vi.resetAllMocks();
++});
++
++it.each([
++  ["draft", "OPEN", true],
++  ["merged", "MERGED", false],
++] as const)(
++  "opens a verified %s PR in the current native workspace",
++  async (state, forgeState, isDraft) => {
++    mocks.info.mockResolvedValue({
++      pr: { url: URL, state: forgeState, is_draft: isDraft, head_sha: HEAD, base_sha: BASE },
++    });
++    renderReview(runFor(state));
++
++    fireEvent.click(screen.getByRole("button", { name: "Open PR" }));
++
++    await waitFor(() => expect(mocks.open).toHaveBeenCalledExactlyOnceWith(URL));
++    expect(mocks.attach).toHaveBeenCalledExactlyOnceWith(URL);
++    expect(mocks.info).toHaveBeenCalledExactlyOnceWith(SOURCE, URL);
++    expect(mocks.onReview).not.toHaveBeenCalled();
++  },
++);
++
++it.each([
++  [{ url: URL + "0" }, "Omnigent could not confirm this pull request."],
++  [{ head_sha: "e".repeat(40) }, "The pull request changed."],
++  [{ base_sha: "e".repeat(40) }, "The pull request changed."],
++  [{ state: "CLOSED" }, "The pull request is closed."],
++])(
++  "blocks the native review when the fresh PR receipt differs (%o)",
++  async (replacement, message) => {
++    mocks.info.mockResolvedValue({
++      pr: {
++        url: URL,
++        state: "OPEN",
++        is_draft: true,
++        head_sha: HEAD,
++        base_sha: BASE,
++        ...replacement,
++      },
++    });
++    renderReview(runFor());
++
++    fireEvent.click(screen.getByRole("button", { name: "Open PR" }));
++
++    expect(await screen.findByRole("alert")).toHaveTextContent(message);
++    expect(mocks.open).not.toHaveBeenCalled();
++  },
++);
++
++it("stops the handoff if the Factory receipt changes during the native lookup", async () => {
++  const client = renderReview(runFor());
++  mocks.info.mockImplementation(async () => {
++    client.setQueryData(
++      ["factory-chat", SOURCE],
++      snapshot({ ...runFor(), candidate_sha: "e".repeat(40) }),
++    );
++    return { pr: { url: URL, state: "OPEN", is_draft: true, head_sha: HEAD, base_sha: BASE } };
++  });
++
++  fireEvent.click(screen.getByRole("button", { name: "Open PR" }));
++
++  expect(await screen.findByRole("alert")).toHaveTextContent("Factory verification changed");
++  expect(mocks.open).not.toHaveBeenCalled();
++});
++
++it("explains why a demo run cannot open a GitHub pull request", () => {
++  renderReview(runFor(), true);
++  expect(screen.getByText("This demo run has no GitHub pull request.")).toBeVisible();
++  expect(screen.queryByRole("button", { name: "Open PR" })).toBeNull();
++  expect(screen.queryByRole("link", { name: "View on GitHub" })).toBeNull();
++  expect(mocks.attach).not.toHaveBeenCalled();
++});
++
++it("offers the verified candidate changes before a pull request exists", () => {
++  const run: FactoryRun = {
++    ...runFor(),
++    state: "ready_to_publish",
++    pr: null,
++    publish_review: {
++      login: "fixture",
++      base_sha: BASE,
++      candidate_sha: HEAD,
++      changed_files: ["orders.py"],
++      diff: "+return 0",
++      truncated: false,
++    },
++  };
++  renderRun(
++    run,
++    <FactoryChatRun
++      run={run}
++      projectId={PROJECT}
++      chatId={SOURCE}
++      demo={false}
++      busy={false}
++      onTakeover={vi.fn()}
++      onReview={vi.fn()}
++      answerDraft={undefined}
++      onAnswerDraftChange={vi.fn()}
++      onAnswer={vi.fn()}
++      checkpointDraft={undefined}
++      onCheckpointDraftChange={vi.fn()}
++      onAccountResume={vi.fn()}
++      onSync={vi.fn()}
++      onReverify={vi.fn()}
++      publishDisabled={false}
++      onPublish={vi.fn()}
++      cockpit
++    />,
++  );
++
++  expect(screen.getByText("No pull request has been published.")).toBeVisible();
++  expect(screen.getByRole("heading", { name: "Review candidate changes" })).toBeVisible();
++  expect(screen.getByText("+return 0")).toBeVisible();
++  expect(screen.queryByRole("button", { name: "Open PR" })).toBeNull();
++});
+diff --git a/web/src/lib/sessionsApi.ts b/web/src/lib/sessionsApi.ts
+index aa1ac15..dac9704 100644
+--- a/web/src/lib/sessionsApi.ts
++++ b/web/src/lib/sessionsApi.ts
+@@ -201,6 +201,7 @@ interface SessionResponseWire {
+   queued_items?: SessionEventInput[];
+   reasoning_effort?: string | null;
+   llm_model?: string | null;
++  reported_model?: string | null;
+   /** Effective brain harness (override-aware), e.g. ``"claude-sdk"``. */
+   harness?: string | null;
+   model_override?: string | null;
+@@ -412,6 +413,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
+     queuedItems: wire.queued_items,
+     reasoningEffort: wire.reasoning_effort,
+     llmModel: wire.llm_model,
++    reportedModel: wire.reported_model,
+     harness: wire.harness ?? null,
+     modelOverride: wire.model_override,
+     costControlModeOverride: wire.cost_control_mode_override,
+diff --git a/web/src/lib/types.ts b/web/src/lib/types.ts
+index 07c527d..503968d 100644
+--- a/web/src/lib/types.ts
++++ b/web/src/lib/types.ts
+@@ -403,6 +403,8 @@ export interface Session {
+   reasoningEffort?: string | null;
+   /** LLM model identifier from the bound agent's spec. */
+   llmModel?: string | null;
++  /** Model reported by this session's harness. */
++  reportedModel?: string | null;
+   /**
+    * Effective brain harness for the session, e.g. ``"claude-sdk"`` or
+    * ``"pi"``. Reflects a create-time ``harness_override`` when one was
 diff --git a/web/src/components/factory/OrbitCockpit.tsx b/web/src/components/factory/OrbitCockpit.tsx
 new file mode 100644
-index 0000000..3d51f48
+index 0000000..74dcf37
 --- /dev/null
 +++ b/web/src/components/factory/OrbitCockpit.tsx
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,446 @@
 +import {
 +  ArrowLeftIcon,
 +  ArrowRightIcon,
@@ -8070,9 +8611,9 @@ index 0000000..3d51f48
 +  CircleHelpIcon,
 +  Clock3Icon,
 +  FileTextIcon,
-+  GitBranchIcon,
 +  GitPullRequestIcon,
 +  ChevronRightIcon,
++  PlusIcon,
 +  WorkflowIcon,
 +} from "lucide-react";
 +
@@ -8082,7 +8623,6 @@ index 0000000..3d51f48
 +  needsRunDecision,
 +  publicationForCandidate,
 +  type ChatProject,
-+  type FactoryAccount,
 +  type FactoryRun,
 +} from "./factoryChatApi";
 +
@@ -8126,7 +8666,7 @@ index 0000000..3d51f48
 +  projects: ChatProject[];
 +}) {
 +  const tabs = [
-+    { id: "draft", label: "Draft", icon: FileTextIcon },
++    { id: "draft", label: "Drafts", icon: FileTextIcon },
 +    { id: "flight", label: "In flight", icon: WorkflowIcon },
 +    { id: "review", label: "Review", icon: GitPullRequestIcon },
 +  ] as const;
@@ -8144,7 +8684,7 @@ index 0000000..3d51f48
 +          >
 +            <Icon className="size-4 shrink-0" strokeWidth={1.6} aria-hidden />
 +            <span className="whitespace-nowrap">{label}</span>
-+            {id !== "draft" && count > 0 && (
++            {count > 0 && (
 +              <span className="text-xs text-muted-foreground tabular-nums">{count}</span>
 +            )}
 +          </button>
@@ -8394,92 +8934,119 @@ index 0000000..3d51f48
 +  );
 +}
 +
-+export function OrbitPlanPreview({
-+  project,
-+  accounts,
-+  demo,
++export function OrbitDraftList({
++  drafts,
++  onOpen,
++  onNew,
 +}: {
-+  project: ChatProject;
-+  accounts: FactoryAccount[];
-+  demo: boolean;
++  drafts: ChatProject[];
++  onOpen: (id: string) => void;
++  onNew: () => void;
 +}) {
-+  const accountIds =
-+    project.model_accounts ?? (project.model_account ? [project.model_account] : []);
-+  const names = accountIds.map((id) => accounts.find((account) => id === account.id)?.label ?? id);
-+  const kind =
-+    project.mode === "plan"
-+      ? "Plan only"
-+      : project.mode === "auto"
-+        ? "Auto"
-+        : project.stack
-+          ? "Stacked drafts"
-+          : "Draft PR";
-+  const repo = project.chat_snapshot;
 +  return (
-+    <div className="space-y-4">
-+      <header>
-+        <p className="flex items-center gap-2 text-xs text-muted-foreground">
-+          <GitBranchIcon className="size-4" strokeWidth={1.6} aria-hidden />
-+          <span className="min-w-0 break-words">
-+            {repo?.label ?? "Repository"}
-+            {repo?.base_branch && ` / ${repo.base_branch}`}
-+          </span>
-+          {demo && <span className="ml-auto shrink-0">Demo</span>}
-+        </p>
-+        <h3 className="mt-3 break-words text-lg font-medium leading-snug">{project.title}</h3>
-+        <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-muted-foreground">
++    <div className="space-y-3">
++      <div className="flex justify-end">
++        <Button type="button" size="sm" variant="outline" onClick={onNew}>
++          <PlusIcon className="size-4" strokeWidth={1.6} aria-hidden /> New draft
++        </Button>
++      </div>
++      {drafts.length > 0 ? (
++        <ul
++          aria-label="Draft Send offs"
++          className="overflow-hidden rounded-lg border border-border bg-card"
++        >
++          {drafts.map((draft) => (
++            <li key={draft.id} className="border-b border-border last:border-0">
++              <button
++                type="button"
++                onClick={() => onOpen(draft.id)}
++                aria-label={draft.title}
++                className="grid w-full grid-cols-[16px_minmax(0,1fr)_16px] items-center gap-3 px-3 py-3 text-left hover:bg-muted/65 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
++              >
++                <FileTextIcon
++                  className="size-4 text-muted-foreground"
++                  strokeWidth={1.6}
++                  aria-hidden
++                />
++                <span className="min-w-0">
++                  <span className="block truncate text-sm font-medium">{draft.title}</span>
++                  <span className="mt-0.5 block truncate text-xs text-muted-foreground">
++                    {draft.goal}
++                  </span>
++                </span>
++                <ChevronRightIcon
++                  className="size-4 text-muted-foreground"
++                  strokeWidth={1.6}
++                  aria-hidden
++                />
++              </button>
++            </li>
++          ))}
++        </ul>
++      ) : (
++        <div className="rounded-lg border border-border bg-muted/35 p-4">
++          <h3 className="text-sm font-medium">No drafts yet</h3>
++          <p className="mt-1 text-sm text-muted-foreground">
++            Ask your agent to draft a Send off in Plan mode.
++          </p>
++        </div>
++      )}
++    </div>
++  );
++}
++
++export function OrbitPlanPreview({ project, back }: { project: ChatProject; back: () => void }) {
++  const tasks = project.tasks;
++  const showTasks =
++    project.stack ||
++    tasks.length > 1 ||
++    tasks.some((task) => task.description.trim() !== project.goal.trim());
++  return (
++    <article className="space-y-4">
++      <Button
++        type="button"
++        size="sm"
++        variant="ghost"
++        onClick={back}
++        className="-ml-2 text-muted-foreground"
++      >
++        <ArrowLeftIcon className="size-4" strokeWidth={1.6} aria-hidden /> All drafts
++      </Button>
++      <header className="space-y-2">
++        <h3 className="break-words text-lg font-medium leading-snug">{project.title}</h3>
++        <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-muted-foreground">
 +          {project.goal}
 +        </p>
 +      </header>
-+      <ol aria-label="Planned tasks" className="divide-y divide-border border-y border-border">
-+        {project.tasks.map((task, index) => (
-+          <li key={task.key} className="grid grid-cols-[22px_minmax(0,1fr)] gap-2 py-3">
-+            <span className="font-mono text-xs leading-5 text-muted-foreground">
-+              {String(index + 1).padStart(2, "0")}
-+            </span>
-+            <div className="min-w-0 break-words">
-+              <p className="text-sm font-medium">{task.title}</p>
-+              <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-+                {task.description}
-+              </p>
-+              {task.depends.length > 0 && (
-+                <p className="mt-1 text-xs text-muted-foreground">
++      {showTasks && (
++        <ul aria-label="Planned work" className="divide-y divide-border border-y border-border">
++          {tasks.map((task) => (
++            <li key={task.key} className="space-y-1 py-3">
++              {task.title !== project.title && (
++                <p className="break-words text-sm font-medium">{task.title}</p>
++              )}
++              {task.description.trim() !== project.goal.trim() && (
++                <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
++                  {task.description}
++                </p>
++              )}
++              {!!task.depends.length && (
++                <p className="text-xs text-muted-foreground">
 +                  After{" "}
 +                  {task.depends
-+                    .map((key) => project.tasks.find((entry) => entry.key === key)?.title ?? key)
++                    .map((key) => tasks.find((entry) => entry.key === key)?.title ?? key)
 +                    .join(", ")}
 +                </p>
 +              )}
-+            </div>
-+          </li>
-+        ))}
-+      </ol>
-+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-xs">
-+        <dt className="text-muted-foreground">Output</dt>
-+        <dd>{kind}</dd>
-+        <dt className="text-muted-foreground">Model accounts</dt>
-+        <dd className="break-words">{names.join(", ") || "Project defaults"}</dd>
-+        {repo?.checks?.length ? (
-+          <>
-+            <dt className="text-muted-foreground">Checks</dt>
-+            <dd className="break-words">{repo.checks.join(", ")}</dd>
-+          </>
-+        ) : null}
-+        {!!repo?.required_ci?.length && (
-+          <>
-+            <dt className="text-muted-foreground">GitHub CI</dt>
-+            <dd>{repo.required_ci.map(({ name }) => name).join(", ")}</dd>
-+          </>
-+        )}
-+        {!!repo?.base_sha && (
-+          <>
-+            <dt className="text-muted-foreground">Base commit</dt>
-+            <dd>
-+              <code title={repo.base_sha}>{repo.base_sha.slice(0, 12)}</code>
-+            </dd>
-+          </>
-+        )}
-+      </dl>
-+    </div>
++            </li>
++          ))}
++        </ul>
++      )}
++      {(project.stack || project.mode !== "pr") && (
++        <p className="text-xs text-muted-foreground">
++          {project.mode === "plan" ? "Plan only" : project.mode === "auto" ? "Auto" : "Stacked PRs"}
++        </p>
++      )}
++    </article>
 +  );
 +}

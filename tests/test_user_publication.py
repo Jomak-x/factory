@@ -13,6 +13,7 @@ from factory.app import ChatAction
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import DraftBaseMoved, git
+from factory.live import FactoryLive
 
 
 class OwnerPublicationTest(unittest.TestCase):
@@ -203,3 +204,34 @@ class OwnerPublicationTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 ChatAction(**payload, candidate_sha=bad)
         self.assertEqual(ChatAction(**payload, candidate_sha="c" * 40).candidate_sha, "c" * 40)
+
+    def comparison_for_changes(self):
+        git(self.controller.repo, "add", "--all")
+        git(self.controller.repo, "commit", "-m", "Diff preview fixture")
+        candidate = git(self.controller.repo, "rev-parse", "HEAD")
+        return self.controller.candidate_comparison({"base_sha": self.base, "candidate_sha": candidate})
+
+    def test_large_diff_reports_truncation_and_preserves_the_first_hunk(self):
+        (self.controller.repo / "a-approval.txt").write_text("Review this hunk\n")
+        (self.controller.repo / "z-padding.txt").write_text(" " * 24000 + "tail\n")
+        compared = self.comparison_for_changes()
+        self.assertTrue(compared["truncated"])
+        self.assertEqual(compared["changed_files"], ["a-approval.txt", "z-padding.txt"])
+        self.assertIn("+Review this hunk", compared["diff"])
+        self.assertLessEqual(len(compared["diff"]), 12000)
+        self.assertNotIn("tail", compared["diff"])
+
+    def test_large_changed_path_list_preserves_prefix_and_cannot_authorize_publication(self):
+        protected = self.controller.repo / "deploy"
+        protected.mkdir()
+        (protected / "settings.txt").write_text("private config\n")
+        for index in range(170):
+            filename = f"z-{index:03}-{('x' * 104)}.txt"
+            (self.controller.repo / filename).write_text("source\n")
+        compared = self.comparison_for_changes()
+        self.assertTrue(compared["truncated"])
+        self.assertEqual(compared["changed_files"][0], "deploy/settings.txt")
+        self.assertTrue(all((self.controller.repo / path).is_file() for path in compared["changed_files"]))
+        scope = SimpleNamespace(protected=["deploy"])
+        with self.assertRaisesRegex(RuntimeError, "too many changed paths"):
+            FactoryLive.check_publish_scope(scope, self.controller.repo, self.base, compared["candidate_sha"])

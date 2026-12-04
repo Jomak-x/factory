@@ -34,7 +34,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
-from .gitops import DraftBaseMoved, Interrupted, TransientFailure, WorkerFenceError, execute, git, safe_ref
+from .gitops import DraftBaseMoved, Interrupted, TransientFailure, WorkerFenceError, execute, git, git_prefix, safe_ref
 from .profiles import check_applies, select_checks
 from .required_ci import check_receipt, combined_state, required_checks
 
@@ -764,10 +764,11 @@ class FactoryLive:
         return result
 
     def check_publish_scope(self, workspace, base, candidate):
-        names = git(workspace, "diff", "--name-only", "--no-renames", "-z", base, candidate, "--")
-        if len(names) >= 15000:
+        names, truncated = git_prefix(workspace, "diff", "--name-only", "--no-renames", "-z",
+                                      base, candidate, "--", byte_limit=14999)
+        if truncated or (names and not names.endswith(b"\x00")):
             raise RuntimeError("Candidate contains too many changed paths for automatic publication")
-        for path in names.strip("\x00").split("\x00"):
+        for path in names.decode(errors="surrogateescape").split("\x00")[:-1]:
             if any(path.casefold() == protected.casefold() or
                    path.casefold().startswith(protected.casefold() + "/") for protected in self.protected):
                 raise RuntimeError("Candidate changes a protected path. Route it to human review instead.")

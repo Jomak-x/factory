@@ -19,7 +19,7 @@ from weakref import WeakValueDictionary
 
 from . import demo
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
-from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git
+from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure
 from .profiles import Profiles, check_applies, select_checks
 from .required_ci import repeated_failed_check
@@ -667,29 +667,32 @@ class Controller:
                 "SELECT kind,created_at,message,data FROM events WHERE run_id=? ORDER BY idx", (run_id,)
             )]
         diff = ""
+        truncated = False
         if run["base_sha"] and run["candidate_sha"]:
             try:
-                diff = git(self.repo, "diff", "--no-ext-diff", run["base_sha"],
-                           run["candidate_sha"], "--")[:24000]
+                patch, truncated = git_prefix(self.repo, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                                              run["base_sha"], run["candidate_sha"], "--", byte_limit=24000)
+                diff = patch.decode(errors="replace")
             except RuntimeError:
                 pass
-        return {"run": run, "events": events, "preview_diff": diff}
+        return {"run": run, "events": events, "preview_diff": diff, "preview_diff_truncated": truncated}
 
     def candidate_comparison(self, run):
         base, candidate = run["base_sha"], run["candidate_sha"]
         comparison = ("--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", base, candidate, "--")
         # The repo is controller-owned. The exporter only compares the pinned objects
         # and treats their file paths and patch text as data.
-        paths = git(self.repo, "diff", "--name-only", *comparison)
-        diff = git(self.repo, "diff", *comparison)
-        changed = paths.splitlines()
+        paths, paths_truncated = git_prefix(
+            self.repo, "diff", "--name-only", "-z", *comparison, byte_limit=DIFF_PREVIEW_LIMIT,
+        )
+        patch, diff_truncated = git_prefix(self.repo, "diff", *comparison, byte_limit=DIFF_PREVIEW_LIMIT)
+        # Discard the final segment, which is empty after a complete NUL-delimited
+        # list or may be only the start of a path when the byte limit is reached.
+        changed = paths.decode(errors="replace").split("\x00")[:-1]
         return {
             "base_sha": base, "candidate_sha": candidate,
-            "diff": diff[:DIFF_PREVIEW_LIMIT], "changed_files": changed[:CHANGED_FILES_LIMIT],
-            "truncated": (
-                len(diff) > DIFF_PREVIEW_LIMIT or len(paths) > DIFF_PREVIEW_LIMIT
-                or len(changed) > CHANGED_FILES_LIMIT
-            ),
+            "diff": patch.decode(errors="replace"), "changed_files": changed[:CHANGED_FILES_LIMIT],
+            "truncated": diff_truncated or paths_truncated or len(changed) > CHANGED_FILES_LIMIT,
         }
 
     def publication_binding(self, run, project):

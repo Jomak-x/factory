@@ -1,8 +1,10 @@
 """Git operations used by the controller. Executed without inherited credentials."""
 import os
 import re
+import selectors
 import signal
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -60,6 +62,40 @@ def git(path: Path, *args, env=None):
     if code:
         raise RuntimeError(f"Git {args[0]} failed: {output[:500]}")
     return output.strip()
+
+
+def git_prefix(path: Path, *args, byte_limit):
+    """Read an exact stdout prefix and detect overflow without buffering the rest."""
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
+    command = ["git", "-c", "core.hooksPath=/dev/null", *args]
+    deadline = time.monotonic() + 30
+    output = bytearray()
+    with subprocess.Popen(
+        command, cwd=path, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+    ) as proc, selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        try:
+            while len(output) <= byte_limit:
+                if not selector.select(max(0, deadline - time.monotonic())):
+                    raise RuntimeError("Git comparison timed out")
+                chunk = os.read(proc.stdout.fileno(), min(4096, byte_limit + 1 - len(output)))
+                if not chunk:
+                    break
+                output.extend(chunk)
+            if len(output) > byte_limit:
+                return bytes(output[:byte_limit]), True
+            if proc.wait(timeout=max(0, deadline - time.monotonic())) != 0:
+                raise RuntimeError("Git comparison failed")
+            return bytes(output), False
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("Git comparison timed out") from None
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 def safe_ref(value: str) -> str:

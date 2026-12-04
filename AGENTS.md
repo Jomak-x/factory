@@ -13,6 +13,10 @@ PYTHONPATH=integrations/omnigent/native/src .venv/bin/python -m unittest discove
 
 For Firstmate changes, use the integration checks in [the Firstmate guide](integrations/firstmate/README.md#test-locally). For browser checks, use the fixture workflow in [the README](README.md#checks).
 
+## Upstream inventory
+
+Update the [upstream inventory](docs/upstream-inventory.md) in the same change whenever you add, replace, update, or remove a third-party project Factory uses. This includes forks, patched upstreams, copied code or skills, packages, tools, and container images, including optional integrations. Record the upstream source, what Factory uses it for, where its version or revision is controlled, and how to verify an upgrade. Point to the owning lockfile for dependencies it resolves.
+
 ## Runtime and deployment
 
 Use the demo fixture for local runs. For VPS work, follow the [deployment runbook](deploy/omnigent/README.md). Preserve the link between the approved plan revision, verified Git commit, draft PR, and required checks on its head.

@@ -210,6 +210,30 @@ class RoutingTests(unittest.TestCase):
         self.engine.step()
         self.assert_state(run_id, "needs_you")
 
+    def test_selected_model_account_pins_only_the_execution_roles(self):
+        alternate = deepcopy(self.config["routes"][0])
+        alternate.update(id="codex-alt", label="Second subscription", agent_id="alternate-agent",
+                         workspace_id="alternate-workspace", user_id="alternate-user")
+        alternate["codex_broker"].update(credential_directory="/private/fake-alternate",
+                                          network="factory-alternate", egress_proxy="http://10.213.78.2:3128")
+        self.config["routes"].append(alternate)
+        self.configure()
+        chat = ChatFactory(self.engine, "conv_orbit")
+        plan = {"title": "Totals", "goal": "Fix missing orders", "mode": "pr", "model_account": "codex-alt"}
+        project = chat.stage(plan)
+        draft = chat.state()["projects"][0]
+        self.assertEqual(draft["routing"]["roles"]["planner"]["route"], "codex")
+        self.assertEqual({draft["routing"]["roles"][role]["route"] for role in ("builder", "reviewer", "repair")},
+                         {"codex-alt"})
+        self.assertEqual(draft["model_account"], "codex-alt")
+        with self.assertRaisesRegex(ValueError, "included Codex"):
+            chat.stage({**plan, "model_account": "paid"}, project["id"], 1)
+        chat.action("send", project["id"], 1)
+        with self.engine.connect() as db:
+            run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+            run = self.engine.row(db, "runs", run_id)
+        self.assertEqual(self.engine.account_binding(run).route.id, "codex-alt")
+
     def test_model_choice_is_exact_and_rejects_paid_and_unknown_routes(self):
         for route in ("paid", "missing"):
             config = deepcopy(self.config)

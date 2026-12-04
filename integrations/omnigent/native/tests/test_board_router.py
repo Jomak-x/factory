@@ -12,6 +12,7 @@ from omnigent_factory_board.routes import Settings, create_board_router
 
 
 ORIGIN = "https://operator.example"
+RUNNER_ORIGIN = "omnigent://internal"
 PASSWORD = "test-only-long-factory-password"
 OWNER = "board-owner"
 
@@ -39,7 +40,9 @@ class RouterTests(unittest.TestCase):
         bridge = FastAPI()
         bridge.include_router(create_board_router(
             self.settings, AuthFixture(), transport=transport,
-            owns_chat=lambda actor, chat: actor == OWNER and chat in self.owned_chats
+            owns_chat=lambda actor, chat: actor == OWNER and chat in self.owned_chats,
+            owns_orbit=lambda actor, chat: actor == OWNER and chat == "conv_first",
+            runner_origin=RUNNER_ORIGIN,
         ), prefix="/v1")
         return self.enterContext(TestClient(bridge))
 
@@ -165,6 +168,53 @@ class RouterTests(unittest.TestCase):
                            plan={**plan, "mode": "plan"})["projects"][0]
         self.assertEqual(follow_up["parent_project_id"], staged["id"])
         self.assertIsNone(follow_up["approved_revision"])
+
+    def test_orbit_tool_edits_only_the_current_owned_unapproved_draft(self):
+        orbit = "/v1/extensions/factory-orbit/conv_first/draft"
+        chat = "/v1/extensions/factory-chat/conv_first"
+        headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        owner_browser = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        plan = {"title": "Fix totals", "goal": "Preserve valid totals", "tasks": [
+            {"key": "totals", "title": "Check totals", "description": "Cover missing and nonempty totals."}
+        ]}
+
+        def agent(body):
+            return self.client.post(orbit, headers=headers, json=body)
+
+        self.assertEqual(agent({}).json(), {"drafts": []})
+        self.assertEqual(self.client.post(
+            f"/v1/extensions/factory-orbit/{'d' * 32}/draft", headers=headers, json={"plan": plan}
+        ).status_code, 404)
+        self.assertEqual(self.client.post(orbit, json={"plan": plan}).status_code, 403)
+        self.assertEqual(self.client.post(orbit, headers={**headers, "Origin": "https://other.example"},
+                                         json={"plan": plan}).status_code, 403)
+        self.assertEqual(self.client.post(chat, headers={**owner_browser, "Origin": RUNNER_ORIGIN},
+                                         json={"action": "state"}).status_code, 403)
+        self.client.cookies.set("actor", "second-user")
+        self.assertEqual(agent({}).status_code, 403)
+        self.client.cookies.set("actor", OWNER)
+        self.assertEqual(agent({"action": "send"}).status_code, 422)
+        first = agent({"plan": plan})
+        self.assertEqual(first.status_code, 200, first.text)
+        project = first.json()["id"]
+        self.assertEqual(agent({"plan": plan}).status_code, 409)
+        self.assertEqual(self.client.post(chat, headers=owner_browser, json={
+            "action": "stage", "plan": {**plan, "mode": "pr"}
+        }).status_code, 409)
+        self.assertEqual(agent({}).json()["drafts"][0]["revision"], 1)
+
+        updated = {"plan": {**plan, "goal": "Keep positive and empty cases"}, "project_id": project, "revision": 1}
+        self.assertEqual(agent(updated).json()["revision"], 2)
+        self.assertEqual(agent(updated).status_code, 409)
+        before = self.client.post(chat, headers=owner_browser, json={"action": "state"}).json()["projects"][0]
+        self.assertIsNone(before["tasks"][0]["run"])
+        sent = self.client.post(chat, headers=owner_browser, json={
+            "action": "send", "project_id": project, "revision": 2
+        })
+        self.assertEqual(sent.status_code, 200, sent.text)
+        self.assertEqual(sent.json()["projects"][0]["approved_revision"], 2)
+        self.assertEqual(agent({**updated, "revision": 2}).status_code, 409)
+        self.assertEqual(agent({}).json(), {"drafts": []})
 
     def test_native_board_uses_server_actor_and_chat_scope(self):
         headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1", "X-Factory-Actor": "spoofed"}

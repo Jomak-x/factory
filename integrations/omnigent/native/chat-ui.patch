@@ -1,9 +1,9 @@
 diff --git a/web/src/components/factory/FactoryAccountInfo.tsx b/web/src/components/factory/FactoryAccountInfo.tsx
 new file mode 100644
-index 0000000..cd434b6
+index 0000000..7b9bf4f
 --- /dev/null
 +++ b/web/src/components/factory/FactoryAccountInfo.tsx
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,55 @@
 +import type { FactoryAccounts } from "./factoryChatApi";
 +
 +export function accountResetTime(timestamp: number) {
@@ -15,15 +15,17 @@ index 0000000..cd434b6
 +  });
 +}
 +
-+export function FactoryAccountInfo({ catalog, hasSavedRouting }: {
++export function FactoryAccountInfo({ catalog, hasSavedRouting, approvedAccount }: {
 +  catalog: FactoryAccounts;
 +  hasSavedRouting: boolean;
++  approvedAccount?: string | null | undefined;
 +}) {
-+  const selected = catalog.accounts.find((route) => route.id === catalog.selected_route);
++  const selectedRoute = approvedAccount ?? (hasSavedRouting ? undefined : catalog.selected_route);
++  const selected = catalog.accounts.find((route) => route.id === selectedRoute);
 +  return (
 +    <details className="border-border border-t pt-3 text-sm">
 +      <summary className="cursor-pointer font-medium text-ui">
-+        {hasSavedRouting ? "Model accounts" : `Model account${selected ? ` · ${selected.label}` : ""}`}
++        {selected ? `Model account · ${selected.label}` : hasSavedRouting ? "Model accounts" : "Model account"}
 +      </summary>
 +      <div className="space-y-3 pt-2 text-muted-foreground">
 +        {catalog.accounts.length === 0 && <p>Account status unavailable.</p>}
@@ -59,10 +61,10 @@ index 0000000..cd434b6
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..fa14d69
+index 0000000..5c9c916
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1055 @@
+@@ -0,0 +1,1069 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -140,6 +142,7 @@ index 0000000..fa14d69
 +
 +interface ChatActivity {
 +  chatId: string;
++  orbit: boolean;
 +  demo: boolean;
 +  open: boolean;
 +  show: (openerId: string, displayedRunId?: string) => void;
@@ -179,7 +182,7 @@ index 0000000..fa14d69
 +  const run = activity?.run;
 +  const draftIssue = useFactoryDraftIssue(activity?.demo ? undefined : activity?.chatId, run);
 +  if (!activity) return null;
-+  const { project, show, chatId, demo, open, refreshFailed } = activity;
++  const { project, show, chatId, demo, open, refreshFailed, orbit } = activity;
 +  const evidence = !refreshFailed && run ? verificationForCandidate(run) : undefined;
 +  const attention = !refreshFailed && run && runAttention(run);
 +  const discussion =
@@ -195,7 +198,7 @@ index 0000000..fa14d69
 +      data-testid="factory-chat-cockpit"
 +      className={`relative mx-auto w-full shrink-0 px-4 md:px-7 ${CHAT_COLUMN_WIDTH}`}
 +    >
-+      {activity.projects.length > 0 && (
++      {activity.projects.length > (orbit ? 1 : 0) && (
 +        <details className="max-h-40 overflow-y-auto text-sm">
 +          <summary id={`factory-work-${chatId}`} className="cursor-pointer py-2">
 +            Factory work · {activity.projects.length}{" "}
@@ -254,7 +257,7 @@ index 0000000..fa14d69
 +          onClick={(event) => show(event.currentTarget.id)}
 +          className="mb-1 min-h-9 text-muted-foreground md:min-h-0"
 +        >
-+          <FileTextIcon className="size-3.5" /> Plan work
++          <FileTextIcon className="size-3.5" /> {orbit ? "Orbit plan" : "Plan work"}
 +        </Button>
 +      ) : (
 +        <div
@@ -320,7 +323,9 @@ index 0000000..fa14d69
 +            onClick={(event) => show(event.currentTarget.id, run?.id)}
 +            className="min-h-9 md:min-h-0"
 +          >
-+            {run ? (publicationForCandidate(run) && !refreshFailed ? "Review changes" : "Run details") : "Open plan"}
++            {run
++              ? (publicationForCandidate(run) && !refreshFailed ? "Review changes" : "Run details")
++              : orbit ? "Review plan" : "Open plan"}
 +          </Button>
 +        </div>
 +      )}
@@ -369,7 +374,9 @@ index 0000000..fa14d69
 +  );
 +}
 +
-+export function FactoryChatFrame({ chatId, children }: { chatId?: string; children: ReactNode }) {
++export function FactoryChatFrame({ chatId, orbit = false, children }: {
++  chatId?: string; orbit?: boolean; children: ReactNode;
++}) {
 +  const mobile = useIsMobileViewport();
 +  const queryClient = useQueryClient();
 +  const queryKey = ["factory-chat", chatId];
@@ -446,7 +453,7 @@ index 0000000..fa14d69
 +      const hasWork = value?.projects.some((project) =>
 +        project.tasks.some(({ run }) => run && isActiveRun(run)),
 +      );
-+      return hasWork ? 2_500 : 12_000;
++      return hasWork || orbit ? 2_500 : 12_000;
 +    },
 +  });
 +  const command = useMutation({
@@ -560,7 +567,7 @@ index 0000000..fa14d69
 +    openerId.current = id;
 +    setOpen(true);
 +    setSection("plan");
-+    if (!latest && !editing && !unavailable) newPlan();
++    if (!orbit && !latest && !editing && !unavailable) newPlan();
 +    if (project && displayedRunId) chooseProject(project.id, displayedRunId, true);
 +    else if (project) setSelected(project.id);
 +  }
@@ -700,7 +707,7 @@ index 0000000..fa14d69
 +          aria-pressed={section === "plan"}
 +          onClick={() => selectSection("plan")}
 +        >
-+          Plan and runs
++          {orbit ? (draft || !project ? "Plan" : "Run") : "Plan and runs"}
 +        </Button>
 +        <Button
 +          type="button"
@@ -797,6 +804,9 @@ index 0000000..fa14d69
 +                    })
 +                  }
 +                  demo={demo}
++                  orbit={orbit}
++                  modelAccounts={supported.accounts?.accounts.filter((account) =>
++                    supported.model_accounts?.includes(account.id)) ?? []}
 +                  disabled={command.isPending}
 +                  profiles={supported.profiles ?? []}
 +                />
@@ -805,7 +815,7 @@ index 0000000..fa14d69
 +              <p role="status">{unavailable}</p>
 +            ) : project ? (
 +              <>
-+                <PlanSummary project={project} />
++                <PlanSummary project={project} compact={orbit} />
 +                {savedProfile?.profile === project.profile && (
 +                  <details className="space-y-2 border-border border-t pt-3">
 +                    <summary className="cursor-pointer font-medium text-ui">
@@ -838,7 +848,7 @@ index 0000000..fa14d69
 +                    }}
 +                  />
 +                )}
-+                {project.routing && (
++                {!orbit && project.routing && (
 +                  <section aria-label="Approved models" className="space-y-1 text-sm">
 +                    <h2 className="font-medium">Codex subscription models</h2>
 +                    {Object.entries(project.routing.roles).map(([role, choice]) => (
@@ -971,12 +981,18 @@ index 0000000..fa14d69
 +                )}
 +              </>
 +            ) : (
-+              <Button type="button" variant="outline" onClick={newPlan}>
-+                New plan
-+              </Button>
++              <div className="space-y-3">
++                {orbit && <p className="text-sm text-muted-foreground">
++                  Ask the agent to draft a plan here. Review it before sending work to Factory.
++                </p>}
++                <Button type="button" variant="outline" onClick={newPlan}>
++                  {orbit ? "Write plan" : "New plan"}
++                </Button>
++              </div>
 +            )}
 +            {supported.accounts && (
-+              <FactoryAccountInfo catalog={supported.accounts} hasSavedRouting={!!project?.routing} />
++              <FactoryAccountInfo catalog={supported.accounts} hasSavedRouting={!!project?.routing}
++                approvedAccount={orbit ? project?.model_account : undefined} />
 +            )}
 +          </FactoryChatEditorBody>
 +          {error && (
@@ -1073,7 +1089,7 @@ index 0000000..fa14d69
 +  );
 +
 +  const activity: ChatActivity | null = supported && chatId ? {
-+    chatId, demo, open, show, project, projects: supported.projects, run, unavailable,
++    chatId, orbit, demo, open, show, project, projects: supported.projects, run, unavailable,
 +    refreshFailed: state.isError, retryState: () => void state.refetch(),
 +    select: (id, nextRun, trigger) => {
 +      show(trigger);
@@ -1086,7 +1102,7 @@ index 0000000..fa14d69
 +      {supported && mobile && (
 +        <FactoryMobileDrawer
 +          open={open}
-+          title="Factory plan"
++          title={orbit ? "Orbit" : "Factory plan"}
 +          onClose={close}
 +          testId="factory-chat-drawer"
 +        >
@@ -1095,13 +1111,13 @@ index 0000000..fa14d69
 +      )}
 +      {supported && open && !mobile && (
 +        <aside
-+          aria-label="Factory plan"
++          aria-label={orbit ? "Orbit" : "Factory plan"}
 +          data-testid="factory-chat-side-panel"
 +          className="mt-[var(--omnigent-header-height)] flex min-h-0 w-[min(26rem,42%)] min-w-72 shrink-0 flex-col border-border border-l bg-card"
 +        >
 +          <header className="flex shrink-0 items-center gap-2 border-border border-b px-4 py-2">
 +            <FileTextIcon className="size-4 text-muted-foreground" />
-+            <h2 className="flex-1 font-medium text-ui">Factory plan</h2>
++            <h2 className="flex-1 font-medium text-ui">{orbit ? "Orbit" : "Factory plan"}</h2>
 +            <Button
 +              type="button"
 +              size="icon-sm"
@@ -1120,10 +1136,11 @@ index 0000000..fa14d69
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..4279a01
+index 0000000..7cd83ad
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,554 @@
++import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
 +import {
@@ -1646,6 +1663,10 @@ index 0000000..4279a01
 +            Refresh CI
 +          </Button>
 +        )}
++        {processingDuration(run.processing_ms) && (
++          <p className="text-xs text-muted-foreground">Processing time · {processingDuration(run.processing_ms)}</p>
++        )}
++        <FactoryWorkers run={run} />
 +        {worker && (
 +          <Button type="button" asChild size="sm" variant="ghost">
 +            <Link to={worker}>
@@ -2801,10 +2822,11 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..fef8dac
+index 0000000..76e0df3
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,505 @@
++import type { FactoryAccount } from "./factoryChatApi";
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -2849,6 +2871,7 @@ index 0000000..fef8dac
 +    max_rounds: project.max_rounds,
 +    max_minutes: project.max_minutes,
 +    profile: project.profile,
++    model_account: project.model_account ?? null,
 +    tasks: project.tasks.map(({ key, title, description, depends }) => ({
 +      key,
 +      title,
@@ -2940,6 +2963,8 @@ index 0000000..fef8dac
 +  demo,
 +  disabled,
 +  chatId,
++  orbit = false,
++  modelAccounts = [],
 +}: {
 +  plan: EditorPlan;
 +  setPlan: (next: EditorPlan) => void;
@@ -2947,6 +2972,8 @@ index 0000000..fef8dac
 +  demo: boolean;
 +  disabled: boolean;
 +  chatId: string;
++  orbit?: boolean;
++  modelAccounts?: FactoryAccount[];
 +}) {
 +  const formId = useId();
 +  const [importMessage, setImportMessage] = useState<string | null>(null);
@@ -3024,7 +3051,7 @@ index 0000000..fef8dac
 +          <label htmlFor={`${formId}-plan`} className="font-medium text-ui">
 +            Plan
 +          </label>
-+          <Button
++          {!orbit && <Button
 +            type="button"
 +            variant="ghost"
 +            size="sm"
@@ -3032,7 +3059,7 @@ index 0000000..fef8dac
 +            onClick={importLatest}
 +          >
 +            Use chat response <ArrowUpRightIcon className="size-3.5" />
-+          </Button>
++          </Button>}
 +        </div>
 +        <Textarea
 +          required
@@ -3197,7 +3224,25 @@ index 0000000..fef8dac
 +        </div>
 +      </details>
 +
-+      <details className="border-border border-t pt-3">
++      {orbit && modelAccounts.length > 0 && (
++        <div className="space-y-1.5">
++          <label htmlFor={`${formId}-model-account`} className="font-medium text-ui">Model account</label>
++          <Select
++            value={plan.model_account ? `account:${plan.model_account}` : "configured"}
++            onValueChange={(id) => update("model_account", id === "configured" ? null : id.slice("account:".length))}
++            disabled={disabled}
++          >
++            <SelectTrigger id={`${formId}-model-account`} className="w-full"><SelectValue /></SelectTrigger>
++            <SelectContent position="popper">
++              <SelectItem value="configured">Project defaults</SelectItem>
++              {modelAccounts.map((account) => (
++                <SelectItem key={account.id} value={`account:${account.id}`}>{account.label}</SelectItem>
++              ))}
++            </SelectContent>
++          </Select>
++        </div>
++      )}
++      {!orbit && <details className="border-border border-t pt-3">
 +        <summary className="cursor-pointer font-medium text-ui">Budget and profile</summary>
 +        <div className="mt-3 grid grid-cols-3 gap-2">
 +          {(
@@ -3252,12 +3297,12 @@ index 0000000..fef8dac
 +            ) : <p className="text-sm text-muted-foreground">Profile details unavailable.</p>}
 +          </div>
 +        </div>
-+      </details>
++      </details>}
 +    </div>
 +  );
 +}
 +
-+export function PlanSummary({ project }: { project: ChatProject }) {
++export function PlanSummary({ project, compact = false }: { project: ChatProject; compact?: boolean }) {
 +  return (
 +    <>
 +      <div className="space-y-1">
@@ -3266,13 +3311,20 @@ index 0000000..fef8dac
 +      </div>
 +      <p className="text-sm text-muted-foreground">
 +        {MODE_LABEL[planMode(project)]}
-+        {project.mode === "auto" && project.stack && " · stacks enabled"} · {project.max_minutes}{" "}
-+        min · {project.max_rounds} review {project.max_rounds === 1 ? "round" : "rounds"}
++        {project.mode === "auto" && project.stack && " · stacks enabled"}
++        {!compact && ` · ${project.max_minutes} min · ${project.max_rounds} review ${project.max_rounds === 1 ? "round" : "rounds"}`}
 +      </p>
 +      {project.tasks.length > 0 && (
 +        <ol className="list-decimal space-y-1 pl-4 text-sm text-muted-foreground">
 +          {project.tasks.map((task) => (
-+            <li key={task.key}>{task.title}</li>
++            <li key={task.key}>
++              {compact ? (
++                <details className="min-w-0">
++                  <summary className="cursor-pointer break-words font-medium text-foreground">{task.title}</summary>
++                  <p className="mt-1 whitespace-pre-wrap break-words">{task.description}</p>
++                </details>
++              ) : task.title}
++            </li>
 +          ))}
 +        </ol>
 +      )}
@@ -3480,10 +3532,12 @@ index 0000000..28f4724
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..658a3ab
+index 0000000..136fbc1
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,804 @@
+@@ -0,0 +1,834 @@
++import { useProjects } from "@/hooks/useConversations";
++import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
 +import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
@@ -3540,6 +3594,7 @@ index 0000000..658a3ab
 +  backend: "demo" | "live";
 +  projects: Project[];
 +  source_chats?: string[];
++  source_chat_info?: Record<string, { title: string; project_id: string | null; project_name: string | null; orbit: boolean }>;
 +  denied?: string;
 +  required_ci?: { name: string; app_id: number }[];
 +  profiles?: { id: string; checks?: string[] | null; skills: { name: string; digest: string; roles: string[] }[] }[];
@@ -3748,6 +3803,21 @@ index 0000000..658a3ab
 +    },
 +  });
 +  const projects = snapshot.data?.projects ?? [];
++  const omnigentProjects = useProjects();
++  const chatInfo = snapshot.isError ? undefined : snapshot.data?.source_chat_info;
++  function projectName(project: Project) {
++    const source = project.source_session && chatInfo?.[project.source_session];
++    return source && ((source.project_id && omnigentProjects.data?.find(({ id }) => id === source.project_id)?.name)
++      || source.project_name) || "Ungrouped";
++  }
++  const groups = new Map<string, Project[]>();
++  for (const project of projects) {
++    if (view !== "projects" && project.approved_revision !== null) continue;
++    const name = projectName(project);
++    const group = groups.get(name) ?? [];
++    group.push(project);
++    groups.set(name, group);
++  }
 +  const selected = projectId !== undefined
 +    ? projects.find((p) => p.id === projectId)
 +    : projects.find((p) => runId && p.tasks.some((task) => task.run?.id === runId));
@@ -3853,7 +3923,7 @@ index 0000000..658a3ab
 +    project.tasks.flatMap((task) => (task.run ? [{ project, task, run: task.run }] : [])),
 +  );
 +  function sourceTitle(source: string | undefined) {
-+    return source && sessions.isSuccess ? recent.find((s) => s.id === source)?.title?.trim() : undefined;
++    return source ? chatInfo?.[source]?.title?.trim() || recent.find((s) => s.id === source)?.title?.trim() : undefined;
 +  }
 +  const terms = runFilter.trim().toLowerCase().split(/\s+/).filter(Boolean);
 +  const matches = terms.length ? runs.filter(({ project, run }) => {
@@ -4050,7 +4120,7 @@ index 0000000..658a3ab
 +        {!suspension && (view === "projects" || !!pickedRun) && selected && (
 +          <section className="space-y-2 rounded-lg border p-4">
 +            <PlanSummary project={selected} />
-+            <p className="text-sm">Project · {selected.status}</p>
++            <p className="text-sm text-muted-foreground">{projectName(selected)} · {selected.status}</p>
 +            {sourceLink(selected, run ?? undefined)}
 +            {board && !selected.source_session && (
 +              <FactoryStandaloneControls key={`${selected.id}:${selected.revision}:${selected.status}`}
@@ -4063,6 +4133,10 @@ index 0000000..658a3ab
 +              <div>
 +                <h3 className="font-medium">{run.title}</h3>
 +                <p>{factoryRunLabel(run, changed)}</p>
++                {processingDuration(run.processing_ms) && (
++                  <p className="text-xs text-muted-foreground">Processing time · {processingDuration(run.processing_ms)}</p>
++                )}
++                <FactoryWorkers run={run} />
 +                {run.error && <p>{run.error}</p>}
 +                {board && enriched && canReplay(enriched) && (
 +                  <Button
@@ -4188,17 +4262,25 @@ index 0000000..658a3ab
 +                <h2 className="font-semibold">
 +                  {view === "projects" ? "Projects" : "Awaiting approval"}
 +                </h2>
-+                {projects
-+                  .filter((p) => view === "projects" || p.approved_revision === null)
-+                  .map((p) => (
-+                    <div
-+                      key={p.id}
-+                      className="flex flex-wrap items-center justify-between gap-2 border-b py-2"
-+                    >
-+                      <Link to={projectPath(p)}>{p.title}</Link>
-+                      {sourceLink(p)}
-+                    </div>
-+                  ))}
++                {[...groups].map(([name, rows]) => (
++                  <div key={name} className="mt-3 overflow-hidden rounded-lg border border-border">
++                    <h3 className="bg-muted/40 px-3 py-2 text-sm font-medium">{name}</h3>
++                    <ul className="divide-y divide-border">
++                      {rows.map((p) => (
++                        <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
++                          <div className="min-w-0">
++                            <Link className="font-medium wrap-anywhere hover:underline" to={projectPath(p)}>{p.title}</Link>
++                            <p className="text-xs text-muted-foreground">
++                              {p.approved_revision === null ? "Ready for review" : p.status}
++                              {p.source_session && chatInfo?.[p.source_session]?.orbit && " · Orbit"}
++                            </p>
++                          </div>
++                          {sourceLink(p)}
++                        </li>
++                      ))}
++                    </ul>
++                  </div>
++                ))}
 +                {view === "overview" && !projects.some((p) => p.approved_revision === null) && (
 +                  <p className="text-sm text-muted-foreground">No plans awaiting approval.</p>
 +                )}
@@ -4290,10 +4372,10 @@ index 0000000..658a3ab
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..29ade6a
+index 0000000..4bf4851
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,306 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -4323,6 +4405,7 @@ index 0000000..29ade6a
 +  max_rounds: number;
 +  max_minutes: number;
 +  profile: string;
++  model_account?: string | null;
 +  tasks?: PlanTask[];
 +}
 +
@@ -4342,6 +4425,8 @@ index 0000000..29ade6a
 +    route_pinned?: boolean;
 +    model?: string;
 +    role?: string;
++    round?: number;
++    attempt?: number;
 +    workspace_sha?: string | null;
 +    workspace?: string;
 +    question?: string;
@@ -4369,6 +4454,8 @@ index 0000000..29ade6a
 +  state: string;
 +  round: number;
 +  attempt?: number;
++  created_at?: string;
++  processing_ms?: number | null;
 +  base_sha?: string | null;
 +  candidate_sha?: string | null;
 +  error?: string | null;
@@ -4455,6 +4542,7 @@ index 0000000..29ade6a
 +  repository?: ChatProject["chat_snapshot"];
 +  profiles?: FactoryProfile[];
 +  accounts?: FactoryAccounts;
++  model_accounts?: string[];
 +  intake_receipt?: IntakeReceipt;
 +}
 +
@@ -4820,24 +4908,26 @@ index 97581af..fda6d10 100644
                return;
              }
 diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index cfecd3b..456075c 100644
+index 42af180..d7dd446 100644
 --- a/web/src/pages/ChatPage.tsx
 +++ b/web/src/pages/ChatPage.tsx
-@@ -2,6 +2,7 @@ import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/l
+@@ -2,6 +2,8 @@ import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/l
  import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
  import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
  import { SelectionPopup } from "@/components/chat/SelectionPopup";
 +import { FactoryChatActivity, FactoryChatFrame } from "@/components/factory/FactoryChatFrame";
++import { CHAT_MODE_LABEL } from "@/shell/ChatModePicker";
  import {
    EditSentMessageContext,
    useEditSentMessage,
-@@ -1318,7 +1319,14 @@ export function ChatPage() {
+@@ -1318,7 +1320,15 @@ export function ChatPage() {
  
    return (
      <SessionSharedContext.Provider value={isSessionShared}>
 -      <SessionLayout mainAgent={mainAgent} />
 +      <SessionLayout
 +        mainAgent={mainAgent}
++        orbit={activeConv?.labels?.[CHAT_MODE_LABEL] === "orbit"}
 +        factoryChatId={
 +          !isTempConvId(effectiveConvId) && !permissionPending && isOwnerLevel(permissionLevel)
 +            ? effectiveConvId
@@ -4847,20 +4937,21 @@ index cfecd3b..456075c 100644
        <ReconnectSessionDialog
          open={dialogOpen}
          onOpenChange={setDialogOpen}
-@@ -1362,6 +1370,7 @@ export function ChatPage() {
+@@ -1362,6 +1372,8 @@ export function ChatPage() {
  
  interface SessionLayoutProps {
    mainAgent: React.ReactNode;
 +  factoryChatId?: string;
++  orbit?: boolean;
  }
  
  /**
-@@ -1373,15 +1382,18 @@ interface SessionLayoutProps {
+@@ -1373,15 +1385,18 @@ interface SessionLayoutProps {
   * tab inside the right Workspace rail (WorkspacePanel), so it never floats as a
   * mid-page column.
   */
 -function SessionLayout({ mainAgent }: SessionLayoutProps) {
-+function SessionLayout({ mainAgent, factoryChatId }: SessionLayoutProps) {
++function SessionLayout({ mainAgent, factoryChatId, orbit }: SessionLayoutProps) {
 +  const chat = (
 +    <div data-chat-surface className="relative flex min-w-0 flex-1 flex-col">
 +      {mainAgent}
@@ -4874,11 +4965,11 @@ index cfecd3b..456075c 100644
 -      <div data-chat-surface className="relative flex min-w-0 flex-1 flex-col">
 -        {mainAgent}
 -      </div>
-+      <FactoryChatFrame chatId={factoryChatId}>{chat}</FactoryChatFrame>
++      <FactoryChatFrame chatId={factoryChatId} orbit={orbit}>{chat}</FactoryChatFrame>
      </div>
    );
  }
-@@ -1980,6 +1992,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
+@@ -1980,6 +1995,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
              />
            )}
  
@@ -4888,7 +4979,7 @@ index cfecd3b..456075c 100644
            <Composer
              key={sessionUiKey}
              ref={composerRef}
-@@ -2131,6 +2146,8 @@ export function takeSpaceComposerQuote(
+@@ -2131,6 +2149,8 @@ export function takeSpaceComposerQuote(
  interface ComposerHandle {
    /** Whether the quote went in; a blocked composer refuses it. */
    appendReplyQuote: (text: string) => boolean;
@@ -4897,7 +4988,7 @@ index cfecd3b..456075c 100644
    /** Whether a quote added now stays: this session's saved draft has been restored. */
    canTakeQuote: () => boolean;
    /** Load a sent message into the composer, confirming before replacing a draft. */
-@@ -4310,7 +4327,7 @@ function ComposerImpl(
+@@ -4307,7 +4327,7 @@ function ComposerImpl(
      focusComposer: () => textareaRef.current?.focus(),
    });
  
@@ -4906,7 +4997,7 @@ index cfecd3b..456075c 100644
    // A quote a space queued while this composer couldn't take one (its draft still
    // restoring, a Quick Answer open, the host unreachable) is tried again once it can.
    const canTakeQuoteNow = settledConversationId === conversationId && !inputDisabled;
-@@ -4338,13 +4355,33 @@ function ComposerImpl(
+@@ -4335,13 +4355,33 @@ function ComposerImpl(
        appendQuote(text);
        textareaRef.current = tailTextareaRef.current;
        dirtyRef.current = true;
@@ -4941,7 +5032,7 @@ index cfecd3b..456075c 100644
      editSentMessage(message) {
        editSentMessage(message);
      },
-@@ -4371,8 +4408,8 @@ function ComposerImpl(
+@@ -4368,8 +4408,8 @@ function ComposerImpl(
  
    // Apply the caret after the updated draft has rendered and auto-grown.
    useLayoutEffect(() => {
@@ -5961,3 +6052,494 @@ index 650bc52..d9b0711 100644
 +            </div>
 +          )}
            <form
+diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
+index c754bc3..e29f4ed 100644
+--- a/omnigent/runner/app.py
++++ b/omnigent/runner/app.py
+@@ -6063,6 +6063,9 @@ def create_runner_app(
+             server_client=server_client,
+             session_labels=session_labels,
+         )
++        from omnigent.tools.factory_orbit import orbit_relay_tools
++
++        relay_schemas.extend(await orbit_relay_tools(session_id, server_client, session_labels))
+         if relay_spec is not None and relay_spec.mcp_servers:
+             # Native terminals consume the persistent relay, not per-turn schemas.
+             mcp = await ProxyMcpManager(session_id, server_client).schemas_for(relay_spec)
+@@ -6740,6 +6743,10 @@ def create_runner_app(
+         from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
+ 
+         _spec_tools = filter_turn_browser_tools(_spec_tools, msg_body)
++        if msg_body.get("factory_orbit_planning") is True:
++            from omnigent.tools.factory_orbit import orbit_tool_schema
++
++            _spec_tools = [*_spec_tools, {"type": "function", "function": orbit_tool_schema()}]
+         _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
+         merged_tools = _merge_request_client_tools(_spec_tools, _client_tools)
+         if merged_tools:
+diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
+index c19d3e8..4b021a2 100644
+--- a/omnigent/runner/native/orchestration.py
++++ b/omnigent/runner/native/orchestration.py
+@@ -3044,6 +3044,10 @@ async def _auto_create_pi_terminal(
+         pi_tools = await filter_native_relay_browser_tools(
+             relay_tools, session_id=session_id, server_client=server_client
+         )
++        from omnigent.tools.factory_orbit import orbit_relay_tools
++
++        pi_tools.extend(await orbit_relay_tools(session_id, server_client))
++
+     except Exception:  # tool registration is additive
+         _logger.warning(
+             "Failed to build pi-native tool schemas for session %s; "
+diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
+index 5d1ff4d..bcba38f 100644
+--- a/omnigent/runner/tool_dispatch.py
++++ b/omnigent/runner/tool_dispatch.py
+@@ -123,6 +123,7 @@ from omnigent.tools.builtins.session_projects import (
+     SysSessionUpdateTool,
+ )
+ from omnigent.tools.builtins.session_rename import SysSessionRenameTool
++from omnigent.tools.factory_orbit import ORBIT_TOOL, execute_orbit_plan
+ from omnigent.tools.builtins.spawn import (
+     # Shared contract values with the in-process sys_session_* tools. Imported
+     # (not duplicated) so the runner's REST-backed peek clamps to the same
+@@ -1088,6 +1089,7 @@ _ALL_LOCAL_TOOLS = (
+     | _SESSION_CREATE_TOOLS
+     | _SESSION_QUERY_TOOLS
+     | _SESSION_SELF_WRITE_TOOLS
++    | {ORBIT_TOOL}
+     | _PROJECT_TOOLS
+     | _UI_TOOLS
+     | _WEB_FETCH_TOOLS
+@@ -8766,6 +8768,8 @@ async def execute_tool(
+             )
+         elif tool_name in _UI_TOOLS:
+             output = await _open_file_via_rest(args, conversation_id, server_client)
++        elif tool_name == ORBIT_TOOL:
++            output = await execute_orbit_plan(args, conversation_id, server_client)
+         elif tool_name in _SESSION_SELF_WRITE_TOOLS:
+             output = await _rename_current_session_via_rest(
+                 args,
+diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
+index 2d7b94e..99bf85b 100644
+--- a/omnigent/server/routes/_sessions/helpers.py
++++ b/omnigent/server/routes/_sessions/helpers.py
+@@ -9003,6 +9003,7 @@ async def _dispatch_skill_slash_command_to_runner(
+     )
+ 
+     from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
++    from omnigent.tools.factory_orbit import orbit_mode
+ 
+     runner_body: dict[str, Any] = {
+         "type": "message",
+@@ -9016,6 +9017,7 @@ async def _dispatch_skill_slash_command_to_runner(
+         # the turn when no renderer is subscribed to the session stream.
+         "browser_renderer_available": session_stream.has_subscribers(session_id),
+         **browser_agent_tools_turn_flag(conv.labels),
++        "factory_orbit_planning": conv.parent_conversation_id is None and orbit_mode(conv.labels),
+         # The forwarded message carries ``meta_content`` — i.e. the
+         # META item (persisted_items[1]), not the user-visible item.
+         # Hand the runner that id so a cold-cache reload drops the
+diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
+index 7dcfe9f..e128056 100644
+--- a/omnigent/server/routes/_sessions/orchestration.py
++++ b/omnigent/server/routes/_sessions/orchestration.py
+@@ -8676,6 +8676,7 @@ async def _forward_event_to_runner(
+                 )
+ 
+     from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
++    from omnigent.tools.factory_orbit import orbit_mode
+ 
+     # Flatten SessionEventInput {type, data} into the runner's
+     # discriminated-union shape {type, ...data_fields}. The runner's
+@@ -8705,6 +8706,7 @@ async def _forward_event_to_runner(
+         # — no worse than the pre-hint behavior.
+         "browser_renderer_available": session_stream.has_subscribers(session_id),
+         **browser_agent_tools_turn_flag(conv.labels),
++        "factory_orbit_planning": conv.parent_conversation_id is None and orbit_mode(conv.labels),
+     }
+     if agent_revision is not None:
+         runner_body["agent_revision"] = agent_revision
+diff --git a/omnigent/tools/factory_orbit.py b/omnigent/tools/factory_orbit.py
+new file mode 100644
+index 0000000..a682aac
+--- /dev/null
++++ b/omnigent/tools/factory_orbit.py
+@@ -0,0 +1,101 @@
++"""Orbit's session-bound plan tool for Omnigent runners."""
++
++import json
++from collections.abc import Mapping
++from typing import Any
++
++import httpx
++
++ORBIT_LABEL = "factory_chat_mode"
++ORBIT_TOOL = "sys_factory_plan"
++
++
++def orbit_mode(labels: Mapping[str, str] | None) -> bool:
++    return (labels or {}).get(ORBIT_LABEL) == "orbit"
++
++
++def orbit_tool_schema() -> dict[str, Any]:
++    return {
++        "name": ORBIT_TOOL,
++        "description": (
++            "Read or save the editable Factory plan in this Orbit chat. Call with no arguments "
++            "to read the latest draft. As the user agrees on implementation, save a concise goal "
++            "and ordered tasks with verification criteria in each description. To revise a draft, "
++            "send its ID and latest revision with the complete updated plan. This only saves a draft. "
++            "Tell the user it is ready to review and use Send off. If a revision conflicts, read again "
++            "and preserve the other editor's changes. Never approve or launch work from this tool."
++        ),
++        "parameters": {
++            "type": "object",
++            "additionalProperties": False,
++            "properties": {
++                "project_id": {"type": "string", "description": "Existing editable draft ID."},
++                "revision": {"type": "integer", "description": "Existing draft revision."},
++                "plan": {
++                    "type": "object",
++                    "additionalProperties": False,
++                    "required": ["title", "goal", "tasks"],
++                    "properties": {
++                        "title": {"type": "string"},
++                        "goal": {"type": "string"},
++                        "tasks": {
++                            "type": "array",
++                            "minItems": 1,
++                            "items": {
++                                "type": "object",
++                                "additionalProperties": False,
++                                "required": ["key", "title", "description"],
++                                "properties": {
++                                    "key": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
++                                    "title": {"type": "string"},
++                                    "description": {"type": "string"},
++                                    "depends": {"type": "array", "items": {"type": "string"}},
++                                },
++                            },
++                        },
++                    },
++                },
++            },
++        },
++    }
++
++
++async def orbit_relay_tools(
++    session_id: str,
++    server_client: httpx.AsyncClient | None,
++    labels: Mapping[str, str] | None = None,
++) -> list[dict[str, Any]]:
++    if labels is None and server_client is not None:
++        from omnigent.runner.native.orchestration import _session_labels_for_runner_spawn
++
++        labels = await _session_labels_for_runner_spawn(
++            server_client=server_client, session_id=session_id
++        )
++    return [orbit_tool_schema()] if orbit_mode(labels) else []
++
++
++async def execute_orbit_plan(
++    arguments: dict[str, Any],
++    session_id: str | None,
++    server_client: httpx.AsyncClient | None,
++) -> str:
++    if not session_id or server_client is None:
++        return json.dumps({"error": "Open an Orbit chat connected to Omnigent."})
++    try:
++        response = await server_client.post(
++            f"/v1/extensions/factory-orbit/{session_id}/draft",
++            json=arguments,
++            headers={"X-Omnigent-Factory-Orbit": "1"},
++            timeout=50.0,
++        )
++        if response.status_code == 404:
++            return json.dumps({"error": "Factory planning is unavailable in this session."})
++        payload = response.json()
++        if not isinstance(payload, dict):
++            raise ValueError("Expected a draft receipt")
++        if response.is_success:
++            return json.dumps(payload)
++        detail = payload.get("detail")
++        return json.dumps({"error": detail if isinstance(detail, str) else "Factory could not save the draft."})
++    except (httpx.HTTPError, ValueError):
++        return json.dumps({"error": "Factory planning could not reach the Omnigent server."})
+diff --git a/sdks/python-client/omnigent_client/_sessions.py b/sdks/python-client/omnigent_client/_sessions.py
+index 948ab8a..ab07b9e 100644
+--- a/sdks/python-client/omnigent_client/_sessions.py
++++ b/sdks/python-client/omnigent_client/_sessions.py
+@@ -240,6 +240,7 @@ class Session:
+     llm_model: str | None = None
+     harness: str | None = None
+     model_override: str | None = None
++    project_id: str | None = None
+     context_window: int | None = None
+     last_total_tokens: int | None = None
+     last_task_error: dict[str, str] | None = None
+@@ -287,6 +288,7 @@ class Session:
+             llm_model=raw.get("llm_model"),
+             harness=raw.get("harness"),
+             model_override=raw.get("model_override"),
++            project_id=raw.get("project_id") if isinstance(raw.get("project_id"), str) else None,
+             context_window=int(raw_cw) if raw_cw is not None else None,
+             last_total_tokens=int(raw_ltt) if raw_ltt is not None else None,
+             last_task_error=raw.get("last_task_error"),
+@@ -1102,6 +1104,18 @@ class SessionsNamespace:
+             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
+         )
+ 
++    async def set_project(self, session_id: str, project_id: str) -> Session:
++        """File an existing session in an owned project without applying launch defaults."""
++        resp = await self._http.patch(
++            session_url(self._base, session_id),
++            params={"include_usage": "false"},
++            json={"project_id": project_id},
++        )
++        raise_for_status(resp.status_code, response_body(resp))
++        return Session.from_dict(
++            require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
++        )
++
+     async def list_items(
+         self,
+         session_id: str,
+diff --git a/web/src/components/factory/FactoryWorkers.test.tsx b/web/src/components/factory/FactoryWorkers.test.tsx
+new file mode 100644
+index 0000000..8da3df3
+--- /dev/null
++++ b/web/src/components/factory/FactoryWorkers.test.tsx
+@@ -0,0 +1,91 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, render, screen, within } from "@testing-library/react";
++import { afterEach, expect, it, vi } from "vitest";
++
++import type { Conversation } from "@/hooks/useConversations";
++import { authenticatedFetch } from "@/lib/identity";
++import { projectBoardRows } from "@/projectHome/projectKanban";
++import { FactoryWorkers } from "./FactoryWorkers";
++import type { FactoryRun } from "./factoryChatApi";
++
++vi.mock("@/lib/identity", async (importOriginal) => ({
++  ...(await importOriginal<typeof import("@/lib/identity")>()),
++  authenticatedFetch: vi.fn(),
++}));
++vi.mock("@/lib/routing", () => ({
++  Link: ({ children, to }: { children: React.ReactNode; to: string }) => <a href={to}>{children}</a>,
++}));
++
++afterEach(() => {
++  cleanup();
++  vi.resetAllMocks();
++});
++
++it("shows both roles for the task and keeps context when usage is unavailable", async () => {
++  let total = 5;
++  let stage = "review";
++  vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
++    const url = new URL(String(input), "https://factory.example");
++    const id = url.pathname.split("/").at(-1);
++    const builder = id === "build-session";
++    if (url.searchParams.get("include_usage") === "true" && builder) {
++      return Response.json({ error: { message: "Missing usage" } }, { status: 503 });
++    }
++    return Response.json({
++      id,
++      project_id: "main-project",
++      agent_id: "worker",
++      status: !builder && stage === "review" ? "running" : "idle",
++      labels: { factory_source_chat: "source", factory_worker_role: builder ? "builder" : "reviewer" },
++      llm_model: "reported-model",
++      model_override: "requested-model",
++      context_window: builder ? 1024 : 64,
++      last_total_tokens: builder ? 100 : 20,
++      usage_by_model: { "reported-model": { total_tokens: total } },
++    });
++  });
++  const source = { id: "source", owner: "operator", project_id: "main-project" } as Conversation;
++  const builder = { ...source, id: "build-session", labels: { factory_worker_role: "builder" } };
++  const reviewer = { ...source, id: "review-session", labels: { factory_worker_role: "reviewer" } };
++  const other = { ...source, id: "other-session", project_id: "other-project" };
++  expect(projectBoardRows([source, builder, reviewer, other], [], {
++    id: "main-project", name: "Factory",
++  }, "operator").map(({ id }) => id)).toEqual(["source", "build-session", "review-session"]);
++
++  const run: FactoryRun = {
++    id: "run",
++    title: "Check totals",
++    state: "review",
++    round: 0,
++    attempt: 0,
++    events: [builder, reviewer].map((worker) => ({
++      kind: "session",
++      message: "Worker session opened",
++      created_at: new Date().toISOString(),
++      data: { url: `/c/${worker.id}`, role: worker.labels!.factory_worker_role, round: 0, attempt: 0 },
++    })),
++  };
++  const client = new QueryClient();
++  const view = (state: string) => (
++    <QueryClientProvider client={client}>
++      <FactoryWorkers run={{ ...run, state }} />
++    </QueryClientProvider>
++  );
++  const { rerender } = render(view(stage));
++  const builderLink = screen.getByRole("link", { name: "Builder" });
++  const reviewerLink = screen.getByRole("link", { name: "Reviewer" });
++  expect(builderLink).toHaveAttribute("href", "/c/build-session");
++  expect(reviewerLink).toHaveAttribute("href", "/c/review-session");
++  expect(await within(builderLink.closest("li")!).findByText("100 / 1,024 context")).toBeVisible();
++  const reviewerRow = within(reviewerLink.closest("li")!);
++  expect(await reviewerRow.findByText("Running")).toBeVisible();
++  expect(await reviewerRow.findByText("reported-model")).toBeVisible();
++  expect(await reviewerRow.findByText("5 tokens")).toBeVisible();
++  expect(await reviewerRow.findByText("20 / 64 context")).toBeVisible();
++
++  total = 12;
++  stage = "verify";
++  rerender(view(stage));
++  expect(await reviewerRow.findByText("12 tokens")).toBeVisible();
++  expect(reviewerRow.queryByText("Running")).toBeNull();
++});
+diff --git a/web/src/components/factory/FactoryWorkers.tsx b/web/src/components/factory/FactoryWorkers.tsx
+new file mode 100644
+index 0000000..c2f6bf5
+--- /dev/null
++++ b/web/src/components/factory/FactoryWorkers.tsx
+@@ -0,0 +1,111 @@
++import { keepPreviousData, useQuery } from "@tanstack/react-query";
++import { ArrowUpRightIcon } from "lucide-react";
++
++import { Link } from "@/lib/routing";
++import { getSessionSlim, getSessionUsage } from "@/lib/sessionsApi";
++import { nativeSessionPath, type FactoryRun, type RunEvent } from "./factoryChatApi";
++
++export function processingDuration(milliseconds?: number | null) {
++  if (typeof milliseconds !== "number" || !Number.isFinite(milliseconds) || milliseconds < 0) return null;
++  if (milliseconds < 1_000) return "<1s";
++  return formatSeconds(Math.floor(milliseconds / 1_000));
++}
++
++function formatSeconds(seconds: number) {
++  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
++}
++
++function elapsed(started?: string) {
++  if (!started) return null;
++  const seconds = Math.floor((Date.now() - Date.parse(started)) / 1_000);
++  if (!Number.isFinite(seconds) || seconds < 0) return null;
++  return formatSeconds(seconds);
++}
++
++function Worker({ path, event, active }: { path: string; event: RunEvent; active: boolean }) {
++  const sessionId = path.slice("/c/".length);
++  const sessionQuery = useQuery({
++    queryKey: ["factory-worker-session", sessionId, active],
++    queryFn: ({ signal }) => getSessionSlim(sessionId, { signal }),
++    staleTime: 10_000,
++    retry: false,
++    refetchInterval: active ? 10_000 : false,
++    placeholderData: keepPreviousData,
++  });
++  const usageQuery = useQuery({
++    queryKey: ["factory-worker-usage", sessionId, active],
++    queryFn: ({ signal }) => getSessionUsage(sessionId, { signal }),
++    staleTime: 10_000,
++    retry: false,
++    refetchInterval: active ? 10_000 : false,
++    placeholderData: keepPreviousData,
++  });
++  const session = sessionQuery.data;
++  const models = Object.values(usageQuery.data?.usageByModel ?? {});
++  const totals = models.flatMap(({ totalTokens }) => totalTokens === null ? [] : [totalTokens]);
++  const contextWindow = session?.contextWindow;
++  const contextUsed = session?.lastTotalTokens;
++  const workerStatus = session?.status === "failed" ? "Session failed"
++    : !active ? null
++    : session?.status === "running" ? "Running"
++    : session?.status === "waiting" ? "Waiting"
++    : session?.status === "launching" ? "Starting"
++    : null;
++  const duration = active && session?.status !== "failed" ? elapsed(event.created_at) : null;
++  const model = session?.llmModel ?? session?.modelOverride;
++  const role = event.data?.role === "reviewer" ? "Reviewer" : "Builder";
++  return (
++    <li className="grid min-w-0 gap-0.5 py-2">
++      <div className="flex flex-wrap items-center justify-between gap-1">
++        <Link to={path} className="inline-flex items-center gap-1 font-medium text-foreground hover:underline">
++          {role} {event.data?.round ? `· round ${event.data.round + 1}` : ""}
++          <ArrowUpRightIcon className="size-3" />
++        </Link>
++        {(workerStatus || duration) && (
++          <span className="flex flex-wrap gap-x-2 text-xs text-muted-foreground">
++            {workerStatus && <span>{workerStatus}</span>}
++            {duration && <span>Started {duration} ago</span>}
++          </span>
++        )}
++      </div>
++      <p className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
++        {totals.length > 0 && <span>{totals.reduce((total, count) => total + count, 0).toLocaleString()} tokens</span>}
++        {typeof contextWindow === "number" && contextWindow > 0 && (
++          <span>
++            {typeof contextUsed === "number" && contextUsed >= 0
++              ? `${contextUsed.toLocaleString()} / ${contextWindow.toLocaleString()} context`
++              : `${contextWindow.toLocaleString()} context window`}
++          </span>
++        )}
++        {model && <span>{model}</span>}
++        {sessionQuery.isError && usageQuery.isError && !session && !totals.length && (
++          <span>Session telemetry unavailable</span>
++        )}
++      </p>
++    </li>
++  );
++}
++
++export function FactoryWorkers({ run }: { run: FactoryRun }) {
++  const sessions = new Map<string, RunEvent>();
++  for (const event of run.events ?? []) {
++    const path = event.kind === "session" ? nativeSessionPath(event.data?.url) : null;
++    if (path) sessions.set(path, event);
++  }
++  if (!sessions.size) return null;
++  const entries = [...sessions].reverse();
++  const activePath = !run.worker_fence && (run.state === "build" || run.state === "review")
++    ? entries.find(([, event]) => {
++        const stage = event.data?.stage ?? (event.data?.role === "reviewer" ? "review" : "build");
++        return stage === run.state && event.data?.round === run.round && event.data?.attempt === run.attempt;
++      })?.[0]
++    : undefined;
++  return (
++    <section aria-label="Worker sessions" className="border-t border-border pt-2">
++      <h4 className="font-medium text-ui">Workers</h4>
++      <ul className="divide-y divide-border">
++        {entries.map(([path, event]) => <Worker key={path} path={path} event={event} active={path === activePath} />)}
++      </ul>
++    </section>
++  );
++}
+diff --git a/web/src/projectHome/ProjectKanbanBoard.tsx b/web/src/projectHome/ProjectKanbanBoard.tsx
+index ba4c2a6..b482a54 100644
+--- a/web/src/projectHome/ProjectKanbanBoard.tsx
++++ b/web/src/projectHome/ProjectKanbanBoard.tsx
+@@ -1,3 +1,4 @@
++import { CHAT_MODE_LABEL } from "@/shell/ChatModePicker";
+ // A project's sessions as cards in the sidebar's Status columns. Columns follow
+ // live status; dragging a card between Unread and Done marks it read or unread.
+ 
+@@ -782,6 +783,12 @@ export function KanbanCardBody({
+         <span className="min-w-0 flex-1 truncate font-medium">
+           {conversationDisplayLabel(conversation)}
+         </span>
++        {(conversation.labels?.[CHAT_MODE_LABEL] === "orbit" ||
++          conversation.labels?.factory_worker_role) && (
++          <span className="shrink-0 rounded bg-muted px-1.5 text-xs text-muted-foreground">
++            {conversation.labels?.factory_worker_role ? "Factory worker" : "Orbit"}
++          </span>
++        )}
+         {state && !working && !(hideAwaitingTag && state.kind === "awaiting") && (
+           <span
+             className={cn(

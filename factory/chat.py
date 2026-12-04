@@ -6,7 +6,7 @@ from .engine import Conflict, deadline, decode
 
 RUN_FIELDS = (
     "id", "task_key", "title", "state", "round", "base_sha", "candidate_sha", "base_branch",
-    "session_url", "attempt", "created_at", "worker_fence",
+    "session_url", "attempt", "created_at", "worker_fence", "processing_ms",
 )
 PR_FIELDS = (
     "url", "number", "title", "state", "is_draft", "base", "base_sha", "head", "commit", "ci",
@@ -15,14 +15,14 @@ PR_FIELDS = (
     "review_session_id", "review_session_url", "review_error",
 )
 EVENT_FIELDS = (
-    "candidate_sha", "base_sha", "base_branch", "plan_revision", "round", "passed", "url",
+    "candidate_sha", "base_sha", "base_branch", "plan_revision", "round", "attempt", "passed", "url",
     "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "role", "model", "route_pinned", "resume",
     "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage",
 )
 PROJECT_FIELDS = (
     "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
     "max_rounds", "max_minutes", "issue_intake", "profile", "source_session", "created_at",
-    "parent_project_id", "chat_snapshot", "routing",
+    "parent_project_id", "chat_snapshot", "routing", "model_account",
 )
 
 
@@ -79,7 +79,8 @@ class ChatFactory:
                 raise KeyError("Run is not in this plan")
         return project
 
-    def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False):
+    def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False,
+              exclusive_draft=False):
         if project_id:
             project = self.project(project_id)
             if follow_up and project["approved_revision"] is None:
@@ -89,10 +90,16 @@ class ChatFactory:
         plan = self.svc.prepare_plan(plan)
         snapshot = self.svc.plan_receipt(plan)
         if project_id and not follow_up:
-            self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot)
-        else:
-            self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
-                            request_id=request_id)
+            return self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot)
+        return self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
+                               request_id=request_id, exclusive_draft=exclusive_draft)
+
+    def editable_drafts(self):
+        with self.svc.connect() as db:
+            rows = db.execute("""SELECT id, revision, title, goal, mode, stack, profile, tasks
+                FROM projects WHERE source_session=? AND approved_revision IS NULL AND status='planning'
+                ORDER BY rowid DESC LIMIT 10""", (self.chat_id,))
+            return [decode(row, "tasks") for row in rows]
 
     def intake(self, project_id, source, task):
         self.project(project_id)
@@ -118,7 +125,7 @@ class ChatFactory:
             self.svc.run_action(run_id, action)
 
     def run_receipt(self, db, row, project):
-        run = decode(row, "pr")
+        run = self.svc.run_with_duration(db, row)
         output = pick(run, RUN_FIELDS)
         output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
         if run["pr"]:
@@ -131,7 +138,9 @@ class ChatFactory:
             SELECT MAX(idx) FROM events WHERE run_id=? AND kind IN (
                 'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume'
             ) GROUP BY kind
-        ) ORDER BY idx""", (run["id"], run["id"])).fetchall()
+        ) OR idx IN (
+            SELECT idx FROM events WHERE run_id=? AND kind='session' ORDER BY idx DESC LIMIT 16
+        ) ORDER BY idx""", (run["id"], run["id"], run["id"])).fetchall()
         output["events"] = [event_receipt(self.svc.run_event(run["id"], event)) for event in rows]
         totals = {}
         for row in db.execute("SELECT data FROM events WHERE run_id=? AND kind='model_usage'", (run["id"],)):
@@ -171,4 +180,5 @@ class ChatFactory:
             "backend": "live" if self.svc.live else "demo", "projects": projects,
             "repository": self.svc.repository_receipt(), "profiles": self.svc.public_profiles(),
             "accounts": self.svc.account_catalog(active_run_id),
+            "model_accounts": self.svc.accounts.selectable_model_accounts(),
         }

@@ -184,6 +184,10 @@ class Controller:
                     id INTEGER PRIMARY KEY, stage TEXT NOT NULL, elapsed_ms INTEGER NOT NULL
                 );
             """)
+            stage_cols = {row["name"] for row in db.execute("PRAGMA table_info(stage_samples)")}
+            if "run_id" not in stage_cols:
+                db.execute("ALTER TABLE stage_samples ADD COLUMN run_id TEXT REFERENCES runs(id)")
+            db.execute("CREATE INDEX IF NOT EXISTS stage_samples_run ON stage_samples(run_id)")
             project_cols = {row["name"] for row in db.execute("PRAGMA table_info(projects)")}
             for field, declaration in (
                 ("issue_intake", "INTEGER NOT NULL DEFAULT 0"),
@@ -192,6 +196,7 @@ class Controller:
                 ("required_ci", "TEXT"),
                 ("approved_checks_sha256", "TEXT"),
                 ("routing", "TEXT"),
+                ("model_account", "TEXT"),
                 ("budget_renewed_at", "REAL"),
                 ("chat_snapshot", "TEXT"),
                 ("parent_project_id", "TEXT REFERENCES projects(id)"),
@@ -251,13 +256,25 @@ class Controller:
         db.execute("INSERT INTO events(run_id,kind,created_at,message,data) VALUES(?,?,?,?,?)",
                    (run_id, kind, iso(), message, json_dump(data)))
 
-    def routing_receipt(self, profile):
+    def routing_receipt(self, profile, model_account=None):
         endpoint = getattr(getattr(self.live, "omnigent", None), "url", None)
         builder = self.profiles.require(profile).get("builder")
-        return self.accounts.routing_receipt(self.profiles.signature(profile), endpoint, builder=builder)
+        return self.accounts.routing_receipt(self.profiles.signature(profile), endpoint, builder=builder,
+                                             model_account=model_account)
 
-    def draft_routing(self, profile):
-        receipt = self.routing_receipt(profile)
+    def routing_is_current(self, project):
+        try:
+            return project["routing"] == self.project_routing(project["profile"], project["model_account"])
+        except ValueError:
+            return False
+
+    def project_routing(self, profile, model_account):
+        if model_account is None:
+            return self.routing_receipt(profile)
+        return self.routing_receipt(profile, model_account)
+
+    def draft_routing(self, profile, model_account=None):
+        receipt = self.project_routing(profile, model_account)
         return json_dump(receipt) if receipt else None
 
     def prepare_plan(self, payload):
@@ -266,6 +283,9 @@ class Controller:
         issue_intake = payload.get("issue_intake", False)
         profile = payload.get("profile", "default")
         self.profiles.require(profile)
+        model_account = payload.get("model_account")
+        if model_account is not None and model_account not in self.accounts.selectable_model_accounts():
+            raise ValueError("Choose a configured included Codex account for this plan")
         if issue_intake and (mode != "auto" or not self.issue_intake_available()):
             raise ValueError("Labeled issue intake requires Auto mode and a configured GitHub issue label")
         tasks = payload.get("tasks")
@@ -280,11 +300,13 @@ class Controller:
         self.validate_mode(mode, stack, tasks)
         return {**payload, "tasks": tasks, "profile": profile, "max_tasks": max_tasks}
 
-    def create(self, payload, source_session=None, *, snapshot=None, parent_id=None, request_id=None):
+    def create(self, payload, source_session=None, *, snapshot=None, parent_id=None, request_id=None,
+               exclusive_draft=False):
         payload = self.prepare_plan(payload)
         project_id = uuid4().hex[:12]
         intent = hashlib.sha256(json.dumps(
-            [parent_id, payload], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            [parent_id, {key: value for key, value in payload.items()
+                         if key != "model_account" or value is not None}], sort_keys=True, ensure_ascii=False, separators=(",", ":")
         ).encode()).hexdigest() if request_id is not None else None
         with self.connect(True) as db:
             if request_id is not None:
@@ -295,19 +317,24 @@ class Controller:
                         raise Conflict("This request ID already belongs to an existing plan. Reload or start a new draft.")
                     return {"id": previous["id"], "revision": previous["revision"],
                             "url": f"/?project={previous['id']}"}
+            if exclusive_draft and db.execute(
+                "SELECT 1 FROM projects WHERE source_session=? AND approved_revision IS NULL AND status='planning'",
+                (source_session,),
+            ).fetchone():
+                raise Conflict("A draft already exists in this Orbit chat. Read its latest revision before editing.")
             if snapshot and snapshot.get("base_sha"):
                 self.retain_plan_base(project_id, 1, snapshot["base_sha"])
             db.execute("""
                 INSERT INTO projects(id,title,goal,mode,stack,status,revision,max_tasks,
                     max_rounds,max_minutes,tasks,source_session,created_at,issue_intake,profile,
-                    chat_snapshot,parent_project_id,chat_request_id,chat_intent_sha,routing)
-                VALUES(?,?,?,?,?,'planning',1,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    chat_snapshot,parent_project_id,chat_request_id,chat_intent_sha,routing,model_account)
+                VALUES(?,?,?,?,?,'planning',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """, (project_id, payload["title"], payload["goal"], payload["mode"],
                       payload.get("stack", False), payload["max_tasks"],
                       payload.get("max_rounds", 3), payload.get("max_minutes", 30),
                       json_dump(payload["tasks"]), source_session, iso(), payload.get("issue_intake", False),
                       payload["profile"], json_dump(snapshot) if snapshot else None, parent_id, request_id, intent,
-                      self.draft_routing(payload["profile"])))
+                      self.draft_routing(payload["profile"], payload.get("model_account")), payload.get("model_account")))
         return {"id": project_id, "revision": 1, "url": f"/?project={project_id}"}
 
     def validate_mode(self, mode, stack, tasks):
@@ -324,7 +351,7 @@ class Controller:
             tasks = plan_tasks(payload["tasks"], project["max_tasks"])
             self.validate_mode(project["mode"], project["stack"], tasks)
             db.execute("UPDATE projects SET title=?,goal=?,tasks=?,routing=?,revision=revision+1 WHERE id=?",
-                       (payload["title"], payload["goal"], json_dump(tasks), self.draft_routing(project["profile"]), project_id))
+                       (payload["title"], payload["goal"], json_dump(tasks), self.draft_routing(project["profile"], project["model_account"]), project_id))
             return {"id": project_id, "revision": project["revision"] + 1}
 
     def edit_chat_plan(self, chat_id, project_id, revision, payload, snapshot):
@@ -333,15 +360,20 @@ class Controller:
             project = self.row(db, "projects", project_id)
             if project["source_session"] != chat_id:
                 raise KeyError("Plan is not in this chat")
-            if project["approved_revision"] is not None or project["revision"] != revision:
+            if (project["status"] != "planning" or project["approved_revision"] is not None
+                    or project["revision"] != revision):
                 raise Conflict("The draft changed. Reload it before saving your revision.")
             if snapshot.get("base_sha"):
                 self.retain_plan_base(project_id, revision + 1, snapshot["base_sha"])
             db.execute("""UPDATE projects SET title=?,goal=?,mode=?,stack=?,max_tasks=?,max_rounds=?,
-                max_minutes=?,issue_intake=?,profile=?,tasks=?,chat_snapshot=?,routing=?,revision=revision+1 WHERE id=?""",
+                max_minutes=?,issue_intake=?,profile=?,tasks=?,chat_snapshot=?,routing=?,model_account=?,
+                revision=revision+1 WHERE id=?""",
                 (payload["title"], payload["goal"], payload["mode"], payload["stack"], payload["max_tasks"],
                  payload["max_rounds"], payload["max_minutes"], payload["issue_intake"], payload["profile"],
-                 json_dump(payload["tasks"]), json_dump(snapshot), self.draft_routing(payload["profile"]), project_id))
+                 json_dump(payload["tasks"]), json_dump(snapshot),
+                 self.draft_routing(payload["profile"], payload.get("model_account")),
+                 payload.get("model_account"), project_id))
+            return {"id": project_id, "revision": revision + 1}
 
     def retain_plan_base(self, project_id, revision, commit):
         git(self.repo, "update-ref", f"refs/factory/plans/{project_id}/{revision}", commit)
@@ -454,7 +486,7 @@ class Controller:
                     raise Conflict("The project is already approved")
                 if revision != project["revision"]:
                     raise Conflict("Review the current plan revision before approving")
-                if project["routing"] != self.routing_receipt(project["profile"]):
+                if not self.routing_is_current(project):
                     raise Conflict("Routing or skills changed. Save and review a new plan revision before sending.")
                 snapshot = project["chat_snapshot"]
                 if project["mode"] != "plan" and self.user_publisher() and (not snapshot or not project["source_session"]):
@@ -557,7 +589,7 @@ class Controller:
                 project["deadline_at"] = (datetime.fromtimestamp(
                     deadline(project), timezone.utc
                 ).isoformat() if project["approved_at"] is not None else None)
-                runs = {row["task_key"]: decode(row, "pr") for row in db.execute(
+                runs = {row["task_key"]: self.run_with_duration(db, row) for row in db.execute(
                     "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
@@ -659,6 +691,13 @@ class Controller:
                 }, github=True)
             except (Conflict, ValueError):
                 break
+
+    def run_with_duration(self, db, row):
+        run = decode(row, "pr")
+        run["processing_ms"] = db.execute(
+            "SELECT SUM(elapsed_ms) FROM stage_samples WHERE run_id=?", (run["id"],)
+        ).fetchone()[0]
+        return run
 
     def detail(self, run_id):
         with self.connect() as db:
@@ -812,14 +851,15 @@ class Controller:
             return None
         selection = {}
         if project is not None:
-            if project["routing"] != self.routing_receipt(project["profile"]):
+            if not self.routing_is_current(project):
                 raise Conflict("Start a new plan to approve the current routing and skill profile")
             role = "reviewer" if run["state"] == "review" else "builder"
             if (role == "builder" and run["repair_round"] == run["round"]
                     and run["repair_attempt"] == run["attempt"]):
                 role = "repair"
             builder = self.profiles.require(project["profile"]).get("builder")
-            account = self.accounts.bind_role(role, run_id=run["id"], builder=builder)
+            account = self.accounts.bind_role(role, run_id=run["id"], builder=builder,
+                                              model_account=project["model_account"])
             selection = {"role": role, "model": account.model, "round": run["round"]}
         else:
             options = history.get("account_resume") or history.get("account_route") or history.get("account_pause") or {}
@@ -888,7 +928,7 @@ class Controller:
         if prior_resume > pause["event_id"]:
             raise Conflict("This account checkpoint has already been resumed")
         selected = route_id or pause["route_id"]
-        if project["routing"] != self.routing_receipt(project["profile"]):
+        if not self.routing_is_current(project):
             raise Conflict("Start a new plan to approve the current routing and skill profile")
         if project["routing"] and (selected != pause["route_id"] or approved_cap_cents is not None):
             raise Conflict("This revision pins the included model route. Approve a new plan to change it.")
@@ -1036,7 +1076,7 @@ class Controller:
         if (previous and previous.get("ci") == "failed" and previous.get("commit") == run["candidate_sha"]):
             return None
         routing = project["routing"]
-        if not routing or routing != self.routing_receipt(project["profile"]):
+        if not routing or not self.routing_is_current(project):
             return None
         route_id = routing.get("roles", {}).get("builder", {}).get("route")
         route = self.accounts.routes.get(route_id)
@@ -1314,8 +1354,8 @@ class Controller:
                     self.telemetry.stage_result(span, current, project, outcome)
         finally:
             with self.connect(True) as db:
-                db.execute("INSERT INTO stage_samples(stage,elapsed_ms) VALUES(?,?)",
-                           (run["state"], round((time.monotonic() - started) * 1000)))
+                db.execute("INSERT INTO stage_samples(stage,elapsed_ms,run_id) VALUES(?,?,?)",
+                           (run["state"], round((time.monotonic() - started) * 1000), run["id"]))
 
     def quarantine_worker(self, run, error):
         # Fence admissions before waiting for SQLite. The stage still owns its slot.
@@ -1355,7 +1395,7 @@ class Controller:
         elif project["profile"] not in self.profiles.items:
             self.update(run, "profile_changed", "The approved Factory profile is unavailable", fields={
                 "state": "needs_you", "error": "Start a new plan to approve an available Factory profile"})
-        elif project["routing"] != self.routing_receipt(project["profile"]):
+        elif not self.routing_is_current(project):
             self.update(run, "routing_changed", "Approved model routing or skill profile changed", fields={
                 "state": "needs_you", "error": "Start a new plan to approve the current routing and skill profile"})
         elif self.profiles.signature(project["profile"]) != (
@@ -1546,12 +1586,15 @@ class Controller:
                 def on_session(url):
                     self.update(run, "session", "Opened a native Omnigent worker session",
                                 fields={"session_url": url}, url=url,
-                                round=run["round"], attempt=run["attempt"], stage_project=stage_project)
+                                round=run["round"], attempt=run["attempt"], stage_project=stage_project,
+                                role="builder", stage="build")
 
                 try:
                     options = {"account": account} if account else {}
                     if managed:
                         options["capture_interrupted"] = lambda: self.takeover_requested(run)
+                    if managed and project["source_session"]:
+                        options["source_chat"] = project["source_session"]
                     if ci_repair_reservation is not None:
                         ci_repair_dispatch = self.recheck_ci_repair(run, project, admit=ci_repair_reservation)
                         if ci_repair_dispatch is None:
@@ -1702,9 +1745,11 @@ class Controller:
                 ) + json_dump(evidence)
                 def on_session(url):
                     self.update(run, "session", "Opened a read-only Omnigent reviewer session",
-                                url=url, role="reviewer", round=run["round"], attempt=run["attempt"])
+                                url=url, role="reviewer", stage="review", round=run["round"], attempt=run["attempt"])
 
                 options = {"account": account, "on_session": on_session} if account else {}
+                if account and project["source_session"]:
+                    options["source_chat"] = project["source_session"]
                 finding = self.live.critique(work, task, prompt, lambda: self.interrupted(run), **options)
                 self.record_model_usage(run, account, finding.pop("usage", None))
         else:

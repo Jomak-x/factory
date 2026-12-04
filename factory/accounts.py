@@ -280,22 +280,32 @@ class AccountRoutes:
         if not isinstance(choice["model"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", choice["model"]):
             raise ValueError("Pin an exact Codex model identifier for each role")
 
-    def roles_for(self, builder):
-        if builder is None:
-            return self.role_routes
-        if not self.role_routes:
-            raise ValueError("A profile builder requires accounts.send_off_routing")
-        self.validate_role_choice(builder)
-        if builder["model"] == self.role_routes["repair"]["model"]:
-            raise ValueError("Select a distinct operator-approved repair model")
-        return {**self.role_routes, "builder": builder}
+    def selectable_model_accounts(self):
+        return [route.id for route in self.routes.values()
+                if self.role_routes and route.kind == "subscription" and route.broker]
+
+    def roles_for(self, builder, model_account=None):
+        roles = self.role_routes
+        if builder is not None:
+            if not roles:
+                raise ValueError("A profile builder requires accounts.send_off_routing")
+            self.validate_role_choice(builder)
+            if builder["model"] == roles["repair"]["model"]:
+                raise ValueError("Select a distinct operator-approved repair model")
+            roles = {**roles, "builder": builder}
+        if model_account is None:
+            return roles
+        if model_account not in self.selectable_model_accounts():
+            raise ValueError("Choose a configured included Codex account for this plan")
+        return {role: ({**choice, "route": model_account} if role != "planner" else choice)
+                for role, choice in roles.items()}
 
     def validate_profile_routing(self, profiles):
         for profile in profiles.items.values():
             self.roles_for(profile.get("builder"))
 
-    def routing_receipt(self, profile_digest, endpoint, *, builder=None):
-        roles = self.roles_for(builder)
+    def routing_receipt(self, profile_digest, endpoint, *, builder=None, model_account=None):
+        roles = self.roles_for(builder, model_account)
         if not roles:
             return None
         bindings = [asdict(self.routes[key]) for key in sorted({choice["route"] for choice in roles.values()})]
@@ -304,8 +314,8 @@ class AccountRoutes:
         return {"roles": {role: dict(choice) for role, choice in roles.items()},
                 "provider": "openai", "billing": "included", "sha256": digest}
 
-    def bind_role(self, role, *, run_id=None, builder=None):
-        choice = self.roles_for(builder)[role]
+    def bind_role(self, role, *, run_id=None, builder=None, model_account=None):
+        choice = self.roles_for(builder, model_account)[role]
         account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
         return replace(account, model=choice["model"])
 

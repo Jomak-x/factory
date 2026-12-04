@@ -1,9 +1,11 @@
 """Prove the chat-first handoff using the compiled host and the Factory fixture."""
 import argparse
 import contextlib
+import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -13,12 +15,12 @@ from playwright.sync_api import expect, sync_playwright
 from smoke_real_omnigent import FACTORY_ROOT, free_port, readiness, service
 
 
-def chat(request, origin, title):
+def chat(request, origin, title, **session_fields):
     agents = request.get("/v1/agents")
     assert agents.ok and agents.json()["data"]
     created = request.post(
         "/v1/sessions", headers={"Origin": origin},
-        data={"agent_id": agents.json()["data"][0]["id"], "title": title},
+        data={"agent_id": agents.json()["data"][0]["id"], "title": title, **session_fields},
     )
     assert created.ok, created.status
     return created.json()["id"]
@@ -700,8 +702,111 @@ def check_owner_publish(context, origin, output):
         page.close()
 
 
+def check_orbit(browser, context, origin, checkout, output):
+    page = context.new_page()
+    page.goto("/")
+    picker = page.get_by_role("button", name="Chat mode: Chat")
+    try:
+        picker.click(timeout=10_000)
+    except Exception:
+        screenshot(page, output / "orbit-selector-unavailable.png")
+        raise
+    page.get_by_role("menuitemradio", name="Orbit", exact=True).click()
+    expect(page.get_by_role("button", name="Chat mode: Orbit")).to_be_visible()
+    screenshot(page, output / "orbit-new-chat.png")
+
+    normal = chat(context.request, origin, "Regular chat")
+    source = chat(context.request, origin, "Orbit totals", labels={
+        "factory_chat_mode": "orbit", "omni_project": "Orbit sample",
+    })
+    page.goto(f"/c/{source}")
+    page.get_by_role("button", name="Orbit plan").click()
+    panel = page.get_by_test_id("factory-chat-side-panel")
+    expect(panel.get_by_text("Ask the agent to draft a plan here.", exact=False)).to_be_visible()
+    expect(panel.get_by_role("button", name="Send off")).to_have_count(0)
+
+    def tool(session, payload):
+        script = """
+import asyncio
+import json
+import sys
+from omnigent.cli_auth import open_server_client
+from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
+from omnigent.runner.tool_dispatch import execute_tool
+from omnigent.tools.factory_orbit import ORBIT_TOOL, orbit_relay_tools
+
+async def main():
+    request = json.load(sys.stdin)
+    async with open_server_client(
+        request["origin"], bearer_token=request["token"], headers={"Origin": OMNIGENT_INTERNAL_WS_ORIGIN},
+    ) as client:
+        schemas = await orbit_relay_tools(request["session"], client)
+        result = await execute_tool(tool_name=ORBIT_TOOL, arguments=json.dumps(request["payload"]),
+                                    conversation_id=request["session"], server_client=client)
+    print(json.dumps({"schemas": [schema["name"] for schema in schemas], "result": json.loads(result)}))
+
+asyncio.run(main())
+"""
+        token = next(cookie["value"] for cookie in context.cookies(origin)
+                     if cookie["name"] in {"ap_session", "__Host-ap_session"})
+        data = {"origin": origin, "session": session, "payload": payload,
+                "token": token}
+        result = subprocess.run([str(checkout / ".venv/bin/python"), "-c", script], cwd=checkout,
+                                input=json.dumps(data), capture_output=True, text=True, check=True, timeout=25)
+        return json.loads(result.stdout)
+
+    regular = tool(normal, {})
+    assert regular["schemas"] == [] and "error" in regular["result"]
+    plan = {"title": "Fix order totals", "goal": "Handle empty orders while preserving normal totals.", "tasks": [
+        {"key": "totals", "title": "Handle missing totals",
+         "description": "Check empty orders and preserve non-empty totals."}
+    ]}
+    created = tool(source, {"plan": plan})
+    assert created["schemas"] == ["sys_factory_plan"], created
+    draft = created["result"]
+    assert draft.get("state") == "planning" and draft.get("revision") == 1, draft
+    expect(panel.get_by_role("heading", name=plan["title"])).to_be_visible(timeout=15_000)
+    latest = tool(source, {})["result"]["drafts"][0]
+    assert latest["id"] == draft["id"] and latest["revision"] == 1
+    updated = tool(source, {"project_id": draft["id"], "revision": 1,
+                            "plan": {**plan, "goal": "Cover empty orders and preserve valid totals."}})
+    assert updated["result"]["revision"] == 2, updated
+
+    expect(panel.get_by_text("Revision 2")).to_be_visible(timeout=15_000)
+    expect(panel.get_by_text("Cover empty orders and preserve valid totals.")).to_be_visible()
+    assert receipt(context.request, origin, source)["tasks"][0]["run"] is None
+    screenshot(page, output / "orbit-review-plan.png")
+
+    phone_context = browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                         viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    phone = phone_context.new_page()
+    phone.goto(f"/c/{source}")
+    phone.get_by_role("button", name="Review plan").click()
+    drawer = phone.get_by_test_id("factory-chat-drawer")
+    settled_mobile_drawer(phone, drawer)
+    expect(drawer.get_by_role("button", name="Send off")).to_be_visible()
+    screenshot(phone, output / "orbit-mobile-plan.png")
+    phone_context.close()
+
+    panel.get_by_role("button", name="Send off").click()
+    expect(page.get_by_test_id("factory-chat-phase")).to_have_text(
+        re.compile(r"Draft ready · Verified [0-9a-f]{12}"), timeout=45_000,
+    )
+    state = receipt(context.request, origin, source)
+    assert state["approved_revision"] == 2
+    run = state["tasks"][0]["run"]
+    assert run["pr"]["commit"] == run["candidate_sha"]
+
+    page.goto("/extensions/jomak.factory-board/home?view=projects")
+    board = page.get_by_test_id("factory-board-surface")
+    expect(board.get_by_role("heading", name="Orbit sample", exact=True)).to_be_visible()
+    expect(board.get_by_role("link", name=plan["title"], exact=True)).to_be_visible()
+    screenshot(page, output / "orbit-factory-board.png")
+    print("Orbit selector, runner plan tool, revision 2 Send off, mobile approval, and project grouping passed.")
+
+
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,
-          owner_publish_only=False):
+          owner_publish_only=False, orbit_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -757,6 +862,10 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
             request = context.request
             auth = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert auth.ok, auth.status
+            if orbit_only:
+                check_orbit(browser, context, base, checkout, output)
+                browser.close()
+                return
             if profile_routing_only:
                 from smoke_profile_builder import check_profile_builders
                 check_profile_builders(context, base, output)
@@ -924,7 +1033,8 @@ if __name__ == "__main__":
     filters.add_argument("--work-list-only", action="store_true")
     filters.add_argument("--profile-routing-only", action="store_true")
     filters.add_argument("--owner-publish-only", action="store_true")
+    filters.add_argument("--orbit-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only,
           work_list_only=args.work_list_only, profile_routing_only=args.profile_routing_only,
-          owner_publish_only=args.owner_publish_only)
+          owner_publish_only=args.owner_publish_only, orbit_only=args.orbit_only)

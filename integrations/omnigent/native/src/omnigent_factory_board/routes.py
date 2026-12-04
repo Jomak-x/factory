@@ -13,6 +13,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+ORBIT_LABEL = "factory_chat_mode"
+
 MAX_REQUEST = 64 * 1024
 MAX_RESPONSE = 2 * 1024 * 1024
 CHAT_ID = re.compile(r"(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})")
@@ -117,19 +119,24 @@ async def _read_json(request):
     return raw
 
 
-def create_board_router(settings, auth_provider, *, transport=None, owns_chat=None):
+def create_board_router(settings, auth_provider, *, transport=None, owns_chat=None, owns_orbit=None, chat_info=None,
+                        runner_origin=None):
     """Bind a route to the real Omnigent auth provider configured by the host."""
     if auth_provider is None:
         raise ValueError("Factory board requires Omnigent authentication")
     settings.validate()
     router = APIRouter()
 
-    def require_actor(request, header):
+    def factory_actor(request):
         actor = auth_provider.get_user_id(request)
         if actor is None:
             raise HTTPException(401, "Sign in to Omnigent to open Factory")
         if actor != settings.owner:
             raise HTTPException(403, "Your Omnigent account cannot use this Factory board")
+        return actor
+
+    def require_actor(request, header):
+        actor = factory_actor(request)
         if (
             request.headers.get("origin") != settings.public_origin
             or request.headers.get(header) != "1"
@@ -145,10 +152,12 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
         sources = dict.fromkeys(source for source in candidates if isinstance(source, str) and CHAT_ID.fullmatch(source))
         return [source for source in sources if owns_chat(actor, source)]
 
-    async def forward(method, path, body=None, *, timeout=12, actor=None):
+    async def forward(method, path, body=None, *, timeout=12, actor=None, orbit=False):
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if actor is not None:
             headers["X-Factory-Actor"] = actor
+        if orbit:
+            headers["X-Factory-Orbit"] = "1"
         try:
             async with httpx.AsyncClient(
                 base_url=settings.factory_origin,
@@ -189,7 +198,12 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
                 raise HTTPException(status, detail[:512])
             raise HTTPException(status, "Factory API rejected this request")
         if path == "/api/state" and actor is not None and isinstance(data, dict):
-            data["source_chats"] = await asyncio.to_thread(owned_sources, data, actor)
+            sources = await asyncio.to_thread(owned_sources, data, actor)
+            data["source_chats"] = sources
+            if chat_info is not None:
+                def source_info():
+                    return {source: info for source in sources if (info := chat_info(actor, source))}
+                data["source_chat_info"] = await asyncio.to_thread(source_info)
         return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
 
     @router.post("/extensions/factory-board", include_in_schema=False)
@@ -218,7 +232,28 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
         timeout = 45 if body.get("action") in ("stage", "follow_up", "stage_task") else 12
         if body.get("action") == "account_resume":
             timeout = 150
-        return await forward("POST", f"/api/factory-chat/{chat_id}{suffix}", body, timeout=timeout, actor=actor)
+        orbit = (not board and body.get("action") in {"stage", "follow_up"} and owns_orbit is not None
+                 and await asyncio.to_thread(owns_orbit, actor, chat_id))
+        return await forward("POST", f"/api/factory-chat/{chat_id}{suffix}", body, timeout=timeout, actor=actor,
+                             orbit=orbit)
+
+    if owns_orbit is not None:
+        @router.post("/extensions/factory-orbit/{chat_id}/draft", include_in_schema=False)
+        async def factory_orbit_draft(request: Request, chat_id: str):
+            actor = factory_actor(request)
+            origin = request.headers.get("origin")
+            if (request.headers.get("x-omnigent-factory-orbit") != "1"
+                    or origin not in (None, settings.public_origin, runner_origin)):
+                raise HTTPException(403, "Orbit drafts require an authorized Omnigent request")
+            if not CHAT_ID.fullmatch(chat_id) or not await asyncio.to_thread(owns_orbit, actor, chat_id):
+                raise HTTPException(404, "This session is not an owned Orbit chat")
+            try:
+                body = json.loads(await _read_json(request))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise HTTPException(422, "Invalid Orbit draft request") from exc
+            if not isinstance(body, dict):
+                raise HTTPException(422, "Invalid Orbit draft request")
+            return await forward("POST", f"/api/factory-chat/{chat_id}/orbit-draft", body, timeout=45)
 
     if owns_chat is not None:
         @router.post("/extensions/factory-chat/{chat_id}", include_in_schema=False)
@@ -236,14 +271,34 @@ def enabled_board_router(auth_provider, permission_store, conversation_store):
     settings = Settings.from_environ()
     if settings is None:
         return None
+    from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
     from omnigent.server.routes._auth_helpers import is_session_owner
 
-    def owns_chat(actor, chat_id):
+    def owned_chat(actor, chat_id):
         if permission_store is None:
-            return False
+            return None
         conversation = conversation_store.get_conversation(chat_id)
-        return conversation is not None and is_session_owner(
+        if conversation is not None and is_session_owner(
             actor, conversation, auth_provider=auth_provider, permission_store=permission_store
-        )
+        ):
+            return conversation
+        return None
 
-    return create_board_router(settings, auth_provider, owns_chat=owns_chat)
+    def owns_chat(actor, chat_id):
+        return owned_chat(actor, chat_id) is not None
+
+    def owns_orbit(actor, chat_id):
+        conversation = owned_chat(actor, chat_id)
+        return (conversation is not None and conversation.parent_conversation_id is None
+                and (conversation.labels or {}).get(ORBIT_LABEL) == "orbit")
+
+    def chat_info(actor, chat_id):
+        conversation = owned_chat(actor, chat_id)
+        if conversation is None:
+            return None
+        labels = conversation.labels or {}
+        return {"title": (conversation.title or "")[:200], "project_id": conversation.project_id,
+                "project_name": labels.get("omni_project"), "orbit": labels.get(ORBIT_LABEL) == "orbit"}
+
+    return create_board_router(settings, auth_provider, owns_chat=owns_chat, owns_orbit=owns_orbit,
+                               chat_info=chat_info, runner_origin=OMNIGENT_INTERNAL_WS_ORIGIN)

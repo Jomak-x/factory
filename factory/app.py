@@ -56,6 +56,7 @@ class Project(Plan):
     stack: bool = False
     issue_intake: bool = False
     profile: Key = "default"
+    model_account: Key | None = None
     max_tasks: int = Field(6, ge=1, le=30)
     max_rounds: int = Field(3, ge=0, le=8)
     max_minutes: int = Field(30, ge=1, le=1440)
@@ -64,6 +65,20 @@ class Project(Plan):
 
 class StagedProject(Project):
     source_session: str | None = Field(None, max_length=200)
+
+
+class OrbitDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    plan: Edit | None = None
+    project_id: RecordId | None = None
+    revision: int | None = Field(None, ge=1)
+
+    @model_validator(mode="after")
+    def edit_target(self):
+        if (self.project_id is None) != (self.revision is None) or (self.project_id and self.plan is None):
+            raise ValueError("Provide the draft ID and its current revision together when updating a plan")
+        return self
 
 
 class ProjectAction(BaseModel):
@@ -326,11 +341,12 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         return svc.create(plan, body.source_session, snapshot=snapshot)
 
     @app.post("/api/factory-chat/{chat_id}", dependencies=Auth)
-    def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service):
+    def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service,
+                     orbit: Annotated[str | None, Header(alias="X-Factory-Orbit")] = None):
         chat = ChatFactory(svc, chat_id)
         if body.action in {"stage", "follow_up"}:
             chat.stage(body.plan.model_dump(), body.project_id, body.revision, body.request_id,
-                       follow_up=body.action == "follow_up")
+                       follow_up=body.action == "follow_up", exclusive_draft=orbit == "1")
         elif body.action == "intake":
             receipt = chat.intake(body.project_id, body.intake.source, body.intake.task.model_dump())
             return {**chat.state(), "intake_receipt": receipt}
@@ -340,6 +356,24 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                         minutes=body.minutes, question_id=body.question_id, answer=body.answer,
                         candidate_sha=body.candidate_sha)
         return chat.state()
+
+    @app.post("/api/factory-chat/{chat_id}/orbit-draft", dependencies=Auth)
+    def orbit_draft(chat_id: ChatId, body: OrbitDraft, svc: Controller = Service):
+        chat = ChatFactory(svc, chat_id)
+        if body.plan is None:
+            return {"drafts": chat.editable_drafts()}
+        fields = body.plan.model_dump()
+        if body.project_id:
+            existing = chat.project(body.project_id)
+            plan = {key: existing[key] for key in (
+                "mode", "stack", "issue_intake", "profile", "model_account", "max_tasks", "max_rounds", "max_minutes",
+            )}
+        else:
+            plan = Project(**fields, mode="pr", stack=len(fields["tasks"]) > 1).model_dump()
+        if plan["mode"] == "pr" and len(fields["tasks"]) > 1:
+            plan["stack"] = True
+        receipt = chat.stage({**plan, **fields}, body.project_id, body.revision, exclusive_draft=True)
+        return {"id": receipt["id"], "revision": receipt["revision"], "state": "planning"}
 
     @app.post("/api/factory-chat/{chat_id}/board", dependencies=Auth)
     def factory_chat_board(chat_id: ChatId, body: dict, request: Request,

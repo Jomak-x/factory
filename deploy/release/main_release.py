@@ -389,6 +389,7 @@ def main():
     verify.add_argument("bundle", type=Path)
     verify.add_argument("commit")
     verify.add_argument("--browser", action="store_true")
+    verify.add_argument("--firstmate", action="store_true")
     args = parser.parse_args()
     try:
         if args.action == "update":
@@ -398,6 +399,9 @@ def main():
             with tempfile.TemporaryDirectory(prefix="factory-release-verify-") as scratch:
                 candidate = Path(scratch) / args.commit
                 stage(args.bundle, candidate, args.commit, None)
+                if args.firstmate:
+                    run(str(candidate / "venv/bin/python"), "-m", "unittest", "discover", "-s",
+                        "integrations/firstmate", "-v", cwd=candidate / "factory", timeout=120)
                 if args.browser:
                     # The existing acceptance test starts the installed wheel from outside its source.
                     (candidate / ".venv").symlink_to(candidate / "venv")

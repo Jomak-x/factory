@@ -47,7 +47,8 @@ def check_applies(check, task_key):
 
 def check_identity(check):
     return (check["name"], json.dumps(check["command"], separators=(",", ":")),
-            tuple(check.get("required_output_lines", [])))
+            tuple(check.get("required_output_lines", [])),
+            check.get("base_failure_contains", check.get("expected_base_failure")))
 
 
 class Profiles:

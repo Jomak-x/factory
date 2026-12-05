@@ -128,6 +128,35 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(checks, [False, True])
         self.assertEqual(self.run_for(project)["state"], "review")
 
+    def test_shared_regression_command_checks_each_expected_base_failure(self):
+        config = deepcopy(self.config)
+        config["profiles"] = {}
+        config["live"]["checks"] = [
+            {"name": "Regression", "command": ["/trusted/regression"], "base_failure_contains": marker}
+            for marker in ("first failure", "second failure")
+        ]
+        self.connect(config)
+
+        def build(work, *_args, **_options):
+            (work / "generation").touch()
+            return {}
+
+        def run_container(work, *_args, **_options):
+            return (0, "fixed") if (work / "generation").exists() else (1, "second failure")
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(side_effect=run_container)
+        project = self.direct_approval("default")
+        for _ in range(3):
+            self.assertTrue(self.service.step())
+        run = self.run_for(project)
+        self.assertEqual(run["state"], "needs_you")
+        self.assertIn("Base did not fail as specified", run["error"])
+        receipts = self.service.detail(run["id"])["events"]
+        verification = next(event["data"] for event in receipts if event["kind"] == "verification")
+        self.assertEqual([check["expected_base_failure"] for check in verification["base"]],
+                         ["first failure", "second failure"])
+
     def test_intake_skips_issue_with_omitted_required_output_check(self):
         config = deepcopy(self.config)
         config["profiles"]["orders"]["checks"] = ["Scoped check"]

@@ -1,0 +1,60 @@
+# Send off evidence and review
+
+Factory separates evidence preparation from judgment. The approved planner, builder, reviewer, and repair models come from the plan revision and the operator's routing policy. An input helper can point a worker to exact evidence. The reviewer interprets the task and code, and the controller verifies the result and determines eligibility for the next stage.
+
+## Changes in this draft
+
+- Long, identical verifier logs share one verbatim entry in the reviewer or repair prompt. Every distinct output stays in the prompt. Short prompts retain their existing representation when references would make them larger. Stored receipts continue to carry the original output, independently of the prompt.
+- A challenge that names a check reruns that check on a fresh snapshot of the pinned candidate. The controller resolves the original check position, validates its name and command, and compares its failure against the receipt before allowing repair. In the two-check integration fixture, reproduction goes from two container invocations to one. Full baseline and candidate verification, repair verification, replay, and required GitHub checks still run their approved check sets.
+- The experimental System One selector runs separately on synthetic fixtures. It suggests exact log windows to preload for a strong reviewer. The reviewer can see which window IDs remain and request the complete original log. Selector and reviewer decisions are measured separately.
+
+## Where to use smaller models
+
+| Stage | Input model or deterministic tool | Judgment |
+| --- | --- | --- |
+| Intake | Parse explicit PR numbers, paths, and checks locally. A span extractor can locate candidate requirements in long messages and point back to the source. | The planner reconciles scope and constraints. The operator approves the exact plan revision. |
+| Dispatch | Use the approved role map and available tools. A decision model can rank several already-allowed evidence sources when the intent is ambiguous. | The controller enforces route, permissions, budgets, and tools. |
+| Verification | Execute the approved checks, keep exact output, and reproduce the named check on the same commit when needed. | The verifier determines check results. |
+| Review and repair | Deduplicate exact output. An optional selector can rank log windows and surface warnings, silent skips, and partial failures. Keep the task, pinned diff, check identities, and full output available. | The approved reviewer judges the candidate. The repair worker gets concrete reproduction evidence. |
+
+Cloudflare used **Clef Flash** to shortlist tools and **Clairic** to locate a PR number and relevant log evidence. Application code fetched the evidence. One general-purpose model diagnosed the failure. Factory already fetches and pins its own evidence, so the analogous experiment starts at the log-reading step. [Michelle Chen's Code Summit talk](https://ai.engineer/talks/cYcYfM9Mvwo-why-cloudflare-became-neolab)
+
+Jev and OpenJev on Neon can score known options at $0.042 per million input tokens. For unknown spans, Clairic Flash or Perplexity's Decider Flash can return source offsets. A Factory integration would verify ranges against the original text and make the original available on demand. Anthropic describes the same progressive retrieval pattern for long agent contexts. Stripe's Minions and ZoomInfo's reviewer evaluation support keeping deterministic checks and independently labeled evidence in the loop. [Neon Decisions](https://neon.com/docs/ai-gateway/decisions) · [Clairic Flash](https://developers.cloudflare.com/workers-ai/models/clairic-flash/) · [Decider Flash](https://openrouter.ai/perplexity/pplx-decider-flash-v1.3:free/) · [Anthropic context engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents) · [Stripe Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2) · [ZoomInfo judge calibration](https://ai.engineer/code/2026/talks/brian-kennedy)
+
+## Benchmark
+
+Run from the repository root with Python 3.12. The default is local. The optional Neon flags read `NEON_AI_GATEWAY_BASE_URL` and `NEON_AI_GATEWAY_TOKEN` for a benchmark branch. Only the eight fixed synthetic cases are sent. These cover multiple failures, quiet check skips, successful checks with blocking warnings, benign warnings, missing fixture setup, and untrusted text.
+
+```sh
+python -m scripts.benchmark_sendoff_evidence
+python -m scripts.benchmark_sendoff_evidence \
+  --neon-model typesafeai-jev-1-14-0 --neon-model openjev-qwen35-4b \
+  --paired-review-selector typesafeai-jev-1-14-0
+```
+
+The paired trial presents the same task, candidate diff, and exit code to GPT-6.1 Sol at medium reasoning effort in both arms. The baseline preloads the full log. The indexed arm preloads source windows identified by Jev, falls back to full input when selection is uncertain, and lets the reviewer request the untouched source. It measures missing required windows, incorrect verdicts, reviewer tokens, combined estimated cost at public uncached rates, and latency including selector and retrieval requests. GPT-6.1 Sol is the fixed benchmark control. The VPS controller's pinned reviewer is GPT-6.2 Sol on its configured route. [Neon GPT-6.1 Sol](https://neon.com/docs/ai-gateway/models/gpt-6-1-sol)
+
+| Exact prompt fragment across eight cases | Original bytes | Compacted bytes | Reduction |
+| --- | ---: | ---: | ---: |
+| Review | 63,191 | 36,319 | 42.5% |
+| Repair | 65,840 | 38,968 | 40.8% |
+
+### Paired Neon results
+
+| Eight synthetic cases, same GPT-6.1 Sol reviewer | Full input | Jev index with full-log fallback |
+| --- | ---: | ---: |
+| Expected review verdicts | 8/8 | 8/8 |
+| Cases missing a required cited window | 0 | 0 |
+| Reviewer input tokens | 22,213 | 18,963 |
+| Estimated total cost | $0.05128 | $0.04656 |
+| End-to-end median | 3.41 s | 3.40 s |
+| Slowest request | 4.43 s | 12.09 s |
+| Full-log fallbacks | 0 | 6 |
+
+Jev forwarded the full log on five cases. The reviewer asked for the full log on a sixth, where a passing check had a material warning. The extra call explains the slowest indexed run. The indexed path used 14.6% fewer reviewer input tokens and cost an estimated 9.2% less. It preserved the expected verdicts and required citations in this small trial, while the extra round trip made the tail slower. The production draft uses exact compaction and targeted reproduction. Selector results are available for further shadow evaluation.
+
+In the short-log selector comparison, Jev fell back on five of eight cases at a 241 ms median, and OpenJev fell back on eight at a 255 ms median. A local keyword filter missed required evidence from a quiet skip and a setup failure. Those results favor trying span extraction on long outputs with actual diagnostic diversity before adding a serial selection step.
+
+## Production evaluation
+
+Evaluate source-span extraction and decision ranking against exact compaction on held-out, operator-approved examples with the pinned reviewer. Include defects that pass CI, spans from several independent checks, replay and repair after a human correction, and clean candidates. Track added or missed blockers, required evidence recall, successful repair, cost, and end-to-end p50 and p95 including repeated tool calls. Any lost blocker calls for another round of shadow evaluation. Keep external model calls off the production critical path while they are in shadow evaluation. [Neon data retention](https://neon.com/docs/ai-gateway/data-retention)

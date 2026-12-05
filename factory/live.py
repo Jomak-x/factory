@@ -745,29 +745,40 @@ class FactoryLive:
         return value.get("tasks")
 
     def verify(self, workspace: Path, task: dict, interrupted, *, check_names=None):
-        receipts = []
+        checks = self.verifier_checks_for(task, check_names)
+        return [self.run_verifier_check(workspace, check, interrupted) for check in checks]
+
+    def verifier_checks_for(self, task, check_names):
+        return [check for check in select_checks(self.verify_checks, check_names)
+                if check_applies(check, task["key"])]
+
+    def reproduce_check(self, workspace, task, interrupted, *, check_names, index, observed):
+        checks = self.verifier_checks_for(task, check_names)
+        if not 0 <= index < len(checks):
+            raise RuntimeError("Approved verifier check is missing at reproduction")
+        check = checks[index]
+        if check["name"] != observed["name"] or check["command"] != observed["command"]:
+            raise RuntimeError("Approved verifier check changed before reproduction")
+        return self.run_verifier_check(workspace, check, interrupted)
+
+    def run_verifier_check(self, workspace, check, interrupted):
         container_options = {}
         if "verifier_pids_limit" in self.config:
             container_options["pids_limit"] = self.verifier_pids_limit
-        for check in select_checks(self.verify_checks, check_names):
-            if not check_applies(check, task["key"]):
-                continue
-            with tempfile.TemporaryDirectory(prefix="verify-", dir=self.repo_path.parent) as tmp:
-                snapshot = Path(tmp) / "snapshot"
-                copy_tree(workspace, snapshot)
-                command = check["command"].copy()
-                code, output = self.run_container(
-                    snapshot, self.verifier_image, command[1:], executable=command[0],
-                    interrupted=interrupted, **container_options,
-                )
-                if code in (124, 125, 126, 127):
-                    raise RuntimeError(f"Verifier could not complete {check['name']}: {output[:500]}")
-                receipts.append({
-                    "name": check["name"], "command": command,
-                    "code": code, "output": output,
-                    "expected_base_failure": check.get("base_failure_contains"),
-                })
-        return receipts
+        with tempfile.TemporaryDirectory(prefix="verify-", dir=self.repo_path.parent) as tmp:
+            snapshot = Path(tmp) / "snapshot"
+            copy_tree(workspace, snapshot)
+            command = check["command"].copy()
+            code, output = self.run_container(
+                snapshot, self.verifier_image, command[1:], executable=command[0],
+                interrupted=interrupted, **container_options,
+            )
+        if code in (124, 125, 126, 127):
+            raise RuntimeError(f"Verifier could not complete {check['name']}: {output[:500]}")
+        return {
+            "name": check["name"], "command": command, "code": code, "output": output,
+            "expected_base_failure": check.get("base_failure_contains"),
+        }
 
     def critique(self, workspace: Path, task: dict, prompt: str, interrupted, *, account=None,
                  on_session=None, source_chat=None):

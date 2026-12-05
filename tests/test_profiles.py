@@ -245,6 +245,9 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(self.chat.state()["repository"]["checks"], ["Global", "Regression", "Lint", "Names"])
         self.chat.action("send", staged["id"], staged["revision"])
 
+        lint_output = "Loaded a known source file.\n" * 40
+        failure_output = "Compared candidate with expected orders.\n" * 20 + "broken candidate"
+
         def build(work, task, prompt, interrupted, **options):
             (work / "profiles.json").write_text(json.dumps({"profiles": {"orders": {"checks": ["Global"]}}}))
             (work / "generation").write_text(str(self.live.build.call_count))
@@ -257,9 +260,9 @@ class TrustedProfileTest(TestCase):
             generation = int(candidate.read_text()) if candidate.exists() else 0
             invocations.append((generation, executable, args))
             if executable == "/trusted/regression":
-                return [(1, "missing totals"), (1, "broken candidate"), (0, "fixed")][generation]
+                return [(1, "missing totals"), (1, failure_output), (0, "fixed")][generation]
             self.assertEqual(executable, "/trusted/lint")
-            return 0, "clean"
+            return 0, lint_output
 
         self.live.build = Mock(side_effect=build)
         self.live.run_container = Mock(side_effect=run_container)
@@ -274,15 +277,35 @@ class TrustedProfileTest(TestCase):
         details = self.service.detail(run["id"])
         verifications = [e["data"] for e in details["events"] if e["kind"] == "verification"]
         self.assertEqual([receipt["passed"] for receipt in verifications], [False, True])
+        self.assertEqual(verifications[0]["base"][0]["output"], lint_output)
+        self.assertEqual(verifications[0]["candidate"][0]["output"], lint_output)
         challenge = next(e["data"] for e in details["events"] if e["kind"] == "challenge")
         self.assertEqual(challenge["reproduction"]["name"], "Regression")
+        self.assertEqual(challenge["reproduction"]["output"], failure_output)
+        reviewer = json.loads(self.live.critique.call_args_list[0].args[2].split("\n\n")[-1])
+        self.assertEqual(reviewer["shared_check_outputs"], [lint_output])
+        self.assertEqual(reviewer["base"][0]["output"], {"index": 0})
+        self.assertEqual(reviewer["candidate"][0]["output"], {"index": 0})
+        self.assertEqual(reviewer["candidate"][1]["output"], failure_output)
+        repair = json.loads(self.live.build.call_args_list[1].args[2].split("\n\n")[-1])
+        self.assertEqual(repair["shared_check_outputs"], [lint_output, failure_output])
+        self.assertEqual(repair["feedback"][0]["candidate"][1]["output"], {"index": 1})
+        self.assertEqual(repair["feedback"][1]["reproduction"]["output"], {"index": 1})
         check_pair = [("/trusted/lint", []), ("/trusted/regression", ["--orders"])]
-        self.assertEqual(invocations, [(version, path, args) for version in [0, 1, 1, 0, 2]
-                                       for path, args in check_pair])
+        full_checks = [(version, path, args) for version in [0, 1, 0, 2] for path, args in check_pair]
+        self.assertEqual(invocations, full_checks[:4] + [(1, *check_pair[1])] + full_checks[4:])
         invocations.clear()
         replay = self.service.replay(run["id"])
         self.assertEqual(replay["provenance"]["checks_sha256"], snapshot["checks_sha256"])
         self.assertEqual(invocations, [(version, path, args) for version in [1, 2, 0] for path, args in check_pair])
+
+    def test_reproduction_rejects_check_drift_before_starting_a_container(self):
+        self.live.run_container = Mock()
+        observed = {"name": "Regression", "command": ["/trusted/regression", "--old"]}
+        with self.assertRaisesRegex(RuntimeError, "changed before reproduction"):
+            self.live.reproduce_check(self.repo, demo.TASKS[0], lambda: False,
+                                      check_names=["Lint", "Regression"], index=1, observed=observed)
+        self.live.run_container.assert_not_called()
 
     def test_check_drift_blocks_direct_approval_but_unselected_drift_does_not(self):
         project_id = self.direct_approval()

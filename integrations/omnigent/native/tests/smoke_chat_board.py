@@ -27,6 +27,88 @@ from smoke_chat_factory import chat, receipt, screenshot, settled_mobile_drawer
 from smoke_real_omnigent import FACTORY_ROOT, free_port, readiness, service
 
 
+def check_view_switch_layout(context, origin, root, output):
+    # Keep a tall queue stable while the authenticated host runs its own worker.
+    controller = Controller(root)
+    for index in range(8):
+        project = controller.create({
+            "title": f"Layout fixture project {index + 1}",
+            "goal": "Check Factory board navigation",
+            "mode": "auto",
+            "tasks": [{"key": key, "title": f"Check order {key}", "depends": []}
+                      for key in ("totals", "names", "tags")],
+        })
+        controller.project_action(project["id"], "approve", project["revision"])
+    # Stopped runs appear in Runs history and are excluded from Queue.
+    controller.project_action(project["id"], "stop")
+    snapshot = controller.state()
+
+    def state_fixture(route):
+        if route.request.post_data_json.get("operation") == "state":
+            route.fulfill(json=snapshot)
+        else:
+            route.continue_()
+
+    for width, height in ((1540, 1000), (390, 844)):
+        phone = width == 390
+        with contextlib.closing(context.browser.new_context(
+            base_url=origin, storage_state=context.storage_state(),
+            viewport={"width": width, "height": height}, is_mobile=phone, has_touch=phone,
+        )) as viewport:
+            page = viewport.new_page()
+            page.route("**/v1/extensions/factory-board", state_fixture)
+            page.goto("/extensions/jomak.factory-board/home?view=projects")
+            board = page.get_by_test_id("factory-board-surface")
+            heading = board.get_by_role("heading", name="Factory board", exact=True)
+            nav = board.get_by_role("navigation", name="Factory views")
+            queued = board.get_by_role("heading", name="Queued", exact=True).locator("..")
+            projects = board.get_by_role("heading", name="Projects", exact=True).locator("..")
+            history = board.get_by_role("heading", name="History", exact=True)
+            views = (
+                ("projects", projects.get_by_role("link", name="Layout fixture project 1", exact=True)),
+                ("claims", board.get_by_text("No paths held or waiting", exact=True)),
+                ("runs", history.locator("..").get_by_role("link").last),
+                ("queue", queued.get_by_role("link").last),
+                ("replay", board.get_by_text("No recorded replays.", exact=True)),
+                ("health", board.get_by_text(re.compile(r"^\d+ verification receipts$"))),
+                ("overview", board.get_by_text("No plans awaiting approval.", exact=True)),
+                ("projects", projects.get_by_role("link", name="Layout fixture project 1", exact=True)),
+            )
+            baseline = None
+            for view, content in views:
+                tab = nav.get_by_role("button", name=view, exact=True)
+                if baseline is not None:
+                    tab.click()
+                expect(tab).to_have_attribute("aria-current", "page")
+                expect(page).to_have_url(re.compile(rf"[?&]view={view}(?:&|$)"))
+                expect(content).to_be_visible()
+                expect(heading).to_be_in_viewport(ratio=1)
+                expect(nav).to_be_in_viewport(ratio=1)
+                bounds = [locator.bounding_box() for locator in (heading, nav)]
+                if baseline is None or view == "claims":
+                    screenshot(page, output / f"board-views-{view}-{width}x{height}.png")
+                if baseline is None:
+                    baseline = bounds
+                for original, current in zip(baseline, bounds):
+                    assert original is not None and current is not None
+                    assert all(abs(original[key] - current[key]) <= 1 for key in original), (
+                        width, view, original, current,
+                    )
+                assert board.evaluate("""(element, viewportWidth) => {
+                    const root = document.scrollingElement;
+                    return root.scrollWidth <= viewportWidth + 1 &&
+                        root.scrollWidth <= root.clientWidth + 1 &&
+                        element.scrollWidth <= element.clientWidth + 1;
+                }""", width), (width, view, "horizontal overflow")
+                content.scroll_into_view_if_needed()
+                expect(content).to_be_in_viewport(ratio=1)
+                if view == "queue":
+                    expect(history).to_have_count(0)
+                    assert board.evaluate("element => element.scrollTop > 0"), (width, view)
+                board.evaluate("element => { element.scrollTop = 0; }")
+            print(f"Verified all Factory board views at {width}x{height}.")
+
+
 def check_queue_dependencies(context, root, output):
     # Freeze real controller snapshots so the rendered queue and scheduler see the same run states.
     controller = Controller(root)
@@ -1097,7 +1179,7 @@ def check_source_selection_across_poll(context, origin, source, task_title, outp
 
 
 def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task_detail_only=False, monitor_sources_only=False,
-          monitor_filter_only=False):
+          monitor_filter_only=False, view_switch_only=False):
     output.mkdir(parents=True, exist_ok=True)
     factory_port, host_port = free_port(), free_port()
     origin = f"http://127.0.0.1:{host_port}"
@@ -1158,6 +1240,12 @@ def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task
             request = context.request
             sign_in = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert sign_in.ok, sign_in.status
+            if view_switch_only or not (monitor_filter_only or monitor_sources_only or task_detail_only
+                                        or poll_draft_only or form_draft_only):
+                check_view_switch_layout(context, origin, root / "view-switch-cases", output)
+            if view_switch_only:
+                browser.close()
+                return
             if monitor_filter_only:
                 check_monitor_run_filter(context, origin, root / "factory", output)
                 browser.close()
@@ -1328,8 +1416,9 @@ if __name__ == "__main__":
     parser.add_argument("--task-detail-only", action="store_true")
     parser.add_argument("--monitor-filter-only", action="store_true")
     parser.add_argument("--monitor-sources-only", action="store_true")
+    parser.add_argument("--view-switch-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(),
           poll_draft_only=args.poll_draft_only, form_draft_only=args.form_draft_only,
           task_detail_only=args.task_detail_only, monitor_sources_only=args.monitor_sources_only,
-          monitor_filter_only=args.monitor_filter_only)
+          monitor_filter_only=args.monitor_filter_only, view_switch_only=args.view_switch_only)

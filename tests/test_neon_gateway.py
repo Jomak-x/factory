@@ -338,26 +338,45 @@ class NeonGatewayTests(unittest.TestCase):
             self.assertEqual(len(requests), 1)
             self.assertEqual(self.budget.remaining("plan:1", 1), 3728)
 
-    def test_downstream_disconnect_stops_retry(self):
-        requests = []
-
-        def upstream(request):
-            requests.append(request)
-            return httpx.Response(429, headers={"Retry-After": "0"})
-
+    def test_downstream_disconnect_cancels_a_long_retry_wait(self):
+        upstream = unittest.mock.Mock(return_value=httpx.Response(429, headers={"Retry-After": "45"}))
         app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
-        with self.budget.lease("plan:1", "neon/fixture", 1, time.time() + 30) as lease:
+
+        async def disconnect_during_backoff(lease):
+            backoff_started = asyncio.Event()
+            backoff_cancelled = asyncio.Event()
+
+            async def backoff(delay):
+                self.assertEqual(delay, 45)
+                backoff_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    backoff_cancelled.set()
+
             scope = {"type": "http", "method": "POST", "path": PROXY_PATH, "query_string": b"", "headers": [
                 (b"authorization", f"Bearer {lease.key}".encode()),
                 (b"content-type", b"application/json"),
             ]}
-            receive = AsyncMock(side_effect=[
+            messages = iter((
                 {"type": "http.request", "body": json.dumps(REQUEST).encode(), "more_body": False},
                 {"type": "http.disconnect"},
-            ])
-            asyncio.run(app(scope, receive, AsyncMock()))
-            self.assertEqual(len(requests), 1)
-            self.assertEqual(receive.await_count, 2)
+            ))
+
+            async def receive():
+                message = next(messages)
+                if message["type"] == "http.disconnect":
+                    await backoff_started.wait()
+                return message
+
+            with patch("factory.neon_gateway.sleep", backoff):
+                await asyncio.wait_for(app(scope, receive, AsyncMock()), timeout=2)
+            self.assertTrue(backoff_cancelled.is_set())
+
+        with self.budget.lease("plan:1", "neon/fixture", 1, time.time() + 90) as lease:
+            asyncio.run(disconnect_during_backoff(lease))
+            upstream.assert_called_once()
+            self.assertEqual(self.budget.lease_usage(lease), {"model_requests": 1, "usage_reports": 0})
             self.assertEqual(self.budget.remaining("plan:1", 1), 3728)
 
     def test_an_incomplete_stream_and_a_local_cap_rejection_do_not_retry(self):

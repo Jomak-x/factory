@@ -1,6 +1,6 @@
 """Private, job-scoped chat completions gateway for Factory's Pi workers."""
 import argparse
-from asyncio import sleep, timeout
+from asyncio import FIRST_COMPLETED, TaskGroup, sleep, timeout, wait
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 import json
@@ -120,6 +120,21 @@ async def may_retry_rate_limit(response, provider_delay, deadline):
     )
 
 
+async def wait_for_retry(request, delay):
+    # The request body was consumed before the first upstream call.
+    async def wait_for_disconnect():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    async with TaskGroup() as group:
+        timer = group.create_task(sleep(delay))
+        disconnect = group.create_task(wait_for_disconnect())
+        done, pending = await wait((timer, disconnect), return_when=FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+    return disconnect not in done
+
+
 async def send_neon_request(upstream, budget, request, lease_key, token, payload):
     url = budget.config.upstream_origin + "/v1/chat/completions"
     headers = {"Authorization": "Bearer " + token}
@@ -139,7 +154,8 @@ async def send_neon_request(upstream, budget, request, lease_key, token, payload
             break
         # A pre-stream 429 rejected this invocation. Reuse its reservation.
         await response.aclose()
-        await sleep(delay)
+        if not await wait_for_retry(request, delay):
+            break
         if await request.is_disconnected() or not budget.lease_is_active(lease_key, payload["model"]):
             break
         if time.monotonic() >= deadline:

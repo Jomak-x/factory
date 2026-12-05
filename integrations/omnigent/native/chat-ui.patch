@@ -66,10 +66,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..c8726d6
+index 0000000..5a5f543
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,203 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -125,6 +125,46 @@ index 0000000..c8726d6
 +    action: "stage_learning", learning_note: "Check the retry path.", write_paths: ["test/retry.test.ts"],
 +  }));
 +  expect(factoryChatRequest).not.toHaveBeenCalledWith("source", expect.objectContaining({ action: "send" }));
++});
++
++it("retains the same Learning request when the responsive panel changes during a stage", async () => {
++  vi.mocked(useIsMobileViewport).mockReturnValue(false);
++  let rejectStage: ((reason: Error) => void) | undefined;
++  let stageCalls = 0;
++  vi.mocked(factoryChatRequest).mockImplementation(async (_chat, action) => {
++    if (action.action === "stage_learning" && stageCalls++ === 0) {
++      return new Promise((_, reject) => { rejectStage = reject; });
++    }
++    return { backend: "live", projects: [] };
++  });
++  const user = userEvent.setup();
++  const client = new QueryClient();
++  const frame = () => (
++    <QueryClientProvider client={client}>
++      <MemoryRouter initialEntries={["/c/source?project=000000000001"]}>
++        <FactoryChatFrame chatId="source" orbit>{null}</FactoryChatFrame>
++      </MemoryRouter>
++    </QueryClientProvider>
++  );
++  const view = render(frame());
++  await user.click(await screen.findByRole("button", { name: "Learning" }));
++  const dialog = within(screen.getByRole("dialog", { name: "Factory Learning" }));
++  await user.type(dialog.getByRole("textbox", { name: "Your feedback" }), "Check the retry path.");
++  await user.type(dialog.getByRole("textbox", { name: "Write paths" }), "test/retry.test.ts");
++  await user.click(dialog.getByRole("button", { name: "Stage improvement" }));
++  await waitFor(() => expect(stageCalls).toBe(1));
++
++  vi.mocked(useIsMobileViewport).mockReturnValue(true);
++  view.rerender(frame());
++  await screen.findByTestId("factory-chat-drawer");
++  rejectStage?.(new Error("Response interrupted."));
++  await user.click(await screen.findByRole("button", { name: "Learning" }));
++  const resized = within(await screen.findByRole("dialog", { name: "Factory Learning" }));
++  expect(resized.getByRole("textbox", { name: "Your feedback" })).toHaveValue("Check the retry path.");
++  await user.click(resized.getByRole("button", { name: "Stage improvement" }));
++  await waitFor(() => expect(stageCalls).toBe(2));
++  const stages = vi.mocked(factoryChatRequest).mock.calls.filter(([, action]) => action.action === "stage_learning");
++  expect(stages[1]).toEqual(stages[0]);
 +});
 +
 +it.each([false, true])("shows stop and time renewal for an expired Mayhem drain (Orbit=%s)", async (orbit) => {
@@ -235,10 +275,10 @@ index 0000000..c8726d6
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..7c0b5df
+index 0000000..7bcdcf7
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1542 @@
+@@ -0,0 +1,1548 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -300,7 +340,7 @@ index 0000000..7c0b5df
 +import { FactoryRoutingReceipt } from "./FactoryAccountPool";
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
 +import { FactoryIntakeForm, type IntakeDraft } from "./FactoryIntakeForm";
-+import { FactoryLearning } from "./FactoryLearning";
++import { FactoryLearning, type LearningDraftRetry } from "./FactoryLearning";
 +import { runAttention } from "./FactoryRunAttention";
 +import {
 +  FactoryChatRun,
@@ -731,6 +771,11 @@ index 0000000..7c0b5df
 +  const [orbitView, setOrbitView] = useState<"plan" | "control">("plan");
 +  const [orbitTab, setOrbitTab] = useState<OrbitTab>(explicit ? "flight" : "draft");
 +  const [inspecting, setInspecting] = useState(explicit);
++  const learningScope = JSON.stringify([hostId, chatId]);
++  const learningDraftRetry = useRef<LearningDraftRetry | null>(null);
++  useLayoutEffect(() => {
++    if (learningDraftRetry.current?.scope !== learningScope) learningDraftRetry.current = null;
++  }, [learningScope]);
 +  const [deletingProject, setDeletingProject] = useState<(
 +    Pick<ChatProject, "id" | "title" | "revision"> & { action: "delete_draft" | "delete_sendoff" }
 +  ) | null>(null);
@@ -1590,7 +1635,8 @@ index 0000000..7c0b5df
 +      aria-label="Send off cockpit" className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-card">
 +      <OrbitTabs value={visibleTab} select={chooseOrbitTab} projects={sendOffs}
 +        action={supported && (
-+          <FactoryLearning key={chatId} request={(action) => factoryChatRequest(chatId, action)}
++          <FactoryLearning key={learningScope} draftScope={learningScope} draftRetry={learningDraftRetry}
++            request={(action) => factoryChatRequest(chatId, action)}
 +            prefillPr={!demo && run && githubDraftUrl(run) ? run.pr?.number : undefined}
 +            onDraft={(next, id) => {
 +              if (activeRoute.current.chatId !== chatId) return;
@@ -16030,17 +16076,17 @@ index f15a6c0..29cc31a 100644
      assert deployment.for_provider("factorycodex") is configs[0]
 diff --git a/web/src/components/factory/FactoryLearning.test.tsx b/web/src/components/factory/FactoryLearning.test.tsx
 new file mode 100644
-index 0000000..179e3c0
+index 0000000..e118e9f
 --- /dev/null
 +++ b/web/src/components/factory/FactoryLearning.test.tsx
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,154 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
 +import { MemoryRouter } from "react-router-dom";
 +import { afterEach, expect, it, vi } from "vitest";
 +
-+import { FactoryLearning } from "./FactoryLearning";
++import { FactoryLearning, type LearningDraftRetry } from "./FactoryLearning";
 +import type { FactoryChatState, FactoryLearningAction } from "./factoryChatApi";
 +
 +afterEach(cleanup);
@@ -16049,11 +16095,13 @@ index 0000000..179e3c0
 +
 +function openLearning(request: (action: FactoryLearningAction) => Promise<FactoryChatState>, prefillPr?: number) {
 +  const onDraft = vi.fn();
++  const draftRetry = { current: null as LearningDraftRetry | null };
 +  const user = userEvent.setup();
 +  render(
 +    <QueryClientProvider client={new QueryClient()}>
 +      <MemoryRouter>
-+        <FactoryLearning request={request} onDraft={onDraft} prefillPr={prefillPr} />
++        <FactoryLearning request={request} onDraft={onDraft} prefillPr={prefillPr}
++          draftScope="fixture" draftRetry={draftRetry} />
 +      </MemoryRouter>
 +    </QueryClientProvider>,
 +  );
@@ -16120,7 +16168,8 @@ index 0000000..179e3c0
 +  const drafted = { ...state, draft_receipt: { id: "001122334455", revision: 1 } };
 +  const request = vi.fn<(action: FactoryLearningAction) => Promise<FactoryChatState>>()
 +    .mockRejectedValueOnce(new Error("Request interrupted."))
-+    .mockResolvedValueOnce(drafted);
++    .mockResolvedValueOnce(drafted)
++    .mockResolvedValueOnce({ ...state, draft_receipt: { id: "001122334456", revision: 1 } });
 +  const { user, onDraft } = openLearning(request);
 +  await user.click(screen.getByRole("button", { name: "Learning" }));
 +  const dialog = within(screen.getByRole("dialog", { name: "Factory Learning" }));
@@ -16140,6 +16189,15 @@ index 0000000..179e3c0
 +  });
 +  expect(request.mock.calls[1]).toEqual(request.mock.calls[0]);
 +  expect(screen.queryByRole("dialog", { name: "Factory Learning" })).toBeNull();
++
++  await user.click(screen.getByRole("button", { name: "Learning" }));
++  await user.click(screen.getByRole("button", { name: "Stage improvement" }));
++  await waitFor(() => expect(onDraft).toHaveBeenCalledTimes(2));
++  expect(request.mock.calls[2][0]).toMatchObject({
++    action: "stage_learning", learning_note: "Validate the retry path.", write_paths: ["app.ts", "test/app.test.ts"],
++    request_id: expect.any(String),
++  });
++  expect(request.mock.calls[2][0]).not.toEqual(request.mock.calls[1][0]);
 +});
 +
 +it("loads earlier review feedback on request and pins the selection to its reviewed commit", async () => {
@@ -16178,12 +16236,12 @@ index 0000000..179e3c0
 +});
 diff --git a/web/src/components/factory/FactoryLearning.tsx b/web/src/components/factory/FactoryLearning.tsx
 new file mode 100644
-index 0000000..b4859f2
+index 0000000..3d24c0b
 --- /dev/null
 +++ b/web/src/components/factory/FactoryLearning.tsx
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,257 @@
 +import { useMutation } from "@tanstack/react-query";
-+import { useId, useRef, useState } from "react";
++import { useId, useState, type RefObject } from "react";
 +
 +import { Button } from "@/components/ui/button";
 +import {
@@ -16213,25 +16271,42 @@ index 0000000..b4859f2
 +  return undefined;
 +}
 +
-+export function FactoryLearning({ request, onDraft, prefillPr }: {
++type StageLearning = Extract<FactoryLearningAction, { action: "stage_learning" }>;
++
++export interface LearningDraftRetry {
++  scope: string;
++  body: Omit<StageLearning, "action" | "request_id">;
++  id: string;
++  evidence?: LearningFeedback;
++  includeEarlier: boolean;
++  response?: Promise<FactoryChatState | null>;
++}
++
++export function FactoryLearning({ request, onDraft, prefillPr, draftScope, draftRetry }: {
 +  request: (action: FactoryLearningAction) => Promise<FactoryChatState | null>;
 +  onDraft: (state: FactoryChatState, id: string) => void;
 +  prefillPr?: number;
++  draftScope: string;
++  draftRetry: RefObject<LearningDraftRetry | null>;
 +}) {
 +  const id = useId();
++  const pending = draftRetry.current?.scope === draftScope ? draftRetry.current : null;
 +  const [open, setOpen] = useState(false);
-+  const [pr, setPr] = useState("");
-+  const [includeEarlier, setIncludeEarlier] = useState(false);
-+  const [evidence, setEvidence] = useState<LearningFeedback>();
-+  const [finding, setFinding] = useState("");
-+  const [note, setNote] = useState("");
-+  const [paths, setPaths] = useState("");
++  const [pr, setPr] = useState(() => pending?.evidence ? String(pending.evidence.number) : "");
++  const [includeEarlier, setIncludeEarlier] = useState(pending?.includeEarlier ?? false);
++  const [evidence, setEvidence] = useState(pending?.evidence);
++  const [finding, setFinding] = useState(pending?.body.learning_source?.feedback_id ?? "");
++  const [note, setNote] = useState(pending?.body.learning_note ?? "");
++  const [paths, setPaths] = useState(() => pending?.body.write_paths.join("\n") ?? "");
 +  const [name, setName] = useState("");
 +  const [lesson, setLesson] = useState<FactoryChatState["lesson_receipt"]>();
-+  const requestKey = useRef<{ body: string; id: string } | null>(null);
 +  const mutation = useMutation({
 +    mutationFn: async (action: FactoryLearningAction) => {
-+      const next = await request(action);
++      const draft = draftRetry.current;
++      const retry = action.action === "stage_learning" && draft?.scope === draftScope && draft.id === action.request_id
++        ? draft : null;
++      if (retry) retry.response ??= request(action).finally(() => { retry.response = undefined; });
++      const next = await (retry ? retry.response : request(action));
 +      if (!next) throw new Error("Factory Learning is unavailable in this chat.");
 +      switch (action.action) {
 +        case "collect_learning":
@@ -16240,6 +16315,7 @@ index 0000000..b4859f2
 +          break;
 +        case "stage_learning":
 +          if (!next.draft_receipt) throw new Error("Factory did not return a draft receipt. Retry to open the same draft.");
++          if (retry && draftRetry.current === retry) draftRetry.current = null;
 +          setOpen(false);
 +          onDraft(next, next.draft_receipt.id);
 +          break;
@@ -16274,11 +16350,12 @@ index 0000000..b4859f2
 +
 +  function stage() {
 +    const body = { ...noteBody, write_paths: writePaths };
-+    const serialized = JSON.stringify(body);
-+    if (requestKey.current?.body !== serialized) {
-+      requestKey.current = { body: serialized, id: crypto.randomUUID() };
++    let draft = draftRetry.current;
++    if (draft?.scope !== draftScope || JSON.stringify(draft.body) !== JSON.stringify(body)) {
++      draft = { scope: draftScope, body, id: crypto.randomUUID(), evidence, includeEarlier };
++      draftRetry.current = draft;
 +    }
-+    mutation.mutate({ action: "stage_learning", ...body, request_id: requestKey.current.id });
++    mutation.mutate({ action: "stage_learning", ...body, request_id: draft.id });
 +  }
 +
 +  return (

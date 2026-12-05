@@ -1,15 +1,44 @@
 """Optional activity reporting leaves a fenced worker handback intact."""
 from pathlib import Path
-from sqlite3 import OperationalError
+from sqlite3 import OperationalError, SQLITE_BUSY
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, call, Mock
 
 from factory.omnigent_runner import OmnigentRunner
 
 
 class WorkerActivityTests(TestCase):
+    def test_terminal_activity_retries_a_busy_observational_write(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            workspace, job = root / "workspace", root / "job"
+            workspace.mkdir()
+            job.mkdir()
+            runner = object.__new__(OmnigentRunner)
+            runner.timeout = 2
+            runner.control = Mock()
+            runner.control.create.return_value = job
+            runner.control.state.return_value = {"state": "fenced"}
+            runner.fence = Mock()
+            runner.cancellable = AsyncMock(return_value={"reply": {}})
+            totals = {"model_requests": 2, "usage_reports": 2, "input_tokens": 20, "output_tokens": 5}
+            budget = Mock()
+            budget.lease_usage.return_value = totals
+            account = SimpleNamespace(policy=SimpleNamespace(neon_budget=budget))
+            busy = OperationalError("database is locked")
+            busy.sqlite_errorcode = SQLITE_BUSY
+            on_activity = Mock(side_effect=[busy, None])
+
+            result = runner._build(
+                "test-job", workspace, "Approved task", lambda: False, None, account,
+                "reviewer", True, None, {}, None, None, lease=Mock(), on_activity=on_activity,
+            )
+
+            self.assertEqual(result["usage"], totals)
+            self.assertEqual(on_activity.call_args_list, [call(totals), call(totals)])
+
     def test_failed_activity_io_does_not_interrupt_turn_or_handoff(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)

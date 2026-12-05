@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 from sqlite3 import Error as SQLiteError
+from sqlite3 import SQLITE_BUSY, SQLITE_LOCKED
 import stat
 from threading import Lock
 import time
@@ -623,8 +624,20 @@ class OmnigentRunner:
                 if stopped:
                     activity.pop("active_tool", None)
                 if activity and activity != last_activity:
-                    on_activity(activity)
-                    last_activity = activity
+                    # After fencing, a short retry can retain the final snapshot
+                    # without delaying an active model stream.
+                    deadline = time.monotonic() + 1 if stopped else 0
+                    while True:
+                        try:
+                            on_activity(activity)
+                        except SQLiteError as error:
+                            code = getattr(error, "sqlite_errorcode", 0) & 0xff
+                            if code not in (SQLITE_BUSY, SQLITE_LOCKED) or time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.05)
+                        else:
+                            last_activity = activity
+                            break
             except (OSError, SQLiteError):
                 # Activity is observational. A busy or unavailable ledger or
                 # receipt must not interrupt the turn or the fenced handback.

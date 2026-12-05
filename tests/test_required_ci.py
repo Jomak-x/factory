@@ -364,6 +364,7 @@ class RequiredCILifecycleTests(TestCase):
         staged = chat.stage({"title": "Order milestones", "goal": "Verify orders and then tags",
                              "mode": "mayhem", "tasks": [demo.TASKS[0], demo.TASKS[2]]})
         chat.action("start_mayhem", staged["id"], staged["revision"])
+        self.assertIs(chat.state()["projects"][0]["mayhem_draining"], False)
         self.assertTrue(controller.step())
         entered, released = threading.Event(), threading.Event()
         build = self.live.build

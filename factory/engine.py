@@ -933,7 +933,7 @@ class Controller:
                 and run["budget_stage"] in MAYHEM_DRAIN_STAGES)
 
     def mayhem_has_drain(self, project, runs):
-        return project["mayhem_exited"] and any(
+        return bool(project["mayhem_exited"]) and any(
             self.mayhem_work_may_finish(project, run) or self.mayhem_waiting_for_time(project, run) for run in runs
         )
 

@@ -231,6 +231,50 @@ class OmnigentRunner:
             return self.accounts_credential.token(minimum_lifetime)
         return os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "")
 
+    def delete_sendoff_sessions(self, source_chat, sendoff_id, run_ids, session_urls):
+        prefix = f"{self.ui_url}/c/"
+        protected = {source_chat, self.review_session_id}
+        session_ids = set()
+        for url in session_urls:
+            session_id = url.removeprefix(prefix) if isinstance(url, str) and url.startswith(prefix) else ""
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,180}", session_id):
+                raise RuntimeError("Reconnect the original Omnigent server to delete this Sendoff's worker chats.")
+            if session_id not in protected:
+                session_ids.add(session_id)
+        asyncio.run(self._delete_sendoff_sessions(source_chat, sendoff_id, run_ids, session_ids, protected))
+
+    async def _delete_sendoff_sessions(self, source_chat, sendoff_id, run_ids, session_ids, protected):
+        from httpx import HTTPError
+        from omnigent_client import OmnigentError
+
+        try:
+            async with asyncio.timeout(85):
+                token = await asyncio.to_thread(self.api_token, 85)
+                headers = {"Authorization": f"Bearer {token}"} if token else None
+                async with self.client_factory(self.url, headers=headers) as client:
+                    # Also find a worker whose native create committed before its response reached Factory.
+                    after = None
+                    while True:
+                        sessions = await client.sessions.list(limit=200, after=after, visibility="mine", include_archived=True)
+                        for session in sessions:
+                            labels = session.labels
+                            if (labels.get("factory_source_chat") == source_chat
+                                    and labels.get("factory_sendoff_id") == sendoff_id
+                                    and labels.get("factory_run_id") in run_ids
+                                    and session.id not in protected):
+                                session_ids.add(session.id)
+                        if len(sessions) < 200:
+                            break
+                        after = sessions[-1].id
+                    for session_id in sorted(session_ids):
+                        try:
+                            await client.sessions.delete(session_id)
+                        except OmnigentError as error:
+                            if error.status_code != 404:
+                                raise
+        except (HTTPError, OmnigentError, TimeoutError):
+            raise RuntimeError("Omnigent did not finish deleting the worker chats. Try deleting this Sendoff again.") from None
+
     def fence(self, host_id):
         try:
             self.control.fence(host_id)

@@ -3,7 +3,7 @@ import time
 
 from . import repository_writes
 from .accounts import reported_usage
-from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, task_paths
+from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, sendoff_can_delete, task_paths
 from .policies import effective_policy, policy_settings
 
 RUN_FIELDS = (
@@ -295,6 +295,8 @@ class ChatFactory:
     def action(self, action, project_id, revision=None, run_id=None, **options):
         if action == "delete_draft":
             return self.svc.delete_chat_draft(self.chat_id, project_id, revision)
+        if action == "delete_sendoff":
+            return self.svc.delete_chat_sendoff(self.chat_id, project_id, revision)
         project = self.project(project_id, run_id)
         if action in {"queue", "send", "publish_as_user", "approve_merge", "retry_claim"}:
             bound_scope = project.get("policy_scope") or ""
@@ -394,6 +396,7 @@ class ChatFactory:
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],
                     "approved_profile": approved_profile_receipt(project),
                     "time_window_expired": expires is not None and expires <= now,
+                    "can_delete_sendoff": sendoff_can_delete(project["status"], runs.values()),
                 }
                 snapshot = project["chat_snapshot"] or {}
                 project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})

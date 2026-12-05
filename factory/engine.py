@@ -50,6 +50,12 @@ STAGE_APPROVAL = ("approved_revision", "profile", "profile_signature", "approved
 _UNCHECKED_RUNTIME = object()
 
 
+def sendoff_can_delete(status, runs):
+    return status == "complete" and not any(
+        run["worker_fence"] or run["state"] in WORKING | {"needs_you"} for run in runs
+    )
+
+
 class Conflict(Exception):
     pass
 
@@ -131,6 +137,7 @@ class Controller:
         self.git_guard = threading.RLock()
         self.execution_guard = threading.Lock()
         self.publish_guard = threading.RLock()
+        self.sendoff_deletion_guard = threading.Lock()
         self.sync_locks_guard = threading.Lock()
         self.sync_locks = WeakValueDictionary()
         self.github_requests_guard = threading.Lock()
@@ -174,6 +181,9 @@ class Controller:
                 CREATE TABLE IF NOT EXISTS deleted_draft_requests (
                     source_session TEXT NOT NULL, request_id TEXT NOT NULL,
                     PRIMARY KEY (source_session, request_id)
+                );
+                CREATE TABLE IF NOT EXISTS deleted_sendoffs (
+                    id TEXT PRIMARY KEY, source_session TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS send_off_policies (
                     scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, settings TEXT NOT NULL
@@ -545,7 +555,7 @@ class Controller:
                             "url": f"{FACTORY_PROJECTS_PATH}&project={previous['id']}"}
                 if db.execute("""SELECT 1 FROM deleted_draft_requests WHERE source_session=? AND request_id=?""",
                               (source_session, request_id)).fetchone():
-                    raise Conflict("This request belonged to a deleted draft. Start a new draft.")
+                    raise Conflict("This request belonged to a deleted plan. Start a new draft.")
             if effective_policy(db, policy_scope) != policy:
                 raise Conflict("The Send off policy changed. Save the plan again.")
             if snapshot is not None and policy:
@@ -905,19 +915,85 @@ class Controller:
             project = self.row(db, "projects", project_id)
             if queued_only and project["status"] not in {"queued", "queue_blocked"}:
                 raise Conflict("This Send off is no longer queued")
-            if project["status"] not in {"queued", "queue_blocked", "active", "paused"}:
+            if project["status"] not in {"queued", "queue_blocked", "active", "paused", "complete"}:
                 raise Conflict("Only queued, active or paused projects may be stopped")
             db.execute("UPDATE projects SET status='complete',queue_error=NULL WHERE id=?", (project_id,))
-            for entry in db.execute("SELECT id,state FROM runs WHERE project_id=?", (project_id,)):
+            for entry in db.execute("SELECT id,state,stop_action,worker_fence FROM runs WHERE project_id=?", (project_id,)):
+                if entry["worker_fence"]:
+                    continue
                 if entry["state"] in {"queued", "ready_to_publish"}:
                     db.execute("UPDATE runs SET state='cancelled' WHERE id=?", (entry["id"],))
-                    self.event(db, entry["id"], "cancelled", "Operator stopped the project before dispatch")
+                    self.event(db, entry["id"], "cancelled", "Operator stopped the project")
                 elif entry["state"] in (WORKING - {"stopping"}) | {"needs_you"}:
-                    changed = db.execute("""UPDATE runs SET state='stopping',stop_action='cancel'
-                        WHERE id=? AND worker_fence IS NULL""", (entry["id"],))
-                    if changed.rowcount:
-                        self.event(db, entry["id"], "stop", "Operator stopped the project")
+                    db.execute("UPDATE runs SET state='stopping',stop_action='cancel' WHERE id=?", (entry["id"],))
+                    self.event(db, entry["id"], "stop", "Operator stopped the project")
+                elif entry["state"] == "stopping" and entry["stop_action"] == "takeover":
+                    db.execute("UPDATE runs SET stop_action='cancel' WHERE id=?", (entry["id"],))
+            db.execute("""DELETE FROM repository_reservations WHERE run_id IN (
+                SELECT id FROM runs WHERE project_id=? AND state IN ('cancelled','taken_over') AND worker_fence IS NULL
+            )""", (project_id,))
         self.wakeup.set()
+        return {"id": project_id}
+
+    def delete_chat_sendoff(self, chat_id, project_id, revision):
+        if not self.sendoff_deletion_guard.acquire(blocking=False):
+            raise Conflict("Another Sendoff is being deleted. Try again shortly.")
+        try:
+            return self._delete_chat_sendoff(chat_id, project_id, revision)
+        finally:
+            self.sendoff_deletion_guard.release()
+
+    def _delete_chat_sendoff(self, chat_id, project_id, revision):
+        if not self.execution_guard.acquire(blocking=False):
+            raise Conflict("Factory is finishing a worker stage. Try deleting again shortly.")
+        try:
+            with self.connect() as db:
+                deleted = db.execute("SELECT source_session FROM deleted_sendoffs WHERE id=?", (project_id,)).fetchone()
+                if deleted and deleted["source_session"] == chat_id:
+                    return {"id": project_id}
+                project = self.row(db, "projects", project_id)
+                if project["source_session"] != chat_id:
+                    raise KeyError("Plan is not in this chat")
+                if project["revision"] != revision:
+                    raise Conflict("The Sendoff changed. Refresh it before deleting.")
+                side = self.active_side_stage()
+                runs = [dict(row) for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project_id,))]
+                if not sendoff_can_delete(project["status"], runs) or (side and side.project_id == project_id):
+                    raise Conflict("Stop the Sendoff and wait for its workers to finish before deleting it.")
+                session_urls = {run["session_url"] for run in runs if run["session_url"]}
+                session_urls.update(row[0] for row in db.execute("""SELECT json_extract(events.data,'$.url')
+                    FROM events JOIN runs ON runs.id=events.run_id WHERE runs.project_id=?
+                    AND events.kind IN ('session','helper_session')""", (project_id,)) if row[0])
+        finally:
+            self.execution_guard.release()
+
+        runner = getattr(self.live, "omnigent", None)
+        if runner is not None and runs:
+            try:
+                runner.delete_sendoff_sessions(chat_id, project_id, {run["id"] for run in runs}, session_urls)
+            except (RuntimeError, ValueError) as exc:
+                raise Conflict(str(exc)) from None
+        elif session_urls:
+            raise Conflict("Reconnect the original Omnigent server to delete this Sendoff's worker chats.")
+
+        with self.publish_guard, self.connect(True) as db:
+            db.execute("UPDATE projects SET parent_project_id=NULL WHERE parent_project_id=?", (project_id,))
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name='collaboration_links'").fetchone():
+                db.execute("""UPDATE collaboration_tasks SET holder=NULL,expires=NULL,updated_at=? WHERE id IN (
+                    SELECT link.task_id FROM collaboration_links link JOIN runs ON runs.project_id=link.project_id
+                    AND runs.task_key=link.task_key WHERE link.project_id=? AND collaboration_tasks.holder IN (
+                        'Factory builder · ' || runs.id, 'Factory reviewer · ' || runs.id
+                    )
+                )""", (iso(), project_id))
+                db.execute("UPDATE collaboration_links SET project_id=NULL WHERE project_id=?", (project_id,))
+            for table in ("events", "stage_samples", "repository_reservations", "demo_drafts"):
+                db.execute(f"DELETE FROM {table} WHERE run_id IN (SELECT id FROM runs WHERE project_id=?)", (project_id,))
+            db.execute("DELETE FROM intake WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM runs WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+            db.execute("INSERT INTO deleted_sendoffs VALUES (?, ?)", (project_id, chat_id))
+            if project["chat_request_id"]:
+                db.execute("INSERT INTO deleted_draft_requests VALUES (?, ?)", (chat_id, project["chat_request_id"]))
         return {"id": project_id}
 
     def receive(self, project_id, source, task, *, github=False):
@@ -1613,8 +1689,7 @@ class Controller:
 
     def next_run(self, side=None):
         with self.connect(True) as db:
-            if self.worker_fenced(db):
-                return None
+            fenced = self.worker_fenced(db)
             writers = self.repository_writers(db)
             for row in db.execute("""SELECT runs.* FROM runs JOIN projects ON runs.project_id=projects.id
                 WHERE runs.state IN ('queued','build','verify','review','publish','stopping')
@@ -1624,9 +1699,13 @@ class Controller:
                     continue
                 project = self.row(db, "projects", run["project_id"])
                 if run["state"] == "stopping":
-                    if repository_writes.run_status(run, task_paths(project, run), writers).get("repository_wait"):
+                    if run["worker_fence"] or (run["stop_action"] == "takeover" and (
+                        fenced or repository_writes.run_status(run, task_paths(project, run), writers).get("repository_wait")
+                    )):
                         continue
                     return run, project, None, None
+                if fenced:
+                    continue
                 if project["status"] != "active" and (
                     project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]
                     or (run["pr"] or {}).get("ci_required")
@@ -1730,6 +1809,8 @@ class Controller:
             current = self.row(db, "runs", run["id"])
             if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
                 return False
+            if run["state"] == "stopping" and current["stop_action"] != run["stop_action"]:
+                return False
             if stage_project is not None and self.stage_obsolete(db, run, current, stage_project):
                 return False
             if require_expired and time.time() < deadline(self.row(db, "projects", run["project_id"])):
@@ -1743,6 +1824,14 @@ class Controller:
                 repository_writes.release(db, run, "takeover")
             self.event(db, run["id"], kind, message, **data)
             return True
+
+    def record_worker_session(self, run, kind, message, *, url, builder=False, **data):
+        # The native create belongs to this run even if stop won the transition race.
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            if builder and all(current[key] == run[key] for key in STAGE_IDENTITY):
+                db.execute("UPDATE runs SET session_url=? WHERE id=?", (url, run["id"]))
+            self.event(db, run["id"], kind, message, url=url, **data)
 
     def wait_for_capacity(self, run, project, reason):
         with self.connect(True) as db:
@@ -2043,10 +2132,10 @@ class Controller:
 
     def advance(self, run, project, task, dep):
         stage = run["state"]
-        if self.side_executor is not None and self.model_work_interrupted():
-            raise Interrupted()
         if stage == "stopping":
             self.stop_run(run)
+        elif self.side_executor is not None and self.model_work_interrupted():
+            raise Interrupted()
         elif time.time() >= deadline(project):
             if stage == "publish" and self.live and self.recover_expired_publication(run, project, task):
                 return
@@ -2200,7 +2289,7 @@ class Controller:
             def on_session(url):
                 nonlocal worker_url
                 worker_url = url
-                self.update(run, "helper_session", "Opened the read-only helper session", url=url, **audit)
+                self.record_worker_session(run, "helper_session", "Opened the read-only helper session", url=url, **audit)
 
             placement = self.worker_chat_placement(run, project)
             if placement:
@@ -2366,10 +2455,9 @@ class Controller:
         def on_session(url):
             nonlocal worker_url
             worker_url = url
-            self.update(run, "session", "Opened a read-only Send off researcher session",
+            self.record_worker_session(run, "session", "Opened a read-only Send off researcher session",
                         url=url, role="researcher", stage="build", round=run["round"], attempt=run["attempt"],
-                        skills=applied_skills,
-                        stage_project=stage_project)
+                        skills=applied_skills)
 
         options = {"account": account, "public": approved.get("research") == "public",
                    "on_session": on_session, **self.worker_chat_placement(run, project)}
@@ -2533,9 +2621,8 @@ class Controller:
                 def on_session(url):
                     nonlocal worker_url
                     worker_url = url
-                    self.update(run, "session", "Opened a native Omnigent worker session",
-                                fields={"session_url": url}, url=url,
-                                round=run["round"], attempt=run["attempt"], stage_project=stage_project,
+                    self.record_worker_session(run, "session", "Opened a native Omnigent worker session",
+                                builder=True, url=url, round=run["round"], attempt=run["attempt"],
                                 role=role, stage="build", model=account.model if account else None, skills=applied_skills)
 
                 try:
@@ -2795,7 +2882,7 @@ class Controller:
                 def on_session(url):
                     nonlocal worker_url
                     worker_url = url
-                    self.update(run, "session", "Opened a read-only Omnigent reviewer session",
+                    self.record_worker_session(run, "session", "Opened a read-only Omnigent reviewer session",
                                 url=url, role="reviewer", stage="review", model=account.model,
                                 round=run["round"], attempt=run["attempt"], skills=applied_skills)
 
@@ -3203,8 +3290,13 @@ class Controller:
             self.invalidate_children(db, project, run["task_key"])
 
     def observed_draft_project(self, db, run, project, *, active_only):
-        current = self.row(db, "runs", run["id"])
-        current_project = self.row(db, "projects", run["project_id"])
+        try:
+            current = self.row(db, "runs", run["id"])
+            current_project = self.row(db, "projects", run["project_id"])
+        except KeyError:
+            if active_only:
+                return None
+            raise
         # Manual sync may still record the observed receipt after a Pause.
         # Its transaction uses the current pause so it cannot schedule repair.
         paused = (not active_only and project["status"] == "active"
@@ -3275,7 +3367,7 @@ class Controller:
     def try_policy_merge(self, run_id):
         try:
             self.merge_with_policy(run_id, automatic=True)
-        except Conflict:
+        except (Conflict, KeyError):
             pass
 
     def merge_or_sync(self, run_id, action, *, active_only=False):
@@ -3293,8 +3385,13 @@ class Controller:
                         return {"id": run_id}
                     raise Conflict("Factory is stopping")
                 with self.connect() as db:
-                    run = self.row(db, "runs", run_id)
-                    project = self.row(db, "projects", run["project_id"])
+                    try:
+                        run = self.row(db, "runs", run_id)
+                        project = self.row(db, "projects", run["project_id"])
+                    except KeyError:
+                        if active_only:
+                            return {"id": run_id}
+                        raise
                 if active_only and project["status"] != "active":
                     return {"id": run_id}
                 if run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]:
@@ -3673,8 +3770,13 @@ class Controller:
     def recover_fences(self, scopes):
         with self.connect(True) as db:
             for scope in scopes:
-                for row in db.execute("SELECT id FROM runs WHERE worker_fence=?", (scope,)):
-                    db.execute("UPDATE runs SET worker_fence=NULL WHERE id=?", (row["id"],))
+                for row in db.execute("""SELECT runs.id,projects.status FROM runs JOIN projects
+                    ON projects.id=runs.project_id WHERE runs.worker_fence=?""", (scope,)):
+                    if row["status"] == "complete":
+                        db.execute("UPDATE runs SET worker_fence=NULL,state='stopping',stop_action='cancel' WHERE id=?",
+                                   (row["id"],))
+                    else:
+                        db.execute("UPDATE runs SET worker_fence=NULL WHERE id=?", (row["id"],))
                     self.event(db, row["id"], "worker_recovered", "Startup confirmed orphan worker termination")
 
     def recover_repository_writer(self):

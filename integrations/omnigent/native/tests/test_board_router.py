@@ -625,6 +625,38 @@ class RouterTests(unittest.TestCase):
             with self.subTest(uri=uri), self.assertRaises(ValueError):
                 Settings(OWNER, ORIGIN, uri, "factory", PASSWORD).validate()
 
+    def test_stop_and_delete_sendoff_through_its_source_chat(self):
+        headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        path = "/v1/extensions/factory-chat/conv_first"
+        other = "/v1/extensions/factory-chat/" + "d" * 32
+
+        def submit(action, *, endpoint=path, **fields):
+            return self.client.post(endpoint, headers=headers, json={"action": action, **fields})
+
+        draft = {"plan": {"title": "Disposable Sendoff", "goal": "Preserve order totals", "mode": "pr",
+                          "tasks": [{"key": "totals", "title": "Fix totals", "description": "Preserve order totals"}]},
+                 "request_id": "a" * 32}
+        staged = submit("stage", **draft)
+        self.assertEqual(staged.status_code, 200, staged.text)
+        project, = staged.json()["projects"]
+        confirmation = {"project_id": project["id"], "revision": project["revision"]}
+        self.assertEqual(submit("send", **confirmation).status_code, 200)
+        self.assertTrue(self.factory.state.service.step())
+        self.assertEqual(submit("delete_sendoff", **confirmation).status_code, 409)
+        stopped = submit("stop", project_id=project["id"])
+        self.assertEqual(stopped.status_code, 200, stopped.text)
+        self.assertFalse(stopped.json()["projects"][0]["can_delete_sendoff"])
+        self.assertEqual(submit("delete_sendoff", **confirmation).status_code, 409)
+        self.assertTrue(self.factory.state.service.step())
+        self.assertTrue(submit("state").json()["projects"][0]["can_delete_sendoff"])
+        self.assertEqual(submit("delete_sendoff", endpoint=other, **confirmation).status_code, 404)
+        self.assertEqual(submit("delete_sendoff", **{**confirmation, "revision": 99}).status_code, 409)
+        deleted = submit("delete_sendoff", **confirmation)
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(deleted.json()["projects"], [])
+        self.assertEqual(submit("delete_sendoff", **confirmation).status_code, 200)
+        self.assertEqual(submit("stage", **draft).status_code, 409)
+
 
 if __name__ == "__main__":
     unittest.main()

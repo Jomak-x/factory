@@ -150,7 +150,7 @@ class Replay(BaseModel):
 class ChatAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["state", "stage", "delete_draft", "queue", "send", "follow_up", "pause", "resume",
+    action: Literal["state", "stage", "delete_draft", "delete_sendoff", "queue", "send", "follow_up", "pause", "resume",
                     "takeover", "sync", "reverify", "release", "stop", "cancel_queue", "renew",
                     "account_resume", "answer", "intake", "publish_as_user", "approve_merge", "retry_claim"]
     plan: ChatPlan | None = None
@@ -174,6 +174,7 @@ class ChatAction(BaseModel):
             "state": set(),
             "stage": {"plan", "project_id", "revision"} if self.project_id else {"plan"},
             "delete_draft": {"project_id", "revision"},
+            "delete_sendoff": {"project_id", "revision"},
             "follow_up": {"plan", "project_id"},
             "intake": {"project_id", "intake"},
             "queue": {"project_id", "revision"},

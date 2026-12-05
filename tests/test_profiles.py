@@ -134,8 +134,9 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(covered_run["pr"]["commit"], covered_run["candidate_sha"])
         self.assertCountEqual([call.args[1]["key"] for call in self.live.build.call_args_list],
                               ["totals", "issue-25"])
+        # Ordinary checks run on each candidate. Replay runs the deferred base controls.
         self.assertEqual([call.kwargs["executable"] for call in self.live.run_container.call_args_list],
-                         ["/trusted/scoped"] * 4)
+                         ["/trusted/scoped"] * 2)
 
     def test_ponytail_pstack_research_is_retained_across_worker_restart_and_routes_ui_review(self):
         profile = "ponytail-pstack"

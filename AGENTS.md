@@ -15,7 +15,9 @@ For Firstmate changes, use the integration checks in [the Firstmate guide](integ
 
 ## Upstream inventory
 
-Update the [upstream inventory](docs/upstream-inventory.md) in the same change whenever you add, replace, update, or remove a third-party project Factory uses. This includes forks, patched upstreams, copied code or skills, packages, tools, and container images, including optional integrations. Record the upstream source, what Factory uses it for, where its version or revision is controlled, and how to verify an upgrade. Point to the owning lockfile for dependencies it resolves.
+Update the [upstream inventory](docs/upstream-inventory.md) and [maintenance manifest](deploy/upstream/inventory.json) in the same change whenever you add, replace, update, or remove a third-party project or a skill Factory uses. Register every new `SKILL.md` and every agent bundle or profile that loads it, including Factory-authored and optional skills. Record the source, usage, pin or digest, and upgrade checks. Point to the owning lockfile for resolved dependencies.
+
+Run `python -m deploy.upstream.upkeep check` before submitting changes to a skill, dependency manifest, or upstream pin. Use the [maintenance workflow](deploy/upstream/README.md) to test a candidate update or inspect blocked upgrades.
 
 ## Runtime and deployment
 

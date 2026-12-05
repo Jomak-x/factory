@@ -1,0 +1,44 @@
+# Weekly Factory upstream maintenance
+
+The [maintenance workflow](../../.github/workflows/factory-upstream.yml) runs Mondays at 9:17 a.m. Eastern. A manual run defaults to report-only. Use the [inventory and manifest](../../docs/upstream-inventory.md) to record every maintained skill, dependency, fork, and source pin.
+
+The check reads the applicable upstream releases, registries, and file revisions. Repository-authored skills are covered by registration and digest checks. The manifest also identifies dependencies refreshed through their upstream lockfiles and tools installed by the operator. Providers such as Neon are observed through their public catalog. This workflow keeps model selections and subscription configuration with the operator.
+
+The workflow can prepare compatible package and lock changes, refresh the pinned Firstmate skill and attribution, and test Omnigent tag candidates against both patches. Coupled pins, major upgrades, and failed checks produce review tasks. Factory accepts the combined patch only after the unit suites, installed Firstmate checks, and packaged browser smoke pass. The publishing job handles GitHub writes separately and opens or updates the one `factory/upstream-maintenance` PR. Each run publishes a coverage report, including blocked and unavailable sources.
+
+## Enable PR publishing
+
+Use a repo-scoped GitHub App installation token or a fine-grained token for `FACTORY_UPSTREAM_PR_TOKEN` if automated PR checks need to start immediately. Grant the publisher Contents and Pull requests write access to the Factory repository. The default Actions token can also publish if the repository allows Actions to create pull requests. GitHub then requests workflow approval on its PRs. The discovery and candidate checks use read-only permissions. [GitHub token behavior](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs)
+
+## Enroll the VPS draft relay
+
+1. Use an owner-accessible Omnigent chat dedicated to Factory maintenance. The Factory controller must be configured for the same GitHub repo and base branch as the release reader. Set `FACTORY_UPSTREAM_SOURCE_SESSION` to that chat ID and `FACTORY_UPSTREAM_STAGE_TOKEN` to a dedicated random URL-safe secret. Save the same token in a private mode-0600 file on the VPS.
+2. Save a private mode-0600 `~/.config/factory/upstream-stage.json` with the controller's HTTP loopback origin, the owned chat ID, and the absolute token file path.
+
+   ```json
+   {
+     "factory_url": "http://127.0.0.1:3000",
+     "source_session": "0123456789abcdef0123456789abcdef",
+     "stage_token_file": "/home/ubuntu/.config/factory/upstream-stage.token"
+   }
+   ```
+
+3. Install `factory-upstream-stage.service` and `factory-upstream-stage.timer` from the current verified release in the operator's user systemd directory. Enable the timer and run the service once to check its config.
+
+   ```sh
+   source_dir="$HOME/.local/share/factory-release/current/factory/deploy/upstream"
+   install -m 0644 "$source_dir"/factory-upstream-stage.{service,timer} "$HOME/.config/systemd/user/"
+   systemctl --user daemon-reload
+   systemctl --user enable --now factory-upstream-stage.timer
+   systemctl --user start factory-upstream-stage.service
+   ```
+
+The relay fetches a bounded GitHub artifact through the existing read-only release reader and verifies its checksum, workflow, repository, and exact current main base. It saves one planning draft per blocked update. Repeated delivery of the same component and target is idempotent. Open the maintenance chat and use **Send off** on the draft you want Factory to implement. Run a fresh maintenance scan if main advances before the relay can stage the report.
+
+## Run locally
+
+```sh
+python -m deploy.upstream.upkeep check
+python -m deploy.upstream.upkeep scan --report-only --report /tmp/factory-upstream-report.json
+python -m deploy.upstream.publish summary /tmp/factory-upstream-report.json
+```

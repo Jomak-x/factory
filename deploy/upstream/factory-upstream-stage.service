@@ -1,0 +1,11 @@
+[Unit]
+Description=Stage verified Factory maintenance drafts in Omnigent
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/factory-release/current/factory
+ExecStart=/usr/bin/python3.12 -m deploy.upstream.stage --release-config %h/.config/factory/main-release.json --config %h/.config/factory/upstream-stage.json
+TimeoutStartSec=15min
+NoNewPrivileges=true
+UMask=0077

@@ -1,0 +1,146 @@
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
+
+from fastapi.testclient import TestClient
+
+from deploy.upstream import publish, stage, upkeep
+from factory.app import make_app
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = "1" * 40
+CHAT = "a" * 32
+TOKEN = "factory-upstream-test-stage-token"
+
+
+class MaintenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.entry = {"id": "example", "label": "Example", "upstream": {"name": "example", "kind": "pypi"},
+                      "mode": "text", "pins": [{"file": "requirements.txt", "pattern": r"^example==([\d.]+)$"}],
+                      "check": "Run the Python tests."}
+        self.result = {"id": "example", "status": "blocked", "current": "1.2.0", "candidate": "1.3.0"}
+
+    def git(self, *args):
+        return upkeep.run("git", *args, cwd=self.root).strip()
+
+    def test_repository_inventory_matches_tracked_skill_registrations(self):
+        upkeep.check_coverage(ROOT, upkeep.inventory(ROOT))
+
+    def test_unregistered_skill_and_unregistered_package_fail_coverage(self):
+        self.git("init", "--quiet")
+        skill = self.root / "agents/new/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("A new skill")
+        data = {"components": [self.entry], "skills": [], "manifests": {"requirements.txt": ["example"]}}
+        with self.assertRaisesRegex(ValueError, "agents/new/SKILL.md"):
+            upkeep.check_coverage(self.root, data)
+        data["skills"] = [{"file": "agents/new/SKILL.md", "used_by": []}]
+        (self.root / "requirements.txt").write_text("example==1.2.0\nmissed-package==2.0.0\n")
+        with self.assertRaisesRegex(ValueError, "missed-package"):
+            upkeep.check_coverage(self.root, data)
+
+    def test_finalize_recovers_patch_after_candidate_commit(self):
+        self.git("init", "--quiet")
+        requirements = self.root / "requirements.txt"
+        requirements.write_text("example==1.2.0\n")
+        self.git("add", "requirements.txt")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Base")
+        base = self.git("rev-parse", "HEAD")
+        report = self.root / "report.json"
+        candidate = self.root / "updates.patch"
+        upkeep.apply(self.root, self.entry, self.result, None)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qam", "Verify")
+        payload = {"schema": 1, "base": base, "deliver": True,
+                   "entries": [{**self.result, "status": "prepared"}]}
+        for passed, expected in ((False, "blocked"), (True, "passed")):
+            upkeep.write_report(report, payload)
+            upkeep.finalize(self.root, {"components": [self.entry]}, report, candidate, passed)
+            self.assertEqual(json.loads(report.read_text())["entries"][0]["status"], expected)
+            self.assertEqual(bool(candidate.read_bytes()), passed)
+        self.assertIn("+example==1.3.0", candidate.read_text())
+
+    def test_vps_artifact_requires_exact_run_and_checksum(self):
+        output = io.BytesIO()
+        with ZipFile(output, "w") as archive:
+            archive.writestr("report.json", json.dumps({"schema": 1, "base": BASE, "deliver": True,
+                                                      "entries": [self.result]}))
+        bundle = output.getvalue()
+        artifact = {"id": 19, "name": "factory-upstream-14-2", "expired": False, "size_in_bytes": len(bundle),
+                    "digest": "sha256:" + hashlib.sha256(bundle).hexdigest(),
+                    "workflow_run": {"id": 14, "head_branch": "main", "head_sha": BASE,
+                                     "repository_id": 6, "head_repository_id": 6}}
+        run = {"id": 14, "run_attempt": 2, "head_sha": BASE, "conclusion": "success"}
+
+        def api(endpoint, output=None):
+            if output is None:
+                return {"artifacts": [artifact]}
+            output.write(bundle)
+
+        github = Mock(repo_id=6, api=Mock(side_effect=api))
+        self.assertEqual(stage.load_artifact(github, run)["entries"], [self.result])
+        artifact["digest"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            stage.load_artifact(github, run)
+
+    def test_plan_is_staging_only_and_deterministic(self):
+        first = stage.plan_for(self.entry, self.result, CHAT, BASE)
+        newer_base = stage.plan_for(self.entry, self.result, CHAT, "2" * 40)
+        self.assertEqual(first["request_id"], newer_base["request_id"])
+        self.assertEqual(first["mode"], "pr")
+        self.assertEqual(first["source_session"], CHAT)
+        self.assertEqual(first["expected_base"], BASE)
+        self.assertEqual(len(first["tasks"]), 1)
+        self.assertIn("1.3.0", first["goal"])
+        self.assertIn("requirements.txt", first["tasks"][0]["description"])
+
+    def test_native_stage_requires_the_expected_base_and_retries_one_draft(self):
+        with patch.dict(os.environ, {"FACTORY_UPSTREAM_STAGE_TOKEN": TOKEN,
+                                     "FACTORY_UPSTREAM_SOURCE_SESSION": CHAT}):
+            app = make_app(self.root, worker=False)
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        with TestClient(app) as client:
+            service = app.state.service
+            receipt = service.repository_receipt(refresh=True)
+            payload = {"title": "Maintenance fixture", "goal": "Update the verified example.",
+                       "source_session": CHAT, "mode": "pr", "request_id": "a" * 40,
+                       "expected_base": "0" * 40,
+                       "tasks": [{"key": "totals", "title": "Totals", "description": "Use the fixture."}]}
+            self.assertEqual(client.post("/api/stage", json=payload, headers=headers).status_code, 409)
+            payload["expected_base"] = receipt["base_sha"]
+            self.assertEqual(client.post("/api/stage", json={**payload, "source_session": "b" * 32},
+                                         headers=headers).status_code, 403)
+            self.assertEqual(client.post("/api/stage", json={**payload, "mode": "auto"},
+                                         headers=headers).status_code, 403)
+            first = client.post("/api/stage", json=payload, headers=headers)
+            retry = client.post("/api/stage", json=payload, headers=headers)
+            self.assertEqual(first.status_code, 201, first.text)
+            self.assertEqual(first.json(), retry.json())
+            drafts = client.get("/api/state").json()["projects"]
+            self.assertEqual(len(drafts), 1)
+            self.assertEqual(drafts[0]["status"], "planning")
+            self.assertIsNone(drafts[0]["tasks"][0]["run"])
+
+    def test_summary_uses_registry_labels_and_ignores_upstream_prose(self):
+        entry = {**self.result, "label": "not trusted", "detail": "<script>sth</script>"}
+        report = {"schema": 1, "base": BASE, "deliver": True, "entries": [entry]}
+        inventory = {"example": self.entry}
+        results = publish.report_data(report, inventory)
+        summary = publish.summary(report, results, inventory)
+        self.assertIn("| Example |", summary)
+        self.assertNotIn("<script>", summary)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            publish.report_data({**report, "entries": [entry, entry]}, inventory)
+
+
+if __name__ == "__main__":
+    unittest.main()

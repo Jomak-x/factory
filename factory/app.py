@@ -67,6 +67,8 @@ class Project(Plan):
 
 class StagedProject(Project):
     source_session: str | None = Field(None, max_length=200)
+    request_id: RequestId | None = None
+    expected_base: str | None = Field(None, pattern=r"^[0-9a-f]{40}$")
 
 
 class OrbitDraft(BaseModel):
@@ -176,6 +178,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     profiles = Profiles(config)
     password = os.getenv("FACTORY_PASSWORD", "")
     stage_token = os.getenv("FACTORY_STAGE_TOKEN", "")
+    upstream_token = os.getenv("FACTORY_UPSTREAM_STAGE_TOKEN", "")
+    upstream_chat = os.getenv("FACTORY_UPSTREAM_SOURCE_SESSION", "")
     username = os.getenv("FACTORY_USER", "factory")
     if live_config and len(password) < 20:
         raise RuntimeError("Live mode requires a strong FACTORY_PASSWORD and private HTTPS")
@@ -345,14 +349,25 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     @app.post("/api/stage", status_code=201)
     def stage(body: StagedProject, authorization: Annotated[str | None, Header()] = None,
               svc: Controller = Service):
-        if len(stage_token) < 20 or not match_secret(authorization or "", f"Bearer {stage_token}"):
+        supplied = authorization or ""
+        maintenance = len(upstream_token) >= 20 and match_secret(supplied, f"Bearer {upstream_token}")
+        if maintenance:
+            if (not re.fullmatch(NATIVE_CHAT_PATTERN, upstream_chat) or body.source_session != upstream_chat
+                    or body.mode != "pr" or body.stack or body.issue_intake or not body.expected_base
+                    or not body.request_id or len(body.tasks or []) != 1):
+                raise HTTPException(403, "The maintenance credential can stage one draft in its configured chat")
+        elif len(stage_token) < 20 or not match_secret(supplied, f"Bearer {stage_token}"):
             raise HTTPException(401, "A valid stage token is required")
-        plan = body.model_dump(exclude={"source_session"})
+        plan = body.model_dump(exclude={"source_session", "request_id", "expected_base"})
         snapshot = None
         if body.source_session and re.fullmatch(NATIVE_CHAT_PATTERN, body.source_session):
             plan = svc.prepare_plan(plan)
             snapshot = svc.plan_receipt(plan)
-        return svc.create(plan, body.source_session, snapshot=snapshot)
+        elif body.request_id is not None or body.expected_base is not None:
+            raise HTTPException(422, "Use a native chat for a pinned staging request")
+        if body.expected_base is not None and snapshot["base_sha"] != body.expected_base:
+            raise Conflict("The maintenance scan base changed. Run a fresh scan.")
+        return svc.create(plan, body.source_session, snapshot=snapshot, request_id=body.request_id)
 
     @app.post("/api/factory-chat/{chat_id}", dependencies=Auth)
     def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service):

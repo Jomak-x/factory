@@ -2849,13 +2849,14 @@ class Controller:
                     else:
                         changed_claim = self.narrow_edit_claim(work, run, paths, reply["keep_write_paths"], stage_project)
                 except ValueError as error:
+                    rejection = error
                     try:
                         checkpoint = self.save_checkpoint(work, run, "scope-rejected", paths=paths) or checkpoint
                     except ValueError as checkpoint_error:
                         # Keep only the previously authorized checkpoint when
                         # the worker wrote a path it did not hold.
-                        error = checkpoint_error
-                    if not self.record_edit_claim_rejection(run, error, checkpoint, stage_project) and managed:
+                        rejection = checkpoint_error
+                    if not self.record_edit_claim_rejection(run, rejection, checkpoint, stage_project) and managed:
                         self.capture_takeover(work, run, checkpoint=checkpoint or previous or run["base_sha"])
                     return
                 if not changed_claim and managed:

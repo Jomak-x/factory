@@ -33,7 +33,7 @@ Use a repo-scoped GitHub App installation token or a fine-grained token for `FAC
    systemctl --user start factory-upstream-stage.service
    ```
 
-The relay fetches a bounded GitHub artifact through the existing read-only release reader and verifies its checksum, workflow, repository, and exact current main base. It saves one planning draft per blocked update. Repeated delivery of the same component and target is idempotent. Open the maintenance chat and use **Send off** on the draft you want Factory to implement. Run a fresh maintenance scan if main advances before the relay can stage the report.
+The relay fetches a bounded GitHub artifact through the existing read-only release reader and verifies its checksum, workflow, repository, and scan commit. The publisher and relay compare that commit to main. Unrelated commits may land while checks run. An update whose pins or patches changed needs a fresh scan. The relay saves plans against current main with one draft per blocked component and target. Open the maintenance chat and use **Send off** on the draft you want Factory to implement.
 
 ## Run locally
 

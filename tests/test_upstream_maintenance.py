@@ -141,6 +141,20 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             publish.report_data({**report, "entries": [entry, entry]}, inventory)
 
+    def test_compare_recognizes_unchanged_inputs_across_main_updates(self):
+        head = "2" * 40
+        api = Mock(return_value={"status": "ahead", "merge_base_commit": {"sha": BASE},
+                                 "files": [{"filename": "factory/chat.py"},
+                                           {"filename": "docs/new.md", "previous_filename": "docs/old.md"}]})
+        changed = publish.changes_between(api, BASE, head)
+        self.assertEqual(changed, {"factory/chat.py", "docs/new.md", "docs/old.md"})
+        self.assertFalse(changed & publish.input_paths(self.entry))
+        api.return_value["files"].append({"filename": "requirements.txt"})
+        self.assertTrue(publish.changes_between(api, BASE, head) & publish.input_paths(self.entry))
+        api.return_value["status"] = "diverged"
+        with self.assertRaisesRegex(ValueError, "fresh maintenance check"):
+            publish.changes_between(api, BASE, head)
+
 
 if __name__ == "__main__":
     unittest.main()

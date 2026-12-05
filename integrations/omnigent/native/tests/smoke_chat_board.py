@@ -18,6 +18,7 @@ from smoke_monitor_run_filter import check_monitor_run_filter
 from smoke_monitor_run_sources import check_monitor_run_sources
 from smoke_mobile_errors import alert_geometry, detail_text
 from smoke_board_health import check_board_health
+from smoke_board_layout import check_board_layout
 from smoke_board_source_picker import check_source_picker
 from smoke_standalone_controls import check_standalone_controls
 from smoke_collaboration_list_status import check_collaboration_list_status
@@ -1097,7 +1098,7 @@ def check_source_selection_across_poll(context, origin, source, task_title, outp
 
 
 def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task_detail_only=False, monitor_sources_only=False,
-          monitor_filter_only=False):
+          monitor_filter_only=False, board_layout_only=False):
     output.mkdir(parents=True, exist_ok=True)
     factory_port, host_port = free_port(), free_port()
     origin = f"http://127.0.0.1:{host_port}"
@@ -1158,6 +1159,10 @@ def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task
             request = context.request
             sign_in = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert sign_in.ok, sign_in.status
+            if board_layout_only:
+                check_board_layout(context, origin, root / "factory", output)
+                browser.close()
+                return
             if monitor_filter_only:
                 check_monitor_run_filter(context, origin, root / "factory", output)
                 browser.close()
@@ -1168,6 +1173,7 @@ def smoke(checkout, output, *, poll_draft_only=False, form_draft_only=None, task
                 return
             if not (task_detail_only or poll_draft_only or form_draft_only):
                 check_board_health(context)
+                check_board_layout(context, origin, root / "board-layout-cases", output)
             if task_detail_only or not (poll_draft_only or form_draft_only):
                 for width in (390, 1540):
                     check_task_detail_wrapping(context, origin, width)
@@ -1327,9 +1333,10 @@ if __name__ == "__main__":
     parser.add_argument("--form-draft-only", choices=("task", "investigation", "both"))
     parser.add_argument("--task-detail-only", action="store_true")
     parser.add_argument("--monitor-filter-only", action="store_true")
+    parser.add_argument("--board-layout-only", action="store_true")
     parser.add_argument("--monitor-sources-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(),
           poll_draft_only=args.poll_draft_only, form_draft_only=args.form_draft_only,
           task_detail_only=args.task_detail_only, monitor_sources_only=args.monitor_sources_only,
-          monitor_filter_only=args.monitor_filter_only)
+          monitor_filter_only=args.monitor_filter_only, board_layout_only=args.board_layout_only)

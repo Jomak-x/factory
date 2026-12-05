@@ -19,8 +19,8 @@ from smoke_real_omnigent import FACTORY_ROOT, free_port, readiness, service
 SKIP = "Skip to Factory content"
 UNRELATED = "/extensions/fixture.keyboard-control/home"
 VIEWS = (
-    ("Factory board", "/extensions/jomak.factory-board/home", "factory-board-surface", "Overview"),
-    ("Factory", "/extensions/jomak.factory/home", "factory-monitor-surface", "New planning session"),
+    ("/extensions/jomak.factory-board/home", "factory-board-surface", "Overview", "Recent sessions"),
+    ("/extensions/jomak.factory/home", "factory-monitor-surface", "New planning session", "Factory board"),
 )
 
 
@@ -113,7 +113,7 @@ def assert_entry_focus(page, surface, first_action):
           /^H[1-6]$/.test(focused.tagName));
     }""", arg=surface.get_attribute("data-testid"), timeout=8_000)
     page.keyboard.press("Tab")
-    expect(surface.get_by_role("button", name=re.compile(rf"^{re.escape(first_action)}$", re.I))).to_be_focused()
+    expect(surface.get_by_role("link", name=first_action, exact=True)).to_be_focused()
 
 
 def check_skip(page, surface, path, first_action, output):
@@ -267,18 +267,20 @@ def smoke(checkout, output, baseline, mobile):
         context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(origin + "/") else route.abort())
         source = seed_history(context, origin, owner, password)
         report = {}
-        for label, path, surface_id, first_action in VIEWS:
+        for path, surface_id, baseline_action, first_action in VIEWS:
             page = context.new_page()
             try:
                 direct = path + "?view=overview" if surface_id == "factory-board-surface" else path
                 surface = setup_route(page, direct, surface_id)
                 if baseline:
-                    report[surface_id] = measure_baseline(page, surface, first_action)
+                    report[surface_id] = measure_baseline(page, surface, baseline_action)
                 else:
                     check_direct_reload(page, surface, direct, first_action, output, surface_id)
-                    check_sidebar(page, source, origin, label, path, surface_id, first_action)
                     report[surface_id] = {"first_focus_visible_tab": 1, "first_action": first_action,
-                                          "reload_and_sidebar_keyboard": True}
+                                          "reload_keyboard": True}
+                    if surface_id == "factory-board-surface":
+                        check_sidebar(page, source, origin, "Factory board", path, surface_id, first_action)
+                        report[surface_id]["sidebar_keyboard"] = True
             finally:
                 page.close()
         check_boundaries(context.new_page(), source)
@@ -287,7 +289,7 @@ def smoke(checkout, output, baseline, mobile):
                                         viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
             stack.callback(phone.close)
             page = phone.new_page()
-            for _, path, surface_id, action in VIEWS:
+            for path, surface_id, _, action in VIEWS:
                 open_route(page, path)
                 surface = page.get_by_test_id(surface_id)
                 expect(surface).to_be_visible(timeout=20_000)

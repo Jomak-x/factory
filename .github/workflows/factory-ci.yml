@@ -63,7 +63,7 @@ jobs:
         env:
           FACTORY_RELEASE_BROWSER: '1'
         run: |
-          python -m pip install uv==0.13.4 -r requirements-dev.txt
+          python -m pip install uv==0.13.13 -r requirements-dev.txt
           python -m playwright install --with-deps chromium
           bash deploy/release/build.sh "$RUNNER_TEMP/factory-release.tar.gz"
       - name: Upload the immutable release

@@ -8193,15 +8193,15 @@ index 0000000..b584b15
 +  );
 +}
 diff --git a/web/src/projectHome/ProjectKanbanBoard.tsx b/web/src/projectHome/ProjectKanbanBoard.tsx
-index ba4c2a6..b482a54 100644
+index 5c9cabb..3ee8b6d 100644
 --- a/web/src/projectHome/ProjectKanbanBoard.tsx
 +++ b/web/src/projectHome/ProjectKanbanBoard.tsx
 @@ -1,3 +1,4 @@
 +import { CHAT_MODE_LABEL } from "@/shell/ChatModePicker";
  // A project's sessions as cards in the sidebar's Status columns. Columns follow
  // live status; dragging a card between Unread and Done marks it read or unread.
-
-@@ -782,6 +783,12 @@ export function KanbanCardBody({
+ 
+@@ -746,6 +747,12 @@ export function KanbanCardBody({
          <span className="min-w-0 flex-1 truncate font-medium">
            {conversationDisplayLabel(conversation)}
          </span>
@@ -8211,7 +8211,7 @@ index ba4c2a6..b482a54 100644
 +            {conversation.labels?.factory_worker_role ? "Factory worker" : "Orbit"}
 +          </span>
 +        )}
-         {state && !working && !(hideAwaitingTag && state.kind === "awaiting") && (
+         {state && !(hideAwaitingTag && state.kind === "awaiting") && (
            <span
              className={cn(
 diff --git a/web/src/lib/messageQueue.ts b/web/src/lib/messageQueue.ts
@@ -10497,7 +10497,7 @@ index 0000000..1df5169
 +  );
 +}
 diff --git a/web/src/projectHome/ProjectHomeHeader.tsx b/web/src/projectHome/ProjectHomeHeader.tsx
-index 6118494..094452a 100644
+index b1973e7..9222cd2 100644
 --- a/web/src/projectHome/ProjectHomeHeader.tsx
 +++ b/web/src/projectHome/ProjectHomeHeader.tsx
 @@ -2,6 +2,7 @@ import {
@@ -10535,8 +10535,8 @@ index 6118494..094452a 100644
    if (pending || error) searchLabel = "Search project";
 @@ -138,6 +148,14 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string
    return (
-     <>
-       <ProjectBoardSearch label={searchLabel} />
+     <div className="contents" data-factory-project-header={projectId !== null ? "" : undefined}>
+       <ProjectBoardSearch label={searchLabel} factory={projectId !== null} />
 +      {claimsProjectId && (
 +        <Button asChild variant="ghost" size="sm">
 +          <Link to={factoryClaimsPath(claimsProjectId)} aria-label="Project claims">
@@ -10547,7 +10547,7 @@ index 6118494..094452a 100644
 +      )}
        {createAction}
        {isMobile && <ProjectHomeActions projectName={projectName} />}
-     </>
+     </div>
 diff --git a/omnigent/harness_accounts.py b/omnigent/harness_accounts.py
 index 40c3cc1..a89978a 100644
 --- a/omnigent/harness_accounts.py
@@ -13452,10 +13452,10 @@ index 56d09a6..e0ac149 100644
          />
        </div>
 diff --git a/web/src/components/chat/SideChatPane.tsx b/web/src/components/chat/SideChatPane.tsx
-index 36619b1..29e75b5 100644
+index 27e291c..907ca29 100644
 --- a/web/src/components/chat/SideChatPane.tsx
 +++ b/web/src/components/chat/SideChatPane.tsx
-@@ -316,6 +316,7 @@ export function SideChatPane({
+@@ -318,6 +318,7 @@ export function SideChatPane({
    fullSession = false,
    evenComposerPadding = false,
    transcriptTopInset,
@@ -13463,7 +13463,7 @@ index 36619b1..29e75b5 100644
    gridComposer,
  }: {
    childId: string;
-@@ -331,6 +332,7 @@ export function SideChatPane({
+@@ -333,6 +334,7 @@ export function SideChatPane({
    evenComposerPadding?: boolean;
    /** Extra room above the transcript, as a CSS length, for a header laid over it. */
    transcriptTopInset?: string;
@@ -13471,7 +13471,7 @@ index 36619b1..29e75b5 100644
    /**
     * A grid cell's composer: one row tall, with the cell session's controls. It sends
     * the session's shared draft (tags, review comments) as the full-screen composer does.
-@@ -735,6 +737,7 @@ export function SideChatPane({
+@@ -748,6 +750,7 @@ export function SideChatPane({
                  starting={starting}
                  onStart={onStart ? startSideChat : undefined}
                  onSend={followSentMessage}
@@ -13479,15 +13479,15 @@ index 36619b1..29e75b5 100644
                  gridComposer={gridComposer}
                />
              )}
-@@ -906,6 +909,7 @@ function SideChatComposer({
+@@ -920,6 +923,7 @@ function SideChatComposer({
    starting,
    onStart,
    onSend,
 +  prepareMessage,
    gridComposer,
  }: {
-   fullSession: boolean;
-@@ -923,6 +927,7 @@ function SideChatComposer({
+   /** The side chat around this composer: typing there after a click comes here. */
+@@ -939,6 +943,7 @@ function SideChatComposer({
    onStart?: (text: string) => Promise<void>;
    /** Called when a live tab sends or queues a follow-up. */
    onSend: () => void;
@@ -13495,7 +13495,7 @@ index 36619b1..29e75b5 100644
    gridComposer?: GridComposerSlots;
  }) {
    const send = useChatStore((s) => s.send);
-@@ -1369,7 +1374,9 @@ function SideChatComposer({
+@@ -1390,7 +1395,9 @@ function SideChatComposer({
        .finally(() => setInterrupting(false));
    };
  
@@ -13506,7 +13506,7 @@ index 36619b1..29e75b5 100644
      if (settingsSavePending()) return;
      const trimmed = outgoingText;
      const refused = () => {
-@@ -1426,7 +1433,18 @@ function SideChatComposer({
+@@ -1447,7 +1454,18 @@ function SideChatComposer({
      const composed = gridCell
        ? buildOutgoingMessage({ quotes, text }, trimmed, sendContext)
        : { text: serializeReplyDraft({ quotes, text: trimmed }), replyDraft: undefined };

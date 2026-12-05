@@ -377,7 +377,8 @@ class OmnigentRunner:
             raise RuntimeError("Omnigent did not confirm the approved split Codex agent profile")
 
     async def create_and_run(self, host_id, prompt, on_session, account=None, role="builder",
-                             *, interrupted=lambda: False, source_chat=None, task_title=None):
+                             *, interrupted=lambda: False, source_chat=None, task_title=None,
+                             sendoff_labels=None):
         from httpx import HTTPError
 
         if self.accounts_credential:
@@ -403,7 +404,7 @@ class OmnigentRunner:
             if source_chat and re.fullmatch(r"(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})", source_chat):
                 from omnigent_client import OmnigentError
 
-                labels = {"factory_source_chat": source_chat, "factory_worker_role": role}
+                labels = {**(sendoff_labels or {}), "factory_source_chat": source_chat, "factory_worker_role": role}
                 try:
                     async with asyncio.timeout(5):
                         source = await client.sessions.get(
@@ -516,7 +517,7 @@ class OmnigentRunner:
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
-              public_research=False, on_activity=None):
+              public_research=False, on_activity=None, sendoff_labels=None):
         if interrupted():
             raise Interrupted()
         host_id = uuid.uuid4().hex
@@ -540,16 +541,17 @@ class OmnigentRunner:
                                       time.time() + self.timeout) as lease:
                         return self._build(host_id, workspace, instructions, interrupted, on_session, account,
                                            role, read_only, capture_interrupted, binding, source_chat, task_title,
-                                           lease=lease, on_activity=on_activity)
+                                           lease=lease, on_activity=on_activity, sendoff_labels=sendoff_labels)
                 except BudgetDenied:
                     reason = "paid_cap" if budget.ready() else "neon_gateway"
                     raise AccountPause(reason, account.snapshot) from None
             return self._build(host_id, workspace, instructions, interrupted, on_session, account,
                                role, read_only, capture_interrupted, binding, source_chat, task_title,
-                               on_activity=on_activity)
+                               on_activity=on_activity, sendoff_labels=sendoff_labels)
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
-               role, read_only, capture_interrupted, binding, source_chat, task_title, *, lease=None, on_activity=None):
+               role, read_only, capture_interrupted, binding, source_chat, task_title, *,
+               lease=None, on_activity=None, sendoff_labels=None):
         from .live import copy_tree
 
         if interrupted():
@@ -590,6 +592,8 @@ class OmnigentRunner:
                 options = {"account": account, "role": role} if account or role != "builder" else {}
                 if source_chat:
                     options.update(source_chat=source_chat, task_title=task_title)
+                    if sendoff_labels:
+                        options["sendoff_labels"] = sendoff_labels
                 if monitor:
                     options["poll_activity"] = poll_activity
                 result = asyncio.run(self.cancellable(host_id, instructions, interrupted, on_session, **options))

@@ -2171,6 +2171,15 @@ class Controller:
               ('helper_requested','helper_dispatched','helper_result') ORDER BY idx
         """, (run["id"],))}
 
+    @staticmethod
+    def worker_chat_placement(run, project):
+        if not project["source_session"]:
+            return {}
+        return {"source_chat": project["source_session"],
+                "sendoff_labels": {"factory_sendoff_id": project["id"],
+                                   "factory_sendoff_title": project["title"][:100],
+                                   "factory_run_id": run["id"]}}
+
     def run_helper(self, work, run, project, task, request, cancel, stage_project):
         kind = request["helper_kind"]
         choice = project["routing"]["helpers"][kind]
@@ -2193,7 +2202,9 @@ class Controller:
                 worker_url = url
                 self.update(run, "helper_session", "Opened the read-only helper session", url=url, **audit)
 
-            placement = {"source_chat": project["source_session"], "task_title": task["title"]} if project["source_session"] else {}
+            placement = self.worker_chat_placement(run, project)
+            if placement:
+                placement["task_title"] = task["title"]
             if self.reports_worker_activity(account):
                 placement["on_activity"] = lambda progress: self.record_worker_activity(run["id"], worker_url, progress)
             reply, usage = self.live.read_only_model(work, prompt, cancel, account, "helper", on_session=on_session,
@@ -2361,7 +2372,7 @@ class Controller:
                         stage_project=stage_project)
 
         options = {"account": account, "public": approved.get("research") == "public",
-                   "source_chat": project["source_session"], "on_session": on_session}
+                   "on_session": on_session, **self.worker_chat_placement(run, project)}
         if self.reports_worker_activity(account):
             options["on_activity"] = lambda progress: self.record_worker_activity(run["id"], worker_url, progress)
         result = self.live.research(work, task, skills, cancel, **options)
@@ -2536,8 +2547,8 @@ class Controller:
                         if self.reports_worker_activity(account):
                             options["on_activity"] = lambda progress: self.record_worker_activity(
                                 run["id"], worker_url, progress)
-                    if managed and project["source_session"]:
-                        options["source_chat"] = project["source_session"]
+                    if managed:
+                        options.update(self.worker_chat_placement(run, project))
                     if ci_repair_reservation is not None:
                         ci_repair_dispatch = self.recheck_ci_repair(run, project, admit=ci_repair_reservation)
                         if ci_repair_dispatch is None:
@@ -2791,8 +2802,8 @@ class Controller:
                 options = {"account": account, "on_session": on_session} if account else {}
                 if self.reports_worker_activity(account):
                     options["on_activity"] = lambda progress: self.record_worker_activity(run["id"], worker_url, progress)
-                if account and project["source_session"]:
-                    options["source_chat"] = project["source_session"]
+                if account:
+                    options.update(self.worker_chat_placement(run, project))
                 finding = self.live.critique(work, task, prompt, lambda: self.interrupted(run), **options)
                 self.record_model_usage(run, account, finding.pop("usage", None))
                 if delivery and not delivery["missing"]:

@@ -8356,15 +8356,66 @@ index 0000000..07dea80
 +  );
 +}
 diff --git a/web/src/projectHome/ProjectKanbanBoard.tsx b/web/src/projectHome/ProjectKanbanBoard.tsx
-index 5c9cabb..3ee8b6d 100644
+index 5c9cabb..c775175 100644
 --- a/web/src/projectHome/ProjectKanbanBoard.tsx
 +++ b/web/src/projectHome/ProjectKanbanBoard.tsx
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,5 @@
++import { FactorySendoffNavigation } from "@/components/factory/FactorySendoffNavigation";
 +import { CHAT_MODE_LABEL } from "@/shell/ChatModePicker";
  // A project's sessions as cards in the sidebar's Status columns. Columns follow
  // live status; dragging a card between Unread and Done marks it read or unread.
  
-@@ -746,6 +747,12 @@ export function KanbanCardBody({
+@@ -256,6 +258,7 @@ export function ProjectKanbanBoard({
+       projectName={projectName}
+       column={column}
+       cards={visibleCards.get(column)!}
++      searchQuery={searchQuery}
+       emptyLabel={searchQuery.trim() ? "No matching sessions" : "No sessions"}
+       dropAllowed={dragged !== null && kanbanDropAction(dragged, column) !== null}
+       suppressClick={() => Date.now() - dragEndedAt.current < DRAG_CLICK_SUPPRESS_MS}
+@@ -362,6 +365,7 @@ function KanbanColumn({
+   projectName,
+   column,
+   cards,
++  searchQuery,
+   emptyLabel,
+   dropAllowed,
+   suppressClick,
+@@ -375,6 +379,7 @@ function KanbanColumn({
+   projectName: string;
+   column: StatusBucket;
+   cards: KanbanCard[];
++  searchQuery: string;
+   emptyLabel: string;
+   /** Whether the card being dragged can drop here. */
+   dropAllowed: boolean;
+@@ -437,6 +442,15 @@ function KanbanColumn({
+               selected={card.conversation.id === selectedSessionId}
+               onCloseQuickView={onCloseQuickView}
+             />
++            {!!card.sendoffs?.length && (
++              <div className="mx-2 mt-1 min-w-0">
++                <FactorySendoffNavigation
++                  sendoffs={card.sendoffs}
++                  activeWorkerId={selectedSessionId}
++                  searchQuery={searchQuery}
++                />
++              </div>
++            )}
+           </li>
+         ))}
+         {cards.length === 0 && (
+@@ -674,7 +688,8 @@ export function KanbanCardBody({
+     getSessionState(conversation),
+     showsUnreadFor(conversation, isUnseen(conversation)),
+   );
+-  const nestedCount = members.length - 1;
++  const workerCount = card.sendoffs?.reduce((total, sendoff) => total + sendoff.workers.length, 0) ?? 0;
++  const nestedCount = members.length - workerCount - 1;
+   const responsePreview = useLastResponsePreview(conversation);
+   const show = useOptionalSidebarShow();
+   const hostsById = useContext(HostsByIdContext);
+@@ -746,6 +761,12 @@ export function KanbanCardBody({
          <span className="min-w-0 flex-1 truncate font-medium">
            {conversationDisplayLabel(conversation)}
          </span>
@@ -14375,3 +14426,546 @@ index 38e0dd5..7933413 100644
    "getPolicySkill", "registerPolicySkill", "intake", "getRun", "runAction", "getDraft", "replay", "proposal",
  ]);
  const HTTPS_PR = /^https:\/\/github\.com\/[a-z\d_.-]+\/[a-z\d_.-]+\/pull\/[1-9]\d*$/i;
+diff --git a/web/src/components/factory/FactorySendoffNavigation.tsx b/web/src/components/factory/FactorySendoffNavigation.tsx
+new file mode 100644
+index 0000000..1fe506b
+--- /dev/null
++++ b/web/src/components/factory/FactorySendoffNavigation.tsx
+@@ -0,0 +1,115 @@
++import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
++import { useEffect, useId, useState, type MouseEvent, type ReactNode } from "react";
++
++import { Link } from "@/lib/routing";
++import { cn } from "@/lib/utils";
++import { conversationDisplayLabel } from "@/shell/sidebarNav";
++import { nativeSessionPath } from "./factoryChatApi";
++import type { FactorySendoffChats } from "./factorySendoffChats";
++
++function Disclosure({
++  title,
++  reveal,
++  children,
++}: {
++  title: string;
++  reveal: boolean;
++  children: ReactNode;
++}) {
++  const id = useId();
++  const [open, setOpen] = useState(reveal);
++  useEffect(() => {
++    if (reveal) setOpen(true);
++  }, [reveal]);
++  const Icon = open ? ChevronDownIcon : ChevronRightIcon;
++  return (
++    <>
++      <button
++        type="button"
++        aria-expanded={open}
++        aria-controls={id}
++        onClick={() => setOpen((previous) => !previous)}
++        className="mobile-touch-target flex min-h-8 w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left text-ui text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
++      >
++        <Icon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
++        <span className="truncate" title={title}>
++          {title}
++        </span>
++      </button>
++      <div id={id} hidden={!open} className="ml-3 min-w-0 border-l border-border pl-1">
++        {open && children}
++      </div>
++    </>
++  );
++}
++
++export function FactorySendoffNavigation({
++  sendoffs,
++  activeWorkerId,
++  searchQuery = "",
++  onLinkClick,
++}: {
++  sendoffs: readonly FactorySendoffChats[];
++  activeWorkerId: string | null;
++  searchQuery?: string;
++  onLinkClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
++}) {
++  const matches = (sendoff: FactorySendoffChats) =>
++    sendoff.workers.some((worker) => worker.id === activeWorkerId) || !!searchQuery.trim();
++  return (
++    <Disclosure title="Sendoffs" reveal={sendoffs.some(matches)}>
++      <ul aria-label="Sendoffs" className="min-w-0">
++        {sendoffs.map((sendoff) => {
++          const sourcePath = nativeSessionPath(sendoff.sourceId);
++          return (
++            <li key={`${sendoff.sourceId}:${sendoff.id ?? "legacy"}`}>
++              <Disclosure title={sendoff.title} reveal={matches(sendoff)}>
++                {sourcePath && sendoff.id && (
++                  <Link
++                    to={`${sourcePath}?project=${sendoff.id}`}
++                    onClick={onLinkClick}
++                    className="mobile-touch-target flex min-h-8 items-center rounded-md px-2 text-ui text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
++                    aria-label={`Open Sendoff ${sendoff.title}`}
++                  >
++                    Open Sendoff
++                  </Link>
++                )}
++                <ul aria-label={`${sendoff.title} worker chats`}>
++                  {sendoff.workers.map((worker) => {
++                    const to = nativeSessionPath(worker.id);
++                    const active = worker.id === activeWorkerId;
++                    const label = conversationDisplayLabel(worker);
++                    return (
++                      to && (
++                        <li key={worker.id}>
++                          <Link
++                            to={to}
++                            onClick={onLinkClick}
++                            aria-current={active ? "page" : undefined}
++                            title={label}
++                            className={cn(
++                              "mobile-touch-target flex min-h-8 min-w-0 items-center gap-1.5 rounded-md px-2 text-ui text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
++                              active && "bg-muted font-medium",
++                            )}
++                          >
++                            <span className="min-w-0 flex-1 truncate">{label}</span>
++                            {worker.status === "running" && (
++                              <span className="text-xs text-muted-foreground">Working</span>
++                            )}
++                            {worker.status === "failed" && (
++                              <span className="text-xs text-destructive">Failed</span>
++                            )}
++                          </Link>
++                        </li>
++                      )
++                    );
++                  })}
++                </ul>
++              </Disclosure>
++            </li>
++          );
++        })}
++      </ul>
++    </Disclosure>
++  );
++}
+diff --git a/web/src/components/factory/factorySendoffChats.ts b/web/src/components/factory/factorySendoffChats.ts
+new file mode 100644
+index 0000000..e64c00d
+--- /dev/null
++++ b/web/src/components/factory/factorySendoffChats.ts
+@@ -0,0 +1,65 @@
++import type { Conversation } from "@/hooks/useConversations";
++import { isOwnerLevel } from "@/lib/permissionsApi";
++
++const WORKER_ROLES = new Set(["builder", "reviewer", "researcher", "repair", "helper"]);
++const SENDOFF_ID = /^[0-9a-f]{12}$/;
++
++export interface FactorySendoffChats {
++  sourceId: string;
++  id: string | null;
++  title: string;
++  workers: Conversation[];
++}
++
++export function factoryWorkerSource(row: Conversation): string | undefined {
++  const { factory_source_chat: source, factory_worker_role: role } = row.labels ?? {};
++  if (!source || !role || !WORKER_ROLES.has(role) || source === row.id) return undefined;
++  return /^(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})$/.test(source) ? source : undefined;
++}
++
++export function groupFactorySendoffChats(rows: readonly Conversation[]) {
++  if (!rows.some(factoryWorkerSource)) {
++    return { topLevel: rows, bySource: new Map<string, FactorySendoffChats[]>() };
++  }
++  const rowsById = new Map(rows.map((row) => [row.id, row]));
++  const bySource = new Map<string, Map<string | null, FactorySendoffChats>>();
++  const grouped = new Set<string>();
++
++  for (const worker of rows) {
++    if (grouped.has(worker.id)) continue;
++    const sourceId = factoryWorkerSource(worker);
++    const source = sourceId && rowsById.get(sourceId);
++    if (
++      !source ||
++      source.provisional ||
++      factoryWorkerSource(source) ||
++      !!source.archived !== !!worker.archived
++    ) {
++      continue;
++    }
++    const sameOwner =
++      source.owner && worker.owner
++        ? source.owner === worker.owner
++        : isOwnerLevel(source.permission_level) && isOwnerLevel(worker.permission_level);
++    if (!sameOwner) continue;
++
++    const candidate = worker.labels.factory_sendoff_id;
++    const id = SENDOFF_ID.test(candidate ?? "") ? candidate : null;
++    const sendoffs = bySource.get(source.id) ?? new Map<string | null, FactorySendoffChats>();
++    const sendoff = sendoffs.get(id) ?? {
++      sourceId: source.id,
++      id,
++      title: id ? worker.labels.factory_sendoff_title?.trim() || "Sendoff" : "Earlier Sendoffs",
++      workers: [],
++    };
++    sendoff.workers.push(worker);
++    sendoffs.set(id, sendoff);
++    bySource.set(source.id, sendoffs);
++    grouped.add(worker.id);
++  }
++
++  return {
++    topLevel: rows.filter((row) => !grouped.has(row.id)),
++    bySource: new Map([...bySource].map(([id, sendoffs]) => [id, [...sendoffs.values()]])),
++  };
++}
+diff --git a/web/src/projectHome/projectKanban.test.ts b/web/src/projectHome/projectKanban.test.ts
+index 864ca3c..5ed3103 100644
+--- a/web/src/projectHome/projectKanban.test.ts
++++ b/web/src/projectHome/projectKanban.test.ts
+@@ -47,6 +47,48 @@ describe("project kanban", () => {
+     expect(ids("Done")).toEqual([["done_a"], ["done_b"]]);
+   });
+
++  it("keeps distinct Sendoffs under the same source with their worker activity and search", () => {
++    const source = { ...row("conv_control", 1), owner: "owner" };
++    const worker = (id: string, sendoffId?: string, fields?: Partial<Conversation>) => ({
++      ...row(id, 2),
++      title: id,
++      owner: "owner",
++      labels: {
++        factory_source_chat: source.id,
++        factory_worker_role: "builder",
++        ...(sendoffId && {
++          factory_sendoff_id: sendoffId,
++          factory_sendoff_title: "Acceptance pass",
++        }),
++      },
++      ...fields,
++    });
++    const first = worker("Build one", "a".repeat(12), { status: "running" });
++    const review = worker("Review one", "a".repeat(12));
++    const second = worker("Build two", "b".repeat(12));
++    const legacy = worker("Earlier review");
++    const foreign = worker("Other owner's worker", "a".repeat(12), { owner: "other" });
++    const columns = kanbanColumns([first, review, legacy, second, source, foreign], (entry) =>
++      entry.status === "running" ? "Working" : "Done",
++    );
++    const [card] = columns.get("Working")!;
++    expect(card.conversation).toBe(source);
++    expect(card.sendoffs).toEqual([
++      {
++        sourceId: source.id,
++        id: "a".repeat(12),
++        title: "Acceptance pass",
++        workers: [first, review],
++      },
++      { sourceId: source.id, id: null, title: "Earlier Sendoffs", workers: [legacy] },
++      { sourceId: source.id, id: "b".repeat(12), title: "Acceptance pass", workers: [second] },
++    ]);
++    expect(columns.get("Done")!.map((entry) => entry.conversation)).toEqual([foreign]);
++    expect(filterKanbanCards([card], "acceptance")).toEqual([card]);
++    expect(filterKanbanCards([card], "review one")).toEqual([card]);
++    expect(filterKanbanCards([card], foreign.title!)).toEqual([]);
++  });
++
+   it("drops a nested failure older than the family's latest activity", () => {
+     const member = (id: string, fields: Partial<Conversation>) =>
+       ({
+diff --git a/web/src/projectHome/projectKanban.ts b/web/src/projectHome/projectKanban.ts
+index 26c9523..2f64704 100644
+--- a/web/src/projectHome/projectKanban.ts
++++ b/web/src/projectHome/projectKanban.ts
+@@ -1,3 +1,7 @@
++import {
++  groupFactorySendoffChats,
++  type FactorySendoffChats,
++} from "@/components/factory/factorySendoffChats";
+ import type { Conversation } from "@/hooks/useConversations";
+ import { canFlagUnread } from "@/lib/sessionMute";
+ import { sessionFamilyGroups } from "@/lib/sessionFamilies";
+@@ -18,6 +22,7 @@ export interface KanbanCard {
+   column: StatusBucket;
+   /** Nested members that put the card in Needs attention when its head doesn't need it. */
+   attentionMembers: Conversation[];
++  sendoffs?: FactorySendoffChats[];
+ }
+
+ /**
+@@ -70,17 +75,21 @@ export function kanbanColumns(
+   columnOf: (row: Conversation) => StatusBucket,
+ ): Map<StatusBucket, KanbanCard[]> {
+   const columns = new Map<StatusBucket, KanbanCard[]>(KANBAN_COLUMNS.map((column) => [column, []]));
+-  const families = sessionFamilyGroups(rows);
++  const { topLevel, bySource } = groupFactorySendoffChats(rows);
++  const families = sessionFamilyGroups(topLevel);
+   const placed = new Set<string>();
+-  for (const row of rows) {
++  for (const row of topLevel) {
+     if (placed.has(row.id)) continue;
+     const members = row.family ? families.get(row.family.id)! : [row];
+     for (const member of members) placed.add(member.id);
+     const [head, ...nested] = members;
++    const sendoffs = members.flatMap((member) => bySource.get(member.id) ?? []);
++    const workers = sendoffs.flatMap((sendoff) => sendoff.workers);
++    const cardMembers = [...members, ...workers];
+     const headColumn = columnOf(head);
+-    const counted = nested.flatMap((member) => {
++    const counted = [...nested, ...workers].flatMap((member) => {
+       const bucket = columnOf(member);
+-      return bucket === "Needs attention" && isStaleNestedFailure(member, members)
++      return bucket === "Needs attention" && isStaleNestedFailure(member, cardMembers)
+         ? []
+         : [{ member, bucket }];
+     });
+@@ -95,7 +104,13 @@ export function kanbanColumns(
+       headColumn === "Needs attention"
+         ? []
+         : counted.filter(({ bucket }) => bucket === "Needs attention").map(({ member }) => member);
+-    columns.get(column)!.push({ conversation: head, members, column, attentionMembers });
++    columns.get(column)!.push({
++      conversation: head,
++      members: cardMembers,
++      column,
++      attentionMembers,
++      ...(sendoffs.length ? { sendoffs } : {}),
++    });
+   }
+   return columns;
+ }
+@@ -112,7 +127,12 @@ export function nestedAttentionLabel(card: KanbanCard): string | null {
+
+ /** Cards with any session matching the search, by the sidebar search's title-or-id rule. */
+ export function filterKanbanCards(cards: readonly KanbanCard[], searchQuery: string): KanbanCard[] {
+-  return cards.filter((card) => filterConversations(card.members, searchQuery).length > 0);
++  const query = searchQuery.trim().toLowerCase();
++  return cards.filter(
++    (card) =>
++      filterConversations(card.members, searchQuery).length > 0 ||
++      card.sendoffs?.some((sendoff) => sendoff.title.toLowerCase().includes(query)),
++  );
+ }
+
+ /** How recently a session must have been created to count as a new arrival. */
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index 022e695..2544eb8 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -1,3 +1,8 @@
++import { FactorySendoffNavigation } from "@/components/factory/FactorySendoffNavigation";
++import {
++  factoryWorkerSource,
++  groupFactorySendoffChats,
++} from "@/components/factory/factorySendoffChats";
+ import {
+   useNestedSessionDrafts,
+   withNestedSessionDrafts,
+@@ -2125,13 +2130,19 @@ function ProjectFolder({
+   // Each expansion, archive switch or re-sort restarts the page count and auto-load
+   // budget; when paginated, the open session is never left hidden.
+   const listScope = JSON.stringify([expanded, archived, sortBy]);
++  const activeRow = conversations.find((row) => row.id === activeConversationId);
++  const activeFactorySource = activeRow && factoryWorkerSource(activeRow);
+   const display = useSidebarDisplayPagination(
+     conversations,
+     listScope,
+     pageSize,
+     query.hasNextPage,
+     query.fetchNextPage,
+-    expanded ? conversations.findIndex((c) => c.id === activeConversationId) : -1,
++    expanded
++      ? conversations.findLastIndex(
++          (row) => row.id === activeConversationId || row.id === activeFactorySource,
++        )
++      : -1,
+   );
+   const visibleCount = display.rows.length;
+   // The project-scoped composer lists a ghost row at the top of the folder, as a
+@@ -2178,7 +2189,7 @@ function ProjectFolder({
+   // summarizes only the rows it hides.
+   const heldRows = expanded
+     ? []
+-    : heldFolderRows(conversations, activeConversationId, collapsedFamilies);
++    : heldSidebarProjectRows(conversations, activeConversationId, collapsedFamilies);
+   const heldIds = new Set(orderSessionFamilies(heldRows, collapsedFamilies).map((row) => row.id));
+   const isHidden = (_row: unknown, index: number) => !heldIds.has(conversations[index].id);
+   const marker = projectMarkerState(
+@@ -2711,6 +2722,18 @@ function ConversationList({
+     !pagedConversations.some((c) => c.id === activeRootSessionId) &&
+     !pinnedConversations.some((c) => c.id === activeRootSessionId);
+   const openSessionRow = useOpenSessionRow(openSessionMissing ? activeRootSessionId : null);
++  const openWorker =
++    openSessionRow ??
++    pagedConversations.find((row) => row.id === resolvedActiveId) ??
++    pinnedConversations.find((row) => row.id === resolvedActiveId);
++  const openFactorySourceId = openWorker ? factoryWorkerSource(openWorker) : undefined;
++  const openFactorySource = useOpenSessionRow(
++    openFactorySourceId &&
++      !pagedConversations.some((row) => row.id === openFactorySourceId) &&
++      !pinnedConversations.some((row) => row.id === openFactorySourceId)
++      ? openFactorySourceId
++      : null,
++  );
+   const missingDraftRows = [
+     ...new Set(
+       nestedDrafts.flatMap((draft) => [
+@@ -2750,6 +2773,7 @@ function ConversationList({
+       ...pagedConversations,
+       ...pinnedConversations,
+       ...(openSessionRow ? [openSessionRow] : []),
++      ...(openFactorySource ? [openFactorySource] : []),
+     ]);
+     return dedupeConversationsById([
+       ...listRows.map((row) =>
+@@ -2759,7 +2783,7 @@ function ConversationList({
+       ),
+       ...draftRows,
+     ]);
+-  }, [pagedConversations, pinnedConversations, openSessionRow, draftRows]);
++  }, [pagedConversations, pinnedConversations, openSessionRow, openFactorySource, draftRows]);
+   const unavailableDraftRows = useMemo(
+     () =>
+       new Set([
+@@ -3707,7 +3731,7 @@ function ConversationList({
+     (group: { name: string; conversations: Conversation[] }) => {
+       if (expandedProjects.includes(group.name)) return folderVisibleRows(group);
+       const rows = folderConversations.get(group.name)?.conversations ?? group.conversations;
+-      return heldFolderRows(rows, displayedActiveId, collapsedFamilies);
++      return heldSidebarProjectRows(rows, displayedActiveId, collapsedFamilies);
+     },
+     [
+       expandedProjects,
+@@ -3724,12 +3748,17 @@ function ConversationList({
+     const visible = (title: string, list: readonly Conversation[]) =>
+       effectiveCollapsedSections.includes(title)
+         ? []
+-        : orderSessionFamilies(list, collapsedFamilies);
++        : orderSessionFamilies(groupFactorySendoffChats(list).topLevel, collapsedFamilies);
+     // A project's chats are navigable only while the "Projects" group is expanded,
+     // down to the folder's "Show more" (or its held row while collapsed).
+     const projectsCollapsed = effectiveCollapsedSections.includes("Projects");
+     const projectVisible = (group: (typeof sections.projectGroups)[number]) =>
+-      projectsCollapsed ? [] : orderSessionFamilies(folderListedRows(group), collapsedFamilies);
++      projectsCollapsed
++        ? []
++        : orderSessionFamilies(
++            groupFactorySendoffChats(folderListedRows(group)).topLevel,
++            collapsedFamilies,
++          );
+     // `sections` is already scoped to the active tab, so the same Pinned /
+     // Projects / Sessions walk covers every tab (Projects is empty on Shared).
+     return [
+@@ -4613,6 +4642,23 @@ function UngroupDropZone({ nest }: { nest: boolean }) {
+   );
+ }
+
++function heldSidebarProjectRows(
++  rows: Conversation[],
++  activeId: string | null | undefined,
++  collapsedFamilies: ReadonlySet<string>,
++): Conversation[] {
++  const active = rows.find((row) => row.id === activeId);
++  const sourceId = active && factoryWorkerSource(active);
++  if (sourceId) {
++    const sendoffs = groupFactorySendoffChats(rows).bySource.get(sourceId);
++    if (sendoffs?.some((sendoff) => sendoff.workers.some((worker) => worker.id === activeId))) {
++      const source = rows.find((row) => row.id === sourceId)!;
++      return [source, ...sendoffs.flatMap((sendoff) => sendoff.workers)];
++    }
++  }
++  return heldFolderRows(rows, activeId, collapsedFamilies);
++}
++
+ /** Surface the most actionable state across a collapsed project's loaded rows. */
+ function projectMarkerState(
+   conversations: Conversation[],
+@@ -5418,7 +5464,12 @@ function ConversationSection({
+       : null;
+   // An untitled section is always open — there's no header to collapse it.
+   const isCollapsed = title != null && collapsed;
+-  const rows = isCollapsed ? (heldConversations ?? []) : conversations;
++  const sectionRows = isCollapsed ? (heldConversations ?? []) : conversations;
++  const { topLevel, bySource } = useMemo(
++    () => groupFactorySendoffChats(sectionRows),
++    [sectionRows],
++  );
++  const rows = selectionMode ? sectionRows : topLevel;
+   const families = sessionFamilyGroups(rows);
+   const familyRepresentative = (row: Conversation) =>
+     row.family ? families.get(row.family.id)?.[0] : undefined;
+@@ -5567,36 +5618,46 @@ function ConversationSection({
+             // Indent project chats a step under the project-folder name above.
+             <ul ref={listRef} className={cn("flex flex-col gap-px", indentRows && "pl-6")}>
+               {visibleFamilyRows.map((conv) => (
+-                <ConversationRow
+-                  key={nestedSessionSidebarKey(conv.id)}
+-                  conversation={conv}
+-                  familyIndented={isNestedFamilyRow(conv)}
+-                  familyNestedCount={familyNestedCount(conv)}
+-                  familyParentTitle={familyParentTitle(conv)}
+-                  familyParentId={familyParentId(conv)}
+-                  familyExpanded={familyExpandedState(conv)}
+-                  onToggleFamily={() => onToggleFamily(conv.family!.id)}
+-                  isActive={
+-                    conv.id === activeConversationId ||
+-                    conv.nested_draft_source_id === activeDraftSourceId ||
+-                    conv.project_draft_name !== undefined
+-                  }
+-                  inActiveGrid={gridMembers.has(conv.id)}
+-                  gridSelected={conv.id === grids?.selectedSessionId}
+-                  gridsEnabled={grids?.enabled ?? false}
+-                  isPinned={isSessionPinned(conv, new Set(pinnedConversationIds))}
+-                  shortcutSlot={sessionShortcutSlots?.get(conv.id)}
+-                  onClick={onRowClick}
+-                  onTogglePinned={onTogglePinned}
+-                  selectionMode={selectionMode}
+-                  isSelected={selectedIds.has(conv.id)}
+-                  onToggleSelected={onToggleSelected}
+-                  onProjectAssigned={onProjectAssigned}
+-                  reorderGroup={isNestedFamilyRow(conv) ? undefined : reorderGroup}
+-                  previousId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) - 1])}
+-                  nextId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) + 1])}
+-                  reorderIndex={reorderGroup ? reorderRows.indexOf(conv) : undefined}
+-                />
++                <Fragment key={nestedSessionSidebarKey(conv.id)}>
++                  <ConversationRow
++                    conversation={conv}
++                    familyIndented={isNestedFamilyRow(conv)}
++                    familyNestedCount={familyNestedCount(conv)}
++                    familyParentTitle={familyParentTitle(conv)}
++                    familyParentId={familyParentId(conv)}
++                    familyExpanded={familyExpandedState(conv)}
++                    onToggleFamily={() => onToggleFamily(conv.family!.id)}
++                    isActive={
++                      conv.id === activeConversationId ||
++                      conv.nested_draft_source_id === activeDraftSourceId ||
++                      conv.project_draft_name !== undefined
++                    }
++                    inActiveGrid={gridMembers.has(conv.id)}
++                    gridSelected={conv.id === grids?.selectedSessionId}
++                    gridsEnabled={grids?.enabled ?? false}
++                    isPinned={isSessionPinned(conv, new Set(pinnedConversationIds))}
++                    shortcutSlot={sessionShortcutSlots?.get(conv.id)}
++                    onClick={onRowClick}
++                    onTogglePinned={onTogglePinned}
++                    selectionMode={selectionMode}
++                    isSelected={selectedIds.has(conv.id)}
++                    onToggleSelected={onToggleSelected}
++                    onProjectAssigned={onProjectAssigned}
++                    reorderGroup={isNestedFamilyRow(conv) ? undefined : reorderGroup}
++                    previousId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) - 1])}
++                    nextId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) + 1])}
++                    reorderIndex={reorderGroup ? reorderRows.indexOf(conv) : undefined}
++                  />
++                  {!selectionMode && bySource.has(conv.id) && (
++                    <li className={cn("ml-6 min-w-0", isNestedFamilyRow(conv) && "ml-12")}>
++                      <FactorySendoffNavigation
++                        sendoffs={bySource.get(conv.id)!}
++                        activeWorkerId={activeConversationId}
++                        onLinkClick={onRowClick}
++                      />
++                    </li>
++                  )}
++                </Fragment>
+               ))}
+             </ul>
+           )}

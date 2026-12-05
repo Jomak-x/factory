@@ -998,8 +998,95 @@ def check_orbit(browser, context, origin, checkout, output):
     print("Orbit desktop: draft approval to verified candidate and Factory Board passed")
 
 
+def check_worker_chat_navigation(browser, context, origin, output):
+    request = context.request
+    source = chat(request, origin, "Order control")
+    title = "Check order recovery"
+    headers = {"Origin": origin}
+    page = context.new_page()
+    try:
+        page.goto(f"/c/{source}")
+        panel = page.get_by_test_id("factory-chat-side-panel")
+        draft_plan(page, panel, title, "Single draft PR")
+        panel.get_by_role("button", name="Send off").click()
+        expect(page.get_by_test_id("factory-chat-phase")).to_contain_text("Draft ready", timeout=40_000)
+        sendoff = receipt(request, origin, source)
+        run = sendoff["tasks"][0]["run"]
+        assert run["candidate_sha"] == run["pr"]["commit"]
+
+        # The scripted demo omits managed workers. Persist their real native session metadata through the API.
+        workers = {}
+        for role, group in (("builder", sendoff), ("reviewer", sendoff), ("repair", None)):
+            labels = {"factory_source_chat": source, "factory_worker_role": role}
+            if group:
+                labels.update(factory_sendoff_id=group["id"], factory_sendoff_title=group["title"],
+                              factory_run_id=run["id"])
+            workers[role] = chat(request, origin, f"{role.title()} orders", labels=labels)
+
+        page.goto(f"/c/{source}")
+        sidebar = page.get_by_test_id("sidebar-conversation-list")
+        tree = sidebar.get_by_role("button", name="Sendoffs", exact=True)
+        expect(tree).to_have_attribute("aria-expanded", "false")
+        builder = sidebar.get_by_role("link", name="Builder orders", exact=True)
+        reviewer = sidebar.get_by_role("link", name="Reviewer orders", exact=True)
+        expect(builder).to_have_count(0)
+        tree.press("Enter")
+        sidebar.get_by_role("button", name=title, exact=True).press("Enter")
+        expect(builder).to_have_attribute("href", f"/c/{workers['builder']}")
+        expect(reviewer).to_have_count(1)
+        sidebar.get_by_role("button", name="Earlier Sendoffs", exact=True).press("Enter")
+        expect(sidebar.get_by_role("link", name="Repair orders", exact=True)).to_have_count(1)
+        sidebar.get_by_role("link", name=f"Open Sendoff {title}", exact=True).press("Enter")
+        expect(page).to_have_url(f"{origin}/c/{source}?project={sendoff['id']}")
+        expect(panel.get_by_text("Independent checks passed", exact=False)).to_be_visible()
+        reviewer.press("Enter")
+        expect(page).to_have_url(f"{origin}/c/{workers['reviewer']}")
+        page.reload()
+        expect(reviewer).to_have_attribute("aria-current", "page")
+
+        with browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                 viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True) as phone:
+            mobile = phone.new_page()
+            mobile.goto(f"/c/{source}")
+            mobile.get_by_role("button", name="Open sidebar", exact=True).click()
+            nav = mobile.get_by_test_id("sidebar-conversation-list")
+            nav.get_by_role("button", name="Sendoffs", exact=True).tap()
+            nav.get_by_role("button", name=title, exact=True).tap()
+            assert mobile.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+            nav.get_by_role("link", name="Builder orders", exact=True).tap()
+            expect(mobile).to_have_url(f"{origin}/c/{workers['builder']}")
+
+        project_name = "Order-checks"
+        project = request.post("/v1/projects", headers=headers, data={"name": project_name})
+        assert project.ok, project.status
+        for session in [source, *workers.values()]:
+            placed = request.patch(f"/v1/sessions/{session}?include_usage=false", headers=headers,
+                                   data={"project_id": project.json()["id"]})
+            assert placed.ok, placed.status
+        page.goto(f"/projects/{project_name}")
+        board = page.locator("main")
+        card = board.get_by_test_id("kanban-card")
+        expect(card).to_have_count(1)
+        expect(card).to_contain_text("Order control")
+        board.get_by_role("button", name="Sendoffs", exact=True).press("Enter")
+        board.get_by_role("button", name=title, exact=True).press("Enter")
+        expect(board.get_by_role("link", name="Reviewer orders", exact=True)).to_have_attribute(
+            "href", f"/c/{workers['reviewer']}",
+        )
+        screenshot(page, output / "sendoff-project-chats.png")
+        page.goto(f"/c/{workers['reviewer']}")
+        project_sidebar = page.get_by_test_id("sidebar-conversation-list")
+        expect(project_sidebar.get_by_role("link", name="Order control", exact=True)).to_be_visible()
+        expect(project_sidebar.get_by_role("link", name="Reviewer orders", exact=True)).to_have_attribute(
+            "aria-current", "page",
+        )
+    finally:
+        page.close()
+    print("Verified authenticated Sendoff chat hierarchy, draft and worker deep links, mobile and project cards.")
+
+
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,
-          owner_publish_only=False, orbit_only=False, orbit_routing_only=False):
+          owner_publish_only=False, orbit_only=False, orbit_routing_only=False, worker_tree_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -1056,6 +1143,10 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
             request = context.request
             auth = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert auth.ok, auth.status
+            if worker_tree_only:
+                check_worker_chat_navigation(browser, context, base, output)
+                browser.close()
+                return
             if orbit_only:
                 check_quiet_orbit_handback(context, base, output)
                 check_orbit(browser, context, base, checkout, output)
@@ -1202,6 +1293,7 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
                 if mode == "Stacked draft PRs":
                     check_source_keyboard_navigation(context, base, source_id, project)
 
+            check_worker_chat_navigation(browser, context, base, output)
             manual_auto_intake(request, base, page, side)
 
             collaboration = chat(request, base, "Investigate order changes")
@@ -1235,7 +1327,9 @@ if __name__ == "__main__":
     filters.add_argument("--owner-publish-only", action="store_true")
     filters.add_argument("--orbit-only", action="store_true")
     filters.add_argument("--orbit-routing-only", action="store_true")
+    filters.add_argument("--worker-tree-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only,
           work_list_only=args.work_list_only, profile_routing_only=args.profile_routing_only,
-          owner_publish_only=args.owner_publish_only, orbit_only=args.orbit_only, orbit_routing_only=args.orbit_routing_only)
+          owner_publish_only=args.owner_publish_only, orbit_only=args.orbit_only, orbit_routing_only=args.orbit_routing_only,
+          worker_tree_only=args.worker_tree_only)

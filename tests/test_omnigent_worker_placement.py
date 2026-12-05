@@ -124,6 +124,21 @@ class WorkerPlacementTests(IsolatedAsyncioTestCase):
         self.client.sessions.set_project.assert_awaited_once()
         self.assertEqual(receipt["usage"]["total_tokens"], 11)
 
+    async def test_session_persists_source_sendoff_and_run_identity(self):
+        self.client.sessions.get.side_effect = [SimpleNamespace(project_id=None, labels={}), self.session]
+        placement = {
+            "factory_sendoff_id": "a" * 12,
+            "factory_sendoff_title": "Run acceptance checks",
+            "factory_run_id": "b" * 12,
+        }
+        await self.runner.create_and_run(
+            self.host_id, "Approved task", None, role="reviewer", source_chat=self.source_id,
+            task_title="Check the candidate", sendoff_labels=placement,
+        )
+        self.assertEqual(self.client.sessions.create_from_agent_id.await_args.kwargs["labels"], {
+            "factory_source_chat": self.source_id, "factory_worker_role": "reviewer", **placement,
+        })
+
     async def test_foreign_project_does_not_relaunch_worker_or_drop_receipt(self):
         source = SimpleNamespace(project_id="foreign-project", labels={})
         self.client.sessions.get.side_effect = [source, self.session]

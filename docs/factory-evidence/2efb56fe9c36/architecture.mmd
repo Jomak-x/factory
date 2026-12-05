@@ -1,0 +1,14 @@
+flowchart TD
+    Send["Send off approval"] --> Exec{"Executable plan?"}
+    Exec -->|No| Plan["Approve plan revision"]
+    Exec -->|Yes| Live{"Live repository?"}
+    Issue["Official Auto issue intake"] --> Live
+    Live -->|No| Queue["Queue task"]
+    Live -->|Yes| Coverage{"Does each task have an applicable trusted check?"}
+    Coverage -->|Yes| Queue
+    Coverage -->|No| Reject["Reject before approval or intake writes"]
+    Reject -->|Send off| Conflict["Return approval conflict"]
+    Reject -->|Auto issue| Next["Continue polling later issues"]
+    Queue --> Build["Build"]
+    Build --> Verify["Verify approved checks on base and candidate"]
+    Verify -->|Pass and accepted review| Draft["Publish draft through existing safeguards"]

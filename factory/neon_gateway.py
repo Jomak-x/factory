@@ -1,6 +1,6 @@
 """Private, job-scoped chat completions gateway for Factory's Pi workers."""
 import argparse
-from asyncio import FIRST_COMPLETED, TaskGroup, sleep, timeout, wait
+from asyncio import FIRST_COMPLETED, create_task, gather, sleep, timeout, wait
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 import json
@@ -120,50 +120,64 @@ async def may_retry_rate_limit(response, provider_delay, deadline):
     )
 
 
-async def wait_for_retry(request, delay):
+async def send_neon_request(upstream, budget, request, lease_key, token, payload):
     # The request body was consumed before the first upstream call.
     async def wait_for_disconnect():
         while (await request.receive())["type"] != "http.disconnect":
             pass
 
-    async with TaskGroup() as group:
-        timer = group.create_task(sleep(delay))
-        disconnect = group.create_task(wait_for_disconnect())
-        done, pending = await wait((timer, disconnect), return_when=FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-    return disconnect not in done
+    disconnect = create_task(wait_for_disconnect())
+    sending = create_task(send_with_rate_limit(upstream, budget, lease_key, token, payload, disconnect.done))
+    response = None
+    try:
+        await wait((sending, disconnect), return_when=FIRST_COMPLETED)
+        if disconnect.done():
+            disconnect.result()
+        else:
+            response = sending.result()
+        return response
+    finally:
+        disconnect.cancel()
+        sending.cancel()
+        sent, _ = await gather(sending, disconnect, return_exceptions=True)
+        if isinstance(sent, httpx.Response) and sent is not response:
+            await sent.aclose()
 
 
-async def send_neon_request(upstream, budget, request, lease_key, token, payload):
+async def send_with_rate_limit(upstream, budget, lease_key, token, payload, disconnected):
+    if disconnected():
+        return None
     url = budget.config.upstream_origin + "/v1/chat/completions"
     headers = {"Authorization": "Bearer " + token}
     response = await upstream.send(upstream.build_request("POST", url, headers=headers, json=payload), stream=True)
     started = time.monotonic()
     deadline = started + RATE_LIMIT_WINDOW
-    for backoff in RATE_LIMIT_BACKOFF:
-        if response.status_code != 429:
-            break
-        provider_delay = retry_delay(response.headers.get("Retry-After"))
-        delay = backoff if provider_delay is None else provider_delay
-        if provider_delay is not None:
-            deadline = started + RATE_LIMIT_HEADER_WINDOW
-        if delay >= deadline - time.monotonic() or not await may_retry_rate_limit(response, provider_delay, deadline):
-            break
-        if delay >= deadline - time.monotonic():
-            break
-        # A pre-stream 429 rejected this invocation. Reuse its reservation.
+    try:
+        for backoff in RATE_LIMIT_BACKOFF:
+            if response.status_code != 429:
+                break
+            provider_delay = retry_delay(response.headers.get("Retry-After"))
+            delay = backoff if provider_delay is None else provider_delay
+            if provider_delay is not None:
+                deadline = started + RATE_LIMIT_HEADER_WINDOW
+            if delay >= deadline - time.monotonic() or not await may_retry_rate_limit(response, provider_delay, deadline):
+                break
+            if delay >= deadline - time.monotonic():
+                break
+            # A pre-stream 429 rejected this invocation. Reuse its reservation.
+            await response.aclose()
+            await sleep(delay)
+            if disconnected() or not budget.lease_is_active(lease_key, payload["model"]):
+                break
+            if time.monotonic() >= deadline:
+                break
+            # The retry window controls when to resend. HTTPX owns the response timeout.
+            response = await upstream.send(upstream.build_request(
+                "POST", url, headers=headers, json=payload,
+            ), stream=True)
+    except BaseException:
         await response.aclose()
-        if not await wait_for_retry(request, delay):
-            break
-        if await request.is_disconnected() or not budget.lease_is_active(lease_key, payload["model"]):
-            break
-        if time.monotonic() >= deadline:
-            break
-        # The retry window controls when to resend. HTTPX owns the response timeout.
-        response = await upstream.send(upstream.build_request(
-            "POST", url, headers=headers, json=payload,
-        ), stream=True)
+        raise
     return response
 
 
@@ -200,6 +214,9 @@ def create_gateway(budget, token, *, transport=None):
             if isinstance(error, httpx.HTTPError):
                 raise HTTPException(502, "Neon could not be reached") from None
             raise
+        if response is None:
+            await upstream.aclose()
+            return Response(status_code=499)
         if response.status_code != 200 or "text/event-stream" not in response.headers.get("content-type", ""):
             await response.aclose()
             await upstream.aclose()

@@ -36,6 +36,25 @@ async def post_gateway(app, key):
         return await client.post(PROXY_PATH, json=REQUEST, headers={"Authorization": f"Bearer {key}"})
 
 
+async def post_until_disconnect(app, key, disconnect):
+    scope = {"type": "http", "method": "POST", "path": PROXY_PATH, "query_string": b"", "headers": [
+        (b"authorization", f"Bearer {key}".encode()),
+        (b"content-type", b"application/json"),
+    ]}
+    body = json.dumps(REQUEST).encode()
+
+    async def receive():
+        nonlocal body
+        if body:
+            message = {"type": "http.request", "body": body, "more_body": False}
+            body = b""
+            return message
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    await asyncio.wait_for(app(scope, receive, AsyncMock()), timeout=2)
+
+
 class NeonGatewayTests(unittest.TestCase):
     def setUp(self):
         root = TemporaryDirectory()
@@ -354,28 +373,71 @@ class NeonGatewayTests(unittest.TestCase):
                 finally:
                     backoff_cancelled.set()
 
-            scope = {"type": "http", "method": "POST", "path": PROXY_PATH, "query_string": b"", "headers": [
-                (b"authorization", f"Bearer {lease.key}".encode()),
-                (b"content-type", b"application/json"),
-            ]}
-            messages = iter((
-                {"type": "http.request", "body": json.dumps(REQUEST).encode(), "more_body": False},
-                {"type": "http.disconnect"},
-            ))
-
-            async def receive():
-                message = next(messages)
-                if message["type"] == "http.disconnect":
-                    await backoff_started.wait()
-                return message
-
             with patch("factory.neon_gateway.sleep", backoff):
-                await asyncio.wait_for(app(scope, receive, AsyncMock()), timeout=2)
+                await post_until_disconnect(app, lease.key, backoff_started)
             self.assertTrue(backoff_cancelled.is_set())
 
         with self.budget.lease("plan:1", "neon/fixture", 1, time.time() + 90) as lease:
             asyncio.run(disconnect_during_backoff(lease))
             upstream.assert_called_once()
+            self.assertEqual(self.budget.lease_usage(lease), {"model_requests": 1, "usage_reports": 0})
+            self.assertEqual(self.budget.remaining("plan:1", 1), 3728)
+
+    def test_downstream_disconnect_cancels_pending_upstream_headers(self):
+        async def disconnect_with_pending_headers(lease, attempts):
+            disconnect = asyncio.Event()
+            cancelled = asyncio.Event()
+            calls = 0
+
+            async def upstream(_request):
+                nonlocal calls
+                calls += 1
+                if calls < attempts:
+                    return httpx.Response(429, headers={"Retry-After": "0"})
+                disconnect.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+            app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+            await post_until_disconnect(app, lease.key, disconnect)
+            self.assertTrue(cancelled.is_set())
+            self.assertEqual(calls, attempts)
+
+        for attempts in (1, 2):
+            with self.subTest(attempts=attempts):
+                scope = f"plan:{attempts}"
+                with self.budget.lease(scope, "neon/fixture", 1, time.time() + 30) as lease:
+                    asyncio.run(disconnect_with_pending_headers(lease, attempts))
+                    self.assertEqual(self.budget.lease_usage(lease), {"model_requests": 1, "usage_reports": 0})
+                    self.assertEqual(self.budget.remaining(scope, 1), 3728)
+
+    def test_disconnect_with_completed_headers_discards_and_closes_upstream(self):
+        async def disconnect_with_completed_headers(lease):
+            disconnect = asyncio.Event()
+            closed = asyncio.Event()
+            read = asyncio.Event()
+
+            class Stream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    read.set()
+                    yield b'data: {"usage":{"prompt_tokens":100,"completion_tokens":20}}\n\ndata: [DONE]\n\n'
+
+                async def aclose(self):
+                    closed.set()
+
+            def upstream(_request):
+                disconnect.set()
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=Stream())
+
+            app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+            await post_until_disconnect(app, lease.key, disconnect)
+            self.assertTrue(closed.is_set())
+            self.assertFalse(read.is_set())
+
+        with self.budget.lease("plan:1", "neon/fixture", 1, time.time() + 30) as lease:
+            asyncio.run(disconnect_with_completed_headers(lease))
             self.assertEqual(self.budget.lease_usage(lease), {"model_requests": 1, "usage_reports": 0})
             self.assertEqual(self.budget.remaining("plan:1", 1), 3728)
 

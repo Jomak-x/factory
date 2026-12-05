@@ -7599,7 +7599,7 @@ index 061d0dc..a87f1f3 100644
                                                          _caller_user_id
                                                          if isinstance(_caller_user_id, str)
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index 7737925..9ba03e8 100644
+index 7737925..888a5f8 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
 @@ -835,6 +835,7 @@ class _CodexNativeLaunchConfig:
@@ -7676,7 +7676,7 @@ index 7737925..9ba03e8 100644
      except Exception:  # tool registration is additive
          _logger.warning(
              "Failed to build pi-native tool schemas for session %s; "
-@@ -6120,8 +6139,20 @@ async def _auto_create_codex_terminal(
+@@ -6120,8 +6139,28 @@ async def _auto_create_codex_terminal(
          _codex_routing_note = smart_routing_spawn_note("codex-native")
      # Decided before the instructions are composed, since the offer goes into them.
      _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
@@ -7687,6 +7687,8 @@ index 7737925..9ba03e8 100644
 +    )
 +    orbit_overrides = []
 +    if launch_config.factory_orbit_planning:
++        from omnigent.tools.factory_orbit import ORBIT_TOOL
++
 +        orbit_overrides = [
 +            'default_permissions=":read-only"',
 +            'approval_policy="never"',
@@ -7694,12 +7696,18 @@ index 7737925..9ba03e8 100644
 +            "features.unified_exec=false",
 +            "features.multi_agent=false",
 +            "features.multi_agent_v2=false",
++            "agents.enabled=false",
++            "features.goals=false",
++            "features.apps=false",
++            "features.plugins=false",
 +            'web_search="disabled"',
++            f'mcp_servers.omnigent.enabled_tools=["{ORBIT_TOOL}"]',
++            f'mcp_servers.omnigent.tools.{ORBIT_TOOL}.approval_mode="approve"',
 +        ]
      _codex_developer_instructions = await _native_startup_instructions(
          agent_spec,
          server_client,
-@@ -6145,6 +6176,7 @@ async def _auto_create_codex_terminal(
+@@ -6145,6 +6184,7 @@ async def _auto_create_codex_terminal(
              *_codex_launch.config_overrides,
              *mcp_overrides,
              *_codex_memory_overrides,

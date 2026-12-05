@@ -719,12 +719,12 @@ class Controller:
 
     def skill_previews(self, profile, skills=(), *, registered=()):
         selected = self.profiles.selected_skills(profile, skills, registered=registered)
-        if self.live and self.profiles.ui_review_skill not in selected:
+        if self.live and not any(self.profiles.is_ui_review_skill(skill) for skill in selected):
             selected.append(self.profiles.ui_review_skill)
         previews = []
         for skill in selected:
             preview = {key: skill[key] for key in ("name", "roles", "paths", "digest", "version") if key in skill}
-            if self.live and skill == self.profiles.ui_review_skill:
+            if self.live and self.profiles.is_ui_review_skill(skill):
                 preview["roles"] = ["builder", "reviewer"]
             previews.append(preview)
         return previews

@@ -228,7 +228,7 @@ class TrustedProfileTest(TestCase):
         config["skills_dir"] = str(BUNDLED_SKILLS)
         bundle = json.loads((BUNDLED_SKILLS / "ponytail-pstack/profiles.json").read_text())
         entry, = (skill for skill in bundle["profiles"]["ponytail-pstack"]["skills"] if "paths" in skill)
-        config["profiles"]["orders"]["skills"] = [entry]
+        config["profiles"]["orders"]["skills"] = [{**entry, "summary": "Review the Orders interface."}]
         self.connect(config)
         self.chat.stage(self.plan())
         project, = self.chat.state()["projects"]

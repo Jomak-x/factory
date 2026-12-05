@@ -288,6 +288,7 @@ class AccountRoutes:
         if self.neon_cap_cents is not None and (type(self.neon_cap_cents) is not int
                                                or not 0 < self.neon_cap_cents * 10_000 < 2**63):
             raise ValueError("Set a positive, whole-cent Send off Neon cap")
+        self.neon_default_cap_cents = min(1_000, self.neon_cap_cents) if self.neon_cap_cents is not None else None
         allowed = config.get("send_off_model_choices", {})
         if not isinstance(allowed, dict) or (allowed and not self.role_routes):
             raise ValueError("Send off model choices require named role defaults")
@@ -421,6 +422,8 @@ class AccountRoutes:
         if roles["builder"]["model"] == roles["repair"]["model"]:
             raise ValueError("Select a distinct operator-approved repair model")
         paid = any(self.routes[choice["route"]].provider == "neon" for choice in roles.values())
+        if paid and neon_cap is None:
+            neon_cap = self.neon_default_cap_cents
         gateway = self.cap_signature(roles, paid, neon_cap)
         route_ids = {choice["route"] for choice in (*roles.values(), *self.helpers.values())}
         bindings = [self.receipt_binding(self.routes[key]) for key in sorted(route_ids)]
@@ -504,6 +507,8 @@ class AccountRoutes:
         if {choice["route"] for choice in pairs} != set(account_pool):
             raise ValueError("Select only accounts allowed by the Send off policy")
         paid = any(self.routes[choice["route"]].provider == "neon" for choice in pairs)
+        if paid and neon_cap is None:
+            neon_cap = self.neon_default_cap_cents
         gateway = self.cap_signature(dict(enumerate(pairs)), paid, neon_cap)
         self.validate_model_overrides(candidates, selections)
         for role, choice in (selections or {}).items():

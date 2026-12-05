@@ -207,10 +207,10 @@ class RoutingTests(unittest.TestCase):
                           for event in self.engine.detail(run_id)["events"] if event["kind"] == "account_route"],
                          [("paid", "neon/fixture"), ("codex", "second-look")])
 
-    def configure_account_pool(self):
+    def configure_account_pool(self, maximum=5):
         self.add_alternate_profile()
         self.config["routes"][1]["provider"] = "neon"
-        self.config["send_off_neon_cap_cents"] = 5
+        self.config["send_off_neon_cap_cents"] = maximum
         defaults = self.config["send_off_routing"]
         self.config["send_off_model_choices"] = {
             role: [choice, {**choice, "route": "alternate"}]
@@ -258,8 +258,8 @@ class RoutingTests(unittest.TestCase):
 
     def test_account_pool_limits_spend_fallbacks_and_helpers(self):
         self.configure_account_pool()
-        with self.assertRaisesRegex(ValueError, "spend cap"):
-            self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "paid"]})
+        default = self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "paid"]})
+        self.assertEqual(default["neon_cap_cents"], 5)
         with self.assertRaisesRegex(ValueError, "build, review, and repair"):
             self.engine.plan_routing("default", {"send_off_account_pool": ["paid"], "neon_cap_cents": 5})
         with self.assertRaisesRegex(ValueError, "outside|only accounts"):
@@ -308,6 +308,23 @@ class RoutingTests(unittest.TestCase):
             saved, = approved.json()["projects"]
             self.assertEqual({key: saved[key] for key in options}, options)
             self.assertEqual(saved["routing"], draft["routing"])
+
+    def test_neon_default_and_maximum_are_saved_with_the_send_off(self):
+        self.configure_account_pool(maximum=10_000)
+        chat = ChatFactory(self.engine, "conv_neon_standard_cap")
+        plan = {"title": "Fix totals", "goal": "Preserve valid totals", "mode": "pr",
+                "send_off_account_pool": ["codex", "paid"]}
+
+        chat.stage(plan)
+        settings = chat.state()
+        self.assertEqual(settings["send_off_neon_default_cap_cents"], 1_000)
+        self.assertEqual(settings["send_off_neon_cap_cents"], 10_000)
+        self.assertEqual(settings["projects"][0]["routing"]["neon_cap_cents"], 1_000)
+
+        maximum = self.engine.plan_routing("default", {**plan, "neon_cap_cents": 10_000})
+        self.assertEqual(maximum["neon_cap_cents"], 10_000)
+        with self.assertRaisesRegex(ValueError, "spend cap"):
+            self.engine.plan_routing("default", {**plan, "neon_cap_cents": 10_001})
 
     def test_explicit_neon_override_stops_before_dispatch_when_the_cap_is_spent(self):
         self.configure_account_pool()

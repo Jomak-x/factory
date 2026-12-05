@@ -136,9 +136,22 @@ class FactoryCodexProviderTests(unittest.TestCase):
         self.assertEqual(env["environments"][0]["id"], env["default"])
         self.assertEqual(env["environments"][0]["args"][-2:], ["--job-id", HOST])
         settings = tomllib.loads((home / "config.toml").read_text())
+        self.assertNotIn("tool_output_token_limit", settings)
         self.assertFalse(settings["model_providers"]["local-fixture"]["requires_openai_auth"])
         self.assertEqual((account_dir / "models.json").read_bytes(), CATALOG)
         self.assertEqual(self.launcher.control.state(job)["state"], "running")
+
+    def test_tool_output_limit_reaches_native_codex_config(self):
+        for value in (False, 0, -1, "1024", 1.5, 2**63):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                self.config.model_validate({**self.config.model_dump(), "tool_output_token_limit": value})
+        config = self.config.model_validate({**self.config.model_dump(), "tool_output_token_limit": 1024})
+        self.launcher = type(self.launcher)(config=config)
+        self.launcher.bind_owner(config.owner)
+        job = self.create_job()
+        self.launcher._prepare_job(job, self.launcher.control.state(job))
+        settings = tomllib.loads((job / "account/codex/config.toml").read_text())
+        self.assertEqual(settings["tool_output_token_limit"], 1024)
 
     def test_resource_overrides_are_independent_for_each_role(self):
         config = self.config.model_validate({

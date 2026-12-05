@@ -55,6 +55,8 @@ sandbox:
         overage_disabled: true
 ```
 
+To bound tool output in the model's history, set `sandbox.factorycodex.tool_output_token_limit: 1024` in the service account's `~/.config/factory-omnigent/omnigent.yaml`. The split provider writes that value to `account/codex/config.toml` in each new job's spool directory. Omit it to use the model's native default. Record the selected value alongside benchmark runs. A truncated result can hide warnings even on a successful command. Use a focused command for the affected case and check the independent verifier receipt for its exit code and required output lines. [Service configuration](../deploy/omnigent/units/factory-omnigent.service) · [Verifier evidence](sendoff-evidence.md)
+
 The optional `sandbox.factorycodex.resources` mapping sets limits for each split container. Omitted fields inherit `worker_cpus`, `worker_memory_mb`, and a PID cap of 128. The following settings are a starting point for the native Factory UI workload. A VPS sample of one active build peaked at 2,363 MiB for the repository executor, 113 MiB for the broker, and 308 MiB for the chat transport. Validate the example on your workload before adopting it.
 
 ```yaml

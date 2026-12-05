@@ -112,6 +112,7 @@ class FactoryCodexProviderConfig(ProviderConfig):
     account_network: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$")
     accounts: dict[ROUTE_ID, FixtureAccountConfig] = Field(default_factory=dict)
     subscriptions: dict[ROUTE_ID, SubscriptionAccountConfig] = Field(default_factory=dict)
+    tool_output_token_limit: int | None = Field(default=None, strict=True, ge=1, le=2**63 - 1)
     resources: SplitResourceLimits = Field(default_factory=SplitResourceLimits)
 
     @model_validator(mode="after")
@@ -270,6 +271,9 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
             "omnigent_mcp": False, "inject_system_prompt": False,
         }]}}))
         _write_private(codex / "environments.toml", _environment_config(job.name))
+        output_limit = self.config.tool_output_token_limit
+        if output_limit is not None:
+            codex_config = f"tool_output_token_limit = {output_limit}\n".encode() + codex_config
         _write_private(codex / "config.toml", codex_config)
         return credentials
 

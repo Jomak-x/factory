@@ -66,7 +66,7 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..156b3f0
+index 0000000..c8726d6
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
 @@ -0,0 +1,163 @@
@@ -120,7 +120,7 @@ index 0000000..156b3f0
 +  await user.type(dialog.getByRole("textbox", { name: "Write paths" }), "test/retry.test.ts");
 +  await user.click(dialog.getByRole("button", { name: "Stage improvement" }));
 +  expect(await screen.findByRole("heading", { name: draft.title })).toBeVisible();
-+  expect(screen.getByRole("button", { name: "Send off", exact: true })).toBeVisible();
++  expect(screen.getByRole("button", { name: /^Send off$/ })).toBeVisible();
 +  expect(factoryChatRequest).toHaveBeenCalledWith("source", expect.objectContaining({
 +    action: "stage_learning", learning_note: "Check the retry path.", write_paths: ["test/retry.test.ts"],
 +  }));

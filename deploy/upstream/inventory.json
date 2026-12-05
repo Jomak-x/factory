@@ -1,6 +1,17 @@
 {
   "components": [
     {
+      "id": "coderabbit",
+      "label": "CodeRabbit GitHub App and repository schema",
+      "upstream": {
+        "kind": "ref",
+        "name": "coderabbitai/awesome-coderabbit",
+        "ref": "main"
+      },
+      "mode": "observe",
+      "check": "Validate .coderabbit.yaml against the published schema and confirm that both a new PR and a new head push report a CodeRabbit check."
+    },
+    {
       "id": "omnigent-host",
       "label": "Omnigent host, browser and SDKs",
       "upstream": {
@@ -929,6 +940,7 @@
     }
   ],
   "manifests": {
+    ".github/workflows/coderabbit-review.yml": ["coderabbit"],
     ".github/workflows/factory-delivery.yml": [
       "tailscale-action"
     ],

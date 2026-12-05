@@ -3302,7 +3302,7 @@ new file mode 100644
 index 0000000..b7406d7
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,724 @@
+@@ -0,0 +1,725 @@
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -3348,6 +3348,7 @@ index 0000000..b7406d7
 +};
 +
 +export function editablePlan(project: ChatProject): EditorPlan {
++  const neonCap = project.neon_cap_cents ?? project.routing?.neon_cap_cents;
 +  return {
 +    title: project.title,
 +    goal: project.goal,
@@ -3362,7 +3363,7 @@ index 0000000..b7406d7
 +      : { model_account: project.model_account ?? null }),
 +    ...(project.send_off_account_pool != null ? { send_off_account_pool: project.send_off_account_pool } : {}),
 +    ...(project.send_off_models != null ? { send_off_models: project.send_off_models } : {}),
-+    ...(project.neon_cap_cents != null ? { neon_cap_cents: project.neon_cap_cents } : {}),
++    ...(neonCap != null ? { neon_cap_cents: neonCap } : {}),
 +    tasks: project.tasks.map(({ key, title, description, depends, write_paths }) => ({
 +      key,
 +      title,
@@ -5179,7 +5180,7 @@ new file mode 100644
 index 0000000..5c4bbf2
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,365 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5403,6 +5404,7 @@ index 0000000..5c4bbf2
 +  send_off_account_pool?: FactoryPoolPolicy;
 +  send_off_model_choices?: Partial<Record<SendOffRole, SendOffModel[]>>;
 +  send_off_neon_cap_cents?: number | null;
++  send_off_neon_default_cap_cents?: number | null;
 +  intake_receipt?: IntakeReceipt;
 +  draft_receipt?: { id: string; revision: number };
 +}
@@ -12124,7 +12126,7 @@ new file mode 100644
 index 0000000..ebb7049
 --- /dev/null
 +++ b/web/src/components/factory/FactoryAccountPool.tsx
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,215 @@
 +import { useId } from "react";
 +
 +import { QuotaWindows } from "@/components/QuotaWindows";
@@ -12142,7 +12144,8 @@ index 0000000..ebb7049
 +  { key: "repair", label: "Repair model", stage: "repair" },
 +] as const;
 +
-+type RoutingOptions = Pick<FactoryChatState, "send_off_account_pool" | "send_off_model_choices" | "send_off_neon_cap_cents">;
++type RoutingOptions = Pick<FactoryChatState, "send_off_account_pool" | "send_off_model_choices" |
++  "send_off_neon_cap_cents" | "send_off_neon_default_cap_cents">;
 +type RoutingSelection = Pick<PlanDraft,
 +  "model_account" | "model_accounts" | "send_off_account_pool" | "send_off_models" | "neon_cap_cents">;
 +
@@ -12171,6 +12174,7 @@ index 0000000..ebb7049
 +  const accountIds = [...new Set([...policy.routes, ...selected])];
 +  const hasNeon = (ids: string[]) => ids.some((id) => catalogById.get(id)?.provider === "neon");
 +  const maximum = options.send_off_neon_cap_cents;
++  const defaultCap = options.send_off_neon_default_cap_cents;
 +  const uncovered = ROLES.filter(({ key }) => !policy.roles[key].some((id) => selected.includes(id)));
 +
 +  function updateRouting(accounts: string[], models: SendOffModels) {
@@ -12179,7 +12183,7 @@ index 0000000..ebb7049
 +      model_accounts: null,
 +      send_off_account_pool: accounts,
 +      send_off_models: Object.keys(models).length ? models : null,
-+      neon_cap_cents: hasNeon(accounts) ? plan.neon_cap_cents : null,
++      neon_cap_cents: hasNeon(accounts) ? (plan.neon_cap_cents ?? defaultCap) : null,
 +    });
 +  }
 +
@@ -12247,11 +12251,14 @@ index 0000000..ebb7049
 +        <label className="grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-3 text-sm">
 +          <span>
 +            <span className="block font-medium">Neon spend cap</span>
-+            <span className="block text-xs text-muted-foreground">Up to {formatCents(maximum)}</span>
++            <span className="block text-xs text-muted-foreground">
++              {defaultCap != null && `Default ${formatCents(defaultCap)} · `}Maximum {formatCents(maximum)}
++            </span>
 +          </span>
 +          <Input type="number" aria-label="Neon spend cap (USD)" min={0.01} max={maximum / 100} step={0.01}
 +            value={plan.neon_cap_cents == null ? "" : plan.neon_cap_cents / 100}
-+            className="text-right tabular-nums max-md:h-10" required disabled={disabled}
++            placeholder={defaultCap != null ? String(defaultCap / 100) : undefined}
++            className="text-right tabular-nums max-md:h-10" disabled={disabled}
 +            onChange={(event) => onChange({ neon_cap_cents: event.target.value ?
 +              Math.round(event.target.valueAsNumber * 100) : null })} />
 +        </label>

@@ -417,5 +417,6 @@ class ChatFactory:
             },
             "send_off_account_pool": self.svc.accounts.public_account_pool(),
             "send_off_neon_cap_cents": self.svc.accounts.neon_cap_cents,
+            "send_off_neon_default_cap_cents": self.svc.accounts.neon_default_cap_cents,
             "send_off_model_choices": self.svc.accounts.public_model_choices(),
         }

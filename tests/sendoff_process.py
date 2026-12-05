@@ -39,7 +39,7 @@ def main(log, command, *args):
         reply = {"verdict": "accept", "finding": "The missing-order case is handled."}
     else:
         assert "Implement the approved task" in prompt
-        repaired = any(entry.get("finding") for entry in instructions["feedback"])
+        repaired = any(entry.get("finding") for entry in instructions.get("feedback", []))
         expression = "sum(items or [])" if repaired else "len(items or [])"
         Path("orders.py").write_text(f"def total(items):\n    return {expression}\n")
         write_fixture_evidence(Path.cwd(), prompt)

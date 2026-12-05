@@ -1,5 +1,6 @@
 """Exercise the bridge boundary and the actual Factory controller."""
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -62,6 +63,20 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.call("state").status_code, 403)
         self.headers = {"Origin": ORIGIN}
         self.assertEqual(self.call("state").status_code, 403)
+
+    def test_credit_setting_is_owner_only_and_requires_deployment_support(self):
+        self.assertFalse(self.call("getCodexCreditSetting").json()["available"])
+        self.assertEqual(self.call("saveCodexCreditSetting", body={"enabled": True}).status_code, 409)
+        self.factory.state.service.accounts.routes["codex"] = SimpleNamespace(
+            broker=SimpleNamespace(allow_prepaid_credits=True),
+        )
+        self.assertTrue(self.call("getCodexCreditSetting").json()["enabled"])
+        self.assertEqual(self.call("saveCodexCreditSetting", body={"enabled": "false"}).status_code, 422)
+        self.client.cookies.set("actor", "second-user")
+        self.assertEqual(self.call("saveCodexCreditSetting", body={"enabled": False}).status_code, 403)
+        self.client.cookies.set("actor", OWNER)
+        self.assertFalse(self.call("saveCodexCreditSetting", body={"enabled": False}).json()["enabled"])
+        self.assertFalse(self.call("getCodexCreditSetting").json()["enabled"])
 
     def test_only_fixed_operations(self):
         self.assertEqual(self.call("state", path="/api/stage").status_code, 422)

@@ -180,6 +180,45 @@ class AccountPolicyTests(unittest.TestCase):
         with self.assertRaises(AccountPause):
             routes.select(require_recovered=True)
 
+    def test_owner_credit_preference_survives_restart_and_changes_next_binding(self):
+        config = self.broker_configuration("/private/codex")
+        config["routes"][0]["codex_broker"]["allow_prepaid_credits"] = True
+        used = 98
+        now = 2_000_000_000
+
+        def probe(route, cutoff):
+            permitted = route.broker.allow_prepaid_credits
+            return {"status": "connected", "observed_at": now, "ordinary_usage_allowed": True,
+                    "limit_status": "reported" if permitted or used < cutoff else "low",
+                    "limits": [{"name": "primary", "used_percent": used}],
+                    "credit_usage_allowed": permitted, "credit_balance": "2500"}
+
+        with tempfile.TemporaryDirectory() as root:
+            controller = Controller(root)
+            controller.accounts = AccountRoutes(config, broker_probe=probe, now=lambda: now,
+                                                credit_preference=controller.codex_credits_enabled)
+            existing = controller.accounts.bind()
+            self.assertIs(existing.route.broker.allow_prepaid_credits, True)
+            self.assertEqual(controller.codex_credit_setting(), {
+                "available": True, "enabled": True, "remaining_percent": 2,
+            })
+            controller.codex_credit_setting(enabled=False)
+            with self.assertRaises(AccountPause) as stopped:
+                controller.accounts.bind()
+            self.assertEqual(stopped.exception.reason, "quota")
+            self.assertIs(existing.route.broker.allow_prepaid_credits, True)
+            self.assertIs(controller.accounts.routes["codex"].broker.allow_prepaid_credits, True)
+
+            restarted = Controller(root)
+            restarted.accounts = AccountRoutes(config, broker_probe=probe, now=lambda: now,
+                                               credit_preference=restarted.codex_credits_enabled)
+            self.assertFalse(restarted.codex_credit_setting()["enabled"])
+            used = 97
+            self.assertFalse(restarted.accounts.bind().route.broker.allow_prepaid_credits)
+            restarted.codex_credit_setting(enabled=True)
+            used = 98
+            self.assertTrue(restarted.accounts.bind().snapshot["credit_usage_allowed"])
+
     def test_account_probe_mounts_only_the_registered_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / "operator" / "codex"

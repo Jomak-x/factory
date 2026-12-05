@@ -12755,18 +12755,19 @@ index 0000000..07ab3a4
 +  );
 +}
 diff --git a/web/src/pages/settings/SettingsHarnessesSection.tsx b/web/src/pages/settings/SettingsHarnessesSection.tsx
-index eb446ac..07b9a6d 100644
+index eb446ac..8e67ccc 100644
 --- a/web/src/pages/settings/SettingsHarnessesSection.tsx
 +++ b/web/src/pages/settings/SettingsHarnessesSection.tsx
-@@ -45,6 +45,7 @@ import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
+@@ -45,6 +45,8 @@ import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
  import { harnessAccountKey } from "@/lib/nativeHarnessModes";
  import { BackButton, HarnessCatalog } from "./HarnessCatalog";
  import { HarnessFixDialog } from "./HarnessFixDialog";
 +import { ClaudeQuota, CodexProfiles } from "./HarnessProfiles";
++import { FactoryCodexCreditSetting } from "@/components/factory/FactoryCodexCreditSetting";
  import {
    applyHarnessFixResult,
    harnessFixMode,
-@@ -753,10 +754,15 @@ function HarnessDetail({
+@@ -753,10 +755,15 @@ function HarnessDetail({
  }) {
    const status = harnessStatus(entry.harness, host);
    const credentialProblem = isCredentialProblem(status.reason);
@@ -12782,7 +12783,15 @@ index eb446ac..07b9a6d 100644
    const presentedCredential = canSetup
      ? credentialPresentation(host, entry.harness, credentialKind)
      : gateway
-@@ -838,7 +844,7 @@ function HarnessDetail({
+@@ -808,6 +815,7 @@ function HarnessDetail({
+         </div>
+       </div>
+       {host && canSetup && <MachineField host={host} />}
++      {accountFamily === "codex" && <FactoryCodexCreditSetting />}
+     </>
+   );
+   const credentialCard = (
+@@ -838,7 +846,7 @@ function HarnessDetail({
                : "Needs reconfiguration"
          }
          action={
@@ -12791,7 +12800,7 @@ index eb446ac..07b9a6d 100644
              ? { ...credentialAction("switch"), onClick: () => onFix("switch", "credentialAction") }
              : status.reason === "needs-auth" && account?.expired && canFix
                ? {
-@@ -852,6 +858,16 @@ function HarnessDetail({
+@@ -852,6 +860,16 @@ function HarnessDetail({
        />
      </SettingsItem>
    );
@@ -12808,7 +12817,7 @@ index eb446ac..07b9a6d 100644
    const settings = host ? (
      <div className="flex flex-col gap-6">
        {readyNotice && (
-@@ -872,7 +888,8 @@ function HarnessDetail({
+@@ -872,7 +890,8 @@ function HarnessDetail({
            onFix={(fixMode) => onFix(fixMode, "fixAction")}
          />
        )}
@@ -12818,7 +12827,7 @@ index eb446ac..07b9a6d 100644
        <StartupSettings host={host} harness={entry.harness} />
      </div>
    ) : null;
-@@ -910,7 +927,7 @@ function HarnessDetail({
+@@ -910,7 +929,7 @@ function HarnessDetail({
                  account={readyNotice.account}
                />
              )}
@@ -12827,7 +12836,7 @@ index eb446ac..07b9a6d 100644
            </>
          ) : canFix ? (
            <>
-@@ -932,6 +949,7 @@ function HarnessDetail({
+@@ -932,6 +951,7 @@ function HarnessDetail({
              Set up {entry.name} on {host.name} to manage its MCP servers, skills, and plugins.
            </p>
          )}
@@ -14088,3 +14097,84 @@ index 0000000..e21df53
 +  const refresh = () => Promise.all([projects.refetch(), sessions.refetch(), board.refetch(), tickets.refresh()]);
 +  return { ordered, workspaceChat, refreshing, pending, partial, refresh };
 +}
+diff --git a/web/src/components/factory/FactoryCodexCreditSetting.tsx b/web/src/components/factory/FactoryCodexCreditSetting.tsx
+new file mode 100644
+index 0000000..5626f94
+--- /dev/null
++++ b/web/src/components/factory/FactoryCodexCreditSetting.tsx
+@@ -0,0 +1,64 @@
++import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { useId } from "react";
++
++import { Switch } from "@/components/ui/switch";
++import { useExtensions } from "@/extensions/ExtensionProvider";
++import { factoryBoard, FactoryBoardRequestError } from "@/extensions/services/factoryBoard";
++
++type CreditSetting = {
++  available: boolean;
++  enabled: boolean;
++  remaining_percent: number;
++};
++
++const queryKey = ["factory-codex-credit-setting"];
++
++export function FactoryCodexCreditSetting() {
++  const id = useId();
++  const client = useQueryClient();
++  const factoryEnabled = useExtensions().some((extension) =>
++    extension.id === "jomak.factory-board" && extension.distribution === "omnigent-factory-board" &&
++    extension.status === "enabled"
++  );
++  const setting = useQuery({
++    queryKey,
++    enabled: factoryEnabled,
++    retry: false,
++    queryFn: async ({ signal }) =>
++      await factoryBoard({ operation: "getCodexCreditSetting" }, signal, new Set()) as CreditSetting,
++  });
++  const save = useMutation({
++    mutationFn: async (enabled: boolean) =>
++      await factoryBoard(
++        { operation: "saveCodexCreditSetting", body: { enabled } },
++        new AbortController().signal,
++        new Set(),
++      ) as CreditSetting,
++    onSuccess: (data) => client.setQueryData(queryKey, data),
++  });
++  if (!factoryEnabled || setting.isPending) return null;
++  if (setting.error instanceof FactoryBoardRequestError && [401, 403, 404].includes(setting.error.status)) {
++    return null;
++  }
++  if (setting.isError) {
++    return <p role="status" className="mt-4 text-sm text-muted-foreground">Send off credit setting unavailable.</p>;
++  }
++  if (!setting.data?.available) return null;
++
++  return (
++    <div className="mt-6 max-w-xl rounded-lg border border-border px-4 py-3">
++      <div className="flex items-center justify-between gap-4">
++        <div>
++          <label htmlFor={id} className="text-sm font-medium text-foreground">Continue Send offs on Codex credits</label>
++          <p id={`${id}-description`} className="mt-1 text-sm text-muted-foreground">
++            Use the existing prepaid balance when included quota reaches {setting.data.remaining_percent}% remaining.
++            Changes apply to the next Codex stage.
++          </p>
++        </div>
++        <Switch id={id} aria-describedby={`${id}-description`} checked={setting.data.enabled}
++          disabled={save.isPending} onCheckedChange={(enabled) => save.mutate(enabled)} />
++      </div>
++      {save.isError && <p role="alert" className="mt-2 text-sm text-destructive">Could not save the credit setting.</p>}
++    </div>
++  );
++}
+diff --git a/web/src/extensions/services/factoryBoard.ts b/web/src/extensions/services/factoryBoard.ts
+index 38e0dd5..7933413 100644
+--- a/web/src/extensions/services/factoryBoard.ts
++++ b/web/src/extensions/services/factoryBoard.ts
+@@ -4,5 +4,6 @@ import { ExtensionHostServiceError } from "./errors";
+ const ACTIONS = new Set([
+   "state", "metrics", "suggest", "createProject", "editPlan", "projectAction", "getPolicies", "savePolicy",
++  "getCodexCreditSetting", "saveCodexCreditSetting",
+   "getPolicySkill", "registerPolicySkill", "intake", "getRun", "runAction", "getDraft", "replay", "proposal",
+ ]);
+ const HTTPS_PR = /^https:\/\/github\.com\/[a-z\d_.-]+\/[a-z\d_.-]+\/pull\/[1-9]\d*$/i;

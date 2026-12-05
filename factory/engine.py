@@ -182,6 +182,9 @@ class Controller:
                 CREATE TABLE IF NOT EXISTS send_off_policies (
                     scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, settings TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS codex_credit_preference (
+                    id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+                );
                 CREATE TABLE IF NOT EXISTS policy_skills (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, skill TEXT NOT NULL
                 );
@@ -300,6 +303,23 @@ class Controller:
             raise KeyError("Unknown project or run")
         fields = ("tasks", "chat_snapshot", "required_ci", "routing", "model_accounts") if table == "projects" else ("pr",)
         return decode(row, *fields)
+
+    def codex_credits_enabled(self):
+        with self.connect() as db:
+            record = db.execute("SELECT enabled FROM codex_credit_preference WHERE id=1").fetchone()
+        return record is None or bool(record["enabled"])
+
+    def codex_credit_setting(self, enabled=None):
+        available = any(route.broker and route.broker.allow_prepaid_credits for route in self.accounts.routes.values())
+        state = {"available": available, "remaining_percent": 100 - self.accounts.low_percent}
+        if enabled is None:
+            return {**state, "enabled": available and self.codex_credits_enabled()}
+        if not available:
+            raise Conflict("Prepaid Codex credits are unavailable for this Factory deployment")
+        with self.connect(write=True) as db:
+            db.execute("""INSERT INTO codex_credit_preference(id, enabled) VALUES(1, ?)
+                ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled""", (enabled,))
+        return {**state, "enabled": enabled}
 
     def event(self, db, run_id, kind, message, **data):
         db.execute("INSERT INTO events(run_id,kind,created_at,message,data) VALUES(?,?,?,?,?)",

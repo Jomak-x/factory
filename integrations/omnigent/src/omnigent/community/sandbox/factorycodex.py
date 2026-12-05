@@ -234,7 +234,10 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
             account = self.config.subscriptions.get(route)
             expected = state["subscription"]
             selected_model = expected.get("model")
-            if account is None or account.binding(selected_model) != expected:
+            binding = account.binding(selected_model) if account else {}
+            if "allow_prepaid_credits" not in expected:
+                binding.pop("allow_prepaid_credits", None)
+            if account is None or binding != expected:
                 raise PermissionError("No approved Codex subscription matches this Factory job")
             credentials = self.control.check_credential_directory(account.credential_directory)
             self.control.check_account_network(self.config.account_network, account.egress_proxy)

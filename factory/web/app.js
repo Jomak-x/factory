@@ -141,6 +141,10 @@ function profileFor(id) {
 
 function taskPosition(project, task) {
   if (!task.run) return {status: "planned"};
+  if (task.run.repository_wait) {
+    const paths = task.run.repository_blocked_paths?.filter(path => path !== ".");
+    return {status: "blocked", reason: paths?.length ? "Waiting for " + paths.join(", ") : "Waiting for editing access"};
+  }
   if (task.run.state !== "queued") return {status: task.run.state};
   const parents = task.depends.map(key => project.tasks.find(item => item.key === key)).filter(Boolean);
   const pending = parents.filter(parent => parent.run?.state !== "merged");
@@ -524,6 +528,7 @@ function taskFields(task = {}, removable = true) {
     ${removable ? button("Remove", "remove-task", "", "quiet", true) : ""}</div>
     <label>Title<input name="task-title" maxlength="160" value="${esc(task.title)}" placeholder="Handle empty order totals"></label>
     <label>Description<textarea name="task-description" maxlength="2000" placeholder="Include an expected behavior or acceptance check.">${esc(task.description)}</textarea></label>
+    <label>Files and folders to edit<textarea name="task-write-paths" maxlength="6500" placeholder="One repository path per line">${esc(task.write_paths?.join("\n"))}</textarea></label>
     <label>Dependency keys<input name="task-depends" placeholder="totals, names" value="${esc(task.depends?.join(", "))}"></label>
   </fieldset>`;
 }
@@ -650,18 +655,20 @@ function inspectorContent() {
   const run = detail.run;
   const project = projectById(run.project_id);
   const id = `data-id="${esc(run.id)}"`;
-  const btn = (label, command, style = "secondary") => button(label, "run-action", `${id} data-action="${command}"`, style, true);
+  const btn = (label, command, style = "secondary") =>
+    button(label, "run-action", `${id} data-action="${command}" data-attempt="${esc(run.attempt ?? 0)}"`, style, true);
   const controls = [];
   if (!run.worker_fence && ["queued", "build", "verify", "review", "needs_you"].includes(run.state)) {
     controls.push(btn("Take over", "takeover"), btn("Cancel run", "cancel", "danger"));
   }
-  if (!run.worker_fence && project?.status !== "complete" && ["needs_you", "taken_over", "cancelled"].includes(run.state)) {
+  if (!run.worker_fence && !run.repository_reserved && project?.status !== "complete" && ["needs_you", "taken_over", "cancelled"].includes(run.state)) {
     controls.push(btn("Retry run", "retry"));
   }
   const workspace = !run.worker_fence && run.state === "taken_over"
     ? detail.events.findLast(event => event.kind === "taken_over" && event.data?.workspace)?.data.workspace
     : null;
   if (workspace) controls.push(btn("Verify edited workspace", "reverify", "primary"));
+  if (run.repository_reserved && !run.worker_fence) controls.push(btn("Release editing access", "release"));
   if (run.state === "draft" && state.data.backend === "demo") controls.push(btn("Demo merge", "merge", "primary"));
   if (["draft", "awaiting_ci"].includes(run.state) && state.data.backend === "live") controls.push(btn("Sync GitHub", "sync"));
   const pr = run.pr;
@@ -804,7 +811,8 @@ function formTasks(form) {
     const depends = get("task-depends").split(",").map(key => key.trim()).filter(Boolean);
     if (!key || !title || !description) throw new Error("Each task needs a key, title, and description.");
     if (!/^[a-z][a-z0-9-]{0,31}$/.test(key)) throw new Error("A task key starts with a lowercase letter and uses up to 32 lowercase letters, digits, or hyphens.");
-    return {key, title, description, depends};
+    const write_paths = get("task-write-paths").split("\n").map(path => path.trim()).filter(Boolean);
+    return {key, title, description, depends, ...(write_paths.length ? {write_paths} : {})};
   });
 }
 
@@ -844,7 +852,9 @@ document.addEventListener("submit", event => {
   }
   if (form.id === "run-confirm-form") {
     change(event.submitter, async () => {
-      await api(`/api/runs/${encodeURIComponent(form.dataset.id)}/action`, "POST", {action: form.dataset.action});
+      const action = form.dataset.action;
+      const body = action === "release" ? {action, attempt: Number(form.dataset.attempt)} : {action};
+      await api(`/api/runs/${encodeURIComponent(form.dataset.id)}/action`, "POST", body);
       dialog.close();
       message("Run updated.");
     }, form);
@@ -957,13 +967,14 @@ document.addEventListener("click", event => {
       break;
     }
     case "run-action":
-      if (["cancel", "takeover", "merge"].includes(action)) {
+      if (["cancel", "takeover", "merge", "release"].includes(action)) {
         const [heading, body, label] = {
           cancel: ["Cancel this run?", "Cancellation stops this attempt. You can retry the task later.", "Cancel run"],
           takeover: ["Take over this run?", "The controller stops the agent and waits for it to release the write lease.", "Take over"],
           merge: ["Merge this demo draft?", "Simulate a human merge in the fixture repository. Eligible dependent tasks can then start.", "Demo merge"],
+          release: ["Release the repository?", "Stop editing before releasing access. Factory keeps the checkout for later review.", "Release editing access"],
         }[action];
-        openDialog(heading, "", `<form id="run-confirm-form" data-id="${esc(id)}" data-action="${action}">
+        openDialog(heading, "", `<form id="run-confirm-form" data-id="${esc(id)}" data-action="${action}" data-attempt="${esc(control.dataset.attempt)}">
           <p>${body}</p><p class="form-error" role="alert"></p><div class="form-actions">${button("Go back", "close-dialog")}
           <button type="submit" class="button button-primary">${label}</button></div></form>`);
       } else {

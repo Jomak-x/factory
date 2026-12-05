@@ -1,8 +1,9 @@
 """Chat-scoped plan editing and structured run updates."""
 import time
 
+from . import repository_writes
 from .accounts import reported_usage
-from .engine import Conflict, deadline, decode
+from .engine import Conflict, deadline, decode, task_paths
 
 RUN_FIELDS = (
     "id", "task_key", "title", "state", "round", "base_sha", "candidate_sha", "base_branch",
@@ -18,6 +19,7 @@ EVENT_FIELDS = (
     "candidate_sha", "base_sha", "base_branch", "plan_revision", "round", "attempt", "passed", "url",
     "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "role", "model", "route_pinned", "resume",
     "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage",
+    "previous_paths", "kept_paths",
 )
 PROJECT_FIELDS = (
     "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
@@ -220,12 +222,14 @@ class ChatFactory:
             self.svc.answer_question(run_id, options["question_id"], options["answer"])
         elif action == "publish_as_user":
             self.svc.approve_user_publication(self.chat_id, project_id, run_id, options["candidate_sha"])
+        elif action == "release":
+            self.svc.run_action(run_id, action, attempt=options["attempt"])
         elif action in {"takeover", "sync", "reverify"}:
             self.svc.run_action(run_id, action)
 
-    def run_receipt(self, db, row, project):
+    def run_receipt(self, db, row, project, writers):
         run = self.svc.run_with_duration(db, row)
-        output = pick(run, RUN_FIELDS)
+        output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
         output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
         if run["pr"]:
             output["review_session_id"] = run["pr"].get("review_session_id")
@@ -235,7 +239,8 @@ class ChatFactory:
             SELECT idx FROM events WHERE run_id=? AND kind!='queued' ORDER BY idx DESC LIMIT 8
         ) OR idx IN (
             SELECT MAX(idx) FROM events WHERE run_id=? AND kind IN (
-                'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume'
+                'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume',
+                'repository_narrowed'
             ) GROUP BY kind
         ) OR idx IN (
             SELECT idx FROM events WHERE run_id=? AND kind='session' ORDER BY idx DESC LIMIT 16
@@ -256,12 +261,14 @@ class ChatFactory:
         projects = []
         now = time.time()
         with self.svc.connect() as db:
+            db.execute("BEGIN")
+            writers = self.svc.repository_writers(db, now=now)
             rows = db.execute("""SELECT * FROM projects WHERE source_session=?
                 ORDER BY rowid DESC""", (self.chat_id,))
             for row in rows:
                 project = decode(row, "tasks", "chat_snapshot", "routing", "model_accounts")
                 expires = deadline(project)
-                runs = {run["task_key"]: self.run_receipt(db, run, project) for run in db.execute(
+                runs = {run["task_key"]: self.run_receipt(db, run, project, writers) for run in db.execute(
                     "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
                 project = {
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],

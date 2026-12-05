@@ -61,10 +61,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..efb2062
+index 0000000..143a849
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1412 @@
+@@ -0,0 +1,1421 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -787,11 +787,12 @@ index 0000000..efb2062
 +    const started = interaction.current;
 +    const { plan, projectId, revision, followUp, requestId } = editing;
 +    const tasks = plan.tasks?.length
-+      ? plan.tasks.map(({ key, title, description, depends }) => ({
++      ? plan.tasks.map(({ key, title, description, depends, write_paths }) => ({
 +          key,
 +          title,
 +          description,
 +          depends,
++          write_paths,
 +        }))
 +      : undefined;
 +    const normalized: PlanDraft = { ...plan, tasks };
@@ -937,6 +938,14 @@ index 0000000..efb2062
 +            action: "sync",
 +            project_id: current.id,
 +            run_id: run.id,
++          })
++        }
++        onRelease={() =>
++          act({
++            action: "release",
++            project_id: current.id,
++            run_id: run.id,
++            attempt: run.attempt ?? 0,
 +          })
 +        }
 +        onReverify={() =>
@@ -1479,10 +1488,10 @@ index 0000000..efb2062
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..fa5b591
+index 0000000..3f71311
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,599 @@
+@@ -0,0 +1,623 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1558,6 +1567,10 @@ index 0000000..fa5b591
 +}
 +
 +export function factoryRunLabel(run: FactoryRun, issue: DraftIssue) {
++  if (run.repository_wait) {
++    const paths = run.repository_blocked_paths?.filter((path) => path !== ".");
++    return paths?.length ? "Waiting for " + paths.join(", ") : "Waiting for editing access";
++  }
 +  return (run.state === "draft" && issue) || RUN_LABELS[run.state] || run.state.replaceAll("_", " ");
 +}
 +
@@ -1793,6 +1806,7 @@ index 0000000..fa5b591
 +  onAccountResume,
 +  onSync,
 +  onReverify,
++  onRelease,
 +  publishDisabled,
 +  onPublish,
 +  cockpit = false,
@@ -1812,6 +1826,7 @@ index 0000000..fa5b591
 +  onAccountResume: (routeId?: string, cap?: number) => void;
 +  onSync: () => void;
 +  onReverify: () => void;
++  onRelease?: () => void;
 +  onReview: () => void;
 +  publishDisabled: boolean;
 +  onPublish: () => void;
@@ -1834,6 +1849,7 @@ index 0000000..fa5b591
 +  )?.data?.route_id;
 +  const route = accounts?.accounts.find(({ id }) => id === routeId);
 +  const model = run.events?.findLast(({ kind }) => kind === "account_route")?.data?.model;
++  const narrowed = run.events?.findLast(({ kind }) => kind === "repository_narrowed");
 +  const reportedTokens = (
 +    [
 +      ["input", run.model_usage?.input_tokens],
@@ -1934,6 +1950,11 @@ index 0000000..fa5b591
 +          Reported tokens · {reportedTokens.join(" · ")}
 +        </p>
 +      )}
++      {!!narrowed?.data?.kept_paths?.length && (
++        <p className="break-words text-sm text-muted-foreground">
++          Released unused edit paths. Kept {narrowed.data.kept_paths.join(", ")}.
++        </p>
++      )}
 +      {workspace && (
 +        <div className="space-y-1 rounded-lg border border-border p-2 text-sm">
 +          <p>Workspace on the Factory host</p>
@@ -1942,9 +1963,21 @@ index 0000000..fa5b591
 +            Use private SSH as the Factory host user to edit this checkout, then return here and
 +            select Reverify workspace.
 +          </p>
-+          <Button type="button" variant="outline" size="sm" loading={busy} onClick={onReverify}>
-+            Reverify workspace
-+          </Button>
++          <div className="flex flex-wrap gap-2">
++            <Button type="button" variant="outline" size="sm" loading={busy} onClick={onReverify}>
++              Reverify workspace
++            </Button>
++            {run.repository_reserved && onRelease && (
++              <Button type="button" variant="ghost" size="sm" loading={busy} onClick={onRelease}>
++                Release editing access
++              </Button>
++            )}
++          </div>
++          {run.repository_reserved && (
++            <p className="text-muted-foreground">
++              Stop editing before you release access. Factory keeps this checkout for later review.
++            </p>
++          )}
 +        </div>
 +      )}
 +      {!run.error && latestReview && (
@@ -3210,10 +3243,10 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..b52c0e1
+index 0000000..e2717cd
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,635 @@
+@@ -0,0 +1,687 @@
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -3268,11 +3301,12 @@ index 0000000..b52c0e1
 +    ...(project.model_accounts?.length
 +      ? { model_accounts: project.model_accounts }
 +      : { model_account: project.model_account ?? null }),
-+    tasks: project.tasks.map(({ key, title, description, depends }) => ({
++    tasks: project.tasks.map(({ key, title, description, depends, write_paths }) => ({
 +      key,
 +      title,
 +      description,
 +      depends,
++      write_paths,
 +      editorId: key,
 +    })),
 +  };
@@ -3374,6 +3408,29 @@ index 0000000..b52c0e1
 +        </dd>
 +      </div>
 +    </dl>
++  );
++}
++
++function EditPathsField({ paths, disabled, onChange }: {
++  paths?: string[];
++  disabled: boolean;
++  onChange: (paths: string[]) => void;
++}) {
++  return (
++    <label className="block space-y-1">
++      <span className="text-sm font-medium">Files and folders to edit</span>
++      <Textarea
++        rows={2}
++        maxLength={6500}
++        placeholder={"web/src/\nfactory/engine.py"}
++        defaultValue={paths?.join("\n")}
++        disabled={disabled}
++        onChange={(event) => onChange(event.target.value.split("\n").map((path) => path.trim()).filter(Boolean))}
++      />
++      <span className="text-sm text-muted-foreground">
++        One repository path per line. Leave blank to reserve the whole repository.
++      </span>
++    </label>
 +  );
 +}
 +
@@ -3626,6 +3683,24 @@ index 0000000..b52c0e1
 +        </label>
 +      )}
 +
++      {singlePullRequest && (
++        <EditPathsField
++          paths={singleTask?.write_paths}
++          disabled={disabled}
++          onChange={(write_paths) => {
++            if (singleTask) updateTask(singleTask.editorId, { write_paths });
++            else if (write_paths.length) update("tasks", [{
++              editorId: "implementation",
++              key: demo ? "totals" : "implementation",
++              title: plan.title,
++              description: plan.goal,
++              depends: [],
++              write_paths,
++            }]);
++          }}
++        />
++      )}
++
 +      {!singlePullRequest && (
 +        <TaskSection
 +          className="border-border border-t pt-3"
@@ -3681,6 +3756,11 @@ index 0000000..b52c0e1
 +                    onChange={(event) => updateTask(task.editorId, { key: event.target.value })}
 +                  />
 +                </label>
++                <EditPathsField
++                  paths={task.write_paths}
++                  disabled={disabled}
++                  onChange={(write_paths) => updateTask(task.editorId, { write_paths })}
++                />
 +                {demo && (
 +                  <p className="text-sm text-muted-foreground">
 +                    Fixture keys are totals, names, and tags.
@@ -3838,6 +3918,11 @@ index 0000000..b52c0e1
 +                    {task.title}
 +                  </summary>
 +                  <p className="mt-1 whitespace-pre-wrap break-words">{task.description}</p>
++                  {task.write_paths?.length ? (
++                    <p className="mt-1 break-words text-sm text-muted-foreground">
++                      Editing {task.write_paths.join(", ")}
++                    </p>
++                  ) : null}
 +                </details>
 +              ) : (
 +                task.title
@@ -4050,10 +4135,10 @@ index 0000000..28f4724
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..136fbc1
+index 0000000..cca3915
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,834 @@
+@@ -0,0 +1,904 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -4081,6 +4166,7 @@ index 0000000..136fbc1
 +} from "./FactoryCollaborationPanel";
 +import { FactoryStandaloneControls, type RenewalDraft } from "./FactoryStandaloneControls";
 +import { PlanSummary } from "./FactoryPlanEditor";
++import { FactoryClaims, factoryClaimsPath, type ClaimProject, type PathClaim } from "./FactoryClaims";
 +import { FactoryRunStatus, factoryRunLabel, isActiveRun, useFactoryDraftIssue } from "./FactoryChatRuns";
 +import {
 +  draftMatchesRun,
@@ -4111,6 +4197,8 @@ index 0000000..136fbc1
 +interface BoardData {
 +  backend: "demo" | "live";
 +  projects: Project[];
++  repository_writers?: { run_id: string | null; kind: "builder" | "takeover" | "board_claim"; paths: string[] }[];
++  repository_releases?: { id: number; run_id: string; created_at: string; kept_paths: string[] }[];
 +  source_chats?: string[];
 +  source_chat_info?: Record<string, { title: string; project_id: string | null; project_name: string | null; orbit: boolean }>;
 +  denied?: string;
@@ -4250,6 +4338,8 @@ index 0000000..136fbc1
 +  const runId = factoryTargetId(params, "run");
 +  const explicit = projectId !== undefined || runId !== undefined;
 +  const view = params.get("view") ?? (explicit ? "projects" : "overview");
++  const viewClaims = board && view === "claims";
++  const claimsProjectId = viewClaims ? params.get("claimsProject") : null;
 +  const canFilterRuns = !board && !explicit && (view === "overview" || view === "runs");
 +  const runFilter = canFilterRuns ? filterText : "";
 +  const sessions = useQuery({
@@ -4323,10 +4413,16 @@ index 0000000..136fbc1
 +  const projects = snapshot.data?.projects ?? [];
 +  const omnigentProjects = useProjects();
 +  const chatInfo = snapshot.isError ? undefined : snapshot.data?.source_chat_info;
++  function claimProject(project: Project): ClaimProject {
++    const source = project.source_session ? chatInfo?.[project.source_session] : undefined;
++    const projectId = source?.project_id;
++    const name = omnigentProjects.data?.find(({ id }) => id === projectId)?.name ?? source?.project_name;
++    return projectId && name
++      ? { id: projectId, title: name }
++      : { id: "ungrouped", title: "Ungrouped" };
++  }
 +  function projectName(project: Project) {
-+    const source = project.source_session && chatInfo?.[project.source_session];
-+    return source && ((source.project_id && omnigentProjects.data?.find(({ id }) => id === source.project_id)?.name)
-+      || source.project_name) || "Ungrouped";
++    return claimProject(project).title;
 +  }
 +  const groups = new Map<string, Project[]>();
 +  for (const project of projects) {
@@ -4440,6 +4536,48 @@ index 0000000..136fbc1
 +  const runs = projects.flatMap((project) =>
 +    project.tasks.flatMap((task) => (task.run ? [{ project, task, run: task.run }] : [])),
 +  );
++  const writers = snapshot.isError ? [] : snapshot.data?.repository_writers ?? [];
++  const claims: PathClaim[] = [];
++  const workspaceClaimProject = { id: "workspace", title: "Workspace" };
++  const byRun = new Map(runs.map((entry) => [entry.run.id, entry]));
++  if (viewClaims) {
++    for (const writer of writers) {
++      const entry = writer.run_id ? byRun.get(writer.run_id) : undefined;
++      claims.push({
++        id: writer.run_id ?? "board-claim",
++        project: entry ? claimProject(entry.project) : workspaceClaimProject,
++        title: entry?.run.title ?? "Board builder",
++        href: entry ? projectPath(entry.project, entry.run) : undefined,
++        paths: writer.paths,
++        status: entry?.run.worker_fence ? "Cleanup pending" : writer.kind === "takeover" ? "Handed back" : "Editing",
++        narrowed: entry?.run.repository_narrowed,
++      });
++    }
++    for (const { project, run } of runs) {
++      if (run.repository_wait) claims.push({
++        id: run.id, project: claimProject(project), title: run.title,
++        href: projectPath(project, run), paths: run.repository_blocked_paths ?? ["."], status: "Waiting",
++      });
++    }
++  }
++  const claimReleases = viewClaims ? (snapshot.data?.repository_releases ?? []).flatMap((event) => {
++    const entry = byRun.get(event.run_id);
++    return entry ? [{
++      id: event.id, project: claimProject(entry.project), title: entry.run.title,
++      href: projectPath(entry.project, entry.run), at: event.created_at, kept: event.kept_paths,
++    }] : [];
++  }) : [];
++  const selectedClaimsProject = claimsProjectId ? (
++    omnigentProjects.data?.find(({ id }) => id === claimsProjectId) ??
++    claims.find(({ project }) => project.id === claimsProjectId)?.project ??
++    claimReleases.find(({ project }) => project.id === claimsProjectId)?.project
++  ) : undefined;
++  const claimScope = claimsProjectId ? {
++    id: claimsProjectId,
++    title: selectedClaimsProject && "name" in selectedClaimsProject
++      ? selectedClaimsProject.name
++      : selectedClaimsProject?.title ?? (claimsProjectId === "ungrouped" ? "Ungrouped" : "Selected project"),
++  } : undefined;
 +  function sourceTitle(source: string | undefined) {
 +    return source ? chatInfo?.[source]?.title?.trim() || recent.find((s) => s.id === source)?.title?.trim() : undefined;
 +  }
@@ -4556,7 +4694,7 @@ index 0000000..136fbc1
 +      data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
 +      className="h-full min-h-0 w-full min-w-0 overflow-y-auto bg-background pt-16 text-foreground md:pt-14"
 +    >
-+      <div className="mx-auto max-w-4xl space-y-5 px-4 pb-12 [overflow-wrap:anywhere] md:px-8">
++      <div className={`mx-auto space-y-5 px-4 pb-12 [overflow-wrap:anywhere] md:px-8 ${viewClaims ? "max-w-6xl" : "max-w-4xl"}`}>
 +        <header className="flex flex-wrap items-center justify-between gap-3">
 +          <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
 +          {!board && (
@@ -4572,14 +4710,15 @@ index 0000000..136fbc1
 +        {suspension && retryStatus}
 +        {board && !suspension && (
 +          <nav aria-label="Factory views" className="flex flex-wrap gap-1">
-+            {["overview", "projects", "runs", "queue", "replay", "health"].map((name) => (
++            {["overview", "projects", "claims", "runs", "queue", "replay", "health"].map((name) => (
 +              <Button
 +                key={name}
 +                size="sm"
 +                className="min-h-10 capitalize"
 +                variant={view === name ? "secondary" : "ghost"}
++                aria-current={view === name ? "page" : undefined}
 +                onClick={() => {
-+                  const next = new URLSearchParams(params);
++                  const next = name === "claims" || viewClaims ? new URLSearchParams() : new URLSearchParams(params);
 +                  next.set("view", name);
 +                  setParams(next);
 +                }}
@@ -4588,6 +4727,14 @@ index 0000000..136fbc1
 +              </Button>
 +            ))}
 +          </nav>
++        )}
++        {viewClaims && !snapshot.isPending && (
++          <FactoryClaims
++            claims={claims}
++            releases={claimReleases}
++            project={claimScope}
++            onProjectChange={(id) => setParams(id ? { view: "claims", claimsProject: id } : { view: "claims" })}
++          />
 +        )}
 +        {snapshot.isPending && <p role="status">Loading Factory…</p>}
 +        {error && !suspension && <p role="alert">{error.message}</p>}
@@ -4639,7 +4786,14 @@ index 0000000..136fbc1
 +          <section className="space-y-2 rounded-lg border p-4">
 +            <PlanSummary project={selected} />
 +            <p className="text-sm text-muted-foreground">{projectName(selected)} · {selected.status}</p>
-+            {sourceLink(selected, run ?? undefined)}
++            <div className="flex flex-wrap items-center gap-4">
++              {sourceLink(selected, run ?? undefined)}
++              {board && (
++                <Link to={factoryClaimsPath(claimProject(selected).id)} className="inline-flex min-h-9 items-center text-sm underline">
++                  Project claims
++                </Link>
++              )}
++            </div>
 +            {board && !selected.source_session && (
 +              <FactoryStandaloneControls key={`${selected.id}:${selected.revision}:${selected.status}`}
 +                project={selected} demo={snapshot.data?.backend === "demo"}
@@ -4685,6 +4839,7 @@ index 0000000..136fbc1
 +                {enriched?.events.slice(-6).map((event, i) => (
 +                  <p className="text-sm text-muted-foreground" key={i}>
 +                    {event.message}
++                    {!!event.data?.kept_paths?.length && " · Kept " + event.data.kept_paths.join(", ")}
 +                  </p>
 +                ))}
 +              </div>
@@ -4890,10 +5045,10 @@ index 0000000..136fbc1
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..fadca73
+index 0000000..f4e6580
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,318 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -4902,6 +5057,7 @@ index 0000000..fadca73
 +  title: string;
 +  description: string;
 +  depends: string[];
++  write_paths?: string[];
 +}
 +
 +export interface TaskIntake {
@@ -4947,6 +5103,8 @@ index 0000000..fadca73
 +    round?: number;
 +    attempt?: number;
 +    workspace_sha?: string | null;
++    previous_paths?: string[];
++    kept_paths?: string[];
 +    workspace?: string;
 +    question?: string;
 +    question_id?: string;
@@ -4979,6 +5137,11 @@ index 0000000..fadca73
 +  candidate_sha?: string | null;
 +  error?: string | null;
 +  worker_fence?: string | null;
++  write_paths?: string[];
++  repository_wait?: boolean;
++  repository_narrowed?: boolean;
++  repository_blocked_paths?: string[];
++  repository_reserved?: boolean;
 +  session_url?: string | null;
 +  review_session_id?: string | null;
 +  publish_review?: PublishReview | null;
@@ -5081,6 +5244,7 @@ index 0000000..fadca73
 +  | { action: "intake"; project_id: string; intake: TaskIntake }
 +  | { action: "pause" | "resume" | "cancel_queue"; project_id: string }
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
++  | { action: "release"; project_id: string; run_id: string; attempt: number }
 +  | { action: "publish_as_user"; project_id: string; run_id: string; candidate_sha: string }
 +  | { action: "renew"; project_id: string; minutes: number }
 +  | {
@@ -5838,10 +6002,10 @@ index 0000000..eccd84c
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..dbfee27
+index 0000000..de6285d
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,343 @@
 +import { useState, type Dispatch, type SetStateAction } from "react";
 +import { useMutation } from "@tanstack/react-query";
 +import { Button } from "@/components/ui/button";
@@ -5863,6 +6027,7 @@ index 0000000..dbfee27
 +  | "cancel"
 +  | "retry"
 +  | "reverify"
++  | "release"
 +  | "sync"
 +  | "merge";
 +const labels: Record<Action, string> = {
@@ -5875,6 +6040,7 @@ index 0000000..dbfee27
 +  cancel: "Cancel run",
 +  retry: "Retry run",
 +  reverify: "Verify edited workspace",
++  release: "Release editing access",
 +  sync: "Sync GitHub",
 +  merge: "Demo merge",
 +};
@@ -5884,6 +6050,7 @@ index 0000000..dbfee27
 +  cancel: "Stop this run attempt.",
 +  retry: "Start a new attempt of this task under the approved project.",
 +  reverify: "Submit the retained workspace for independent verification.",
++  release: "Stop editing before releasing access. Factory keeps the checkout for later review.",
 +  merge: "Merge the verified draft into the local fixture branch.",
 +};
 +
@@ -5896,6 +6063,7 @@ index 0000000..dbfee27
 +  const actions: Action[] = [];
 +  if (run.state === "draft" && run.pr) actions.push(demo ? "merge" : "sync");
 +  if (run.state === "awaiting_ci" && run.pr && !demo) actions.push("sync");
++  if (run.repository_reserved && !run.worker_fence) actions.push("release");
 +  if (project.status === "complete" || run.worker_fence) return actions;
 +  if (
 +    ["queued", "build", "verify", "review", "needs_you"].includes(run.state)
@@ -5910,7 +6078,7 @@ index 0000000..dbfee27
 +  );
 +  if (
 +    ["needs_you", "taken_over", "cancelled"].includes(run.state) &&
-+    account?.kind !== "account_pause"
++    account?.kind !== "account_pause" && !run.repository_reserved
 +  ) {
 +    actions.push("retry");
 +  }
@@ -5995,7 +6163,7 @@ index 0000000..dbfee27
 +          );
 +        }
 +        return boardRequest(
-+          { operation: "runAction", id: run.id, body: { action } },
++          { operation: "runAction", id: run.id, body: action === "release" ? { action, attempt: run.attempt ?? 0 } : { action } },
 +          signal,
 +        );
 +      }
@@ -7168,10 +7336,10 @@ index 7dcfe9f..057c53e 100644
          runner_body["agent_revision"] = agent_revision
 diff --git a/omnigent/tools/factory_orbit.py b/omnigent/tools/factory_orbit.py
 new file mode 100644
-index 0000000..65a6c25
+index 0000000..35bb3e3
 --- /dev/null
 +++ b/omnigent/tools/factory_orbit.py
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,173 @@
 +"""Orbit's session-bound plan tool for Omnigent runners."""
 +
 +import json
@@ -7290,6 +7458,12 @@ index 0000000..65a6c25
 +                                    "title": {"type": "string"},
 +                                    "description": {"type": "string"},
 +                                    "depends": {"type": "array", "items": {"type": "string"}},
++                                    "write_paths": {
++                                        "type": "array",
++                                        "maxItems": 16,
++                                        "items": {"type": "string"},
++                                        "description": "Repository-relative files and directories this task will edit.",
++                                    },
 +                                },
 +                            },
 +                        },
@@ -9868,3 +10042,240 @@ index 0000000..9339395
 +    </article>
 +  );
 +}
+diff --git a/web/src/components/factory/FactoryClaims.tsx b/web/src/components/factory/FactoryClaims.tsx
+new file mode 100644
+index 0000000..1df5169
+--- /dev/null
++++ b/web/src/components/factory/FactoryClaims.tsx
+@@ -0,0 +1,179 @@
++import { ArrowUpRightIcon, FolderIcon } from "lucide-react";
++import {
++  Select,
++  SelectContent,
++  SelectItem,
++  SelectTrigger,
++  SelectValue,
++} from "@/components/ui/select";
++import { Link } from "@/lib/routing";
++
++export type ClaimProject = { id: string; title: string };
++
++export type PathClaim = {
++  id: string;
++  project: ClaimProject;
++  title: string;
++  href?: string;
++  paths: string[];
++  status: "Editing" | "Handed back" | "Waiting" | "Cleanup pending";
++  narrowed?: boolean;
++};
++
++export type ClaimRelease = {
++  id: number;
++  project: ClaimProject;
++  title: string;
++  href: string;
++  at: string;
++  kept: string[];
++};
++
++export function factoryClaimsPath(project?: string) {
++  const params = new URLSearchParams({ view: "claims" });
++  if (project) params.set("claimsProject", project);
++  return "/extensions/jomak.factory-board/home?" + params;
++}
++
++const rowGrid = "grid gap-x-4 gap-y-2 px-4 @min-[36rem]:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)_8rem]";
++const statusTone: Record<PathClaim["status"], string> = {
++  Editing: "bg-emerald-600 dark:bg-emerald-400",
++  "Handed back": "bg-amber-600 dark:bg-amber-400",
++  Waiting: "border border-current text-muted-foreground",
++  "Cleanup pending": "bg-amber-600 dark:bg-amber-400",
++};
++
++function ClaimPaths({ paths }: { paths: string[] }) {
++  return (
++    <ul aria-label="Paths" className="flex min-w-0 flex-wrap gap-x-2 gap-y-1">
++      {paths.map((path) => (
++        <li key={path} className="min-w-0">
++          <code className="block max-w-full rounded bg-muted/65 px-1.5 py-0.5 text-xs leading-4 [overflow-wrap:anywhere]">
++            {path === "." ? "Whole repository" : path}
++          </code>
++        </li>
++      ))}
++    </ul>
++  );
++}
++
++export function FactoryClaims({ claims, releases, project, onProjectChange }: {
++  claims: PathClaim[];
++  releases: ClaimRelease[];
++  project?: ClaimProject;
++  onProjectChange: (id?: string) => void;
++}) {
++  const groups = new Map<string, { project: ClaimProject; claims: PathClaim[] }>();
++  for (const claim of claims) {
++    const group = groups.get(claim.project.id);
++    if (group) group.claims.push(claim);
++    else groups.set(claim.project.id, { project: claim.project, claims: [claim] });
++  }
++  const options = new Map([...groups].map(([id, group]) => [id, group.project]));
++  for (const release of releases) options.set(release.project.id, release.project);
++  if (project) options.set(project.id, project);
++
++  const visible = [...groups.values()]
++    .filter((group) => !project || group.project.id === project.id)
++    .sort((a, b) => a.project.title.localeCompare(b.project.title));
++  const activity = releases.filter((release) => !project || release.project.id === project.id);
++  const waiting = visible.flatMap((group) => group.claims).filter((claim) => claim.status === "Waiting").length;
++  const held = visible.reduce((count, group) => count + group.claims.length, 0) - waiting;
++
++  return (
++    <section aria-label="Edit claims" className="@container space-y-6">
++      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
++        <div className="space-y-1">
++          <h2 className="text-2xl font-medium">Edit claims</h2>
++          <p className="text-sm leading-5 text-muted-foreground">See which paths runs hold and what is waiting for access</p>
++        </div>
++        <p className="inline-flex items-center gap-2 text-xs text-muted-foreground">
++          <span className="size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" aria-hidden="true" />
++          Updates every 5s
++        </p>
++      </header>
++
++      <div className="flex min-h-9 flex-wrap items-center justify-between gap-3">
++        <Select value={project?.id ?? "all"} onValueChange={(value) => onProjectChange(value === "all" ? undefined : value)}>
++          <SelectTrigger aria-label="Filter claims by project" className="h-9 w-[min(100%,14rem)]">
++            <SelectValue />
++          </SelectTrigger>
++          <SelectContent>
++            <SelectItem value="all">All projects</SelectItem>
++            {[...options.values()].sort((a, b) => a.title.localeCompare(b.title)).map((option) => (
++              <SelectItem key={option.id} value={option.id}>{option.title}</SelectItem>
++            ))}
++          </SelectContent>
++        </Select>
++        <p className="text-sm tabular-nums text-muted-foreground" role="status">
++          <span className="font-medium text-foreground">{held}</span> held
++          {" · "}
++          <span className="font-medium text-foreground">{waiting}</span> waiting
++        </p>
++      </div>
++
++      <div className="space-y-4">
++        {visible.map((group) => (
++          <section key={group.project.id} aria-label={group.project.title} className="rounded-xl border border-border bg-card/30">
++            <h3 className="flex items-center gap-2 border-b border-border bg-muted/25 px-4 py-3 text-sm font-medium">
++              <FolderIcon size={16} strokeWidth={1.5} className="shrink-0 text-muted-foreground" aria-hidden="true" />
++              {group.project.title}
++            </h3>
++            <div aria-hidden="true" className={rowGrid + " hidden border-b border-border py-2 text-xs text-muted-foreground @min-[36rem]:grid"}>
++              <span>Task</span><span>Paths</span><span>Status</span>
++            </div>
++            <ul className="divide-y divide-border">
++              {group.claims.map((claim) => (
++                <li key={claim.id} className={rowGrid + " items-start py-3 text-sm"}>
++                  {claim.href ? (
++                    <Link to={claim.href} className="group inline-flex min-w-0 items-baseline gap-1.5 rounded-sm font-medium hover:underline focus-visible:outline-2 focus-visible:outline-ring">
++                      <span className="min-w-0 [overflow-wrap:anywhere]">{claim.title}</span>
++                      <ArrowUpRightIcon size={14} strokeWidth={1.5} className="shrink-0 self-center text-muted-foreground" aria-hidden="true" />
++                    </Link>
++                  ) : <span className="font-medium">{claim.title}</span>}
++                  <ClaimPaths paths={claim.paths} />
++                  <div className="space-y-0.5">
++                    <span className="inline-flex items-center gap-2">
++                      <span className={"size-2 shrink-0 rounded-full " + statusTone[claim.status]} aria-hidden="true" />
++                      {claim.status}
++                    </span>
++                    {claim.narrowed && <p className="pl-4 text-xs text-muted-foreground">Scope narrowed</p>}
++                  </div>
++                </li>
++              ))}
++            </ul>
++          </section>
++        ))}
++        {visible.length === 0 && (
++          <p className="rounded-xl border border-border px-4 py-8 text-sm text-muted-foreground">
++            {project ? "No paths held or waiting in this project" : "No paths held or waiting"}
++          </p>
++        )}
++      </div>
++
++      {activity.length > 0 && (
++        <details className="border-t border-border pt-4">
++          <summary className="w-fit cursor-pointer rounded-sm text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring">
++            Recent releases <span className="ml-1 tabular-nums text-muted-foreground">{activity.length}</span>
++          </summary>
++          <ol className="mt-2 divide-y divide-border">
++            {activity.map((release) => (
++              <li key={release.id} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-3 text-sm">
++                <div className="min-w-0">
++                  <Link to={release.href} className="font-medium hover:underline">{release.title}</Link>
++                  <p className="text-xs text-muted-foreground">{release.project.title}</p>
++                </div>
++                <time className="text-xs tabular-nums text-muted-foreground" dateTime={release.at}>
++                  {new Date(release.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
++                </time>
++                <p className="w-full text-sm text-muted-foreground">
++                  {release.kept.length ? "Released unused paths · Kept " + release.kept.join(", ") : "Released editing access"}
++                </p>
++              </li>
++            ))}
++          </ol>
++        </details>
++      )}
++    </section>
++  );
++}
+diff --git a/web/src/projectHome/ProjectHomeHeader.tsx b/web/src/projectHome/ProjectHomeHeader.tsx
+index 6118494..094452a 100644
+--- a/web/src/projectHome/ProjectHomeHeader.tsx
++++ b/web/src/projectHome/ProjectHomeHeader.tsx
+@@ -2,6 +2,7 @@ import {
+   BellIcon,
+   BellOffIcon,
+   Columns3Icon,
++  FileLock2Icon,
+   MessageCirclePlusIcon,
+   MoreHorizontalIcon,
+   PencilIcon,
+@@ -28,7 +29,9 @@ import {
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import { useProjectConfig, useProjects } from "@/hooks/useConversations";
+ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+-import { useNavigate } from "@/lib/routing";
++import { Link, useNavigate } from "@/lib/routing";
++import { useExtensions } from "@/extensions/ExtensionProvider";
++import { factoryClaimsPath } from "@/components/factory/FactoryClaims";
+ import { useServerInfo } from "@/lib/CapabilitiesContext";
+ import { cn } from "@/lib/utils";
+ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
+@@ -118,6 +121,13 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
+ export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
+   const isMobile = useIsMobileViewport();
+   const { projectId, pending, error, canEdit, canCreateSession } = useFactoryProject(projectName);
++  const claimsAvailable = useExtensions().some((extension) =>
++    extension.id === "jomak.factory-board" && extension.distribution === "omnigent-factory-board" &&
++    extension.version === "0.1.0" && extension.status === "enabled" && extension.pages.some((page) => page.route === "home"),
++  );
++  const projects = useProjects({ enabled: claimsAvailable });
++  const claimsProjectId = claimsAvailable ? projects.data?.find(({ name }) => name === projectName)?.id : undefined;
++
+   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
+   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
+   if (pending || error) searchLabel = "Search project";
+@@ -138,6 +148,14 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string
+   return (
+     <>
+       <ProjectBoardSearch label={searchLabel} />
++      {claimsProjectId && (
++        <Button asChild variant="ghost" size="sm">
++          <Link to={factoryClaimsPath(claimsProjectId)} aria-label="Project claims">
++            <FileLock2Icon size={16} strokeWidth={1.5} aria-hidden="true" />
++            <span className="hidden sm:inline">Claims</span>
++          </Link>
++        </Button>
++      )}
+       {createAction}
+       {isMobile && <ProjectHomeActions projectName={projectName} />}
+     </>

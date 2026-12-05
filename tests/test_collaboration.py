@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from time import time
 from unittest.mock import patch
 
 from factory import demo
@@ -97,6 +98,42 @@ class CollaborationTest(unittest.TestCase):
         reopened = self.act("release", replacement["actor"], task_id=task["id"],
                             fence=replacement["fence"])["task"]
         self.assertEqual(reopened["state"], "ready")
+
+    def test_builder_claims_reserve_the_repository_across_chats_and_managed_runs(self):
+        self.now = time()
+
+        def builder_task(title, actor):
+            task = self.create(title)
+            claim = self.claim(task, actor)
+            return self.handoff(task, actor, claim, "ready", [
+                {"kind": "reproduction", "reference": "A fixture reproduces the failure"},
+            ])
+
+        first = builder_task("First change", "investigator-a")
+        claim = self.claim(first, "builder-a")
+        self.scope = "source-chat-b"
+        second = builder_task("Second change", "investigator-b")
+        with self.assertRaisesRegex(Conflict, "holds the repository"):
+            self.claim(second, "builder-b")
+
+        project = self.controller.create({
+            "title": "Managed change", "goal": "Preserve order totals", "mode": "pr",
+        }, "source-chat-b")
+        self.controller.project_action(project["id"], "approve", project["revision"])
+        waiting = self.controller.state()["projects"][0]["tasks"][0]["run"]
+        self.assertTrue(waiting["repository_wait"])
+        self.assertFalse(self.controller.step())
+
+        self.scope = "source-chat-a"
+        self.act("release", "builder-a", task_id=first["id"], fence=claim["fence"])
+        self.assertTrue(self.controller.step())
+        self.controller.run_action(waiting["id"], "takeover")
+        self.assertTrue(self.controller.step())
+        self.scope = "source-chat-b"
+        with self.assertRaisesRegex(Conflict, "holds the repository"):
+            self.claim(second, "builder-b")
+        self.controller.run_action(waiting["id"], "release", attempt=waiting["attempt"])
+        self.assertEqual(self.claim(second, "builder-b")["actor"], "builder-b")
 
     def test_git_evidence_handoff_different_actors_and_dependency(self):
         task = self.create()

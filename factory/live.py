@@ -855,7 +855,12 @@ class FactoryLive:
     @contextmanager
     def verification_slot(self, task, check_names, *, preferred=None):
         checks = self.verifier_checks_for(task, check_names)
-        eligible = self.remote_verifier and all(check["name"] in self.remote_verifier.check_names for check in checks)
+        remote = self.remote_verifier
+        eligible = remote and all(
+            check["name"] in remote.check_names
+            and (not check.get("required_output_lines") or remote.output_line_receipts_available)
+            for check in checks
+        )
         if preferred == "oracle" and not eligible:
             raise RuntimeError("The approved Oracle verifier for this receipt is unavailable")
         if preferred == "oracle":

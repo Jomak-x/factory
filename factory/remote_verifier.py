@@ -41,6 +41,7 @@ class RemoteVerifier:
         if not isinstance(names, list) or not names or any(not isinstance(x, str) or not x for x in names):
             raise ValueError("Remote verifier needs at least one explicit check name")
         self.check_names = frozenset(names)
+        self.output_line_receipts_available = True
         self.image = pinned_image(config["image"])
         self.memory = config["memory_mib"]
         if type(self.memory) is not int or not 256 <= self.memory <= 8192:
@@ -91,7 +92,11 @@ class RemoteVerifier:
             raise RuntimeError("Oracle verifier returned a mismatched receipt")
         if answer["status"] == "memory_limit":
             raise RuntimeError("Oracle verifier reached its configured memory limit")
-        if output_lines is not None and "matched_output_lines" in answer:
+        if output_lines is not None:
+            if "matched_output_lines" not in answer:
+                # Older workers only return a bounded tail, which can start mid-line.
+                self.output_line_receipts_available = False
+                raise CapacityWait("Oracle verifier lacks streamed output receipts. Waiting for local verification.")
             matched = answer["matched_output_lines"]
             if not isinstance(matched, list) or any(line not in output_lines.lines.values() for line in matched):
                 raise RuntimeError("Oracle verifier returned a mismatched output receipt")

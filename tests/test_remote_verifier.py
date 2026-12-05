@@ -20,7 +20,7 @@ class RemoteVerifierTests(TestCase):
         free = 1500
         live.capacity = Capacity({"headroom_mib": 400, "pool_mib": 1000,
                                   "model_mib": 800, "verifier_mib": 400}, lambda: free)
-        live.remote_verifier = SimpleNamespace(check_names={"Python checks"})
+        live.remote_verifier = SimpleNamespace(check_names={"Python checks"}, output_line_receipts_available=True)
         task = {"key": "fixture"}
         with live.verification_slot(task, ["Python checks"]) as worker:
             self.assertEqual(worker, "local")
@@ -42,10 +42,12 @@ class RemoteVerifierTests(TestCase):
             state = root / "remote"
             state.mkdir()
             image = "sha256:" + "a" * 64
-            check = {"name": "Python checks", "command": ["python3", "/opt/check.py"]}
+            check = {"name": "Python checks", "command": ["python3", "/opt/check.py"],
+                     "required_output_lines": ["Verified"]}
             remote = RemoteVerifier({"host": "worker@host.example", "identity_file": "/private/key",
                                      "known_hosts": "/private/hosts", "image": image,
-                                     "check_names": [check["name"]], "memory_mib": 1024}, lambda pin: pin)
+                                     "check_names": [check["name"], "Lint"], "memory_mib": 1024}, lambda pin: pin)
+            legacy_worker = False
 
             def exchange(command, seconds, interrupted, stdin=None, *, verifier=False, output_lines=None):
                 if verifier:
@@ -62,7 +64,10 @@ class RemoteVerifierTests(TestCase):
                 self.assertEqual(list(source.iterdir()), [snapshot])
                 wire = capture([sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
                                seconds, interrupted, stdin)
-                return json.dumps(verify_request(BytesIO(wire), "fixture-podman", image, state))
+                answer = verify_request(BytesIO(wire), "fixture-podman", image, state)
+                if legacy_worker:
+                    answer.pop("matched_output_lines", None)
+                return json.dumps(answer)
 
             with patch("factory.remote_verifier.capture", side_effect=exchange), patch(
                 "factory.remote_verifier.subprocess.run", return_value=SimpleNamespace(returncode=0)
@@ -78,6 +83,28 @@ class RemoteVerifierTests(TestCase):
                 with patch("factory.remote_verifier.available_memory", return_value=1024):
                     with self.assertRaises(CapacityWait):
                         remote.check(snapshot, "b" * 40, check, 10, 128, lambda: False)
+
+                legacy_worker = True
+                live = FactoryLive.__new__(FactoryLive)
+                live.verify_checks = [check, {"name": "Lint"}]
+                live.capacity = Capacity({"headroom_mib": 400, "pool_mib": 1000,
+                                          "model_mib": 800, "verifier_mib": 400}, lambda: 1500)
+                live.remote_verifier = remote
+                task = {"key": "fixture"}
+                with live.capacity.slot("model"):
+                    with live.verification_slot(task, [check["name"]]) as worker:
+                        self.assertEqual(worker, "oracle")
+                        with self.assertRaisesRegex(CapacityWait, "lacks streamed output receipts"):
+                            remote.check(snapshot, "b" * 40, check, 10, 128, lambda: False,
+                                         output_lines=RequiredOutputLines(["Verified"]))
+                    with self.assertRaises(CapacityWait), live.verification_slot(task, [check["name"]]):
+                        self.fail("A required-output check returned to the incompatible Oracle worker")
+                    with live.verification_slot(task, ["Lint"]) as worker:
+                        self.assertEqual(worker, "oracle")
+                        self.assertEqual(remote.check(snapshot, "b" * 40, check, 10, 128, lambda: False),
+                                         (0, "tests passed"))
+                with live.verification_slot(task, [check["name"]]) as worker:
+                    self.assertEqual(worker, "local")
 
             with patch("factory.remote_verifier.capture", return_value=json.dumps(
                 {"status": "finished", "commit": "c" * 40, "code": 0, "output": "stale"}

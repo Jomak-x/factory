@@ -121,6 +121,8 @@ For verification overflow, configure `live.remote_verifier` with `host` (`userna
 
 Run `python -m factory.remote_verifier --state /path/to/private-state --image sha256:…` as the forced command on a dedicated unprivileged SSH account with rootless Podman. Restrict the SSH key and network ingress to the controller, and preload the digest-pinned image that implements the named checks. Give the worker no model or GitHub credentials. It accepts one bounded snapshot at a time and runs it with the network disabled. Verify the same fixture checks on the remote architecture before enabling that image for new approvals.
 
+Checks with required output lines need a remote worker that returns matches from the full stream. If an older worker returns a tail-only receipt, affected verification waits for local capacity. Upgrade the remote worker and restart the Factory controller to restore overflow for those checks.
+
 ## Back up and restore
 
 Back up the complete data directory when the controller is stopped. The helper holds the controller lock and checks SQLite and Git integrity before archiving. Store the private archive separately. Back up the operator config and secrets using the account's secure secret backup mechanism. Keep private keys out of the Factory data directory.

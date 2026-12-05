@@ -47,6 +47,13 @@ jobs:
             args+=(--report-only)
           else
             python -m pip install uv==0.13.4
+            repair_ref=refs/heads/automation/omnigent-overlay-repair
+            git_auth=(git -c credential.helper= -c 'credential.helper=!gh auth git-credential')
+            repair="$("${git_auth[@]}" ls-remote --heads origin "$repair_ref")"
+            if [ -n "$repair" ]; then
+              "${git_auth[@]}" fetch --no-tags --depth=1 origin "$repair_ref"
+              args+=(--repair-commit "$(git rev-parse FETCH_HEAD)")
+            fi
           fi
           python -m deploy.upstream.upkeep scan --report "$RUNNER_TEMP/upstream/report.json" "${args[@]}"
       - name: Record the candidate patch before running checks
@@ -106,7 +113,7 @@ jobs:
           retention-days: 15
 
   publish:
-    if: needs.check.outputs.publish == 'true'
+    if: needs.check.outputs.publish == 'true' && vars.FACTORY_PRIVATE_DELIVERY != 'true'
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 10

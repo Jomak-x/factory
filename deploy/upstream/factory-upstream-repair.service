@@ -1,0 +1,12 @@
+[Unit]
+Description=Hand verified Omnigent overlay conflicts to the Factory repair Automation
+ConditionPathExists=%h/.local/share/factory-release/current/factory/deploy/upstream/repair_dispatch.py
+ConditionPathExists=%h/.config/factory/inbox-watch/private-delivery-enabled
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/factory-release/current/venv/bin/python -B -m deploy.upstream.deliver
+WorkingDirectory=%h/.local/share/factory-release/current/factory
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=60min

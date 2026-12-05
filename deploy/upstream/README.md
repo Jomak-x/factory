@@ -12,7 +12,7 @@ For private delivery, the weekly workflow verifies the candidate with read-only 
 
 With private delivery disabled, use a repo-scoped GitHub App installation token or a fine-grained token for `FACTORY_UPSTREAM_PR_TOKEN` if automated PR checks need to start immediately. The default Actions token can also publish if the repository allows Actions to create pull requests. GitHub then requests workflow approval on its PRs. [GitHub token behavior](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs)
 
-Set `FACTORY_CI_CLIENT_ID`, `FACTORY_CI_AUDIENCE`, and the private `FACTORY_EVENT_URL` as repository variables. Set `FACTORY_EVENT_SECRET` to match the receiver's private secret file. Dispatch **Factory private delivery** on `main` to test the signed ping before setting `FACTORY_PRIVATE_DELIVERY=true` and enabling VPS publication. Keep the Inbox as a separate user service that can be started on demand. Retire the polling timers only after the private test succeeds.
+Set `FACTORY_CI_CLIENT_ID` and `FACTORY_CI_AUDIENCE` as repository variables. Store the private `FACTORY_EVENT_URL` and the matching `FACTORY_EVENT_SECRET` as repository secrets. Dispatch **Factory private delivery** on `main` to test the signed ping before setting `FACTORY_PRIVATE_DELIVERY=true` and enabling VPS publication. Keep the Inbox as a separate user service that can be started on demand. Retire the polling timers only after the private test succeeds.
 
 ## Enroll the VPS draft relay
 

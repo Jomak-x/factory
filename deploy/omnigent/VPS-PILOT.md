@@ -4,16 +4,15 @@ The VPS pilot uses a disposable, accounts-authenticated Omnigent instance and th
 
 | Component | Pilot setting |
 | --- | --- |
-| VPS | `coding-agent-vps`, Ubuntu 24.04.5 LTS, x86-64 |
-| Capacity at preflight | 10 CPUs, 19,992,704 kB of RAM, 482 GB of disk free |
-| Pilot directory | `/home/ubuntu/factory-pilot-20261201.kk9BhJ`, mode 700 |
+| VPS | Ubuntu 24.04 LTS, x86-64 |
+| Pilot directory | `$HOME/factory-pilot` in these examples, mode 700 |
 | Ports | Omnigent on `127.0.0.1:13010`, Factory on `127.0.0.1:13011` |
 | Omnigent revision | `b4d8705dd968b128a50344d66ca866643fd9ef5b` |
 | Local tools | uv 0.13.9, Node 24.22.3, pnpm 11.15.1, Codex CLI 0.172.0 |
 | Worker runtime | Rootless Docker 29.9.2, Buildx 0.31.0, Unix socket at `run/docker.sock` |
 | Fixture login | `factory-operator`, credential stored in `operator/fixture-login.env` with mode 600 |
 
-The existing VPS host key and SSH authentication were verified through the managed Codex Cloud Tailscale TCP proxy. Source, tools, package caches, and fixture credentials live inside the pilot directory. The fixture launch uses an isolated data directory and retains logs under `log/`.
+Verify the VPS host key and authenticate before connecting. Source, tools, package caches, and fixture credentials live inside the pilot directory. The fixture launch uses an isolated data directory and retains logs under `log/`.
 
 The r3 preview is running on the two loopback ports. Both health endpoints returned 200 after cutover, which preserved the r2 fixture account and run data. The served native chat JavaScript matched the compiled asset containing **Discuss in chat** and **Reverify**. The authenticated r3 smoke passed Plan, single and stacked drafts, bounded Auto, stale board claims, investigator–builder–reviewer handoff, and a pinned read-only swarm.
 
@@ -21,20 +20,20 @@ The rootless VPS passed the standalone smoke with the pinned Goose and verifier 
 
 ## Restart rehearsal preview
 
-The updated build ran beside r3 on VPS loopback ports `13012` (Omnigent) and `13013` (Factory). It uses separate state under `/home/ubuntu/factory-pilot-20261201.kk9BhJ/run/nightly-rehearsal.TqKZJw`. On the VPS, authenticated Chromium sent off a plan at desktop width and opened the verified result at 390 px. A separate stacked Auto job had one verified simulated draft and two queued tasks when its controller was killed. User systemd restarted the test service. The first draft kept its PR number and commit, and all three tasks finished with one stored draft each. The dependent branch used its parent's recovered commit. Both r3 services returned 200 afterward.
+The updated build ran beside r3 on VPS loopback ports `13012` (Omnigent) and `13013` (Factory). It uses a separate rehearsal state directory. On the VPS, authenticated Chromium sent off a plan at desktop width and opened the verified result at 390 px. A separate stacked Auto job had one verified simulated draft and two queued tasks when its controller was killed. User systemd restarted the test service. The first draft kept its PR number and commit, and all three tasks finished with one stored draft each. The dependent branch used its parent's recovered commit. Both r3 services returned 200 afterward.
 
 The idle rehearsal was then updated with the tested checkpoint and renewal UI. The prior build remains available for rollback. Both private previews passed their health checks after the update.
 
 The idle rehearsal also received the reported-token view and updated controller. Its native app assets match the combined Codex and MLflow test build. Both preview instances passed their health checks.
 
-For desktop review while the rehearsal service is running, an owner with tailnet SSH access can use `ssh -NT -L 127.0.0.1:13012:127.0.0.1:13012 ubuntu@100.106.190.25`, then open `http://127.0.0.1:13012/c/2ab838f69cdd4332958b0c081fc7cd4d`. The synthetic login stays in `operator/login.env` under the rehearsal directory. The service restart test used the existing user manager. A host reboot and mobile tailnet login remain part of live acceptance.
+For desktop review, forward the rehearsal’s loopback listener over SSH as described below. Sign in with the fixture account and open the rehearsal chat from the session list.
 
 ## Run the fixture checks
 
 The test connects to an already running Omnigent overlay and verifies that the backend is the Orders fixture before staging a plan. It exercises source-chat approval, an exact-commit review challenge and result, Plan-only, single draft, stacked drafts, and Auto. It also checks stale board claims, a linked investigator–builder–reviewer thread, and a read-only swarm over the pinned Git tree.
 
 ```bash
-pilot=/home/ubuntu/factory-pilot-20261201.kk9BhJ
+pilot="$HOME/factory-pilot"
 omni_checkout="$pilot/sources/omnigent-chat-r3"
 factory_checkout="$pilot/sources/factory-chat-r3"
 "$omni_checkout/.venv/bin/python" "$factory_checkout/deploy/smoke_vps_chat.py" \
@@ -55,19 +54,19 @@ export PYTHONPATH="$factory_checkout/integrations/omnigent/src:$factory_checkout
   --scratch "$pilot/run/smokes"
 ```
 
-An operator who already has tailnet SSH access can use a local port forward while the fixture is loopback-only. Keep the local port the same as the application origin.
+An operator with private SSH access can forward a loopback-only fixture. Replace the example SSH target with your approved host and keep the local port the same as the application origin.
 
 ```bash
-ssh -NT -L 13010:127.0.0.1:13010 ubuntu@100.106.190.25
+ssh -NT -L 13010:127.0.0.1:13010 operator@factory-vps.example.net
 ```
 
-Then open `http://127.0.0.1:13010/c/e58f4f8bbe7e4bcebc0cd9928a2d8192` in that computer's browser and sign in with the fixture account to inspect the r3 test runs.
+Open `http://127.0.0.1:13010`, sign in with the fixture account, and select the test chat.
 
 ## Private phone access
 
-The current Tailscale DNS name is `coding-agent-vps.tail5a8376.ts.net`. MagicDNS is active. The latest VPS preflight found zero certificate domains and zero configured web routes. A tailnet owner can enable **HTTPS Certificates** under **DNS** in Tailscale before this preview is reachable by phone. The tailnet ACL must also allow the intended device to reach the VPS on TCP 443. [Tailscale HTTPS certificates](https://tailscale.com/kb/1153/enabling-https)
+To reach the preview from an authorized phone, enable [Tailscale HTTPS certificates](https://tailscale.com/kb/1153/enabling-https) and configure the tailnet ACL to allow that device to reach the VPS on TCP 443.
 
-After HTTPS is available, use `https://coding-agent-vps.tail5a8376.ts.net` as the rehearsal's `OMNIGENT_ACCOUNTS_BASE_URL` and `OMNIGENT_FACTORY_PUBLIC_ORIGIN`, and as its controller `omnigent.ui_url` if configured. Restart the selected services with that exact origin. Check `tailscale serve status` for an unoccupied HTTPS listener, then use `tailscale serve --bg --https=443 http://127.0.0.1:13012` for the current rehearsal. The older r3 preview uses port `13010` and its own accounts configuration. Both Factory listeners, `13011` and `13013`, stay on host loopback. Verify the Factory bridge rejects an unauthenticated request, then sign in from the authorized phone. [Tailscale Serve](https://tailscale.com/kb/1312/serve)
+After HTTPS is available, use your approved private origin as the rehearsal's `OMNIGENT_ACCOUNTS_BASE_URL` and `OMNIGENT_FACTORY_PUBLIC_ORIGIN`, and as its controller `omnigent.ui_url` if configured. Restart the selected services with that exact origin. Check `tailscale serve status` for an unoccupied HTTPS listener, then use `tailscale serve --bg --https=443 http://127.0.0.1:13012` for the current rehearsal. The older r3 preview uses port `13010` and its own accounts configuration. Both Factory listeners, `13011` and `13013`, stay on host loopback. Verify the Factory bridge rejects an unauthenticated request, then sign in from the authorized phone. [Tailscale Serve](https://tailscale.com/kb/1312/serve)
 
 ## Codex subscription and live draft
 
@@ -101,7 +100,7 @@ The VPS also ran the startup dispatcher in transient user systemd units. Split s
 
 Provision the live account in a dedicated broker container using the restricted egress policy. Use a mode-0700 directory such as `$pilot/operator/codex-primary` with the pilot's verified rootless Docker user `0:0`. The setup prints the official time-limited device code and provides a separate identity probe for the two route identifiers. The running VPS preview uses the isolated fixture. The authorized subscription still needs device sign-in and a bounded live acceptance run. [Egress preflight and broker login](CODEX-EGRESS.md#provision-one-subscription) · [Controller and Omnigent account settings](../../docs/accounts.md#connect-a-split-codex-subscription)
 
-The VPS has no configured GitHub App for the pilot. The selected `Jomak-x/factory` repository had no branch refs in the Cloud connector check. Live draft acceptance needs a repository with a base commit and a scoped installation, plus a trusted verifier with repository-specific checks. Follow the [production VPS setup](README.md) for worker isolation and scoped publication. The pilot does no external PR mutation.
+The pilot uses a local forge and simulated CI. For a live draft, follow the [production VPS setup](README.md) for worker isolation, scoped GitHub App credentials, and trusted verification.
 
 Docker was absent during preflight. The VPS added Ubuntu's signed `uidmap`, `rootlesskit`, and `slirp4netns` packages and their two direct library dependencies, with zero package upgrades or removals. The official Docker 29.9.2 static release runs in the pilot with Ubuntu's stock RootlessKit AppArmor profile. Set `DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false` to match Ubuntu's packaged RootlessKit. The daemon reports rootless mode and supports an internal isolated bridge, with data and socket in the pilot directory. Its standard host daemon socket is unused. [Docker rootless prerequisites](https://docs.docker.com/engine/security/rootless/#prerequisites) · [Ubuntu AppArmor and rootless Docker](https://docs.docker.com/engine/security/rootless/troubleshoot/)
 

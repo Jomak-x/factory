@@ -46,7 +46,7 @@ class Capacity:
         cost = self.costs[kind]
         with self.lock:
             if not self.fits(cost):
-                raise CapacityWait("Out of capacity on the HackUCF worker")
+                raise CapacityWait("Out of capacity on the local worker")
             self.reserved += cost
         try:
             yield

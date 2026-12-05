@@ -34,7 +34,7 @@ jobs:
       - name: Deliver the signed workflow result
         env:
           FACTORY_EVENT_SECRET: ${{ secrets.FACTORY_EVENT_SECRET }}
-          FACTORY_EVENT_URL: ${{ vars.FACTORY_EVENT_URL }}
+          FACTORY_EVENT_URL: ${{ secrets.FACTORY_EVENT_URL }}
         run: |
           python3 - <<'PY'
           import hashlib
@@ -42,6 +42,7 @@ jobs:
           import json
           import os
           from pathlib import Path
+          from urllib.error import HTTPError, URLError
           from urllib.request import ProxyHandler, Request, build_opener
 
           incoming = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
@@ -49,6 +50,9 @@ jobs:
           secret = os.environ['FACTORY_EVENT_SECRET'].encode()
           if len(secret) != 64:
               raise SystemExit('Configure the dedicated Factory event signing secret.')
+          url = os.environ['FACTORY_EVENT_URL']
+          if not url:
+              raise SystemExit('Configure the private Factory receiver URL secret.')
           if event == 'workflow_dispatch':
               event, payload = 'ping', {}
           else:
@@ -63,12 +67,17 @@ jobs:
               }
           body = json.dumps(payload).encode()
           signature = hmac.new(secret, body, hashlib.sha256).hexdigest()
-          request = Request(os.environ['FACTORY_EVENT_URL'], data=body, headers={
-              'Content-Type': 'application/json', 'X-GitHub-Event': event,
-              'X-Hub-Signature-256': f'sha256={signature}',
-          })
-          with build_opener(ProxyHandler({})).open(request, timeout=20) as response:
-              if response.status not in {202, 204}:
-                  raise SystemExit(f'Unexpected Factory receiver response {response.status}')
-              print(f'Factory receiver acknowledged delivery ({response.status}).')
+          try:
+              request = Request(url, data=body, headers={
+                  'Content-Type': 'application/json', 'X-GitHub-Event': event,
+                  'X-Hub-Signature-256': f'sha256={signature}',
+              })
+              with build_opener(ProxyHandler({})).open(request, timeout=20) as response:
+                  if response.status not in {202, 204}:
+                      raise SystemExit(f'Unexpected Factory receiver response {response.status}')
+                  print(f'Factory receiver acknowledged delivery ({response.status}).')
+          except HTTPError as error:
+              raise SystemExit(f'Unexpected Factory receiver response {error.code}') from None
+          except (URLError, OSError, ValueError):
+              raise SystemExit('Could not contact the private Factory receiver.') from None
           PY

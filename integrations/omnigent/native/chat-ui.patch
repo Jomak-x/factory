@@ -3504,7 +3504,7 @@ index 0000000..b7406d7
 +          {preview.skills.length ? (
 +            <ul>
 +              {preview.skills.map((skill) => (
-+                <li key={skill.name}>
++                <li key={`${skill.name}:${skill.digest ?? ""}`}>
 +                  {skill.name} · {skill.roles.join(", ")}
 +                  {skill.paths && " · matching changes"}
 +                </li>
@@ -5449,7 +5449,7 @@ index 0000000..61ef126
 +
 +export interface ProfilePreview {
 +  profile: string;
-+  skills: { name: string; roles: string[]; paths?: string[] }[];
++  skills: { name: string; roles: string[]; paths?: string[]; digest?: string }[];
 +  research?: "repository" | "public";
 +  check_source: "fixture" | "inherited" | "selected";
 +  checks: { name: string; task_keys: string[] | null }[];
@@ -8367,7 +8367,7 @@ index 0000000..e4cb497
 +  expect(screen.getByText("Commands 58 · Patches 0 · Subagents started 1 · Completed 1")).toBeVisible();
 +  expect(screen.getByText("Usage covers the primary Codex thread")).toBeVisible();
 +  expect(screen.getByText("Observed usage for 1 of 1 subagents · 20 input · 13 cached input · 3 output")).toBeVisible();
-+  expect(screen.getByText("Instructions supplied · ponytail-builder")).toBeVisible();
++  expect(screen.getByText("Instructions selected · ponytail-builder")).toBeVisible();
 +});
 diff --git a/web/src/components/factory/FactoryWorkers.tsx b/web/src/components/factory/FactoryWorkers.tsx
 new file mode 100644
@@ -8591,7 +8591,7 @@ index 0000000..3e83678
 +            {isTokenCount(activity.subagents_completed) ? ` · Completed ${activity.subagents_completed}` : ""}</p>
 +        )}
 +        {!!event.data?.skills?.length && (
-+          <p>Instructions supplied · {event.data.skills.map(({ name }) => name).join(", ")}</p>
++          <p>Instructions selected · {event.data.skills.map(({ name }) => name).join(", ")}</p>
 +        )}
 +        {contextText && (
 +          <div className="grid gap-1">

@@ -273,16 +273,19 @@ class TrustedProfileTest(TestCase):
              "roles": ["reviewer", "planner"]},
         ]
         self.connect(config)
+        ui = self.service.profiles.ui_review_skill
+        ui_preview = {key: ui[key] for key in ("name", "roles", "paths", "digest")}
         expected = {
             "profile": "orders", "check_source": "selected",
             "checks": [{"name": "Lint", "task_keys": None}, {"name": "Regression", "task_keys": None},
                        {"name": "Names", "task_keys": ["names"]}],
             "skills": [{"name": "orders-review", "roles": ["planner", "reviewer"],
-                        "digest": hashlib.sha256(skill.read_bytes()).hexdigest()}],
+                        "digest": hashlib.sha256(skill.read_bytes()).hexdigest()}, ui_preview],
         }
         registry = {profile["id"]: profile["approval_preview"] for profile in self.service.state()["profiles"]}
         self.assertEqual(registry["orders"], expected)
         self.assertEqual(registry["default"]["check_source"], "inherited")
+        self.assertEqual(registry["default"]["skills"], [ui_preview])
         self.assertEqual([check["name"] for check in registry["default"]["checks"]],
                          ["Global", "Regression", "Lint", "Names"])
         self.assertEqual(self.chat.state()["profiles"], self.service.state()["profiles"])
@@ -310,7 +313,7 @@ class TrustedProfileTest(TestCase):
         state = self.service.state()
         previews = {profile["id"]: profile["approval_preview"] for profile in chat["profiles"]}
         self.assertEqual(previews["orders"]["checks"], [{"name": "Global", "task_keys": None}])
-        self.assertEqual(previews["orders"]["skills"], [{**expected["skills"][0], "roles": ["builder"]}])
+        self.assertEqual(previews["orders"]["skills"], [{**expected["skills"][0], "roles": ["builder"]}, ui_preview])
         self.assertEqual(chat["projects"][0]["approved_profile"], expected)
         self.assertEqual(chat["projects"][0]["chat_snapshot"], snapshot)
         projects = {project["id"]: project for project in state["projects"]}
@@ -343,11 +346,43 @@ class TrustedProfileTest(TestCase):
         self.chat.stage({**self.plan(), "mode": "plan"})
         project = self.chat.state()["projects"][0]
         self.assertEqual(project["chat_snapshot"]["checks"], [])
-        expected = {"profile": "orders", "check_source": "selected", "skills": [],
+        ui = self.service.profiles.ui_review_skill
+        expected = {"profile": "orders", "check_source": "selected",
+                    "skills": [{key: ui[key] for key in ("name", "roles", "paths", "digest")}],
                     "checks": [{"name": "Names", "task_keys": ["names"]}]}
         self.assertEqual(project["chat_snapshot"]["approval_preview"], expected)
         self.chat.action("send", project["id"], project["revision"])
         self.assertEqual(self.chat.state()["projects"][0]["approved_profile"], expected)
+
+    def test_default_approval_blocks_mandatory_ui_skill_drift(self):
+        approved = self.direct_approval("default")
+        self.chat.stage(self.plan("default"))
+        staged, = self.chat.state()["projects"]
+        # Direct approvals and older runs without a saved signature have the same original pin.
+        with self.service.connect(True) as db:
+            db.execute("UPDATE projects SET profile_signature=NULL WHERE id=?", (approved,))
+        ui = self.service.profiles.ui_review_skill
+        new_content = ui["content"] + "\nGive an additional accessibility check.\n"
+        self.service.profiles.ui_review_skill = {**ui, "content": new_content,
+                                               "digest": hashlib.sha256(new_content.encode()).hexdigest()}
+        with self.assertRaisesRegex(Conflict, "skill profile changed"):
+            self.chat.action("send", staged["id"], staged["revision"])
+        self.assertTrue(self.service.step())
+        run = self.run_for(approved)
+        self.assertEqual(run["state"], "needs_you")
+        self.assertIn("current skill profile", run["error"])
+
+    def test_ui_skill_selection_preserves_a_same_named_approved_custom_skill(self):
+        approved = self.service.register_skill("unslop-ui-review", "Orders project review",
+                                               ["reviewer"], "Check the integer rounding contract.")["skill_id"]
+        project = {"profile": "default", "policy_snapshot": {"skills": [approved]}}
+        for ui_changed in (False, True):
+            with self.subTest(ui_changed=ui_changed):
+                instructions, delivered = self.service.worker_instructions(project, "reviewer", ui_changed=ui_changed)
+                self.assertIn("Check the integer rounding contract.", instructions)
+                self.assertEqual([skill["digest"] for skill in delivered][1:],
+                                 [self.service.profiles.ui_review_skill["digest"]] if ui_changed else [])
+        self.assertEqual(self.service.worker_instructions(project, "builder"), ("", []))
 
     def test_selected_checks_verify_the_candidate_and_confirm_expected_base_failure(self):
         self.chat.stage({**self.plan(), "max_rounds": 1})

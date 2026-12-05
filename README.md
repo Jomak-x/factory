@@ -87,7 +87,7 @@ In live mode, add an ordered `checks` list to a profile as shown in `live.exampl
 
 When adding a skill, run `sha256sum` on its `SKILL.md` on the VPS and copy that digest into the profile entry. Run the deployment preflight against the edited config before starting Factory. It checks the skill digests and verifies that every selected check name resolves. [Deployment preflight](deploy/README.md)
 
-Open **Budget and profile** in the native plan editor to inspect the named skills, their roles, and the checks for the plan's task keys. Newly saved and approved plans show the details from their own revision. Earlier approvals retain their recorded check receipts.
+Open **Budget and profile** in the native plan editor to inspect the named skills, their roles, and the checks for the plan's task keys. Live profiles show the bundled Unslop guidance for matching changes. Factory binds the guidance version in the approval and selects it from the candidate's actual changed paths. Newly saved and approved plans show the details from their own revision. Earlier approvals retain their recorded check receipts. The worker entry lists the instructions selected for its request. Independent check and review receipts gate publication for the exact candidate.
 
 Approval pins the profile's skill digests and roles, plus the verifier image and selected check definitions. Factory uses the selected checks on both the base and candidate commits. If the approved configuration changes, start a fresh plan for approval.
 

@@ -24,7 +24,8 @@ from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
-from .profiles import MAX_SKILL_BYTES, Profiles, check_applies, check_identity, select_checks, skill_identity, skill_instructions
+from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
+                       select_checks, skill_identity, skill_instructions)
 from .required_ci import repeated_failed_check
 from .research import research_receipt
 from .sqlite_snapshot import read_stopped_database
@@ -492,8 +493,10 @@ class Controller:
 
     def worker_instructions(self, project, role, **context):
         skills = self.policy_choice(project, "skills", ())
-        with self.connect() as db:
-            registered = self.registered_skills(db) if skills else ()
+        registered = ()
+        if skills:
+            with self.connect() as db:
+                registered = self.registered_skills(db)
         selected = self.profiles.instruction_skills(project["profile"], role, skills, registered=registered, **context)
         text = "\n\n".join(dict.fromkeys(skill["content"] for skill in selected))
         return text, [{key: skill[key] for key in ("name", "digest")} for skill in selected]
@@ -679,8 +682,11 @@ class Controller:
                 for profile in self.profiles.public()]
 
     def skill_previews(self, profile, skills=(), *, registered=()):
+        selected = self.profiles.selected_skills(profile, skills, registered=registered)
+        if self.live and self.profiles.ui_review_skill not in selected:
+            selected.append(self.profiles.ui_review_skill)
         return [{key: skill[key] for key in ("name", "roles", "paths", "digest", "version") if key in skill}
-                for skill in self.profiles.selected_skills(profile, skills, registered=registered)]
+                for skill in selected]
 
     def snapshot_with_policy(self, db, snapshot, profile, policy):
         preview = snapshot.get("approval_preview")
@@ -2201,7 +2207,7 @@ class Controller:
             self.update(run, "routing_changed", "Approved model routing or skill profile changed", fields={
                 "state": "needs_you", "error": "Start a new plan to approve the current routing and skill profile"})
         elif self.profiles.signature(project["profile"]) != (
-            project["profile_signature"] or Profiles().signature("default")
+            project["profile_signature"] or LEGACY_DEFAULT_SIGNATURE
         ):
             self.update(run, "profile_changed", "Approved skill configuration has changed", fields={
                 "state": "needs_you", "error": "Start a new plan to approve the current skill profile"})

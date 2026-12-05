@@ -601,7 +601,7 @@ class OmnigentRunner:
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
                role, read_only, capture_interrupted, binding, source_chat, task_title, *,
                lease=None, on_activity=None, sendoff_labels=None):
-        from .live import copy_tree
+        from .live import copy_tree, workspace_handoff
 
         if interrupted():
             raise Interrupted()
@@ -704,21 +704,13 @@ class OmnigentRunner:
                 if failure:
                     raise failure from None
                 raise RuntimeError("No fenced Omnigent candidate workspace was returned")
-            staged = job / "handoff"
-            try:
-                copy_tree(sealed, staged)
-            except (OSError, ValueError):
-                if failure and not stopped:
-                    raise failure from None
-                raise
-            for entry in workspace.iterdir():
-                if entry.name == ".git":
-                    continue
-                if entry.is_dir() and not entry.is_symlink():
-                    shutil.rmtree(entry)
-                else:
-                    entry.unlink()
-            copy_tree(staged, workspace)
+            with workspace_handoff(workspace) as staged:
+                try:
+                    copy_tree(sealed, staged)
+                except (OSError, ValueError):
+                    if failure and not stopped:
+                        raise failure from None
+                    raise
             if stopped:
                 raise Interrupted()
             if pause:

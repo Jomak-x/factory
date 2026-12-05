@@ -446,6 +446,28 @@ def copy_tree(source: Path, destination: Path):
             raise ValueError("Workspace exceeds the live adapter entry budget")
 
 
+@contextmanager
+def workspace_handoff(workspace: Path):
+    """Stage a validated copy on the controller filesystem, then install it."""
+    temporary = Path(tempfile.mkdtemp(prefix=".handoff-", dir=workspace.parent))
+    staged = temporary / "staged"
+    previous = temporary / "previous"
+    git_metadata = previous / ".git"
+    try:
+        yield staged
+        shutil.copymode(workspace, staged)
+        workspace.rename(previous)
+        if os.path.lexists(git_metadata):
+            git_metadata.rename(staged / ".git")
+        staged.rename(workspace)
+    finally:
+        if previous.exists() and not workspace.exists():
+            if os.path.lexists(staged / ".git"):
+                (staged / ".git").rename(git_metadata)
+            previous.rename(workspace)
+        shutil.rmtree(temporary)
+
+
 def bounded_runner(command, timeout, interrupted):
     """Preserve a small receipt without buffering attacker-controlled stdout."""
     if interrupted():
@@ -718,18 +740,10 @@ class FactoryLive:
             if code:
                 raise RuntimeError(f"Goose exited with status {code}. Check the provisioned gateway and image.")
             if not read_only:
-                staged = temporary / "staged"
-                copy_tree(snapshot, staged)
-                if interrupted():
-                    raise Interrupted()
-                for existing in workspace.iterdir():
-                    if existing.name == ".git":
-                        continue
-                    if existing.is_dir() and not existing.is_symlink():
-                        shutil.rmtree(existing)
-                    else:
-                        existing.unlink()
-                copy_tree(staged, workspace)
+                with workspace_handoff(workspace) as staged:
+                    copy_tree(snapshot, staged)
+                    if interrupted():
+                        raise Interrupted()
             return output
 
     def build(self, workspace: Path, task: dict, prompt: str, interrupted, on_session=None, *,

@@ -1,6 +1,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import errno
 from io import BytesIO
 import json
 import os
@@ -196,6 +197,39 @@ class LivePublishTest(TestCase):
         self.assertIs(live.omnigent, managed.return_value)
         with self.assertRaisesRegex(RuntimeError, "broker subscription"):
             live.goose(self.repo, "test", lambda: False)
+
+    def test_goose_handoff_rolls_back_to_the_linked_worktree_if_install_fails(self):
+        workspace = self.root / "workspace"
+        git(self.repo, "worktree", "add", "--detach", str(workspace), self.candidate)
+        metadata = (workspace / ".git").stat()
+
+        def run_container(snapshot, *args, **kwargs):
+            self.assertFalse((snapshot / ".git").exists())
+            (snapshot / "main.py").unlink()
+            (snapshot / "new.py").write_text("candidate\n")
+            return 0, "ok"
+
+        rename = Path.rename
+
+        def fail_install(path, destination):
+            if destination == workspace and path.name == "staged":
+                raise OSError(errno.ENOSPC, "injected install failure")
+            return rename(path, destination)
+
+        with (patch("factory.live.execute", return_value=(0, "true")),
+              patch.object(self.live, "run_container", side_effect=run_container)):
+            with patch.object(Path, "rename", fail_install):
+                with self.assertRaisesRegex(OSError, "injected install failure"):
+                    self.live.goose(workspace, "test", lambda: False)
+            self.assertEqual(git(workspace, "status", "--porcelain"), "")
+            self.assertEqual((workspace / ".git").stat().st_ino, metadata.st_ino)
+            self.assertEqual(list(self.root.glob(".handoff-*")), [])
+            self.assertEqual(self.live.goose(workspace, "test", lambda: False), "ok")
+
+        self.assertEqual(git(workspace, "rev-parse", "HEAD"), self.candidate)
+        self.assertEqual((workspace / ".git").stat().st_ino, metadata.st_ino)
+        self.assertFalse((workspace / "main.py").exists())
+        self.assertEqual((workspace / "new.py").read_text(), "candidate\n")
 
     def test_verifier_pids_limit_reaches_the_offline_runner(self):
         for config, expected in (({}, "128"), ({"verifier_pids_limit": 256}, "256")):

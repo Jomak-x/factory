@@ -48,7 +48,7 @@ node integrations/omnigent/native/build.mjs "$OMNI_CHECKOUT"
 uv pip install --python "$OMNI_CHECKOUT/.venv/bin/python" integrations/omnigent/native
 ```
 
-The upstream web assets are built first and served from `$OMNI_CHECKOUT/omnigent/server/static/web-ui`. The environment variable on the Python install skips a duplicate web build. Use the same explicit checkout and `OMNIGENT_WEB_UI_DIST` when starting the service. For chat staging and optional managed runners, install [the Factory integration package](../README.md) too. Its existing sidebar entry focuses on recent sessions. **Factory board** is the project and evidence cockpit.
+The upstream web assets are built first and served from `$OMNI_CHECKOUT/omnigent/server/static/web-ui`. The environment variable on the Python install skips a duplicate web build. Use the same explicit checkout and `OMNIGENT_WEB_UI_DIST` when starting the service. For chat staging and optional managed runners, install [the Factory integration package](../README.md) too. Open **Factory board** for projects, claims, and run evidence. The board's **Recent sessions** link opens the session monitor.
 
 Factory board and Policies render from the native Omnigent overlay. The board wheel packages the authenticated API bridge and the extension registration.
 

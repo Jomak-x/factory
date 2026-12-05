@@ -60,6 +60,10 @@ class Conflict(Exception):
     pass
 
 
+class CheckCoverageConflict(Conflict):
+    pass
+
+
 @dataclass(frozen=True)
 class SideStage:
     run_id: str
@@ -764,12 +768,14 @@ class Controller:
                 if check.get("required_output_lines") and any(check_applies(check, key) for key in task_keys)]
 
     def require_check_coverage(self, profile, task_keys):
+        if not self.live:
+            return
         selection = self.profiles.require(profile)["checks"]
+        checks = select_checks(self.live.verify_checks, selection)
+        uncovered = [key for key in task_keys if not any(check_applies(check, key) for check in checks)]
+        if uncovered:
+            raise CheckCoverageConflict("The profile has no trusted checks for tasks: " + ", ".join(uncovered))
         if selection is not None:
-            checks = select_checks(self.live.verify_checks, selection)
-            uncovered = [key for key in task_keys if not any(check_applies(check, key) for check in checks)]
-            if uncovered:
-                raise Conflict("The profile has no trusted checks for tasks: " + ", ".join(uncovered))
             omitted = [check["name"] for check in self.acceptance_checks(task_keys) if check["name"] not in selection]
             if omitted:
                 raise Conflict("The profile needs these required acceptance checks: " + ", ".join(omitted))
@@ -1154,6 +1160,8 @@ class Controller:
                     "key": key, "title": issue["title"][:100],
                     "description": f"{issue['url']}\n\n{issue['body']}"[:4000], "depends": [],
                 }, github=True)
+            except CheckCoverageConflict:
+                continue
             except (Conflict, ValueError):
                 break
 

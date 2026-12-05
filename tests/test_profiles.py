@@ -65,6 +65,78 @@ class TrustedProfileTest(TestCase):
         project = next(project for project in self.service.state()["projects"] if project["id"] == project_id)
         return project["tasks"][0]["run"]
 
+    def use_scoped_defaults(self, *task_keys):
+        config = deepcopy(self.config)
+        config["profiles"] = {}
+        config["live"]["github_issue_label"] = "factory-ready"
+        config["live"]["checks"] = [
+            {"name": "Scoped check", "command": ["/trusted/scoped"], "task_keys": list(task_keys)},
+        ]
+        self.connect(config)
+
+    def test_send_off_rejects_uncovered_inherited_checks_before_dispatch(self):
+        self.use_scoped_defaults("names")
+        self.live.build = Mock()
+        self.live.run_container = Mock()
+        self.chat.stage(self.plan("default"))
+        project = self.chat.state()["projects"][0]
+        self.assertEqual(project["chat_snapshot"]["checks"], [])
+        with self.assertRaisesRegex(Conflict, "no trusted checks for tasks: totals"):
+            self.chat.action("send", project["id"], project["revision"])
+        self.assertIsNone(self.chat.project(project["id"])["approved_revision"])
+        self.assertIsNone(self.run_for(project["id"]))
+        self.assertFalse(self.service.step())
+        self.live.build.assert_not_called()
+        self.live.run_container.assert_not_called()
+
+        self.chat.stage({**self.plan("default"), "mode": "plan"})
+        plan = self.chat.state()["projects"][0]
+        self.chat.action("send", plan["id"], plan["revision"])
+        self.assertEqual(self.chat.project(plan["id"])["approved_revision"], plan["revision"])
+        self.assertIsNone(self.run_for(plan["id"]))
+
+    def test_auto_intake_skips_uncovered_issue_and_dispatches_covered_issue(self):
+        self.use_scoped_defaults("totals", "issue-25")
+        self.live.intake_issues = Mock(return_value=[
+            {"number": number, "title": f"Issue {number}", "body": "Approved GitHub task",
+             "url": f"https://github.com/example/orders/issues/{number}"}
+            for number in (24, 25)
+        ])
+        project = self.service.create({**self.plan("default"), "mode": "auto", "issue_intake": True})
+        self.service.project_action(project["id"], "approve", project["revision"])
+        self.service.poll_issues()
+        self.service.poll_issues()
+        with self.service.connect() as db:
+            sources = [row["source"] for row in db.execute("SELECT source FROM intake")]
+        self.assertEqual(sources, ["github:25"])
+
+        def build(work, task, prompt, interrupted, **options):
+            (work / "change.txt").write_text(task["key"])
+            return {}
+
+        def publish(repo, branch, base_branch, sha, title, body, run_id, **options):
+            number = self.live.publish.call_count
+            return {"number": number, "url": f"https://github.com/example/orders/pull/{number}",
+                    "state": "open", "commit": sha, "base": base_branch, "head": branch}
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(return_value=(0, "passed"))
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": "Checked"})
+        self.live.publish = Mock(side_effect=publish)
+        for _ in range(12):
+            if not self.service.step():
+                break
+        current, = self.service.state()["projects"]
+        runs = {task["key"]: task["run"] for task in current["tasks"]}
+        self.assertEqual({key: run["state"] for key, run in runs.items()},
+                         {"totals": "draft", "issue-25": "draft"})
+        covered_run = runs["issue-25"]
+        self.assertEqual(covered_run["pr"]["commit"], covered_run["candidate_sha"])
+        self.assertCountEqual([call.args[1]["key"] for call in self.live.build.call_args_list],
+                              ["totals", "issue-25"])
+        self.assertEqual([call.kwargs["executable"] for call in self.live.run_container.call_args_list],
+                         ["/trusted/scoped"] * 4)
+
     def test_ponytail_pstack_research_is_retained_across_worker_restart_and_routes_ui_review(self):
         profile = "ponytail-pstack"
         self.live.research = Mock()

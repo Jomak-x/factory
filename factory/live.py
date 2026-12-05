@@ -443,6 +443,8 @@ class FactoryLive:
     owner_publish_user_id = None
     owner_publish_repository_id = None
     owner_publish_identity = None
+    capacity = None
+    remote_verifier = None
 
     def __init__(self, config: dict, repo_path: Path):
         self.config = config
@@ -621,7 +623,13 @@ class FactoryLive:
         if executable is not None:
             command += ["--entrypoint", executable]
         try:
-            return bounded_runner([*command, image, *args], self.timeout, interrupted)
+            code, output = bounded_runner([*command, image, *args], self.timeout, interrupted)
+            if code == 137:
+                inspected, state = execute([*self.docker, "inspect", "--format", "{{.State.OOMKilled}}", name],
+                                           timeout=10, interrupted=interrupted)
+                if inspected == 0 and state.strip() == "true":
+                    return 125, "Container reached its configured memory limit"
+            return code, output
         finally:
             self.stop_container(name)
 

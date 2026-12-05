@@ -2482,7 +2482,7 @@ class Controller:
         return partial(self.live.verify, **options) if options else self.live.verify
 
     def verify(self, run, project, task):
-        slot = getattr(self.live, "verification_slot", None)
+        slot = getattr(self.live, "verification_slot", None) if getattr(self.live, "capacity", None) else None
         placement = slot(task, self.profiles.require(project["profile"])["checks"]) if slot else nullcontext()
         with placement as worker, TemporaryDirectory(dir=self.root) as scratch:
             check = self.verification_for(project["profile"], worker)

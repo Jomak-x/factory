@@ -78,11 +78,13 @@ class RemoteVerifier:
             answer = json.loads(raw)
         except (TypeError, ValueError) as exc:
             raise CapacityWait("Oracle verification worker is unavailable") from exc
-        if not isinstance(answer, dict) or answer.get("status") != "finished":
+        if not isinstance(answer, dict) or answer.get("status") not in ("finished", "memory_limit"):
             raise CapacityWait("Oracle verification worker has no available slot or could not finish")
         if (answer.get("commit") != commit or answer.get("fingerprint") != fingerprint
                 or type(answer.get("code")) is not int or not isinstance(answer.get("output"), str)):
             raise RuntimeError("Oracle verifier returned a mismatched receipt")
+        if answer["status"] == "memory_limit":
+            raise RuntimeError("Oracle verifier reached its configured memory limit")
         return answer["code"], answer["output"]
 
 
@@ -185,18 +187,20 @@ def verify_request(stream, runtime, pinned_image, state):
                 "--mount", f"type=bind,source={work},destination=/workspace,ro=true",
                 "--workdir", "/workspace", "--env", "HOME=/tmp", "--env", "XDG_CONFIG_HOME=/tmp/config",
                 "--env", "XDG_CACHE_HOME=/tmp/cache", "--entrypoint", json.dumps(command[:1]), pinned_image, *command[1:]]
+        exhausted = False
         try:
             code, output = capture(args, request["timeout"], lambda: False, subprocess.DEVNULL, verifier=True)
             if code == 137:
                 oom = subprocess.run([runtime, "inspect", "--format", "{{.State.OOMKilled}}", label],
                                      capture_output=True, timeout=8)
                 if oom.returncode == 0 and oom.stdout.strip() == b"true":
-                    code, output = 125, "Oracle verifier was killed at its configured memory limit"
+                    exhausted = True
         finally:
             stopped = subprocess.run(cleanup, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
-        if stopped.returncode or code in (124, 126, 127):
+        if stopped.returncode or code in (124, 125, 126, 127):
             return {"status": "unavailable"}
-    return {"status": "finished", "commit": request["commit"], "fingerprint": request["fingerprint"],
+    return {"status": "memory_limit" if exhausted else "finished",
+            "commit": request["commit"], "fingerprint": request["fingerprint"],
             "code": code, "output": output}
 
 

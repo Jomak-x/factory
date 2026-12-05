@@ -2924,8 +2924,17 @@ class Controller:
             events = [e for e in events if e["data"].get("attempt") == run["attempt"]
                       and e["data"].get("candidate_sha") == run["candidate_sha"]
                       and e["data"].get("round") == run["round"]]
-        receipt = next(e["data"] for e in reversed(events)
-                       if e["kind"] == "verification" and e["data"]["candidate_sha"] == run["candidate_sha"])
+        pending = None
+        for event in reversed(events):
+            data = event["data"]
+            if event["kind"] == "verification" and data["candidate_sha"] == run["candidate_sha"]:
+                receipt = data
+                break
+            if (pending is None and event["kind"] == "check_reproduction_started"
+                    and all(data.get(key) == run[key] for key in ("base_sha", "candidate_sha", "attempt", "round"))):
+                pending = data.get("review_finding")
+        else:
+            raise RuntimeError("Missing verification receipt for the review candidate")
         checks_failed = not receipt["passed"]
         delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
         if delivery and delivery["missing"] and not checks_failed:
@@ -2934,10 +2943,6 @@ class Controller:
                         stage_project=project, base_sha=run["base_sha"], candidate_sha=run["candidate_sha"],
                         round=run["round"], attempt=run["attempt"])
             return
-        pending = next((e["data"].get("review_finding") for e in reversed(events)
-                        if e["kind"] == "check_reproduction_started"
-                        and all(e["data"].get(key) == run[key] for key in
-                                ("base_sha", "candidate_sha", "attempt", "round"))), None)
         if pending is None:
             slot = getattr(self.live, "local_slot", None)
             with slot("model") if slot else nullcontext():

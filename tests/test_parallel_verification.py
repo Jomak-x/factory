@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from time import time
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -329,6 +330,42 @@ class ParallelVerificationTests(TestCase):
         self.assertNotEqual(final["candidate_sha"], before["candidate_sha"])
         self.assertEqual(self.live.reviews, [before["candidate_sha"], final["candidate_sha"]])
         self.assertEqual(final["pr"]["commit"], final["candidate_sha"])
+
+    def test_fresh_verification_supersedes_pending_finding_for_same_operator_candidate(self):
+        self.start(parallel=False)
+        self.controller.live = self.live = ReviewCapacityLive(self.controller.repo)
+        run_id, = self.send(demo.TASKS[0])
+        original = self.advance(run_id, "verify")
+        project = original["project_id"]
+        with patch("factory.engine.time.time", return_value=time() + 86400):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.row(run_id)["budget_stage"], "verify")
+        self.controller.run_action(run_id, "takeover")
+        self.advance(run_id, "taken_over")
+        work = self.controller.takeover_path(run_id)
+        (work / "orders.py").write_text("def total(items):\n    return sum(items or [])\n")
+        self.controller.project_action(project, "renew", minutes=5)
+        self.controller.run_action(run_id, "reverify")
+
+        def unavailable(work, check, interrupted, **options):
+            return {"name": check["name"], "command": check["command"], "code": 1, "output": "Unavailable service"}
+
+        with patch.object(self.live, "run_verifier_check", side_effect=unavailable):
+            candidate = self.advance(run_id, "review")
+        with patch.object(self.live, "reproduce_check", side_effect=RuntimeError("Verifier offline")):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.row(run_id)["error"], "Verifier offline")
+
+        self.controller.project_action(project, "renew", minutes=5)
+        self.assertEqual(self.row(run_id)["state"], "verify")
+        fresh = self.advance(run_id, "review")
+        for key in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(fresh[key], candidate[key])
+        self.assertEqual([proof["passed"] for proof in self.proofs(run_id)], [False, True])
+        with patch.object(self.live, "critique", return_value={"verdict": "accept", "finding": "Checks passed"}) as review:
+            self.assertTrue(self.controller.step())
+        review.assert_called_once()
+        self.assertEqual(self.advance(run_id, "draft")["pr"]["commit"], candidate["candidate_sha"])
 
     def test_parallel_startup_switches_old_sqlite_from_wal_without_losing_queued_work(self):
         self.start()

@@ -570,16 +570,15 @@ class OmnigentRunner:
               public_research=False, on_activity=None, sendoff_labels=None):
         if interrupted():
             raise Interrupted()
+        binding = {}
         if self.uses_split_codex(account):
             from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
 
-            if len(instructions.encode("utf-8", errors="replace")) > MAX_PROMPT:
+            encoded = instructions.encode()
+            if len(encoded) > MAX_PROMPT:
                 raise ValueError("The approved Codex prompt is too large. Shorten the skill instructions or split the task.")
-        host_id = uuid.uuid4().hex
-        binding = {}
-        if self.uses_split_codex(account):
             binding = {"split_route": account.route.id,
-                       "prompt_sha256": hashlib.sha256(instructions.encode()).hexdigest()}
+                       "prompt_sha256": hashlib.sha256(encoded).hexdigest()}
         if role == "helper":
             if not (read_only and binding.get("split_route")):
                 raise ValueError("An approved helper requires a read-only split Codex worker")
@@ -591,6 +590,7 @@ class OmnigentRunner:
             if not (self.public_research and marker and read_only and role == "researcher"):
                 raise ValueError("Public search belongs to the approved read-only research worker")
             binding["public_research"] = True
+        host_id = uuid.uuid4().hex
         lock = account.broker_turn_lock() if marker else nullcontext()
         with lock:
             if self.uses_neon(account):

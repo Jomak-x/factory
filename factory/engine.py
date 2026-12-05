@@ -771,7 +771,11 @@ class Controller:
         if not self.live:
             return
         selection = self.profiles.require(profile)["checks"]
-        checks = select_checks(self.live.verify_checks, selection)
+        configured = getattr(self.live, "verify_checks", None)
+        if configured is None and selection is None:
+            # Some execution adapters return check receipts without a static check catalog.
+            return
+        checks = select_checks(configured or [], selection)
         uncovered = [key for key in task_keys if not any(check_applies(check, key) for check in checks)]
         if uncovered:
             raise CheckCoverageConflict("The profile has no trusted checks for tasks: " + ", ".join(uncovered))

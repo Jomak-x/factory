@@ -111,10 +111,12 @@ class WorkerControl:
         if continuity:
             state["continuity"] = True
         if neon is not None:
-            if split_route is not None or not isinstance(neon, dict) or set(neon) != {
+            if split_route is not None or not isinstance(neon, dict) or set(neon) - {"gateway_retries_429"} != {
                 "model", "worker_origin", "key", "context_tokens", "output_tokens",
             }:
                 raise ValueError("A Pi job requires its approved model and gateway lease")
+            if "gateway_retries_429" in neon and neon["gateway_retries_429"] is not True:
+                raise ValueError("Invalid Neon gateway retry capability")
             state["neon"] = neon
         job.mkdir(mode=0o700)
         self.record(job, state)

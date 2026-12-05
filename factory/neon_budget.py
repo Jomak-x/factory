@@ -46,9 +46,13 @@ class Lease:
     key: str
     context_tokens: int
     output_tokens: int
+    gateway_retries_429: bool = False
 
     def worker_config(self):
-        return asdict(self)
+        grant = asdict(self)
+        if not self.gateway_retries_429:
+            del grant["gateway_retries_429"]
+        return grant
 
 
 class NeonBudget:
@@ -88,9 +92,10 @@ class NeonBudget:
     def has_model(self, model):
         return model.startswith("neon/") and model[5:] in self.config.models
 
-    def ready(self):
+    def gateway_health(self):
+        """Return readiness and retry support from the configured private socket."""
         if not self.config.socket_path:
-            return True   # In-process fixtures use the same ledger and ASGI app.
+            return True, False   # In-process fixtures have no gateway attestation.
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
                 connection.settimeout(0.5)
@@ -99,17 +104,25 @@ class NeonBudget:
                 with connection.makefile("rb") as response:
                     status = response.readline(128).split()
                     if len(status) < 2 or status[1] != b"204":
-                        return False
-                    expected = self.config_digest.encode()
+                        return False, False
+                    expected = b"x-factory-neon-config: " + self.config_digest.encode()
+                    matched = retries = False
                     for _ in range(16):
                         line = response.readline(512).lower()
-                        if line in (b"", b"\r\n"):
+                        if line == b"\r\n":
+                            return matched, matched and retries
+                        if not line or not line.endswith(b"\r\n"):
                             break
-                        if line.rstrip() == b"x-factory-neon-config: " + expected:
-                            return True
-                    return False
+                        if line.rstrip() == expected:
+                            matched = True
+                        elif line.rstrip() == b"x-factory-neon-retry: pre-stream-429-v1":
+                            retries = True
         except OSError:
-            return False
+            pass
+        return False, False
+
+    def ready(self):
+        return self.gateway_health()[0]
 
     def signature(self, roles, routes):
         if any(not self.has_model(item["model"]) for item in roles.values() if routes[item["route"]].provider == "neon"):
@@ -126,7 +139,8 @@ class NeonBudget:
 
     @contextmanager
     def lease(self, scope, model, cents, expires):
-        if not self.ready() or not self.affords(scope, model, cents):
+        ready, retries = self.gateway_health()
+        if not ready or not self.affords(scope, model, cents):
             raise BudgetDenied("The approved Neon budget cannot cover another model request")
         raw_key = secrets.token_urlsafe(32)
         digest = sha256(raw_key.encode()).hexdigest()
@@ -138,7 +152,7 @@ class NeonBudget:
             db.execute("INSERT INTO leases(token,scope,model,expires,config_digest) VALUES (?,?,?,?,?)",
                        (digest, scope, model_id, expires, self.config_digest))
         try:
-            yield Lease(model_id, self.config.worker_origin, raw_key, spec.context_tokens, spec.output_tokens)
+            yield Lease(model_id, self.config.worker_origin, raw_key, spec.context_tokens, spec.output_tokens, retries)
         finally:
             with self.write() as db:
                 db.execute("DELETE FROM leases WHERE token=?", (digest,))
@@ -165,6 +179,16 @@ class NeonBudget:
 
     def used(self, lease):
         return bool(self.lease_usage(lease).get("model_requests"))
+
+    def lease_is_active(self, key, model):
+        digest = sha256(key.encode()).hexdigest()
+        try:
+            with closing(sqlite3.connect(self.path, timeout=0)) as db:
+                active = db.execute("""SELECT 1 FROM leases WHERE token=? AND model=? AND expires>?
+                                       AND config_digest=?""", (digest, model, time.time(), self.config_digest)).fetchone()
+                return active is not None
+        except sqlite3.OperationalError:
+            return False
 
     def lease_usage(self, lease):
         """Read confirmed usage across all requests on one worker's exact lease."""

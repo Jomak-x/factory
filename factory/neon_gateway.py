@@ -1,10 +1,13 @@
 """Private, job-scoped chat completions gateway for Factory's Pi workers."""
 import argparse
+from asyncio import FIRST_COMPLETED, create_task, gather, sleep, timeout, wait
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 import json
 import os
 from pathlib import Path
 import re
+import time
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -13,6 +16,12 @@ from fastapi.responses import Response, StreamingResponse
 from .neon_budget import BudgetDenied, NeonBudget
 
 MAX_BODY = 2 * 1024 * 1024
+RATE_LIMIT_BACKOFF = (1, 2)
+RATE_LIMIT_WINDOW = 8
+RATE_LIMIT_HEADER_WINDOW = 60
+RATE_LIMIT_ERROR_MAX_BYTES = 4096
+RATE_LIMIT_MESSAGE = "Neon temporarily rate limited this request. Try again shortly."
+NO_RETRY_HEADERS = {"X-Should-Retry": "false"}
 FIELDS = {"model", "messages", "tools", "tool_choice", "max_tokens", "max_completion_tokens",
           "stream", "stream_options", "temperature", "parallel_tool_calls", "top_p", "stop", "store"}
 
@@ -74,6 +83,104 @@ async def chat_payload(request):
     return data, min(candidates, default=32768)
 
 
+def retry_delay(header):
+    if not header:
+        return None
+    if re.fullmatch(r"[0-9]+", header):
+        digits = header.lstrip("0") or "0"
+        return int(digits) if len(digits) <= 9 else float("inf")
+    try:
+        when = parsedate_to_datetime(header)
+        return max(0, when.timestamp() - time.time()) if when.tzinfo is not None else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+async def may_retry_rate_limit(response, provider_delay, deadline):
+    if response.headers.get("X-Should-Retry", "").casefold() == "false":
+        return False
+    if "application/json" not in response.headers.get("Content-Type", ""):
+        return True
+    body = bytearray()
+    try:
+        async with timeout(deadline - time.monotonic()):
+            async for chunk in response.aiter_bytes(chunk_size=RATE_LIMIT_ERROR_MAX_BYTES):
+                if len(body) + len(chunk) > RATE_LIMIT_ERROR_MAX_BYTES:
+                    return True
+                body.extend(chunk)
+        detail = json.loads(body)
+    except (TimeoutError, httpx.HTTPError):
+        return False
+    except (ValueError, RecursionError):
+        return True
+    if not isinstance(detail, dict):
+        return True
+    return detail.get("unavailable_reason") != "credits_required" and (
+        provider_delay is not None or detail.get("error_code") != "REQUEST_LIMIT_EXCEEDED"
+    )
+
+
+async def send_neon_request(upstream, budget, request, lease_key, token, payload):
+    # The request body was consumed before the first upstream call.
+    async def wait_for_disconnect():
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    disconnect = create_task(wait_for_disconnect())
+    sending = create_task(send_with_rate_limit(upstream, budget, lease_key, token, payload, disconnect.done))
+    response = None
+    try:
+        await wait((sending, disconnect), return_when=FIRST_COMPLETED)
+        if disconnect.done():
+            disconnect.result()
+        else:
+            response = sending.result()
+        return response
+    finally:
+        disconnect.cancel()
+        sending.cancel()
+        sent, _ = await gather(sending, disconnect, return_exceptions=True)
+        if isinstance(sent, httpx.Response) and sent is not response:
+            await sent.aclose()
+
+
+async def send_with_rate_limit(upstream, budget, lease_key, token, payload, disconnected):
+    if disconnected():
+        return None
+    url = budget.config.upstream_origin + "/v1/chat/completions"
+    headers = {"Authorization": "Bearer " + token}
+    response = await upstream.send(upstream.build_request("POST", url, headers=headers, json=payload), stream=True)
+    started = time.monotonic()
+    deadline = started + RATE_LIMIT_WINDOW
+    try:
+        for backoff in RATE_LIMIT_BACKOFF:
+            if response.status_code != 429:
+                break
+            provider_delay = retry_delay(response.headers.get("Retry-After"))
+            delay = backoff if provider_delay is None else provider_delay
+            if provider_delay is not None:
+                deadline = started + RATE_LIMIT_HEADER_WINDOW
+            if delay >= deadline - time.monotonic() or not await may_retry_rate_limit(response, provider_delay, deadline):
+                break
+            if delay >= deadline - time.monotonic():
+                break
+            # A pre-stream 429 rejected this invocation. Reuse its reservation.
+            await response.aclose()
+            await sleep(delay)
+            if disconnected() or not budget.lease_is_active(lease_key, payload["model"]):
+                break
+            if time.monotonic() >= deadline:
+                break
+            # The retry window controls when to resend. HTTPX owns the response timeout.
+            response = await upstream.send(upstream.build_request(
+                "POST", url, headers=headers, json=payload,
+            ), stream=True)
+    except BaseException:
+        await response.aclose()
+        raise
+    return response
+
+
 def create_gateway(budget, token, *, transport=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     if not token or not re.fullmatch(r"[A-Za-z0-9._~-]{12,8192}", token):
@@ -81,7 +188,8 @@ def create_gateway(budget, token, *, transport=None):
 
     @app.get("/healthz", status_code=204)
     async def health():
-        return Response(status_code=204, headers={"X-Factory-Neon-Config": budget.config_digest})
+        return Response(status_code=204, headers={"X-Factory-Neon-Config": budget.config_digest,
+                                                  "X-Factory-Neon-Retry": "pre-stream-429-v1"})
 
     @app.post("/v1/chat/completions")
     async def completions(request: Request):
@@ -94,25 +202,27 @@ def create_gateway(budget, token, *, transport=None):
         try:
             scope, charge, maximum = budget.reserve(match[1], model, output)
         except BudgetDenied as error:
-            raise HTTPException(429, str(error)) from None
+            raise HTTPException(429, str(error), headers=NO_RETRY_HEADERS) from None
         payload["max_tokens"] = maximum
         payload["stream_options"] = {"include_usage": True}
 
         upstream = httpx.AsyncClient(transport=transport, timeout=45, trust_env=False)
         try:
-            response = await upstream.send(upstream.build_request(
-                "POST", budget.config.upstream_origin + "/v1/chat/completions",
-                headers={"Authorization": "Bearer " + token}, json=payload,
-            ), stream=True)
+            response = await send_neon_request(upstream, budget, request, match[1], token, payload)
         except BaseException as error:
             await upstream.aclose()
             if isinstance(error, httpx.HTTPError):
                 raise HTTPException(502, "Neon could not be reached") from None
             raise
+        if response is None:
+            await upstream.aclose()
+            return Response(status_code=499)
         if response.status_code != 200 or "text/event-stream" not in response.headers.get("content-type", ""):
             await response.aclose()
             await upstream.aclose()
-            raise HTTPException(429 if response.status_code == 429 else 502, "Neon rejected the capped request")
+            if response.status_code == 429:
+                raise HTTPException(429, RATE_LIMIT_MESSAGE, headers=NO_RETRY_HEADERS)
+            raise HTTPException(502, "Neon rejected the capped request")
 
         async def stream():
             usage = None

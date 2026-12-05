@@ -670,8 +670,69 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(replay["proposed"]["passed"], 1)
         for call, receipt in zip(self.live.critique.call_args_list, receipts):
             reviewer = json.loads(call.args[2].split("\n\n")[-1])
-            self.assertEqual(reviewer["candidate"], receipt["candidate"])
+            expected, = receipt["candidate"]
+            if receipt["passed"]:
+                expected = {**expected, "output": expected["output"][-1200:], "output_truncated": True}
+            self.assertEqual(reviewer["candidate"], [expected])
             self.assertEqual(reviewer["candidate_sha"], receipt["candidate_sha"])
+
+    def test_review_only_shortens_confirmed_logs_and_keeps_exact_verification(self):
+        marker = "Missing claim history control"
+        browser_passed = "Claims keyboard and touch scenarios passed"
+        self.config["live"]["checks"] = [
+            {"name": "Unit tests", "command": ["/trusted/unit"]},
+            {"name": "Browser", "command": ["/trusted/browser"],
+             "base_failure_contains": marker, "required_output_lines": [browser_passed]},
+        ]
+        self.config["profiles"]["orders"]["checks"] = ["Unit tests", "Browser"]
+        self.connect(self.config)
+        staged = self.chat.stage(self.plan())
+        self.chat.action("send", staged["id"], staged["revision"])
+        base_prefix = f"Open the claims page\n{marker}\n"
+        base_output = base_prefix + "b" * (15_812 - len(base_prefix))
+        browser_prefix = f"{browser_passed}\n"
+        browser_output = browser_prefix + "p" * (15_754 - len(browser_prefix))
+        unit_output = "u" * 1027
+
+        def build(work, *_args, **_options):
+            (work / "candidate").touch()
+            return {}
+
+        def run_container(work, _image, _args, *, executable, interrupted, output_lines=None):
+            if executable == "/trusted/unit":
+                return 0, unit_output
+            code, output = (0, browser_output) if (work / "candidate").exists() else (1, base_output)
+            if output_lines is not None:
+                output_lines.feed(output.encode())
+            return code, output
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(side_effect=run_container)
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": "Verified evidence"})
+        for _ in range(4):
+            self.assertTrue(self.service.step())
+        run = self.run_for(staged["id"])
+        review = json.loads(self.live.critique.call_args.args[2].split("\n\n")[-1])
+        stored = next(event["data"] for event in self.service.detail(run["id"])["events"]
+                      if event["kind"] == "verification")
+        self.assertTrue(stored["passed"])
+        self.assertEqual(review["candidate_sha"], stored["candidate_sha"])
+        self.assertEqual([check["output"] for check in stored["base"] + stored["candidate"]],
+                         [base_output, unit_output, browser_output])
+        baseline, = review["base"]
+        unit, browser = review["candidate"]
+        self.assertEqual(baseline["expected_base_failure"], marker)
+        self.assertEqual(baseline["output"], base_output[:1200])
+        self.assertEqual(baseline["process_exit_code"], 1)
+        self.assertTrue(baseline["output_truncated"])
+        self.assertEqual(browser["required_output_lines"], [browser_passed])
+        self.assertEqual(browser["missing_output_lines"], [])
+        self.assertEqual(browser["output"], browser_output[-1200:])
+        self.assertTrue(browser["output_truncated"])
+        self.assertEqual(unit["output"], unit_output)
+        exact_log_reduction = sum(len(check["output"]) for check in stored["base"] + stored["candidate"]) - sum(
+            len(check["output"]) for check in review["base"] + review["candidate"])
+        self.assertEqual(exact_log_reduction, 29_166)
 
     def test_named_profile_cannot_omit_an_applicable_required_acceptance_check(self):
         existing = self.direct_approval()

@@ -302,7 +302,8 @@ class RequiredCILifecycleTests(TestCase):
                     self.assertEqual(root["pr"]["commit"], root["candidate_sha"])
                     with self.controller.connect() as db:
                         row = self.controller.row(db, "runs", root["id"])
-                        self.assertTrue(self.controller.accepted_exact_candidate(db, row))
+                        self.assertEqual(self.controller.accepted_verification(db, row)["candidate_sha"],
+                                         root["candidate_sha"])
                     with self.assertRaises(Conflict):
                         self.controller.merge_with_policy(root["id"], automatic=True)
                 else:

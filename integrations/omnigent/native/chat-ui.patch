@@ -7261,7 +7261,7 @@ index 0000000..0c0f4da
 +  );
 +}
 diff --git a/web/src/shell/NewChatDialog.tsx b/web/src/shell/NewChatDialog.tsx
-index 61d97b4..d93f510 100644
+index 61d97b4..527c5ec 100644
 --- a/web/src/shell/NewChatDialog.tsx
 +++ b/web/src/shell/NewChatDialog.tsx
 @@ -1,3 +1,6 @@
@@ -7329,6 +7329,26 @@ index 61d97b4..d93f510 100644
              [CLIENT_CREATE_TOKEN_LABEL]: createToken,
            },
            // Permission / approval / cursor mode → CLI flag pair, persisted as
+@@ -7020,8 +7039,8 @@ function NewChatLandingContent({
+       if (selectedNativeHarness !== null) addRecentHarness(selectedNativeHarness);
+       // SDK invocations resolve on the runner after create; native CLIs receive plain text.
+       // Scope the recall entry to the new session id so ArrowUp surfaces it in
+-      // the freshly-opened chat. Sanitized text so recall reproduces what was sent.
+-      appendPromptHistoryEntry(initialPrompt, data.id);
++      // the freshly-opened chat. Recall the viewer’s message and let Cockpit attach fresh activity.
++      appendPromptHistoryEntry(viewerPrompt, data.id);
+       // The session was created — drop any draft a detour back to this
+       // screen stashed, so the next visit starts clean.
+       if (submittedLinkedPrompt !== null) {
+@@ -7059,7 +7078,7 @@ function NewChatLandingContent({
+       } else {
+         // Server-first: a pending custom agent (or no client cache in tests).
+         // Keep a browser delivery draft only when the create did not accept the input.
+-        recordOptimisticTitle(data.id, initialPrompt);
++        recordOptimisticTitle(data.id, viewerPrompt);
+         void queryClient.refetchQueries({ queryKey: ["conversations"] });
+         if (floating) {
+           // The panel opens the session in a main window and delivers the first message.
 @@ -7996,6 +8015,9 @@ function NewChatLandingContent({
                          />
                        )}

@@ -66,10 +66,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..bd60a7a
+index 0000000..156b3f0
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,163 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -89,6 +89,42 @@ index 0000000..bd60a7a
 +afterEach(() => {
 +  cleanup();
 +  vi.resetAllMocks();
++});
++
++it.each([false, true])("opens a staged Learning draft from Orbit (mobile=%s)", async (mobile) => {
++  vi.mocked(useIsMobileViewport).mockReturnValue(mobile);
++  const draft: ChatProject = {
++    id: "000000000002", title: "Learning improvement", goal: "Check the retry path",
++    mode: "pr", stack: false, max_tasks: 1, max_rounds: 2, max_minutes: 30,
++    profile: "default", revision: 1, approved_revision: null, status: "draft", tasks: [],
++  };
++  let projects: ChatProject[] = [];
++  vi.mocked(factoryChatRequest).mockImplementation(async (_chat, request) => {
++    if (request.action === "stage_learning") {
++      projects = [draft];
++      return { backend: "live", projects, draft_receipt: { id: draft.id, revision: 1 } };
++    }
++    return { backend: "live", projects };
++  });
++  const user = userEvent.setup();
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <MemoryRouter initialEntries={["/c/source?project=000000000001"]}>
++        <FactoryChatFrame chatId="source" orbit>{null}</FactoryChatFrame>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++  await user.click(await screen.findByRole("button", { name: "Learning" }));
++  const dialog = within(screen.getByRole("dialog", { name: "Factory Learning" }));
++  await user.type(dialog.getByRole("textbox", { name: "Your feedback" }), "Check the retry path.");
++  await user.type(dialog.getByRole("textbox", { name: "Write paths" }), "test/retry.test.ts");
++  await user.click(dialog.getByRole("button", { name: "Stage improvement" }));
++  expect(await screen.findByRole("heading", { name: draft.title })).toBeVisible();
++  expect(screen.getByRole("button", { name: "Send off", exact: true })).toBeVisible();
++  expect(factoryChatRequest).toHaveBeenCalledWith("source", expect.objectContaining({
++    action: "stage_learning", learning_note: "Check the retry path.", write_paths: ["test/retry.test.ts"],
++  }));
++  expect(factoryChatRequest).not.toHaveBeenCalledWith("source", expect.objectContaining({ action: "send" }));
 +});
 +
 +it.each([false, true])("shows stop and time renewal for an expired Mayhem drain (Orbit=%s)", async (orbit) => {
@@ -199,10 +235,10 @@ index 0000000..bd60a7a
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..a6b32e5
+index 0000000..7c0b5df
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1530 @@
+@@ -0,0 +1,1542 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -264,6 +300,7 @@ index 0000000..a6b32e5
 +import { FactoryRoutingReceipt } from "./FactoryAccountPool";
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
 +import { FactoryIntakeForm, type IntakeDraft } from "./FactoryIntakeForm";
++import { FactoryLearning } from "./FactoryLearning";
 +import { runAttention } from "./FactoryRunAttention";
 +import {
 +  FactoryChatRun,
@@ -1551,7 +1588,18 @@ index 0000000..a6b32e5
 +  const orbitBody = orbit && chatId && (
 +    <section ref={formSurface} data-testid="factory-orbit-cockpit"
 +      aria-label="Send off cockpit" className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-card">
-+      <OrbitTabs value={visibleTab} select={chooseOrbitTab} projects={sendOffs} />
++      <OrbitTabs value={visibleTab} select={chooseOrbitTab} projects={sendOffs}
++        action={supported && (
++          <FactoryLearning key={chatId} request={(action) => factoryChatRequest(chatId, action)}
++            prefillPr={!demo && run && githubDraftUrl(run) ? run.pr?.number : undefined}
++            onDraft={(next, id) => {
++              if (activeRoute.current.chatId !== chatId) return;
++              queryClient.setQueryData(queryKey, next);
++              setEditing(null);
++              inspectDraft(id);
++              void state.refetch();
++            }} />
++        )} />
 +      {state.isError ? (
 +        <div className="space-y-2 px-4 py-4 text-sm">
 +          <p role="alert">Send off status unconfirmed. {state.error.message}</p>
@@ -5448,10 +5496,10 @@ index 0000000..64fcf68
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..78a322c
+index 0000000..46769ec
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,438 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5700,6 +5748,26 @@ index 0000000..78a322c
 +  neon?: { status: string; reported_credits?: number | null };
 +}
 +
++export interface LearningSource {
++  pr_number: number;
++  commit: string;
++  feedback_id: string;
++  feedback_digest: string;
++}
++
++export interface LearningFeedback {
++  number: number;
++  commit: string;
++  url: string;
++  items: { id: string; digest: string; source: "github" | "coderabbit"; author: string; text: string; url: string; path?: string }[];
++  truncated: boolean;
++}
++
++export type FactoryLearningAction =
++  | { action: "collect_learning"; pr_number: number }
++  | { action: "stage_learning"; learning_note: string; write_paths: string[]; request_id: string; learning_source?: LearningSource }
++  | { action: "save_learning"; learning_note: string; lesson_name: string; learning_source?: LearningSource };
++
 +export interface FactoryChatState {
 +  backend: "demo" | "live";
 +  projects: ChatProject[];
@@ -5714,9 +5782,12 @@ index 0000000..78a322c
 +  send_off_neon_default_cap_cents?: number | null;
 +  intake_receipt?: IntakeReceipt;
 +  draft_receipt?: { id: string; revision: number };
++  learning_feedback?: LearningFeedback;
++  lesson_receipt?: { id: string; name: string };
 +}
 +
 +export type FactoryAction =
++  | FactoryLearningAction
 +  | { action: "state" }
 +  | { action: "orbit_mode"; mode: "plan" | "control" | "mayhem" }
 +  | {
@@ -8142,10 +8213,10 @@ index 0cef1cd..5dcc512 100644
          return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 diff --git a/omnigent/tools/factory_orbit.py b/omnigent/tools/factory_orbit.py
 new file mode 100644
-index 0000000..b1f0117
+index 0000000..5733afe
 --- /dev/null
 +++ b/omnigent/tools/factory_orbit.py
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,219 @@
 +"""Orbit's session-bound plan tool for Omnigent runners."""
 +
 +import json
@@ -8199,6 +8270,9 @@ index 0000000..b1f0117
 +    if mode == "plan":
 +        instruction = (
 +            "Orbit Plan mode. Collaborate on briefs and save agreed work with sys_factory_plan. "
++            "When the owner explicitly asks Factory to learn from their feedback, agree on a concise "
++            "note and specific repository-relative write paths, then save a learning draft with "
++            "sys_factory_plan. Ask the owner to review and approve it in Send offs. "
 +            "Repository implementation belongs to a Send off."
 +        )
 +        if isinstance(draft_id, str) and re.fullmatch(r"[0-9a-f]{12}", draft_id):
@@ -8248,6 +8322,9 @@ index 0000000..b1f0117
 +            "read the draft again and preserve the other editor's changes. The user reviews "
 +            "and starts work in the Send offs panel. In Mayhem, use mayhem=true to save explicit "
 +            "non-stacked milestones after agreeing the scope with the owner."
++            " To stage an improvement from explicit owner feedback in Plan, send only learning "
++            "and request_id after confirming the note and write paths. Orbit saves a draft that "
++            "requires owner approval. For durable lessons, direct the owner to Learning in Send offs."
 +        ),
 +        "parameters": {
 +            "type": "object",
@@ -8267,7 +8344,23 @@ index 0000000..b1f0117
 +                "request_id": {
 +                    "type": "string",
 +                    "pattern": "^[0-9a-f-]{16,48}$",
-+                    "description": "Optional unique key to retry the same draft creation.",
++                    "description": "Unique key to retry the same draft creation. Required with learning.",
++                },
++                "learning": {
++                    "type": "object",
++                    "additionalProperties": False,
++                    "required": ["note", "write_paths"],
++                    "description": "Stage the owner's explicit feedback as a draft. Requires request_id and is exclusive of all other options.",
++                    "properties": {
++                        "note": {"type": "string", "minLength": 1, "maxLength": 1200},
++                        "write_paths": {
++                            "type": "array",
++                            "minItems": 1,
++                            "maxItems": 16,
++                            "items": {"type": "string"},
++                            "description": "Specific repository-relative files and directories the improvement may edit.",
++                        },
++                    },
 +                },
 +                "plan": {
 +                    "type": "object",
@@ -10578,10 +10671,10 @@ index 396b3a9..ea6a18f 100644
        if (conv?.inferenceConfigured) return "configured";
 diff --git a/web/src/components/factory/OrbitCockpit.tsx b/web/src/components/factory/OrbitCockpit.tsx
 new file mode 100644
-index 0000000..a2d0010
+index 0000000..4dd05e9
 --- /dev/null
 +++ b/web/src/components/factory/OrbitCockpit.tsx
-@@ -0,0 +1,511 @@
+@@ -0,0 +1,515 @@
 +import {
 +  ArrowLeftIcon,
 +  ArrowRightIcon,
@@ -10595,6 +10688,7 @@ index 0000000..a2d0010
 +  PlusIcon,
 +  WorkflowIcon,
 +} from "lucide-react";
++import type { ReactNode } from "react";
 +
 +import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";
 +import { Button } from "@/components/ui/button";
@@ -10640,10 +10734,12 @@ index 0000000..a2d0010
 +  value,
 +  select,
 +  projects,
++  action,
 +}: {
 +  value: OrbitTab;
 +  select: (tab: OrbitTab) => void;
 +  projects: ChatProject[];
++  action?: ReactNode;
 +}) {
 +  const tabs = [
 +    { id: "draft", label: "Drafts", icon: FileTextIcon },
@@ -10651,7 +10747,7 @@ index 0000000..a2d0010
 +    { id: "review", label: "Review", icon: GitPullRequestIcon },
 +  ] as const;
 +  return (
-+    <nav aria-label="Send offs" className="flex shrink-0 gap-1 border-b border-border px-3 py-2">
++    <nav aria-label="Send offs" className="flex shrink-0 flex-wrap gap-1 border-b border-border px-3 py-2">
 +      {tabs.map(({ id, label, icon: Icon }) => {
 +        const count = projects.filter((project) => orbitTabFor(project) === id).length;
 +        return (
@@ -10670,6 +10766,7 @@ index 0000000..a2d0010
 +          </button>
 +        );
 +      })}
++      {action}
 +    </nav>
 +  );
 +}
@@ -15792,3 +15889,323 @@ index 3125a0c..7016430 100644
          onClick={onNavigate}
          componentId={`sidebar.extension.${navigation.id}`}
          testId={`extension-nav-${navigation.id}`}
+diff --git a/web/src/components/factory/FactoryLearning.test.tsx b/web/src/components/factory/FactoryLearning.test.tsx
+new file mode 100644
+index 0000000..09977b0
+--- /dev/null
++++ b/web/src/components/factory/FactoryLearning.test.tsx
+@@ -0,0 +1,96 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, expect, it, vi } from "vitest";
++
++import { FactoryLearning } from "./FactoryLearning";
++import type { FactoryChatState, FactoryLearningAction } from "./factoryChatApi";
++
++afterEach(cleanup);
++
++const state = { backend: "live", projects: [] } satisfies FactoryChatState;
++
++function openLearning(request: (action: FactoryLearningAction) => Promise<FactoryChatState>, prefillPr?: number) {
++  const onDraft = vi.fn();
++  const user = userEvent.setup();
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <MemoryRouter>
++        <FactoryLearning request={request} onDraft={onDraft} prefillPr={prefillPr} />
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++  return { user, onDraft };
++}
++
++it("keeps imported findings inert and saves only the owner’s lesson with a pinned source", async () => {
++  const markup = "<img src=x onerror=alert(1)>";
++  const commit = "c".repeat(40);
++  const digest = "d".repeat(64);
++  const url = "https://github.com/example/factory/pull/19";
++  const request = vi.fn(async (action: FactoryLearningAction): Promise<FactoryChatState> => {
++    if (action.action === "collect_learning") return {
++      ...state,
++      learning_feedback: { number: 19, commit, url, truncated: true, items: [
++        { id: "inline:1", digest, source: "coderabbit", author: "coderabbitai[bot]", text: markup, url: url + "#review", path: "app.ts" },
++        { id: "review:2", digest, source: "github", author: "reviewer", text: "Check the error path.", url: "javascript:alert(1)" },
++      ] },
++    };
++    return { ...state, lesson_receipt: { id: "fixture-v1", name: "error-paths" } };
++  });
++  const { user, onDraft } = openLearning(request, 19);
++  await user.click(screen.getByRole("button", { name: "Learning" }));
++  const dialog = within(screen.getByRole("dialog", { name: "Factory Learning" }));
++  expect(dialog.getByRole("textbox", { name: /pull request number/i })).toHaveValue("19");
++  expect(request).not.toHaveBeenCalled();
++  await user.click(dialog.getByRole("button", { name: "Load feedback" }));
++
++  expect(await dialog.findByText(markup)).toBeVisible();
++  expect(dialog.queryByRole("img")).toBeNull();
++  expect(dialog.getByRole("link", { name: "View pull request" })).toHaveAttribute("href", url);
++  expect(dialog.getAllByRole("link", { name: "View finding on GitHub" })).toHaveLength(1);
++  expect(dialog.getByText(/limited set of findings/i)).toBeVisible();
++  expect(dialog.getByRole("radio", { name: /GitHub · reviewer/i })).toBeVisible();
++  await user.click(dialog.getByRole("radio", { name: /CodeRabbit/i }));
++  expect(dialog.getByRole("textbox", { name: "Your feedback" })).toHaveValue("");
++  expect(request).toHaveBeenCalledExactlyOnceWith({ action: "collect_learning", pr_number: 19 });
++  expect(onDraft).not.toHaveBeenCalled();
++
++  await user.type(dialog.getByRole("textbox", { name: "Your feedback" }), "Verify the retry and error paths.");
++  await user.type(dialog.getByRole("textbox", { name: "Lesson name" }), "error-paths");
++  await user.click(dialog.getByRole("button", { name: "Save lesson" }));
++  expect(await dialog.findByRole("status")).toHaveTextContent("Saved “error-paths”");
++  expect(dialog.getByRole("link", { name: "Send off policies" })).toHaveAttribute("href", "/extensions/jomak.factory-board/policies");
++  expect(request).toHaveBeenLastCalledWith({
++    action: "save_learning", learning_note: "Verify the retry and error paths.", lesson_name: "error-paths",
++    learning_source: { pr_number: 19, commit, feedback_id: "inline:1", feedback_digest: digest },
++  });
++  expect(onDraft).not.toHaveBeenCalled();
++});
++
++it("requires write paths and retries the same approval-required draft without approving it", async () => {
++  const drafted = { ...state, draft_receipt: { id: "001122334455", revision: 1 } };
++  const request = vi.fn<(action: FactoryLearningAction) => Promise<FactoryChatState>>()
++    .mockRejectedValueOnce(new Error("Request interrupted."))
++    .mockResolvedValueOnce(drafted);
++  const { user, onDraft } = openLearning(request);
++  await user.click(screen.getByRole("button", { name: "Learning" }));
++  const dialog = within(screen.getByRole("dialog", { name: "Factory Learning" }));
++  await user.type(dialog.getByRole("textbox", { name: "Your feedback" }), "Validate the retry path.");
++  const stage = dialog.getByRole("button", { name: "Stage improvement" });
++  expect(dialog.getByText(/follow-up note may appear in the GitHub PR/i)).toBeVisible();
++  expect(stage).toBeDisabled();
++  await user.type(dialog.getByRole("textbox", { name: "Write paths" }), "app.ts{Enter}test/app.test.ts");
++  await user.click(stage);
++  expect(await dialog.findByRole("alert")).toHaveTextContent("Request interrupted.");
++  await user.click(stage);
++  await waitFor(() => expect(onDraft).toHaveBeenCalledExactlyOnceWith(drafted, "001122334455"));
++  expect(request).toHaveBeenCalledTimes(2);
++  expect(request.mock.calls[0][0]).toEqual({
++    action: "stage_learning", learning_note: "Validate the retry path.",
++    write_paths: ["app.ts", "test/app.test.ts"], request_id: expect.any(String),
++  });
++  expect(request.mock.calls[1]).toEqual(request.mock.calls[0]);
++  expect(screen.queryByRole("dialog", { name: "Factory Learning" })).toBeNull();
++});
+diff --git a/web/src/components/factory/FactoryLearning.tsx b/web/src/components/factory/FactoryLearning.tsx
+new file mode 100644
+index 0000000..475225a
+--- /dev/null
++++ b/web/src/components/factory/FactoryLearning.tsx
+@@ -0,0 +1,212 @@
++import { useMutation } from "@tanstack/react-query";
++import { useId, useRef, useState } from "react";
++
++import { Button } from "@/components/ui/button";
++import {
++  Dialog,
++  DialogContent,
++  DialogDescription,
++  DialogHeader,
++  DialogTitle,
++  DialogTrigger,
++} from "@/components/ui/dialog";
++import { Input } from "@/components/ui/input";
++import { Textarea } from "@/components/ui/textarea";
++import { Link } from "@/lib/routing";
++import type { FactoryChatState, FactoryLearningAction, LearningFeedback } from "./factoryChatApi";
++
++function githubPullUrl(value: string, number: number) {
++  try {
++    const url = new URL(value);
++    const [, owner, repository, pull, id] = url.pathname.split("/");
++    if (url.origin === "https://github.com" && !url.username && !url.password &&
++      owner && repository && pull === "pull" && id === String(number)) {
++      return url.href;
++    }
++  } catch {
++    return undefined;
++  }
++  return undefined;
++}
++
++export function FactoryLearning({ request, onDraft, prefillPr }: {
++  request: (action: FactoryLearningAction) => Promise<FactoryChatState | null>;
++  onDraft: (state: FactoryChatState, id: string) => void;
++  prefillPr?: number;
++}) {
++  const id = useId();
++  const [open, setOpen] = useState(false);
++  const [pr, setPr] = useState("");
++  const [evidence, setEvidence] = useState<LearningFeedback>();
++  const [finding, setFinding] = useState("");
++  const [note, setNote] = useState("");
++  const [paths, setPaths] = useState("");
++  const [name, setName] = useState("");
++  const [lesson, setLesson] = useState<FactoryChatState["lesson_receipt"]>();
++  const requestKey = useRef<{ body: string; id: string } | null>(null);
++  const mutation = useMutation({
++    mutationFn: async (action: FactoryLearningAction) => {
++      const next = await request(action);
++      if (!next) throw new Error("Factory Learning is unavailable in this chat.");
++      switch (action.action) {
++        case "collect_learning":
++          if (!next.learning_feedback) throw new Error("Factory did not return pull request feedback.");
++          setEvidence(next.learning_feedback);
++          break;
++        case "stage_learning":
++          if (!next.draft_receipt) throw new Error("Factory did not return a draft receipt. Retry to open the same draft.");
++          setOpen(false);
++          onDraft(next, next.draft_receipt.id);
++          break;
++        case "save_learning":
++          if (!next.lesson_receipt) throw new Error("Factory did not return a lesson receipt.");
++          setLesson(next.lesson_receipt);
++          break;
++      }
++    },
++  });
++
++  const number = /^[1-9][0-9]*$/.test(pr.trim()) ? Number(pr) : 0;
++  const writePaths = [...new Set(paths.split("\n").map((path) => path.trim()).filter(Boolean))];
++  const validName = /^[a-z][a-z0-9-]{0,63}$/.test(name.trim());
++  const selected = evidence?.items.find((item) => item.id === finding);
++  const source = evidence && selected
++    ? { pr_number: evidence.number, commit: evidence.commit, feedback_id: selected.id, feedback_digest: selected.digest }
++    : undefined;
++  const noteBody = { learning_note: note.trim(), learning_source: source };
++  const pullUrl = evidence && githubPullUrl(evidence.url, evidence.number);
++
++  function stage() {
++    const body = { ...noteBody, write_paths: writePaths };
++    const serialized = JSON.stringify(body);
++    if (requestKey.current?.body !== serialized) {
++      requestKey.current = { body: serialized, id: crypto.randomUUID() };
++    }
++    mutation.mutate({ action: "stage_learning", ...body, request_id: requestKey.current.id });
++  }
++
++  return (
++    <Dialog open={open} onOpenChange={(next) => {
++      if (mutation.isPending) return;
++      if (next && !pr && prefillPr && Number.isSafeInteger(prefillPr) && prefillPr > 0) {
++        setPr(String(prefillPr));
++      }
++      setOpen(next);
++    }}>
++      <DialogTrigger asChild>
++        <Button type="button" variant="ghost" size="sm" className="ml-auto h-8 text-muted-foreground">
++          Learning
++        </Button>
++      </DialogTrigger>
++      <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-xl">
++        <DialogHeader className="pr-8">
++          <DialogTitle>Factory Learning</DialogTitle>
++          <DialogDescription>Turn your feedback or a pull request finding into a draft or a reusable lesson.</DialogDescription>
++        </DialogHeader>
++
++        <form className="space-y-1.5" onSubmit={(event) => {
++          event.preventDefault();
++          if (!number || !Number.isSafeInteger(number) || mutation.isPending) return;
++          setEvidence(undefined);
++          setFinding("");
++          mutation.mutate({ action: "collect_learning", pr_number: number });
++        }}>
++          <label htmlFor={id + "-pr"} className="font-medium">Pull request number <span className="font-normal text-muted-foreground">(optional)</span></label>
++          <div className="flex items-center gap-2">
++            <Input id={id + "-pr"} inputMode="numeric" maxLength={16} value={pr} disabled={mutation.isPending}
++              onChange={(event) => setPr(event.target.value)} />
++            <Button type="submit" variant="outline" disabled={!number || !Number.isSafeInteger(number) || mutation.isPending}
++              loading={mutation.isPending && mutation.variables?.action === "collect_learning"}>
++              Load feedback
++            </Button>
++          </div>
++          <p className="text-sm text-muted-foreground">Uses Factory’s configured repository.</p>
++        </form>
++
++        {evidence && (
++          <fieldset disabled={mutation.isPending} className="min-w-0 space-y-2 rounded-lg border border-border p-3">
++            <legend className="px-1 font-medium">PR #{evidence.number} feedback</legend>
++            <div className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
++              <span>Commit <code>{evidence.commit.slice(0, 12)}</code></span>
++              {pullUrl && <a className="underline underline-offset-4" href={pullUrl} target="_blank" rel="noreferrer">View pull request</a>}
++            </div>
++            {evidence.truncated && <p className="text-sm text-muted-foreground">Showing a limited set of findings. See GitHub for the full history.</p>}
++            {evidence.items.length ? (
++              <>
++                <label className="flex items-center gap-2 text-sm">
++                  <input type="radio" name={id + "-finding"} checked={!finding} onChange={() => setFinding("")} />
++                  No finding selected
++                </label>
++                <ul className="max-h-56 divide-y divide-border overflow-y-auto">
++                  {evidence.items.map((item) => {
++                    const url = githubPullUrl(item.url, evidence.number);
++                    return (
++                      <li key={item.id} className="space-y-1 py-2">
++                        <label className="flex items-center gap-2">
++                          <input type="radio" name={id + "-finding"} checked={finding === item.id} onChange={() => setFinding(item.id)} />
++                          <span className="min-w-0 wrap-anywhere text-sm font-medium">
++                            {item.source === "coderabbit" ? "CodeRabbit" : "GitHub"} · {item.author}
++                            {item.path && <span className="font-normal text-muted-foreground"> · {item.path}</span>}
++                          </span>
++                        </label>
++                        <p className="max-h-32 overflow-y-auto whitespace-pre-wrap wrap-anywhere pl-5 text-sm text-muted-foreground">{item.text}</p>
++                        {url && <a className="ml-5 text-sm underline underline-offset-4" href={url} target="_blank" rel="noreferrer">View finding on GitHub</a>}
++                      </li>
++                    );
++                  })}
++                </ul>
++              </>
++            ) : <p className="text-sm text-muted-foreground">No review findings found for this pull request.</p>}
++          </fieldset>
++        )}
++
++        <div className="space-y-1.5">
++          <label htmlFor={id + "-note"} className="font-medium">Your feedback</label>
++          <Textarea id={id + "-note"} aria-describedby={id + "-note-help"} maxLength={1200} value={note}
++            disabled={mutation.isPending} onChange={(event) => setNote(event.target.value)} className="max-h-36" />
++          <p id={id + "-note-help"} className="text-sm text-muted-foreground">
++            Write the behavior Factory should change or repeat in your own words.
++          </p>
++        </div>
++
++        <fieldset disabled={mutation.isPending} className="min-w-0 space-y-1.5 border-t border-border pt-2">
++          <label htmlFor={id + "-paths"} className="font-medium">Write paths</label>
++          <Textarea id={id + "-paths"} aria-describedby={id + "-paths-help"} value={paths} maxLength={4096}
++            onChange={(event) => setPaths(event.target.value)} className="max-h-28" />
++          <p id={id + "-paths-help"} className="text-sm text-muted-foreground">
++            Enter 1–16 repository-relative paths, one per line. A draft needs your approval before work starts.
++          </p>
++          <p id={id + "-stage-visibility"} className="text-sm text-muted-foreground">
++            Your follow-up note may appear in the GitHub PR. Saved lessons stay private.
++          </p>
++          <Button type="button" size="sm" onClick={stage} aria-describedby={id + "-stage-visibility"}
++            loading={mutation.isPending && mutation.variables?.action === "stage_learning"}
++            disabled={!noteBody.learning_note || !writePaths.length || writePaths.length > 16}>
++            Stage improvement
++          </Button>
++        </fieldset>
++
++        <fieldset disabled={mutation.isPending} className="min-w-0 space-y-1.5 border-t border-border pt-2">
++          <label htmlFor={id + "-name"} className="font-medium">Lesson name</label>
++          <div className="flex items-center gap-2">
++            <Input id={id + "-name"} aria-describedby={id + "-name-help"} value={name} maxLength={64}
++              onChange={(event) => setName(event.target.value)} />
++            <Button type="button" variant="outline" disabled={!noteBody.learning_note || !validName}
++              loading={mutation.isPending && mutation.variables?.action === "save_learning"}
++              onClick={() => mutation.mutate({ action: "save_learning", ...noteBody, lesson_name: name.trim() })}>
++              Save lesson
++            </Button>
++          </div>
++          <p id={id + "-name-help"} className="text-sm text-muted-foreground">Start with a lowercase letter. Use lowercase letters, digits, and hyphens.</p>
++          {lesson && (
++            <p role="status" className="wrap-anywhere text-sm text-muted-foreground">
++              Saved “{lesson.name}”. Choose its project or global scope and enable it in{" "}
++              <Link className="underline underline-offset-4" to="/extensions/jomak.factory-board/policies">Send off policies</Link>.
++            </p>
++          )}
++        </fieldset>
++        {mutation.error && <p role="alert" className="wrap-anywhere text-sm text-destructive">{mutation.error.message}</p>}
++      </DialogContent>
++    </Dialog>
++  );
++}

@@ -66,7 +66,8 @@ class Profiles:
         for name, profile, skills_root in definitions:
             if not PROFILE_ID.fullmatch(name) or not isinstance(profile, dict):
                 raise ValueError("Invalid Factory profile")
-            title = profile.get("title", name)
+            bundled_override = self.items.get(name) if name == "ponytail-pstack" else None
+            title = profile.get("title", bundled_override["title"] if bundled_override else name)
             if not isinstance(title, str) or not 1 <= len(title) <= 80:
                 raise ValueError("Invalid profile title")
             entries = profile.get("skills", [])
@@ -74,9 +75,15 @@ class Profiles:
                 raise ValueError("Configure no more than six skills per profile")
             if entries and skills_root is None:
                 raise ValueError("Configure skills_dir to load profile skills")
-            skills = [self.load_skill(skills_root, entry) for entry in entries]
-            if name == "ponytail-pstack" and skills_root == BUNDLED_SKILLS:
-                self.ui_review_skill = next(skill for skill in skills if skill["name"] == "unslop-ui-review")
+            if bundled_override and "skills" not in profile:
+                skills = bundled_override["skills"]
+            else:
+                skills = [self.load_skill(skills_root, entry) for entry in entries]
+            if name == "ponytail-pstack":
+                if not any("researcher" in skill["roles"] for skill in skills):
+                    raise ValueError("Ponytail + P-Stack requires a researcher skill. Use a separate profile ID to omit research.")
+                if not bundled_override:
+                    self.ui_review_skill = next(skill for skill in skills if skill["name"] == "unslop-ui-review")
             if len({skill["name"] for skill in skills}) != len(skills):
                 raise ValueError("Profile skill names must be unique")
             checks = profile.get("checks")

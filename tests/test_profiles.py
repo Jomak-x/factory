@@ -15,7 +15,7 @@ from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, git
 from factory.live import FactoryLive, bounded_runner
-from factory.profiles import Profiles
+from factory.profiles import BUNDLED_SKILLS, Profiles
 from factory.research import research_receipt
 
 
@@ -334,6 +334,58 @@ class TrustedProfileTest(TestCase):
         self.live.omnigent = Mock(public_research=True, url=None)
         with self.assertRaisesRegex(Conflict, "Save the plan again"):
             self.chat.action("send", staged["id"], staged["revision"])
+
+    def test_bundled_profile_check_override_cannot_bypass_research(self):
+        profile = "ponytail-pstack"
+        signature = self.service.profiles.signature(profile)
+        self.config["profiles"][profile] = {"checks": ["Lint"]}
+        self.connect(self.config)
+        staged = self.chat.stage(self.plan(profile))
+        project = self.chat.project(staged["id"])
+        snapshot = project["chat_snapshot"]
+        self.assertEqual(snapshot["profile_sha256"], signature)
+        self.assertEqual(snapshot["checks"], ["Lint"])
+        self.assertEqual(snapshot["approval_preview"]["research"], "repository")
+        self.assertIn("ponytail-build", [skill["name"] for skill in snapshot["approval_preview"]["skills"]])
+        self.live.research = Mock(return_value={"reply": {}})
+        self.live.build = Mock()
+        self.chat.action("send", staged["id"], staged["revision"])
+        self.assertTrue(self.service.step())
+        self.assertTrue(self.service.step())
+        self.live.research.assert_called_once()
+        self.assertIn("name: pstack-research", self.live.research.call_args.args[2])
+        self.live.build.assert_not_called()
+        self.assertIn("did not return a decision", self.run_for(staged["id"])["error"])
+
+    def test_legacy_check_override_draft_must_approve_the_restored_skills(self):
+        profile = "ponytail-pstack"
+        self.config["profiles"][profile] = {"checks": ["Lint"]}
+        self.connect(self.config)
+        self.service.profiles.require(profile)["skills"] = []
+        stale = self.chat.stage(self.plan(profile))
+        self.connect(self.config)
+        with self.assertRaisesRegex(Conflict, "Save the plan again"):
+            self.chat.action("send", stale["id"], stale["revision"])
+        self.assertIsNone(self.chat.project(stale["id"])["approved_revision"])
+
+    def test_explicit_bundled_profile_skill_replacement_requires_a_researcher(self):
+        profile = "ponytail-pstack"
+        built_in = self.service.profiles
+        skills = {skill["name"]: skill for skill in built_in.require(profile)["skills"]}
+        builder = {"file": "ponytail-pstack/build/SKILL.md", "sha256": skills["ponytail-build"]["digest"],
+                   "roles": ["builder"]}
+        config = {"skills_dir": str(BUNDLED_SKILLS), "profiles": {profile: {"skills": [builder]}}}
+        with self.assertRaisesRegex(ValueError, "requires a researcher skill.*separate profile ID"):
+            Profiles(config)
+        self.assertEqual(Profiles({**config, "profiles": {"custom": {"skills": [builder]}}}).require("custom")["skills"],
+                         [skills["ponytail-build"]])
+        researcher = {"file": "ponytail-pstack/research/SKILL.md", "sha256": skills["pstack-research"]["digest"],
+                      "roles": ["researcher"]}
+        config["profiles"][profile]["skills"].append(researcher)
+        replacement = Profiles(config)
+        self.assertEqual(replacement.require(profile)["skills"], [skills["ponytail-build"], skills["pstack-research"]])
+        self.assertNotEqual(replacement.signature(profile), built_in.signature(profile))
+        self.assertEqual(replacement.ui_review_skill, built_in.ui_review_skill)
 
     def test_missing_research_decision_stops_before_the_builder(self):
         self.chat.stage(self.plan("ponytail-pstack"))

@@ -527,9 +527,6 @@ class AccountRoutes:
         approval = [data, bindings, self.low_percent, profile_digest, endpoint, gateway, self.neon_cap_cents]
         return {**data, "sha256": hashlib.sha256(json.dumps(approval, sort_keys=True, default=str).encode()).hexdigest()}
 
-        account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
-        return replace(account, model=choice["model"])
-
     def bind_role(self, role, *, run_id=None, builder=None, model_account=None, model_accounts=None):
         choice = self.roles_for(builder, model_account, model_accounts=model_accounts)[role]
         account = self.bind(choice["route"], run_id=run_id, require_recovered=True)

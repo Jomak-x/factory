@@ -7,6 +7,7 @@ Factory runs approved development plans from Omnigent chats. The Python controll
 Use Python 3.12 and Git. From the repository root, install `requirements-dev.txt` in a virtual environment and run the checks used by Factory CI.
 
 ```sh
+.venv/bin/python -m ruff check
 .venv/bin/python -m unittest discover -s tests -v
 PYTHONPATH=integrations/omnigent/native/src .venv/bin/python -m unittest discover -s integrations/omnigent/native/tests -p 'test_*.py' -v
 ```

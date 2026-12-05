@@ -1,7 +1,9 @@
 """Exercise the bridge boundary and the actual Factory controller."""
 import tempfile
-from types import SimpleNamespace
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -51,6 +53,13 @@ class RouterTests(unittest.TestCase):
     def call(self, operation, **fields):
         return self.client.post(
             "/v1/extensions/factory-board", headers=self.headers, json={"operation": operation, **fields}
+        )
+
+    def board_action(self, action, *, chat="conv_first", headers=None, **fields):
+        return self.client.post(
+            f"/v1/extensions/factory-chat/{chat}/board",
+            headers={"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1", **(headers or {})},
+            json={"action": action, **fields},
         )
 
     def test_authority_and_origin_gates(self):
@@ -502,18 +511,125 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(control(project_id=extra[-1]).json()["send_offs"][0]["id"], extra[-1])
 
     def test_native_board_uses_server_actor_and_chat_scope(self):
-        headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1", "X-Factory-Actor": "spoofed"}
-        first = "/v1/extensions/factory-chat/conv_first/board"
-        second = "/v1/extensions/factory-chat/" + "d" * 32 + "/board"
-        created = self.client.post(first, headers=headers, json={
-            "action": "create", "title": "Prove the finding", "description": "Reproduce first",
-        })
+        delegated_actor = "investigator-session"
+        spoofed_headers = {"X-Factory-Actor": delegated_actor}
+        created = self.board_action("create", headers=spoofed_headers,
+                                    title="Prove the finding", description="Reproduce first")
         self.assertEqual(created.status_code, 200, created.text)
-        task = created.json()["task"]
-        thread = self.client.post(first, headers=headers, json={"action": "state", "task_id": task["id"]})
-        self.assertEqual(thread.json()["thread"]["notes"][0]["actor"], OWNER)
-        isolated = self.client.post(second, headers=headers, json={"action": "state"})
-        self.assertEqual(isolated.json()["tasks"], [])
+        task_id = created.json()["task"]["id"]
+        claim_fields = {"task_id": task_id, "role": "investigator"}
+        board = self.factory.state.collaboration
+        delegated = board.act(OWNER, "conv_first", delegated_actor, {"action": "claim", **claim_fields})["task"]
+        fence = delegated["claim"]["fence"]
+
+        self.client.cookies.set("actor", "second-user")
+        denied = self.board_action("release", headers={"X-Factory-Actor": OWNER}, task_id=task_id, fence=fence)
+        self.assertEqual(denied.status_code, 403, denied.text)
+        self.client.cookies.set("actor", OWNER)
+
+        other_chat = "d" * 32
+        self.assertEqual(self.board_action("state", chat=other_chat).json()["tasks"], [])
+        self.assertEqual(self.board_action("claim", chat=other_chat, **claim_fields).status_code, 404)
+        self.assertEqual(self.board_action("release", chat=other_chat, task_id=task_id, fence=fence).status_code, 404)
+        self.assertEqual(self.board_action("claim", headers=spoofed_headers, **claim_fields).status_code, 409)
+        denied = self.board_action("release", headers=spoofed_headers, actor=delegated_actor,
+                                   task_id=task_id, fence=fence)
+        self.assertEqual(denied.status_code, 409, denied.text)
+
+        thread = self.board_action("state", task_id=task_id).json()["thread"]
+        self.assertEqual(thread["task"], delegated)
+        self.assertEqual([(note["kind"], note["actor"]) for note in thread["notes"]],
+                         [("created", OWNER), ("claimed", delegated_actor)])
+
+    def test_native_board_renews_and_reclaims_leases_but_rejects_stale_fences(self):
+        now = 100
+        self.factory.state.collaboration.clock = lambda: now
+        created = self.board_action("create", title="Investigate missing totals", description="Reproduce first")
+        self.assertEqual(created.status_code, 200, created.text)
+        task_id = created.json()["task"]["id"]
+        claim_fields = {"task_id": task_id, "role": "investigator", "lease_seconds": 15}
+        claimed = self.board_action("claim", **claim_fields)
+        self.assertEqual(claimed.status_code, 200, claimed.text)
+        claim = claimed.json()["task"]["claim"]
+        self.assertEqual((claim["actor"], claim["expires_at"]), (OWNER, 115))
+        old_fence = claim["fence"]
+
+        now = 110
+        self.assertEqual(self.board_action("claim", **claim_fields).json()["task"]["claim"], claim)
+        heartbeat = self.board_action("heartbeat", task_id=task_id, fence=old_fence, lease_seconds=15)
+        self.assertEqual(heartbeat.status_code, 200, heartbeat.text)
+        renewed = heartbeat.json()["task"]["claim"]
+        self.assertEqual(renewed, {**claim, "expires_at": 125})
+        now = claim["expires_at"]
+        self.assertEqual(self.board_action("state", task_id=task_id).json()["thread"]["task"]["claim"], renewed)
+
+        now = renewed["expires_at"]
+        expired = self.board_action("state", task_id=task_id).json()["thread"]["task"]
+        self.assertEqual(expired["state"], "ready")
+        self.assertIsNone(expired["claim"])
+        self.assertEqual(self.board_action("release", task_id=task_id, fence=old_fence).status_code, 409)
+        reclaimed = self.board_action("claim", **claim_fields)
+        self.assertEqual(reclaimed.status_code, 200, reclaimed.text)
+        current = reclaimed.json()["task"]["claim"]
+        self.assertEqual(current["actor"], OWNER)
+        self.assertGreater(current["fence"], old_fence)
+        handoff = {
+            "outcome": "ready", "summary": "Reproduced missing totals",
+            "evidence": [{"kind": "reproduction", "reference": "An empty order returned no total"}],
+        }
+        for action, fields in (("heartbeat", {"lease_seconds": 15}), ("release", {}), ("handoff", handoff)):
+            with self.subTest(action=action):
+                stale = self.board_action(action, task_id=task_id, fence=old_fence, **fields)
+                self.assertEqual(stale.status_code, 409, stale.text)
+        self.assertEqual(self.board_action("state", task_id=task_id).json()["thread"]["task"]["claim"], current)
+
+        handed_off = self.board_action("handoff", task_id=task_id, fence=current["fence"], **handoff)
+        self.assertEqual(handed_off.status_code, 200, handed_off.text)
+        self.assertEqual(handed_off.json()["task"]["role"], "builder")
+        self.assertIsNone(handed_off.json()["task"]["claim"])
+        building = self.board_action("claim", task_id=task_id, role="builder")
+        self.assertEqual(building.status_code, 200, building.text)
+        released = self.board_action("release", task_id=task_id, fence=building.json()["task"]["claim"]["fence"])
+        self.assertEqual(released.status_code, 200, released.text)
+        thread = self.board_action("state", task_id=task_id).json()["thread"]
+        self.assertEqual(thread["task"]["state"], "ready")
+        self.assertIsNone(thread["task"]["claim"])
+        self.assertEqual([note["kind"] for note in thread["notes"]],
+                         ["created", "claimed", "claimed", "handoff", "claimed", "released"])
+
+    def test_native_board_manual_claim_and_factory_plan_contend_for_the_task(self):
+        created = self.board_action("create", title="Investigate an empty order", description="Reproduce first")
+        self.assertEqual(created.status_code, 200, created.text)
+        task_id = created.json()["task"]["id"]
+        ready = Barrier(2, timeout=5)
+
+        def submit(action, **fields):
+            ready.wait()
+            return self.board_action(action, task_id=task_id, **fields)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            manual = workers.submit(submit, "claim", role="investigator")
+            factory = workers.submit(submit, "stage_task")
+            claimed, staged = manual.result(), factory.result()
+        self.assertEqual(sorted([claimed.status_code, staged.status_code]), [200, 409],
+                         (claimed.text, staged.text))
+        board_task = self.board_action("state", task_id=task_id).json()["thread"]["task"]
+        if claimed.status_code == 200:
+            self.assertEqual(board_task["claim"], claimed.json()["task"]["claim"])
+            self.assertIsNone(board_task["project_id"])
+            self.assertEqual(self.call("state").json()["projects"], [])
+            released = self.board_action("release", task_id=task_id, fence=board_task["claim"]["fence"])
+            self.assertEqual(released.status_code, 200, released.text)
+            staged = self.board_action("stage_task", task_id=task_id)
+            self.assertEqual(staged.status_code, 200, staged.text)
+            board_task = self.board_action("state", task_id=task_id).json()["thread"]["task"]
+        project, = self.call("state").json()["projects"]
+        self.assertEqual(board_task["project_id"], project["id"])
+        self.assertEqual(staged.json()["project_id"], project["id"])
+        self.assertTrue(board_task["linked"])
+        self.assertIsNone(board_task["claim"])
+        managed = self.board_action("claim", task_id=task_id, role="builder")
+        self.assertEqual(managed.status_code, 409, managed.text)
 
     def test_board_state_discovers_owned_project_and_task_only_chats(self):
         headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}

@@ -243,16 +243,24 @@ while True:
             "hidden": "fixture-private-marker",
         }})
     if scenario == "child_usage":
-        def child_usage(thread, incoming, outgoing, **extra):
+        def usage(incoming, outgoing, **extra):
+            return {"inputTokens": incoming, "outputTokens": outgoing,
+                    "totalTokens": incoming + outgoing, **extra}
+
+        def child_started(thread):
+            write({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": "active"}}})
+
+        def child_usage(thread, total, *, last=None, turn="active"):
             write({"method": "thread/tokenUsage/updated", "params": {
-                "threadId": thread, "turnId": "unrelated-to-parent-turn", "tokenUsage": {"total": {
-                    "inputTokens": incoming, "outputTokens": outgoing,
-                    "totalTokens": incoming + outgoing, **extra,
-                }},
+                "threadId": thread, "turnId": turn, "tokenUsage": {"total": total, "last": last},
             }})
 
-        child_usage("unrelated", 900, 100)
-        child_usage("known-before-spawn", 6, 2, cachedInputTokens=4)
+        child_started("unrelated")
+        child_usage("unrelated", usage(900, 100), last=usage(900, 100))
+        child_usage("known-before-spawn", usage(900, 100), last=usage(900, 100), turn="old")
+        child_started("known-before-spawn")
+        child_usage("known-before-spawn", usage(906, 102, cachedInputTokens=704),
+                    last=usage(6, 2, cachedInputTokens=4))
         event("item/completed", turnId=turn_id, item={
             "type": "subAgentActivity", "id": "native-start", "kind": "started",
             "agentThreadId": "known-before-spawn",
@@ -261,8 +269,11 @@ while True:
             "type": "collabAgentToolCall", "id": "native-spawn", "tool": "spawnAgent", "status": "completed",
             "receiverThreadIds": ["known-later", "known-with-no-usage"],
         })
-        child_usage("known-before-spawn", 5, 1)
-        child_usage("known-later", 10, 6)
+        child_usage("known-before-spawn", usage(905, 101))
+        child_usage("known-before-spawn", usage(909, 103, cachedInputTokens=705))
+        child_started("known-later")
+        child_usage("known-later", usage(10, 6), last=usage(10, 6))
+        child_usage("known-with-no-usage", usage(900, 100), last=usage(10, 6))
     event("turn/completed", turn={"id": turn_id, "status": "completed", "error": None})
 """
 
@@ -341,8 +352,8 @@ class CodexSplitAppServerTests(unittest.TestCase):
         self.assertEqual(result.usage, {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40})
         self.assertEqual(samples[-1], {
             **result.usage, "usage_samples": 1,
-            "subagent_input_tokens": 16, "subagent_cached_input_tokens": 4, "subagent_output_tokens": 8,
-            "subagent_total_tokens": 24, "subagents_usage_reported": 2, "subagents_cache_reported": 1,
+            "subagent_input_tokens": 19, "subagent_cached_input_tokens": 5, "subagent_output_tokens": 9,
+            "subagent_total_tokens": 28, "subagents_usage_reported": 2, "subagents_cache_reported": 1,
         })
         self.assertEqual(samples[1]["subagents_usage_reported"], 1)
 

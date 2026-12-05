@@ -38,7 +38,7 @@ USAGE_FIELDS = {
 }
 TURN_EVENTS = {
     "thread/settings/updated", "thread/environment/disconnected", "thread/tokenUsage/updated",
-    "item/started", "item/completed", "turn/completed",
+    "item/started", "item/completed", "turn/started", "turn/completed",
 }
 TOOL_KINDS = {
     "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",
@@ -214,9 +214,9 @@ def _tool_event(method, item):
     )
 
 
-def _usage_totals(params):
+def _usage_totals(params, bucket="total"):
     envelope = params.get("tokenUsage")
-    total = envelope.get("total") if isinstance(envelope, dict) else None
+    total = envelope.get(bucket) if isinstance(envelope, dict) else None
     if not isinstance(total, dict):
         return {}
     counts = {
@@ -748,7 +748,7 @@ class CodexSplitAppServer:
         params = _object(raw.get("params"), "event payload")
         thread = params.get("threadId")
         if thread != self._thread_id:
-            if method == "thread/tokenUsage/updated" and _identifier(thread):
+            if method in {"turn/started", "thread/tokenUsage/updated"} and _identifier(thread):
                 return method, params
             return None, None
         if method == "thread/environment/disconnected":
@@ -791,6 +791,8 @@ class CodexSplitAppServer:
         peak_request = 0
         tool_events = []
         children = set()
+        child_turns = set()
+        child_baselines = {}
         child_totals = {}
 
         def turn_usage():
@@ -803,7 +805,15 @@ class CodexSplitAppServer:
             usage = {**turn_usage(), **usage_details}
             if usage_samples:
                 usage["usage_samples"] = usage_samples
-            observed = [sample for thread, sample in child_totals.items() if thread in children]
+            observed = []
+            for thread in children.intersection(child_totals):
+                baseline = child_baselines[thread]
+                sample = {field: amount - baseline[field] for field, amount in child_totals[thread].items()
+                          if field in baseline}
+                if sample.get("cached_input_tokens", 0) > sample["input_tokens"]:
+                    sample.pop("cached_input_tokens")
+                if sample["total_tokens"]:
+                    observed.append(sample)
             if observed:
                 for field in ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens"):
                     if any(field in sample for sample in observed):
@@ -820,17 +830,28 @@ class CodexSplitAppServer:
             method, params = self._turn_event(raw)
             if method is None:
                 continue
-            if method == "thread/tokenUsage/updated" and (thread := params["threadId"]) != self._thread_id:
-                # Usage can precede the parent lifecycle event. Keep bounded samples
-                # and report data only for IDs certified by this turn's spawn events.
-                sample = _usage_totals(params)
-                previous = child_totals.get(thread, {})
-                if (sample.get("total_tokens", 0) > previous.get("total_tokens", 0)
-                        and all(sample.get(field, amount) >= amount for field, amount in previous.items())
-                        and (previous or len(child_totals) < MAX_TURN_EVENTS)):
-                    child_totals[thread] = sample
-                    if thread in children:
-                        report_usage()
+            thread = params.get("threadId")
+            if thread != self._thread_id:
+                if method == "turn/started":
+                    child_turn = _object(params.get("turn"), "started turn").get("id")
+                    if _identifier(child_turn) and len(child_turns) < MAX_TURN_EVENTS:
+                        child_turns.add((thread, child_turn))
+                elif _identifier(child_turn := params.get("turnId")) and (thread, child_turn) in child_turns:
+                    # Native totals include the child's history. Only accept usage
+                    # from turns observed starting during this parent turn.
+                    sample = _usage_totals(params)
+                    previous = child_totals.get(thread, {})
+                    if (sample.get("total_tokens", 0) > previous.get("total_tokens", 0)
+                            and all(sample.get(field, amount) >= amount for field, amount in previous.items())):
+                        if not previous:
+                            last = _usage_totals(params, "last")
+                            child_baselines[thread] = {
+                                field: amount - last.get(field, 0) if last.get(field, 0) <= amount else amount
+                                for field, amount in sample.items()
+                            }
+                        child_totals[thread] = sample
+                        if thread in children:
+                            report_usage()
                 continue
             if method == "turn/completed":
                 turn = _object(params.get("turn"), "completed turn")

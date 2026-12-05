@@ -359,6 +359,22 @@
       "check": "Run the Factory acceptance and packaged-release checks for the proposed lock or pin."
     },
     {
+      "id": "ruff",
+      "label": "Ruff Python linter",
+      "upstream": {
+        "kind": "pypi",
+        "name": "ruff"
+      },
+      "mode": "text",
+      "pins": [
+        {
+          "file": "requirements-dev.txt",
+          "pattern": "^ruff==([\\d.]+)\\b"
+        }
+      ],
+      "check": "Run python -m ruff check with the repository configuration."
+    },
+    {
       "id": "otel-sdk",
       "label": "opentelemetry-sdk",
       "upstream": {
@@ -492,7 +508,7 @@
       "pins": [
         {
           "file": ".github/workflows/factory-ci.yml",
-          "pattern": "uv==([\\d.]+)"
+          "pattern": "UV_VERSION:\\s*'([\\d.]+)'"
         },
         {
           "file": ".github/workflows/factory-upstream.yml",
@@ -549,6 +565,22 @@
       "mode": "inherited",
       "owner": "playwright",
       "check": "Playwright pins and installs the matching Chromium build."
+    },
+    {
+      "id": "actionlint",
+      "label": "actionlint GitHub Actions linter",
+      "upstream": {
+        "kind": "release",
+        "name": "rhysd/actionlint"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": ".github/workflows/factory-ci.yml",
+          "pattern": "ACTIONLINT_VERSION:\\s*'([\\d.]+)'"
+        }
+      ],
+      "check": "Update the version and verified Linux amd64 archive digest together and run actionlint on the repository workflows."
     },
     {
       "id": "action-checkout",
@@ -937,6 +969,7 @@
       "action-setup-python",
       "action-setup-node",
       "action-upload-artifact",
+      "actionlint",
       "node",
       "python",
       "uv",
@@ -959,7 +992,8 @@
     "requirements-dev.txt": [
       "httpx",
       "httpx2",
-      "playwright"
+      "playwright",
+      "ruff"
     ],
     "requirements-observability.txt": [
       "otel-sdk",

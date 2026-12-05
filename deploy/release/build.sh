@@ -5,8 +5,6 @@ umask 077
 factory="$(git rev-parse --show-toplevel)"
 revision="$(git rev-parse HEAD)"
 output="$(realpath -m "${1:?Supply an output archive path}")"
-host_revision="$(cat "$factory/deploy/release/omnigent.ref")"
-[[ "$host_revision" =~ ^[a-f0-9]{40}$ ]]
 [[ "$revision" == "${GITHUB_SHA:-$revision}" ]]
 test "$(git status --porcelain --untracked-files=no)" = ""
 test "$(python --version | cut -d' ' -f2 | cut -d. -f1-2)" = 3.12
@@ -18,26 +16,14 @@ mkdir -p "$payload/factory" "$payload/host-wheels" "$payload/controller-wheels" 
 git archive "$revision" | tar -x -C "$payload/factory"
 # Systemd and the controller's startup check invoke this launcher directly.
 chmod 0755 "$payload/factory/deploy/omnigent/relay.sh"
-git -c core.hooksPath=/dev/null init -q "$scratch/omnigent"
-git -C "$scratch/omnigent" -c core.hooksPath=/dev/null fetch --depth=1 --no-tags \
-    https://github.com/omnigent-ai/omnigent.git "$host_revision"
-git -C "$scratch/omnigent" -c core.hooksPath=/dev/null checkout -q --detach FETCH_HEAD
-test "$(git -C "$scratch/omnigent" rev-parse HEAD)" = "$host_revision"
 overlays="$payload/factory/integrations/omnigent/native"
-for name in upstream.patch chat-ui.patch; do
-    git -C "$scratch/omnigent" apply --index "$overlays/$name"
-done
+bash "$payload/factory/deploy/release/prepare-host.sh" "$scratch/omnigent"
+host_revision="$(git -C "$scratch/omnigent" rev-parse HEAD)"
 patched_tree="$(git -C "$scratch/omnigent" write-tree)"
-node "$overlays/build.mjs" "$scratch/omnigent"
 (
     cd "$scratch/omnigent"
-    manager="$(node -p 'require("./package.json").packageManager')"
-    [[ "$manager" =~ ^pnpm@[0-9]+\.[0-9]+\.[0-9]+$ ]]
-    npm exec --yes --package="$manager" -- pnpm install --frozen-lockfile --filter web
-    npm exec --yes --package="$manager" -- pnpm --dir web run build
     uv export --frozen --no-dev --no-emit-local -o "$scratch/host.requirements"
 )
-test -f "$scratch/omnigent/omnigent/server/static/web-ui/index.html"
 export OMNIGENT_SKIP_WEB_UI=true
 SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$revision")"
 export SOURCE_DATE_EPOCH

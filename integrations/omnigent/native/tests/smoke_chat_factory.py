@@ -15,6 +15,12 @@ from playwright.sync_api import expect, sync_playwright
 from smoke_real_omnigent import FACTORY_ROOT, free_port, readiness, service
 
 
+# The fixture has no model providers. Disable the pinned host's discovery before CLI or tool startup.
+FIXTURE_PROVIDERS = """from unittest.mock import patch
+patch("omnigent.onboarding.ambient._detect_providers_now", return_value=[]).start()
+"""
+
+
 def chat(request, origin, title, **session_fields):
     agents = request.get("/v1/agents")
     assert agents.ok and agents.json()["data"]
@@ -796,7 +802,7 @@ def check_quiet_orbit_handback(context, origin, output):
 
 
 def call_orbit_tool(context, origin, checkout, session, payload):
-    script = """
+    script = FIXTURE_PROVIDERS + """
 import asyncio
 import json
 import sys
@@ -887,11 +893,35 @@ def check_orbit(browser, context, origin, checkout, output):
     expect(panel.get_by_role("heading", name=plan["title"])).to_be_visible()
     latest = tool(source, {"project_id": draft["id"]})["result"]["drafts"]
     assert len(latest) == 1 and latest[0]["id"] == draft["id"] and latest[0]["revision"] == 1
-    updated = tool(source, {"project_id": draft["id"], "revision": 1,
-                            "plan": {**plan, "goal": "Cover empty orders and preserve valid totals."}})
-    assert updated["result"]["revision"] == 2, updated
+    path = f"**/v1/extensions/factory-chat/{source}"
+    revised_goal = "Cover empty orders and preserve valid totals."
 
-    expect(panel.get_by_text("Cover empty orders and preserve valid totals.")).to_be_visible(timeout=15_000)
+    def revise_before_send(route):
+        if route.request.post_data_json.get("action") == "send":
+            updated = tool(source, {"project_id": draft["id"], "revision": 1,
+                                    "plan": {**plan, "goal": revised_goal}})
+            assert updated["result"]["revision"] == 2, updated
+        route.continue_()
+
+    page.route(path, revise_before_send)
+    with page.expect_response(lambda response: response.url.endswith(f"/factory-chat/{source}")
+                              and response.request.post_data_json.get("action") == "send") as stale:
+        panel.get_by_role("button", name="Send off", exact=True).click()
+    page.unroute(path, revise_before_send)
+    assert stale.value.status == 409, stale.value.text()
+    expect(panel.get_by_role("alert")).to_contain_text("current plan revision")
+    expect(panel.get_by_text(revised_goal)).to_be_visible(timeout=15_000)
+    screenshot(page, output / "orbit-stale-send-off.png")
+    control = tool(source, {"view": "control"})["result"]
+    assert control["counts"] == {"drafts": 2, "in_flight": 0, "review": 0}, control
+
+    panel.get_by_role("button", name="Edit draft", exact=True).click()
+    final_goal = revised_goal + " Verify the saved order total."
+    brief = panel.get_by_role("textbox", name="Brief", exact=True)
+    expect(brief).to_have_value(revised_goal)
+    brief.fill(final_goal)
+    panel.get_by_role("button", name="Save draft", exact=True).click()
+    expect(panel.get_by_text(final_goal, exact=True)).to_be_visible()
     untouched = tool(source, {"project_id": follow_up["id"]})["result"]["drafts"][0]
     assert untouched["goal"] == follow_up_plan["goal"] and untouched["revision"] == 1
     screenshot(page, output / "orbit-review-plan.png")
@@ -922,7 +952,6 @@ def check_orbit(browser, context, origin, checkout, output):
     panel.get_by_role("button", name=re.compile(r"^Review")).click()
     panel.get_by_role("button", name=re.compile(r"^Fix order totals")).click()
     expect(panel.get_by_role("heading", name="Fix order totals")).to_be_visible()
-    screenshot(page, output / "orbit-review-run.png")
     cockpit = tool(source, {"view": "control"})["result"]
     assert cockpit["counts"] == {"drafts": 1, "in_flight": 0, "review": 1}, cockpit
     assert cockpit["drafts"][0]["id"] == follow_up["id"]
@@ -937,9 +966,14 @@ def check_orbit(browser, context, origin, checkout, output):
     )
     assert response.ok, response.text()
     state = next(project for project in response.json()["projects"] if project["id"] == draft["id"])
-    assert state["approved_revision"] == 2
+    assert state["approved_revision"] == 3 and state["goal"] == final_goal
     run = state["tasks"][0]["run"]
     assert run["pr"]["commit"] == run["candidate_sha"]
+    expect(panel.get_by_text("Fixture draft", exact=True)).to_be_visible()
+    expect(panel.get_by_role("paragraph").filter(has_text="Reviewer accepted the candidate")).to_be_visible()
+    panel.get_by_text("Checks and commit", exact=True).click()
+    expect(panel.get_by_text(run["candidate_sha"], exact=True)).to_be_visible()
+    screenshot(page, output / "orbit-review-run.png")
 
     composer.get_by_role("button", name="Plan", exact=True).click()
     panel.get_by_role("button", name="New draft", exact=True).click()
@@ -988,7 +1022,8 @@ def check_orbit(browser, context, origin, checkout, output):
     expect(board.get_by_role("heading", name="Orbit sample", exact=True)).to_be_visible()
     expect(board.get_by_role("link", name=plan["title"], exact=True)).to_be_visible()
     screenshot(page, output / "orbit-factory-board.png")
-    print("Orbit selector, isolated drafts, draft deletion, mobile cancel, Control, and automatic queue passed.")
+    print("Orbit rejected a stale Send off and showed the reviewed fixture draft for the edited revision. "
+          "Draft isolation, deletion, mobile cancel and automatic queue passed.")
 
 
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,
@@ -1033,8 +1068,9 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
             cwd=FACTORY_ROOT, env=factory_env, log=output / "factory-chat.log",
         ))
         readiness(f"{factory_url}/healthz", factory)
+        server_code = FIXTURE_PROVIDERS + "import runpy\nrunpy.run_module('omnigent.cli', run_name='__main__')"
         host = stack.enter_context(service(
-            [str(checkout / ".venv/bin/python"), "-m", "omnigent.cli", "server", "--host", "127.0.0.1",
+            [str(checkout / ".venv/bin/python"), "-c", server_code, "server", "--host", "127.0.0.1",
              "--port", str(omni_port), "--database-uri", f"sqlite:///{data / 'chat.db'}",
              "--artifact-location", str(data / "artifacts"), "--no-open"],
             cwd=checkout, env=omni_env, log=output / "omnigent-chat.log",
@@ -1050,8 +1086,14 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
             auth = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert auth.ok, auth.status
             if orbit_only:
-                check_quiet_orbit_handback(context, base, output)
-                check_orbit(browser, context, base, checkout, output)
+                context.tracing.start(screenshots=True, snapshots=True)
+                try:
+                    check_quiet_orbit_handback(context, base, output)
+                    check_orbit(browser, context, base, checkout, output)
+                except Exception:
+                    context.tracing.stop(path=output / "orbit-trace.zip")
+                    raise
+                context.tracing.stop()
                 browser.close()
                 return
             if orbit_routing_only:

@@ -74,6 +74,7 @@ jobs:
           uv_version="$(python -c 'from pathlib import Path; from deploy.upstream.upkeep import current, inventory; root = Path.cwd(); entry = next(item for item in inventory(root)["components"] if item["id"] == "uv"); print(current(root, entry))')"
           python -m pip install "uv==$uv_version" -r requirements-dev.txt
           python -m deploy.upstream.upkeep check
+          python -m ruff check
           python -m unittest discover -s tests -v
           PYTHONPATH=integrations/omnigent/native/src python -m unittest discover -s integrations/omnigent/native/tests -p 'test_*.py' -v
           if ! git diff --quiet HEAD -- deploy/omnigent/pi-neon/package.json; then

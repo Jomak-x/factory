@@ -1246,6 +1246,8 @@ class Controller:
         }
 
     def accepted_verification(self, db, run, *, evidence=None, allow_legacy=False):
+        if not run["base_sha"] or not run["candidate_sha"]:
+            return None
         rows = db.execute("""SELECT kind,data FROM events WHERE run_id=?
             AND kind IN ('review','challenge','verification','candidate','verification_started')
             ORDER BY idx DESC LIMIT 2""", (run["id"],)).fetchall()

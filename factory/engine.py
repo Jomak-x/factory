@@ -1010,13 +1010,12 @@ class Controller:
                     status = "planning" if project["mode"] == "plan" else "queued" if wait else "active"
                     now = time.time()
                     ui = self.profiles.ui_review_skill
-                    snapshot = project["chat_snapshot"]
-                    preview = (snapshot or {}).get("approval_preview") or {}
-                    ui_builder = self.live and (snapshot is None or any(
+                    preview = (project["chat_snapshot"] or {}).get("approval_preview") or {}
+                    ui_builder = self.live and any(
                         skill["name"] == ui["name"] and skill.get("digest") == ui["digest"]
                         and skill.get("paths") == ui["paths"] and "builder" in skill["roles"]
                         for skill in preview.get("skills", [])
-                    ))
+                    )
                     db.execute("""UPDATE projects SET approved_revision=?,approved_at=?,status=?,profile_signature=?,
                         approved_checks_sha256=?,required_ci=?,queued_at=?,queue_wait_chat=?,
                         approved_ui_builder_digest=? WHERE id=?""", (
@@ -2974,7 +2973,8 @@ class Controller:
                         "findings": helper.get("helper_result", {}).get("findings") or "Helper unavailable. Continue directly.",
                     }
                 scope = paths if self.repository_write_reservations else task.get("write_paths", [])
-                ui_scope = (project.get("approved_ui_builder_digest") == self.profiles.ui_review_skill["digest"]
+                ui_scope = (project["chat_snapshot"]
+                            and project.get("approved_ui_builder_digest") == self.profiles.ui_review_skill["digest"]
                             and change_evidence.builder_scope_includes_ui(work, scope))
                 skill_text, applied_skills = self.worker_instructions(project, "builder", ui_changed=ui_scope)
                 prompt = "\n\n".join(part for part in (skill_text, render_worker_brief(task, instructions)) if part)

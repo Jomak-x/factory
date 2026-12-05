@@ -240,12 +240,56 @@ class TrustedProfileTest(TestCase):
                                                       changed_paths=["web/app.tsx"], ui_changed=True)
         self.assertEqual(receipt, [{"name": preview["name"], "digest": preview["digest"]}])
 
-    def test_direct_approval_supplies_unslop_to_scoped_ui_repair(self):
+    def test_direct_approval_retains_unslop_for_candidate_review_only(self):
+        plan = self.plan()
+        plan["tasks"] = [{**plan["tasks"][0], "write_paths": ["frontend"]}]
+        project = self.service.create(plan)
+        self.service.project_action(project["id"], "approve", project["revision"])
+        with self.service.connect() as db:
+            approved = self.service.row(db, "projects", project["id"])
+        self.assertIsNone(approved["chat_snapshot"])
+        self.assertIsNone(approved["approved_ui_builder_digest"])
+        ui = self.service.profiles.ui_review_skill
+        # Exercise a queued run with a digest left by the previous approval path.
+        with self.service.connect(True) as db:
+            db.execute("UPDATE projects SET approved_ui_builder_digest=? WHERE id=?", (ui["digest"], project["id"]))
+
+        def build(work, task, prompt, cancelled, **options):
+            self.assertNotIn(ui["content"], prompt)
+            options["on_session"]("https://omni.invalid/c/direct-builder")
+            (work / "frontend").mkdir()
+            (work / "frontend/app.tsx").write_text("export const title = 'Orders';\n")
+            write_fixture_evidence(work, prompt, ui=True)
+            return {}
+
+        def verify(work, image, args, *, executable, interrupted):
+            if executable == "/trusted/regression" and not (work / "frontend").exists():
+                return 1, "missing totals"
+            return 0, "passed"
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(side_effect=verify)
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": ""})
+        self.live.publish = Mock(side_effect=lambda repo, branch, base, sha, *args, **options: {
+            "commit": sha, "number": 1, "url": "https://github.com/example/orders/pull/1",
+        })
+        for _ in range(5):
+            self.assertTrue(self.service.step())
+        self.assertIn(ui["content"], self.live.critique.call_args.args[2])
+        run = self.run_for(project["id"])
+        self.assertEqual(run["state"], "draft")
+        self.assertEqual(run["pr"]["commit"], run["candidate_sha"])
+        builder, = [event["data"] for event in self.service.run_record(run["id"])["events"]
+                    if event["kind"] == "session"]
+        self.assertNotIn(ui["name"], [skill["name"] for skill in builder["skills"]])
+
+    def test_orbit_approval_supplies_unslop_to_scoped_ui_repair(self):
         scope = "frontend"
         plan = self.plan("default")
         plan["tasks"] = [{**plan["tasks"][0], "write_paths": [scope]}]
-        project = self.service.create(plan)
-        self.service.project_action(project["id"], "approve", project["revision"])
+        self.chat.stage(plan)
+        project, = self.chat.state()["projects"]
+        self.chat.action("send", project["id"], project["revision"])
         self.assertTrue(self.service.step())
         run = self.run_for(project["id"])
         with self.service.connect(True) as db:

@@ -1,8 +1,10 @@
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, call
 
 from factory.live import FactoryLive
+from factory.review_feedback import StaleReviewFeedback
 
 
 HEAD = "a" * 40
@@ -69,11 +71,15 @@ class ReviewFeedbackTest(TestCase):
         self.assertEqual(set(items), {"review:11", "review:15", "inline:21", "inline:26"})
         self.assertEqual(items["review:11"]["source"], "coderabbit")
         self.assertIn("Architecture finding outside the diff.", items["review:11"]["text"])
+        self.assertEqual(items["review:11"]["digest"], sha256(
+            b"## Actionable comments\n<div>Architecture finding outside the diff.</div>"
+        ).hexdigest())
         for boilerplate in ("Run an external tool.", "Do not run checks.", "Extra metadata"):
             self.assertNotIn(boilerplate, items["review:11"]["text"])
         self.assertEqual(items["review:15"]["source"], "github")
         self.assertEqual(items["inline:21"], {
             "id": "inline:21", "source": "github", "author": "reviewer", "text": "Inline finding",
+            "digest": sha256(b"Inline finding").hexdigest(),
             "url": result["url"] + "#discussion_r21", "path": "factory/example.py",
         })
         self.live.github.token.assert_called_once_with("status")
@@ -85,13 +91,20 @@ class ReviewFeedbackTest(TestCase):
         ])
 
     def test_rejects_bad_scope_and_changes_during_read(self):
-        for responses in ([pull(OLD)], [pull(repository="other/sample")], [pull(repository_id=10)],
-                          [pull(), [], [], pull(OLD)], [pull(), [], [], pull(branch="release")]):
-            with self.subTest(responses=responses):
+        for error, responses in (
+            (StaleReviewFeedback, [pull(OLD)]),
+            (RuntimeError, [pull(repository="other/sample")]),
+            (RuntimeError, [pull(repository_id=10)]),
+            (StaleReviewFeedback, [pull(), [], [], pull(OLD)]),
+            (StaleReviewFeedback, [pull(), [], [], pull(branch="release")]),
+            (StaleReviewFeedback, [pull(), [], [], pull(repository_id=10)]),
+        ):
+            with self.subTest(error=error, responses=responses):
                 self.live.github.request.reset_mock()
                 self.live.github.request.side_effect = responses
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(error) as raised:
                     self.live.review_feedback(7, expected_commit=HEAD)
+                self.assertIs(type(raised.exception), error)
                 self.assertEqual(self.live.github.request.call_count, len(responses))
 
     def test_invalid_number_and_revision_fail_before_github(self):
@@ -112,3 +125,7 @@ class ReviewFeedbackTest(TestCase):
         self.assertEqual(len(self.live.github.request.call_args_list), 7)
         self.assertIn("Outside-diff regression", result["items"][0]["text"])
         self.assertLessEqual(sum(len(item["text"].encode()) for item in result["items"]), 64 * 1024)
+        last = result["items"][-1]
+        full = ("🧪" * 11_000).encode()
+        self.assertLess(len(last["text"].encode()), len(full))
+        self.assertEqual(last["digest"], sha256(full).hexdigest())

@@ -1,5 +1,6 @@
 """Read-only GitHub review evidence pinned to a single pull request head."""
 
+from hashlib import sha256
 import re
 
 
@@ -12,6 +13,10 @@ REVIEW_STATES = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
 RABBIT_PROMPT = re.compile(r"<!-- ai-agent-prompt:start -->.*?<!-- ai-agent-prompt:end -->", re.DOTALL)
 RABBIT_FOOTER = re.compile(r"<details>\s*<summary>[^\r\n]*?(?:Prompt to fix all issues|Review info)</summary>")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+
+
+class StaleReviewFeedback(RuntimeError):
+    """The selected pull request revision changed before the evidence could be read."""
 
 
 def valid_id(value):
@@ -66,7 +71,7 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern)
     url = f"https://github.com/{live.repository}/pull/{number}"
     truncated = False
 
-    def observe():
+    def observe(*, recheck=False):
         raw = github.request("GET", endpoint, token)
         base = object_field(raw, "base")
         repository = object_field(base, "repo")
@@ -76,6 +81,8 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern)
                 or not isinstance(name, str) or name.casefold() != live.repository.casefold()
                 or not isinstance(branch, str) or not branch or not valid_id(repo_id)
                 or (live.owner_publish_repository_id is not None and repo_id != live.owner_publish_repository_id)):
+            if recheck:
+                raise StaleReviewFeedback("The pull request changed while reading its reviews")
             raise RuntimeError("GitHub returned a pull request outside the configured repository")
         commit = validate_sha(object_field(raw, "head").get("sha"))
         return commit, branch, repo_id
@@ -98,7 +105,7 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern)
     pinned = observe()
     commit = pinned[0]
     if expected_commit is not None and commit != expected_commit:
-        raise RuntimeError("The pull request head no longer matches the selected commit")
+        raise StaleReviewFeedback("The pull request head no longer matches the selected commit")
 
     reviews = {}
     for raw in list_endpoint("reviews"):
@@ -116,8 +123,8 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern)
                 and inline_path(raw.get("path"))):
             comments[raw["id"]] = (raw, author)
 
-    if observe() != pinned:
-        raise RuntimeError("The pull request changed while reading its reviews")
+    if observe(recheck=True) != pinned:
+        raise StaleReviewFeedback("The pull request changed while reading its reviews")
 
     items = []
     remaining = MAX_TEXT_BYTES
@@ -145,5 +152,6 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern)
             remaining -= min(remaining, len(encoded))
             if content:
                 items.append({"id": f"{kind}:{item_id}", "source": source, "author": author,
-                              "text": content, "url": f"{url}#{fragment}{item_id}", **path})
+                              "text": content, "digest": sha256(encoded).hexdigest(),
+                              "url": f"{url}#{fragment}{item_id}", **path})
     return {"number": number, "commit": commit, "url": url, "items": items, "truncated": truncated}

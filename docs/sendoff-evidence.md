@@ -14,6 +14,10 @@ Factory separates evidence preparation from judgment. The approved planner, buil
 
 Skill receipts identify the instructions chosen for a worker. The review still evaluates whether the implementation meets the task and whether the evidence supports that judgment.
 
+## External PR review
+
+Factory can track CodeRabbit's native check on the exact draft head through the repository's `required_ci_checks` configuration. For CodeRabbit's GitHub Cloud app on Factory, use the `CodeRabbit` check from app ID `347564`. The repository config enables review on drafts and incremental review on pushes. A successful check can accompany a skipped review or actionable comments. Confirm the review covers the verified head, inspect its current findings, and reproduce any confirmed defect in a regression check before merging. [CodeRabbit status behavior](https://docs.coderabbit.ai/pr-reviews/status-check)
+
 ## Changes in this draft
 
 - Long, identical verifier logs share one verbatim entry in the reviewer or repair prompt. Every distinct output stays in the prompt. Short prompts retain their existing representation when references would make them larger. Stored receipts continue to carry the original output, independently of the prompt.

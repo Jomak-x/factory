@@ -175,6 +175,7 @@ def check_standalone_controls(context, root):
             expect(page.get_by_role("button", name="Take over", exact=True)).to_have_count(0)
             click("Stop project")
             click("Confirm stop project")
-            expect(page.get_by_text("Project · complete", exact=True)).to_be_visible()
+            expect(page.get_by_text("Ungrouped · complete", exact=True)).to_be_visible()
+            assert state()["status"] == "complete"
         finally:
             page.close()

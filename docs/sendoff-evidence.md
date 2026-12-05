@@ -63,7 +63,9 @@ Pass the Factory SQLite path and run ID for a single report. Add a second pair t
 python -m scripts.benchmark_sendoff_runs before.sqlite 111111111111 after.sqlite 222222222222
 ```
 
-The read-only report includes plan and check identities, exact commits, worker timing and available usage, verification receipts, draft and recorded CI alignment, and stage timing. Its worker clock starts at session open. The recorded wall clock ends at the latest ledger event. Token deltas require reporting from every listed worker in both runs. The output contains structured metadata only.
+The read-only report includes plan and check identities, exact commits, worker timing and available usage, verification receipts, draft and recorded CI alignment, and stage timing. Compare runs on the same approved task, base, check configuration, and model route. The worker clock starts at session open. When a matching account selection was recorded, dispatch time measures the wait from selection to session open. The delivery clock reports handoffs and time to readiness for the final candidate. The recorded wall clock ends at the latest ledger event, which can include later operator activity.
+
+Input usage is cumulative across model requests. Cached input is a subset of that total. The report derives uncached input only when both buckets are available. Last and peak request size and the context limit are reported separately when the worker supplies them. Token deltas require reporting from every listed worker in both runs. The output contains structured metadata only.
 
 ## Production evaluation
 

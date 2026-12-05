@@ -45,20 +45,36 @@ def same(left, right):
     return None if left is None or right is None else left == right
 
 
+def usage_totals(value):
+    usage = reported_usage(value)
+    cached, incoming = usage.get("cached_input_tokens"), usage.get("input_tokens")
+    if cached is not None and incoming is not None and cached <= incoming:
+        usage["uncached_input_tokens"] = incoming - cached
+    return usage
+
+
 def workers_for(events):
-    workers, active, choice = [], None, {}
+    workers, active, choice, route_at = [], None, {}, None
     for kind, at, data in events:
         if kind == "account_route":
             choice = fields(data, WORKER)
+            route_at = at
         elif kind in {"session", "helper_session"}:
             details = fields(data, WORKER)
-            if choice and all(details.get(key) == choice[key] for key in ("attempt", "round") if key in choice):
+            role = details.get("role")
+            routed = all(details.get(key) == choice[key] for key in ("attempt", "round") if key in choice)
+            routed = routed and (not choice.get("role") or role == choice["role"]
+                                 or (choice["role"] == "repair" and role == "builder"))
+            dispatch_ms = None
+            if routed and route_at:
                 details = {**choice, **details}
                 if choice.get("role") == "repair" and details.get("role") == "builder":
                     details["role"] = "repair"
+                dispatch_ms = elapsed(route_at, at)
+                route_at = None
             activity = data.get("activity") or {}
             active = {**details, "opened_at": at, "elapsed_ms": None,
-                      "usage": reported_usage(activity)}
+                      "usage": reported_usage(activity), "dispatch_ms": dispatch_ms}
             coverage = ("commands", "patches", "tool_calls", "subagents_started", "model_requests", "usage_reports",
                         "usage_samples", "last_request_tokens", "peak_request_tokens", "context_window")
             active.update(fields(activity, coverage))
@@ -86,6 +102,40 @@ def workers_for(events):
                 active["timing_end"] = kind
                 active = None
     return workers
+
+
+def delivery_for(run, events):
+    """Measure the final candidate, including waits between controller stages."""
+    candidate = run.get("candidate_sha")
+    delivery = {}
+    if not candidate:
+        return delivery
+    for kind, at, data in events:
+        if kind == "candidate" and data.get("candidate_sha") == candidate:
+            delivery = {"candidate_at": at}
+        elif kind == "verification_started" and data.get("candidate_sha") == candidate:
+            delivery["verification_started_at"] = at
+        elif kind == "verification" and data.get("candidate_sha") == candidate and data.get("passed") is True:
+            delivery["verified_at"] = at
+        elif kind == "review" and data.get("candidate_sha") == candidate and data.get("verdict") == "accept":
+            delivery["accepted_at"] = at
+        elif kind == "draft" and data.get("commit") == candidate:
+            delivery.setdefault("draft_at", at)
+            if not data.get("ci_required"):
+                delivery.setdefault("ready_at", at)
+        elif kind == "ci_ready" and data.get("candidate_sha") == candidate and data.get("commit") == candidate:
+            delivery.setdefault("ready_at", at)
+    for key, start, end in (
+        ("candidate_to_verifier_ms", "candidate_at", "verification_started_at"),
+        ("verification_to_review_acceptance_ms", "verified_at", "accepted_at"),
+        ("draft_to_ready_ms", "draft_at", "ready_at"),
+    ):
+        duration = elapsed(delivery.get(start), delivery.get(end))
+        if duration is not None and duration >= 0:
+            delivery[key] = duration
+    if ready := delivery.get("ready_at"):
+        delivery["time_to_ready_ms"] = elapsed(run.get("created_at"), ready)
+    return delivery
 
 
 def verification_for(events, samples):
@@ -136,6 +186,7 @@ def read_run(path, run_id):
     workers = workers_for(events)
     totals, coverage = defaultdict(int), defaultdict(int)
     for worker in workers:
+        worker["usage"] = usage_totals(worker["usage"])
         for token, count in worker["usage"].items():
             totals[token] += count
             coverage[token] += 1
@@ -181,6 +232,7 @@ def read_run(path, run_id):
                        "created_at")),
         "plan": plan, "workers": workers, "usage_tokens": dict(totals), "workers_reporting_tokens": dict(coverage),
         "verification": verification, "reviews": reviews, "draft": draft, "stage_processing": dict(stages),
+        "delivery": delivery_for(run, events),
         "recorded_wall_ms": elapsed(run.get("created_at"), last_event_at),
         "timeline": [{"event": kind, "at": at, **fields(data, (*SCOPE, "role", "base_sha", "candidate_sha", "verdict"))}
                      for kind, at, data in events],

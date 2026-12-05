@@ -17,6 +17,7 @@ from deploy.smoke import fixture_container_user
 from factory.gitops import Interrupted, WorkerFenceError
 from factory.omnigent_runner import FencedBuildFailure, OmnigentRunner, response_json
 from factory.accounts import AccountPause
+from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
 from omnigent_factory_extension.codex_split_pause import record_account_pause
 from omnigent_factory_extension.worker_control import WorkerControl
 
@@ -481,6 +482,18 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((self.workspace / "app.py").read_text(), "partial candidate\n")
         self.assertTrue((self.workspace / ".git").is_dir())
         self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_split_codex_rejects_oversized_prompt_before_launch(self):
+        runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,
+                                client_factory=object, allow_split_fixture=True)
+        account = SimpleNamespace(route=SimpleNamespace(id="codex", kind="subscription"))
+        exact = "é" * (MAX_PROMPT // 2)
+        with patch.object(runner, "_build", return_value={}) as launch:
+            with self.assertRaisesRegex(ValueError, "Codex prompt is too large"):
+                runner.build(self.workspace, exact + "x", lambda: False, account=account)
+            launch.assert_not_called()
+            runner.build(self.workspace, exact, lambda: False, account=account)
+            self.assertEqual(launch.call_args.args[2], exact)
 
     def test_failed_builder_imports_only_validated_source_after_fencing(self):
         runner = OmnigentRunner(self.config, self.live, client_factory=object)

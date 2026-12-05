@@ -570,6 +570,11 @@ class OmnigentRunner:
               public_research=False, on_activity=None, sendoff_labels=None):
         if interrupted():
             raise Interrupted()
+        if self.uses_split_codex(account):
+            from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
+
+            if len(instructions.encode("utf-8", errors="replace")) > MAX_PROMPT:
+                raise ValueError("The approved Codex prompt is too large. Shorten the skill instructions or split the task.")
         host_id = uuid.uuid4().hex
         binding = {}
         if self.uses_split_codex(account):

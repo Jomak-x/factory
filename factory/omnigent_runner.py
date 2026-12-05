@@ -150,6 +150,7 @@ def response_json(output):
         except json.JSONDecodeError:
             continue
         return reply if isinstance(reply, dict) else {}
+    return {}
 
 
 def split_codex_usage(value):
@@ -168,7 +169,6 @@ def split_codex_usage(value):
             return usage
         combined = incoming
     return {**usage, "input_tokens": combined, "cached_input_tokens": cached}
-    return {}
 
 
 class OmnigentRunner:

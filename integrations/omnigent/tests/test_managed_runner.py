@@ -15,7 +15,7 @@ import httpx
 
 from deploy.smoke import fixture_container_user
 from factory.gitops import Interrupted, WorkerFenceError
-from factory.omnigent_runner import FencedBuildFailure, OmnigentRunner
+from factory.omnigent_runner import FencedBuildFailure, OmnigentRunner, response_json
 from factory.accounts import AccountPause
 from omnigent_factory_extension.codex_split_pause import record_account_pause
 from omnigent_factory_extension.worker_control import WorkerControl
@@ -149,6 +149,13 @@ class ProviderTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_plain_text_reply_has_no_structured_result(self):
+        reply = response_json([{
+            "type": "message",
+            "content": [{"type": "output_text", "text": "Implemented the change."}],
+        }])
+        self.assertEqual(reply, {})
+
     def setUp(self):
         sandbox = tempfile.TemporaryDirectory()
         self.addCleanup(sandbox.cleanup)
@@ -270,6 +277,7 @@ class RunnerTests(unittest.TestCase):
             result = runner.build(self.workspace, "Implement approved task", lambda: False,
                                   on_session=session_url.append)
         self.assertEqual(result["session_id"], "conv_build")
+        self.assertIsNone(result["rebuttal"])
         self.assertEqual((self.workspace / "app.py").read_text(), "candidate\n")
         self.assertTrue((self.workspace / ".git").is_dir())
         self.assertFalse(host_status["running"])

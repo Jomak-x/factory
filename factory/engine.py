@@ -54,6 +54,10 @@ class Conflict(Exception):
     pass
 
 
+class MissingCheckCoverage(Conflict):
+    pass
+
+
 @dataclass(frozen=True)
 class SideStage:
     run_id: str
@@ -731,12 +735,13 @@ class Controller:
                 "repository_id": self.live.owner_publish_repository_id}
 
     def require_check_coverage(self, profile, task_keys):
+        if not self.live:
+            return
         selection = self.profiles.require(profile)["checks"]
-        if selection is not None:
-            checks = select_checks(self.live.verify_checks, selection)
-            uncovered = [key for key in task_keys if not any(check_applies(check, key) for check in checks)]
-            if uncovered:
-                raise Conflict("The profile has no trusted checks for tasks: " + ", ".join(uncovered))
+        checks = select_checks(self.live.verify_checks, selection)
+        uncovered = [key for key in task_keys if not any(check_applies(check, key) for check in checks)]
+        if uncovered:
+            raise MissingCheckCoverage("The profile has no trusted checks for tasks: " + ", ".join(uncovered))
 
     def queue(self, db, project_id, task):
         run_id = uuid4().hex[:12]
@@ -1045,6 +1050,8 @@ class Controller:
                     "key": key, "title": issue["title"][:100],
                     "description": f"{issue['url']}\n\n{issue['body']}"[:4000], "depends": [],
                 }, github=True)
+            except MissingCheckCoverage:
+                continue
             except (Conflict, ValueError):
                 break
 

@@ -11,7 +11,7 @@ const sdkSource = await readFile(sdk, "utf8");
 if (!sdkSource.includes('request("factory.board"')) throw new Error("Apply the Factory board overlay first.");
 const output = join(here, "src/omnigent_factory_board/dist");
 execFileSync("npx", [
-  "--yes", "esbuild@0.25.12", join(here, "web/main.ts"), "--bundle",
+  "--yes", "esbuild@0.28.2", join(here, "web/main.ts"), "--bundle",
   "--format=iife", "--target=es2022", "--minify",
   `--alias:@omnigent/extension-sdk=${sdk}`,
   `--banner:js=/* Includes Omnigent Web Extension SDK. Copyright 2026 Databricks, Inc. Apache-2.0. */`,

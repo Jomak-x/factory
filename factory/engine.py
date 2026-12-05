@@ -2626,8 +2626,17 @@ class Controller:
             work, "rev-parse", "HEAD")
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
-            if (self.worker_fenced(db) or any(current[key] != run[key] for key in STAGE_IDENTITY)
-                    or (stage_project is not None and self.stage_obsolete(db, run, current, stage_project))):
+            if self.worker_fenced(db) or any(current[key] != run[key] for key in STAGE_IDENTITY):
+                return False, checkpoint
+            obsolete = stage_project is not None and self.stage_obsolete(db, run, current, stage_project)
+            # Save the receipt while the same transaction observes the expiry. A
+            # renewal after the transaction must still resume from this commit.
+            if time.time() >= deadline(self.row(db, "projects", run["project_id"])):
+                self.event(db, run["id"], "budget_checkpoint", "Saved partial work when the time window ended",
+                           workspace_sha=checkpoint, stage="build", attempt=run["attempt"], round=run["round"],
+                           base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
+                return False, checkpoint
+            if obsolete:
                 return False, checkpoint
             encoded = json_dump(kept)
             if expand:
@@ -3889,7 +3898,8 @@ class Controller:
             baseline = next(receipt for receipt in receipts if receipt["candidate_sha"] != run["candidate_sha"])
         if baseline.get("base_controls_deferred"):
             # Establish ordinary clean controls on the pinned base during replay.
-            control = [check for check in baseline["candidate"] if not check.get("expected_base_failure")]
+            control = [check for check in baseline["candidate"]
+                       if not (check.get("expected_base_failure") or check.get("required_output_lines"))]
         else:
             control = [check for check in baseline["base"] if check["code"] == 0 and not check.get("expected_base_failure")]
         return {
@@ -3972,7 +3982,10 @@ class Controller:
             folder = Path(scratch) / "control"
             with self.git_guard:
                 self.worktree(folder, base)
-            actual = {check_identity(item): item for item in check(folder, task, self.halt.is_set)}
+            options = {}
+            if getattr(self.live, "baseline_check_ids", None):
+                options["check_names"] = [check_identity(item) for item in expected]
+            actual = {check_identity(item): item for item in check(folder, task, self.halt.is_set, **options)}
             matched = [actual.get(check_identity(item)) for item in expected]
             missing = [item["name"] for item, result in zip(expected, matched) if result is None]
             control_checks = [item for item in matched if item is not None]

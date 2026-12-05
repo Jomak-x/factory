@@ -495,6 +495,51 @@ class ParallelBuildTests(TestCase):
         self.assertEqual((self.controller.takeover_path(run_id) / "orders.py").read_text(),
                          "# User needs this saved edit\n")
 
+    def test_expired_claim_expansion_resumes_the_exact_saved_checkpoint(self):
+        self.start(reservations=True)
+        self.live.scope_replies["totals"] = lambda _: {"reply": {"keep_write_paths": ["orders.py"]}}
+        run_id, gate, first = self.started_side(paths=["orders.py", "web"])
+        gate.release.set()
+        first.result(timeout=5)
+        self.assertEqual(self.row(run_id)["write_paths"], ["orders.py"])
+        self.live.gates.pop("totals")
+        project_id = self.row(run_id)["project_id"]
+        changed = "# Keep this edit when the claim expires\n"
+
+        def request(work):
+            (work / "orders.py").write_text(changed)
+            return {"reply": {"request_write_paths": ["web"]}}
+
+        self.live.scope_replies["totals"] = request
+        save = self.controller.save_checkpoint
+        checkpoint = []
+
+        def expire_after_save(work, run, name, **options):
+            saved = save(work, run, name, **options)
+            if name == "scope":
+                checkpoint.append(saved)
+                with self.controller.connect(True) as db:
+                    db.execute("UPDATE projects SET approved_at=0,max_minutes=5 WHERE id=?", (project_id,))
+            return saved
+
+        with patch.object(self.controller, "save_checkpoint", side_effect=expire_after_save):
+            self.assertTrue(self.controller.step())
+            self.controller.side_stage.future.result(timeout=5)
+        events = self.controller.detail(run_id)["events"]
+        budget, = [event["data"] for event in events if event["kind"] == "budget_checkpoint"]
+        self.assertEqual(budget["workspace_sha"], checkpoint[0])
+        self.assertNotIn("repository_expanded", [event["kind"] for event in events])
+        self.assertEqual(self.row(run_id)["write_paths"], ["orders.py"])
+        self.advance_until(lambda: self.row(run_id)["state"] == "needs_you")
+        self.controller.project_action(project_id, "renew", minutes=20)
+
+        def request_after_renewal(work):
+            self.assertEqual((work / "orders.py").read_text(), changed)
+            return {"reply": {"request_write_paths": ["web"]}}
+
+        self.live.scope_replies["totals"] = request_after_renewal
+        self.advance_until(lambda: self.row(run_id)["write_paths"] == ["orders.py", "web"])
+
     def test_worker_can_request_a_released_path_within_the_approved_plan(self):
         self.start(reservations=True)
         self.live.fixture_edits["names"] = "web/held.tsx"

@@ -513,11 +513,18 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(self.service.worker_instructions(project, "builder"), ("", []))
 
     def test_selected_checks_verify_the_candidate_and_confirm_expected_base_failure(self):
+        acceptance_line = "Browser acceptance passed"
+        self.config["live"]["checks"].append({
+            "name": "Browser", "command": ["/trusted/browser"], "task_keys": ["totals"],
+            "required_output_lines": [acceptance_line],
+        })
+        self.config["profiles"]["orders"]["checks"].append("Browser")
+        self.connect(self.config)
         self.chat.stage({**self.plan(), "max_rounds": 1})
         staged = self.chat.state()["projects"][0]
         snapshot = staged["chat_snapshot"]
-        self.assertEqual(snapshot["checks"], ["Lint", "Regression"])
-        self.assertEqual(self.chat.state()["repository"]["checks"], ["Global", "Regression", "Lint", "Names"])
+        self.assertEqual(snapshot["checks"], ["Lint", "Regression", "Browser"])
+        self.assertEqual(self.chat.state()["repository"]["checks"], ["Global", "Regression", "Lint", "Names", "Browser"])
         self.chat.action("send", staged["id"], staged["revision"])
 
         lint_output = "Loaded a known source file.\n" * 40
@@ -533,7 +540,7 @@ class TrustedProfileTest(TestCase):
 
         invocations = []
 
-        def run_container(work, image, args, *, executable, interrupted):
+        def run_container(work, image, args, *, executable, interrupted, output_lines=None):
             candidate = work / "generation"
             generation = int(candidate.read_text()) if candidate.exists() else 0
             invocation = generation, executable, args
@@ -542,6 +549,8 @@ class TrustedProfileTest(TestCase):
                 if generation == 1 and invocations.count(invocation) == 2:
                     return 1, reproduction_output
                 return [(1, base_output), (1, failure_output), (0, "fixed")][generation]
+            if executable == "/trusted/browser":
+                return 0, acceptance_line if generation else "Browser acceptance only exists on candidates"
             self.assertEqual(executable, "/trusted/lint")
             return 0, lint_output
 
@@ -574,17 +583,23 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(repair["feedback"][0]["candidate"][1]["output"], reviewer["candidate"][1]["output"])
         self.assertEqual(repair["feedback"][1]["reproduction"]["output"],
                          {"parts": [{"index": 0}, "broken candidate, reproduced"]})
-        check_pair = [("/trusted/lint", []), ("/trusted/regression", ["--orders"])]
+        lint = ("/trusted/lint", [])
+        regression = ("/trusted/regression", ["--orders"])
+        browser = ("/trusted/browser", [])
         self.assertEqual(invocations, [
-            (0, *check_pair[1]), (1, *check_pair[0]), (1, *check_pair[1]), (1, *check_pair[1]),
-            (0, *check_pair[1]), (2, *check_pair[0]), (2, *check_pair[1]),
+            (0, *regression), (1, *lint), (1, *regression), (1, *browser), (1, *regression),
+            (0, *regression), (2, *lint), (2, *regression), (2, *browser),
         ])
         invocations.clear()
         replay = self.service.replay(run["id"])
         self.assertEqual(replay["provenance"]["checks_sha256"], snapshot["checks_sha256"])
         self.assertEqual(replay["control"]["status"], "passed")
         self.assertEqual([check["name"] for check in replay["control"]["checks"]], ["Lint"])
-        self.assertEqual(invocations, [(version, path, args) for version in [1, 2, 0] for path, args in check_pair])
+        self.assertEqual([check["name"] for check in replay["proposed"]["checks"]],
+                         ["Lint", "Regression", "Browser"])
+        self.assertEqual(invocations, [
+            (version, path, args) for version in (1, 2) for path, args in (lint, regression, browser)
+        ] + [(0, *lint)])
 
     def test_reproduction_rejects_check_drift_before_starting_a_container(self):
         self.live.run_container = Mock()
@@ -650,6 +665,9 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(receipts[0]["candidate"][0]["missing_output_lines"], [required[1]])
         self.assertNotEqual(receipts[0]["candidate_sha"], run["candidate_sha"])
         self.assertEqual(receipts[1]["candidate_sha"], run["candidate_sha"])
+        replay = self.service.replay(run["id"])
+        self.assertEqual(replay["control"], {"status": "unavailable", "base_sha": run["base_sha"]})
+        self.assertEqual(replay["proposed"]["passed"], 1)
         for call, receipt in zip(self.live.critique.call_args_list, receipts):
             reviewer = json.loads(call.args[2].split("\n\n")[-1])
             self.assertEqual(reviewer["candidate"], receipt["candidate"])

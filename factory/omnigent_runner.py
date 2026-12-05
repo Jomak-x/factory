@@ -130,14 +130,17 @@ class AccountsCredential:
             return token
 
 
-def response_json(output):
-    messages = [
+def response_text(output):
+    return "".join(
         block["text"]
         for item in output if item.get("type") == "message"
         for block in item.get("content", [])
         if block.get("type") == "output_text" and isinstance(block.get("text"), str)
-    ]
-    text = "".join(messages).strip()
+    )
+
+
+def response_json(output):
+    text = response_text(output).strip()
     if not text:
         return {}
     lines = text.splitlines()
@@ -328,10 +331,12 @@ class OmnigentRunner:
         subscription = account is not None and account.route.kind == "subscription"
         if native_codex is None:
             native_codex = subscription
+        native_pi = cls.uses_neon(account)
         active_turn = None
         native_usage = {}
         async with aclosing(client.sessions.stream(session_id)) as events:
             first_task = asyncio.create_task(anext(events, None))
+            first = None
             try:
                 try:
                     first = await asyncio.wait_for(asyncio.shield(first_task), timeout=2)
@@ -350,8 +355,13 @@ class OmnigentRunner:
                     "data": {"role": "user", "content": [{"type": "input_text", "text": prompt}]},
                 })
                 event = await first_task
+                # An event already observed before dispatch cannot open this Pi turn.
+                if native_pi and first is not None:
+                    event = await anext(events, None)
                 while event is not None:
-                    if not native_codex and event.type == "response.completed" and event.response.status == "completed":
+                    # Pi's executor reports this when it queues the prompt, not when Pi finishes.
+                    if (not (native_codex or native_pi) and event.type == "response.completed"
+                            and event.response.status == "completed"):
                         reply = response_json(event.response.output)
                         if split_codex and not reply:
                             message = await cls.retained_response(client, session_id, event.response.id)
@@ -369,6 +379,19 @@ class OmnigentRunner:
                             active_turn = turn
                         if event.status == "idle" and active_turn is not None and turn == active_turn:
                             return await cls.native_codex_receipt(client, session_id, active_turn, native_usage)
+                    if native_pi and event.type == "session.status":
+                        turn = getattr(event, "response_id", None)
+                        pi_turn = isinstance(turn, str) and re.fullmatch(r"pi-[0-9]{1,16}-[0-9]{1,12}", turn)
+                        if event.status == "running" and pi_turn:
+                            if active_turn is not None and active_turn != turn:
+                                raise RuntimeError("More than one Pi turn ran on the Factory worker")
+                            active_turn = turn
+                        completed = getattr(event, "completed_output_sha256", None)
+                        if event.status == "idle" and active_turn is not None and turn == active_turn and completed:
+                            return await cls.native_pi_receipt(client, session_id, completed)
+                        if event.status == "failed" and pi_turn and active_turn is not None and turn != active_turn:
+                            event = await anext(events, None)
+                            continue
                     if native_codex and active_turn is not None and event.type == "session.usage":
                         buckets = getattr(event, "usage_by_model", None)
                         if isinstance(buckets, dict) and len(buckets) == 1:
@@ -401,6 +424,16 @@ class OmnigentRunner:
         if message is None:
             raise RuntimeError("No assistant response matched the completed Codex turn")
         return message
+
+    @staticmethod
+    async def native_pi_receipt(client, session_id, completed_sha256):
+        items = await client.sessions.list_items(session_id, order="desc", limit=50)
+        message = next((item for item in items.data if item.get("type") == "message"
+                        and item.get("role") == "assistant"), None)
+        if (message is None or not str(message.get("response_id", "")).startswith("pi-turn-")
+                or hashlib.sha256(response_text([message]).encode(errors="replace")).hexdigest() != completed_sha256):
+            raise RuntimeError("No assistant response matched the completed Pi turn")
+        return {"reply": response_json([message]), "usage": {}}
 
     @classmethod
     async def native_codex_receipt(cls, client, session_id, turn_id, usage):

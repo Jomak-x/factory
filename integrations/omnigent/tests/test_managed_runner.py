@@ -2,6 +2,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -413,6 +414,68 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(turn["usage"], {
                     "input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4, "total_tokens": 11,
                 })
+
+    @staticmethod
+    def pi_status(status, turn_id, completed_output_sha256=None):
+        from omnigent_client._sessions import _try_parse_envelope
+
+        return _try_parse_envelope(json.dumps({
+            "type": "session.status", "conversation_id": "conv_worker", "status": status,
+            "response_id": turn_id, "completed_output_sha256": completed_output_sha256,
+        }))
+
+    def test_pi_ignores_queue_ack_and_waits_for_the_exact_completed_native_response(self):
+        stale_turn, current_turn = "pi-1780000000000-1", "pi-1780000000001-2"
+        approved_reply = json.dumps({"verdict": "accept"})
+        completed = sha256(approved_reply.encode()).hexdigest()
+
+        async def events(_):
+            yield self.pi_status("running", stale_turn)
+            # Omnigent acknowledges the queued terminal prompt before Pi starts it.
+            yield SimpleNamespace(type="response.completed", response=SimpleNamespace(
+                id="queue_ack", status="completed", output=[], usage=None,
+            ))
+            yield self.pi_status("running", current_turn)
+            yield self.pi_status("idle", stale_turn, "b" * 64)
+            yield self.pi_status("failed", stale_turn)
+            yield self.pi_status("idle", current_turn)  # preliminary subagent.status
+            client.sessions.list_items.assert_not_awaited()
+            yield self.pi_status("idle", current_turn, completed)
+
+        def item(response_id, text):
+            return {"type": "message", "role": "assistant", "response_id": response_id,
+                    "content": [{"type": "output_text", "text": text}]}
+
+        client = SimpleNamespace(sessions=SimpleNamespace(
+            stream=events, post_event=AsyncMock(), list_items=AsyncMock(return_value=SimpleNamespace(data=[
+                item("pi-turn-1-1780000000001-3", approved_reply),
+                item("pi-turn-1-1780000000000-2", '{"verdict":"stale"}'),
+            ])),
+        ))
+        account = SimpleNamespace(route=SimpleNamespace(kind="paid", provider="neon"))
+        result = asyncio.run(OmnigentRunner.complete_turn(client, "conv_worker", "Approved review", account))
+        self.assertEqual(result, {"reply": {"verdict": "accept"}, "usage": {}})
+        client.sessions.post_event.assert_awaited_once()
+        client.sessions.list_items.assert_awaited_once_with("conv_worker", order="desc", limit=50)
+
+    def test_pi_refuses_a_second_native_turn_or_an_unretained_reply(self):
+        for terminal, reason in (
+            (self.pi_status("running", "pi-1780000000002-2"), "More than one Pi turn"),
+            (self.pi_status("idle", "pi-1780000000001-1", "b" * 64),
+             "No assistant response matched"),
+        ):
+            with self.subTest(reason=reason):
+                async def events(_):
+                    yield self.pi_status("idle", None)
+                    yield self.pi_status("running", "pi-1780000000001-1")
+                    yield terminal
+
+                client = SimpleNamespace(sessions=SimpleNamespace(
+                    stream=events, post_event=AsyncMock(), list_items=AsyncMock(return_value=SimpleNamespace(data=[])),
+                ))
+                account = SimpleNamespace(route=SimpleNamespace(kind="paid", provider="neon"))
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    asyncio.run(OmnigentRunner.complete_turn(client, "conv_worker", "Approved review", account))
 
     def test_stale_worker_activity_cannot_replace_completed_response_usage(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,

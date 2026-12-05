@@ -42,6 +42,7 @@ from .gitops import (DraftBaseMoved, Interrupted, RequiredOutputLines, Transient
 from .profiles import check_applies, check_identity, select_checks
 from .remote_verifier import RemoteVerifier
 from .required_ci import check_receipt, combined_state, required_checks
+from .review_feedback import read_feedback
 
 SHA = re.compile(r"[0-9a-f]{40}")
 IMAGE = re.compile(r"(?:[a-z0-9][a-zA-Z0-9_./:@-]*@)?sha256:[0-9a-f]{64}")
@@ -1195,6 +1196,11 @@ class FactoryLive:
 
     def required_status(self, pr, rules, run_id):
         return self.verified_draft_status(pr, run_id, rules=rules)
+
+    def review_feedback(self, number, *, expected_commit=None):
+        """Return bounded, untrusted review evidence for the selected pull request head."""
+        return read_feedback(self, number, expected_commit=expected_commit, validate_sha=sha,
+                             login_pattern=GITHUB_LOGIN)
 
     def verified_draft_status(self, pr, run_id, *, rules=None, allow_ready=False):
         """Read checks between two observations of the owned draft and its refs."""

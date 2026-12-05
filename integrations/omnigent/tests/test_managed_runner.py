@@ -382,6 +382,27 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result, {"reply": {"result": "current"}, "usage": {"input_tokens": 2}})
         client.sessions.list_items.assert_awaited_once_with("conv_worker", order="desc", limit=50)
 
+    def test_split_codex_completed_response_normalizes_disjoint_input_and_cache(self):
+        for incoming in (2, 7):
+            with self.subTest(incoming=incoming):
+                async def events(_):
+                    yield SimpleNamespace(type="session.status", status="idle")
+                    yield SimpleNamespace(type="response.completed", response=SimpleNamespace(
+                        id="resp_current", status="completed",
+                        output=[{"type": "message", "content": [{"type": "output_text", "text": '{"done":true}'}]}],
+                        usage=SimpleNamespace(input_tokens=incoming, output_tokens=4, total_tokens=11,
+                                              cache_read_input_tokens=5),
+                    ))
+
+                client = SimpleNamespace(sessions=SimpleNamespace(stream=events, post_event=AsyncMock()))
+                turn = asyncio.run(OmnigentRunner.complete_turn(
+                    client, "conv_worker", "Approved prompt", native_codex=False, split_codex=True,
+                ))
+                self.assertEqual(turn["reply"], {"done": True})
+                self.assertEqual(turn["usage"], {
+                    "input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4, "total_tokens": 11,
+                })
+
     def test_split_broker_quota_receipt_preserves_the_fenced_workspace(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,
                                 client_factory=object, allow_split_fixture=True)

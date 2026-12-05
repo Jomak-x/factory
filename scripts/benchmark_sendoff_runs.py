@@ -59,8 +59,8 @@ def workers_for(events):
             activity = data.get("activity") or {}
             active = {**details, "opened_at": at, "elapsed_ms": None,
                       "usage": reported_usage(activity)}
-            coverage = ("commands", "patches", "tool_calls", "subagents_started", "model_requests",
-                        "last_request_tokens", "context_window")
+            coverage = ("commands", "patches", "tool_calls", "subagents_started", "model_requests", "usage_reports",
+                        "usage_samples", "last_request_tokens", "peak_request_tokens", "context_window")
             active.update(fields(activity, coverage))
             workers.append(active)
         elif kind == "model_usage":

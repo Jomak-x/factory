@@ -190,22 +190,35 @@ def _usage_totals(params):
     total = envelope.get("total") if isinstance(envelope, dict) else None
     if not isinstance(total, dict):
         return {}
-    return {
+    counts = {
         name: total[key] for key, name in USAGE_FIELDS.items()
-        if type(total.get(key)) is int and 0 <= total[key] < 2**63
+        if type(total.get(key)) is int and 0 <= total[key] < 2**53
     }
+    incoming, outgoing, combined = (counts.get(key, 0) for key in ("input_tokens", "output_tokens", "total_tokens"))
+    # Codex can fill the total with the context limit and clear the usage
+    # components when it handles a context-window error.
+    if not {"input_tokens", "output_tokens", "total_tokens"} <= counts.keys() or not 0 < incoming + outgoing <= combined:
+        return {}
+    if counts.get("cached_input_tokens", 0) > incoming:
+        counts.pop("cached_input_tokens")
+    if counts.get("reasoning_output_tokens", 0) > outgoing:
+        counts.pop("reasoning_output_tokens")
+    return counts
 
 
-def _latest_request_usage(params):
+def _latest_request_usage(params, maximum_tokens):
     envelope = params.get("tokenUsage")
     if not isinstance(envelope, dict):
         return {}
     last = envelope.get("last")
-    context = {
-        "context_window": envelope.get("modelContextWindow"),
-        "last_request_tokens": last.get("totalTokens") if isinstance(last, dict) else None,
-    }
-    return {key: value for key, value in context.items() if type(value) is int and 0 <= value < 2**53}
+    window = envelope.get("modelContextWindow")
+    request = last.get("totalTokens") if isinstance(last, dict) else None
+    detail = {}
+    if type(window) is int and 0 < window < 2**53:
+        detail["context_window"] = window
+    if type(request) is int and 0 < request <= maximum_tokens:
+        detail["last_request_tokens"] = request
+    return detail
 
 
 def _reported_window_usage(bucket):
@@ -731,6 +744,8 @@ class CodexSplitAppServer:
 
     def _finish_turn(self, turn_id, pending, deadline, on_event, on_usage):
         text, final_text, totals = "", None, {}
+        usage_details = {}
+        usage_samples = 0
         tool_events = []
         while True:
             self._remaining(deadline)
@@ -748,9 +763,22 @@ class CodexSplitAppServer:
             if params.get("turnId") != turn_id:
                 continue
             if method == "thread/tokenUsage/updated":
-                totals = _usage_totals(params) or totals
+                sample = _usage_totals(params)
+                previous = totals.get("total_tokens", self._previous_usage["total_tokens"])
+                if sample.get("total_tokens", 0) <= previous or any(
+                    amount < totals.get(name, self._previous_usage[name]) for name, amount in sample.items()
+                ):
+                    continue
+                totals.update(sample)
+                usage_samples += 1
+                detail = _latest_request_usage(params, sample["total_tokens"] - previous)
+                usage_details.update(detail)
+                if "last_request_tokens" in detail:
+                    usage_details["peak_request_tokens"] = max(
+                        usage_details.get("peak_request_tokens", 0), detail["last_request_tokens"],
+                    )
                 if on_usage:
-                    on_usage({**totals, **_latest_request_usage(params)})
+                    on_usage({**totals, **usage_details, "usage_samples": usage_samples})
             elif method in {"item/started", "item/completed"}:
                 item = _object(params.get("item"), "turn item")
                 if method == "item/completed" and item.get("type") == "agentMessage":
@@ -781,7 +809,7 @@ class CodexSplitAppServer:
             name: amount - self._previous_usage[name] for name, amount in totals.items()
             if name in self._previous_usage and amount >= self._previous_usage[name]
         }
-        self._previous_usage = totals
+        self._previous_usage.update(totals)
         return CodexTurnResult(
             self._thread_id, turn_id, text if final_text is None else final_text, usage, tuple(tool_events),
             model=self._thread_model,

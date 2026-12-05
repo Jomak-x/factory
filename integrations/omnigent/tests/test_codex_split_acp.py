@@ -53,7 +53,8 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
         def complete(text, *, on_event, on_usage):
             self.assertEqual(text, self.prompt)
             on_usage({"input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4,
-                      "total_tokens": 11, "context_window": 20, "last_request_tokens": 8})
+                      "total_tokens": 11, "context_window": 20, "last_request_tokens": 8,
+                      "peak_request_tokens": 9, "usage_samples": 2})
             on_event(SimpleNamespace(item_id="tool-1", kind="commandExecution", action=None,
                                      event="completed", status="completed"))
             on_event(SimpleNamespace(item_id="tool-2", kind="collabAgentToolCall", action="spawnAgent",
@@ -63,7 +64,8 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             on_event(SimpleNamespace(item_id="tool-4", kind="subAgentActivity", action="started",
                                      event="completed", status="completed", agents=("child-2",)))
             return CodexTurnResult("thread", "turn", '{"message":"done"}',
-                                   dict(input_tokens=7, output_tokens=4, total_tokens=11), (),
+                                   dict(input_tokens=7, cached_input_tokens=5, output_tokens=4, total_tokens=11,
+                                        reasoning_output_tokens=2), (),
                                    model="confirmed-model")
 
         self.client.turn.side_effect = complete
@@ -74,12 +76,19 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             from omnigent_factory_extension.codex_split_pause import read_worker_activity
 
             usage = read_worker_activity(Path(temporary), "d" * 32)
+            self.assertEqual(usage["input_tokens"], 7)
             self.assertEqual(usage["cached_input_tokens"], 5)
             self.assertEqual(usage["last_request_tokens"], 8)
+            self.assertEqual(usage["peak_request_tokens"], 9)
+            self.assertEqual(usage["usage_samples"], 2)
             self.assertEqual(usage["commands"], 1)
             self.assertEqual(usage["subagents_started"], 2)
             self.assertEqual(usage["tool_calls"], 2)
         self.assertEqual(result.usage.total_tokens, 11)
+        self.assertEqual(result.usage.input_tokens, 2)
+        self.assertEqual(result.usage.cached_read_tokens, 5)
+        self.assertEqual(result.usage.output_tokens, 4)
+        self.assertEqual(result.usage.thought_tokens, 2)
         self.assertEqual(self.client_factory.call_args.args[1], f"factory-{'d' * 32}")
         updates = [entry.args[1] for entry in self.connection.session_update.await_args_list]
         self.assertEqual([update.session_update for update in updates],

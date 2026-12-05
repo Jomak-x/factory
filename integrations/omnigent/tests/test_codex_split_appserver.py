@@ -209,7 +209,27 @@ while True:
     event("item/completed", turnId=turn_id, item={
         "type": "agentMessage", "id": f"comment-{turns}", "text": "not final", "phase": "commentary",
     })
-    if scenario != "no_usage":
+    if scenario == "usage_samples":
+        def usage(total, incoming, outgoing, last, window, **details):
+            event("thread/tokenUsage/updated", turnId=turn_id, tokenUsage={
+                "total": {"totalTokens": total, "inputTokens": incoming, "outputTokens": outgoing, **details},
+                "last": {"totalTokens": last},
+                "modelContextWindow": window,
+            })
+
+        usage(False, 0, 0, 500, 1000)
+        usage(0, 0, 0, 0, 1000)
+        usage(40, 30, 10, 40, 64, cachedInputTokens=20, reasoningOutputTokens=4)
+        usage(40, 30, 10, 900, 1000)
+        usage(25, 20, 5, 25, 1000)
+        usage(50, 29, 21, 10, 1000)
+        usage(75, 50, 25, 35, 128, cachedInputTokens=35, reasoningOutputTokens=8)
+        usage(100, -1, 40, 25, 1000)
+        usage(111, 78, 33, True, 2**53, cachedInputTokens=100, reasoningOutputTokens=34)
+        usage(150, 0, 0, 150, 150)
+        usage(2**53, 100, 50, 10, 1000)
+        usage(130, 95, 35, 100, 128, cachedInputTokens=60, reasoningOutputTokens=9)
+    elif scenario != "no_usage":
         event("thread/tokenUsage/updated", turnId=turn_id, tokenUsage={"total": {
             "inputTokens": turns * 30,
             "outputTokens": turns * 10,
@@ -269,6 +289,25 @@ class CodexSplitAppServerTests(unittest.TestCase):
         with CodexSplitAppServer(process, "fixture-worker", timeout=3) as app_server:
             app_server.start()
             self.assertEqual(app_server.turn("prompt 1").usage, {})
+
+    def test_reports_distinct_increasing_usage_samples_and_valid_request_peaks(self):
+        process = self.start_process("usage_samples")
+        samples = []
+        with CodexSplitAppServer(process, "fixture-worker", timeout=3) as app_server:
+            app_server.start()
+            result = app_server.turn("prompt 1", on_usage=samples.append)
+
+        self.assertEqual([item["usage_samples"] for item in samples], [1, 2, 3, 4])
+        self.assertEqual([item["total_tokens"] for item in samples], [40, 75, 111, 130])
+        self.assertEqual([item["last_request_tokens"] for item in samples], [40, 35, 35, 35])
+        self.assertEqual([item["peak_request_tokens"] for item in samples], [40, 40, 40, 40])
+        self.assertEqual([item["context_window"] for item in samples], [64, 128, 128, 128])
+        self.assertEqual(samples[2]["cached_input_tokens"], 35)
+        self.assertEqual(samples[2]["reasoning_output_tokens"], 8)
+        self.assertEqual(result.usage, {
+            "input_tokens": 95, "cached_input_tokens": 60, "output_tokens": 35,
+            "reasoning_output_tokens": 9, "total_tokens": 130,
+        })
 
     def test_subscription_preflight_confirms_exact_account_and_reported_usage_before_thread(self):
         for scenario in ("account_ok", "account_legacy"):

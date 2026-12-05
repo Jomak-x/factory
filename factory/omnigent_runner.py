@@ -150,6 +150,24 @@ def response_json(output):
         except json.JSONDecodeError:
             continue
         return reply if isinstance(reply, dict) else {}
+
+
+def split_codex_usage(value):
+    """Normalize the Omnigent ACP cache buckets to Factory's inclusive input."""
+    usage = reported_usage(value)
+    cached = (value.get("cache_read_input_tokens") if isinstance(value, dict)
+              else getattr(value, "cache_read_input_tokens", None))
+    incoming, output, total = (usage.get(key) for key in ("input_tokens", "output_tokens", "total_tokens"))
+    if incoming is None or type(cached) is not int or not 0 < cached < 2**53 - incoming:
+        return usage
+    combined = incoming + cached
+    if total and output is not None and combined + output > total:
+        # A prior split worker can have reported inclusive input alongside the
+        # cache bucket. Preserve that count when the provider total confirms it.
+        if incoming + output != total or cached > incoming:
+            return usage
+        combined = incoming
+    return {**usage, "input_tokens": combined, "cached_input_tokens": cached}
     return {}
 
 
@@ -261,9 +279,10 @@ class OmnigentRunner:
                         if split_codex and not reply:
                             message = await cls.retained_response(client, session_id, event.response.id)
                             reply = response_json([message])
+                        metrics = getattr(event.response, "usage", None)
                         return {
                             "reply": reply,
-                            "usage": reported_usage(getattr(event.response, "usage", None)),
+                            "usage": split_codex_usage(metrics) if split_codex else reported_usage(metrics),
                         }
                     if native_codex and event.type == "session.status":
                         turn = getattr(event, "response_id", None)

@@ -287,9 +287,15 @@ class FactoryCodexAgent:
             ]))
         usage = None
         if {"input_tokens", "output_tokens", "total_tokens"} <= result.usage.keys():
-            usage = Usage(input_tokens=result.usage["input_tokens"], output_tokens=result.usage["output_tokens"],
+            incoming = result.usage["input_tokens"]
+            cached = result.usage.get("cached_input_tokens")
+            if type(cached) is not int or not 0 <= cached <= incoming:
+                cached = None
+            # Omnigent's ACP bridge expects ordinary input and cache reads as
+            # disjoint buckets. Factory's activity receipt keeps the raw count.
+            usage = Usage(input_tokens=incoming - (cached or 0), output_tokens=result.usage["output_tokens"],
                           total_tokens=result.usage["total_tokens"],
-                          cached_read_tokens=result.usage.get("cached_input_tokens"),
+                          cached_read_tokens=cached,
                           thought_tokens=result.usage.get("reasoning_output_tokens"))
         return PromptResponse(stop_reason="end_turn", usage=usage)
 

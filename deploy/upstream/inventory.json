@@ -940,7 +940,6 @@
     }
   ],
   "manifests": {
-    ".github/workflows/coderabbit-review.yml": ["coderabbit"],
     ".github/workflows/factory-delivery.yml": [
       "tailscale-action"
     ],

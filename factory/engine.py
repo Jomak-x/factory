@@ -2974,7 +2974,9 @@ class Controller:
                         "findings": helper.get("helper_result", {}).get("findings") or "Helper unavailable. Continue directly.",
                     }
                 scope = paths if self.repository_write_reservations else task.get("write_paths", [])
-                directories = {p for p in scope if (work / p).is_dir()}
+                # A new directory can be approved before it exists in the checkout.
+                directories = {p for p in scope if (work / p).is_dir()
+                               or (not Path(p).suffix and not (work / p).exists())}
                 ui_scope = (project.get("approved_ui_builder_digest") == self.profiles.ui_review_skill["digest"]
                             and "ui" in change_evidence.classify(scope, directories=directories))
                 skill_text, applied_skills = self.worker_instructions(project, "builder", ui_changed=ui_scope)

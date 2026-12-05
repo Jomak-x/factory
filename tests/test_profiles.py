@@ -224,7 +224,7 @@ class TrustedProfileTest(TestCase):
                          ["/trusted/scoped"] * 2)
 
     def test_direct_approval_supplies_unslop_to_scoped_ui_repair(self):
-        scope = "integrations/omnigent/native/chat-ui.patch"
+        scope = "frontend"
         plan = self.plan("default")
         plan["tasks"] = [{**plan["tasks"][0], "write_paths": [scope]}]
         project = self.service.create(plan)
@@ -235,6 +235,7 @@ class TrustedProfileTest(TestCase):
             db.execute("UPDATE runs SET repair_round=round,repair_attempt=attempt WHERE id=?", (run["id"],))
 
         def repair(work, task, prompt, cancelled, **options):
+            self.assertFalse((work / scope).exists())
             options["on_session"]("https://omni.invalid/c/scoped-ui-repair")
             self.assertIn(self.service.profiles.ui_review_skill["content"], prompt)
             raise Interrupted()

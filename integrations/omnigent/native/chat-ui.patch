@@ -5263,10 +5263,10 @@ index 0000000..5015fb3
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..61ef126
+index 0000000..d6eb4aa
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,398 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5342,6 +5342,7 @@ index 0000000..61ef126
 +    role?: string;
 +    round?: number;
 +    attempt?: number;
++    context_resumed?: boolean;
 +    workspace_sha?: string | null;
 +    previous_paths?: string[];
 +    kept_paths?: string[];
@@ -8150,10 +8151,10 @@ index 948ab8a..ab07b9e 100644
          session_id: str,
 diff --git a/web/src/components/factory/FactoryWorkers.test.tsx b/web/src/components/factory/FactoryWorkers.test.tsx
 new file mode 100644
-index 0000000..e4cb497
+index 0000000..ae6d777
 --- /dev/null
 +++ b/web/src/components/factory/FactoryWorkers.test.tsx
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,221 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, within } from "@testing-library/react";
 +import type { ComponentPropsWithoutRef } from "react";
@@ -8232,7 +8233,7 @@ index 0000000..e4cb497
 +    state: "review",
 +    round: 0,
 +    attempt: 0,
-+    events: [builder, reviewer].map((worker) => ({
++    events: [...[builder, reviewer].map((worker) => ({
 +      kind: "session",
 +      message: "Worker session opened",
 +      created_at: new Date().toISOString(),
@@ -8243,7 +8244,11 @@ index 0000000..e4cb497
 +        round: 0,
 +        attempt: 0,
 +      },
-+    })),
++    })), {
++      kind: "worker_context_resumed",
++      message: "Resumed the original Codex context",
++      data: { url: "/c/review-session", context_resumed: true },
++    }],
 +  };
 +  const client = new QueryClient();
 +  const view = (state: string) => (
@@ -8261,6 +8266,8 @@ index 0000000..e4cb497
 +  expect(await builderRow.findByText("100 / 1,024 context")).toBeVisible();
 +  const reviewerRow = within(reviewerLink.closest("li")!);
 +  expect(await reviewerRow.findByText("Running")).toBeVisible();
++  expect(reviewerRow.getByText("Resumed Codex context")).toBeVisible();
++  expect(builderRow.queryByText("Resumed Codex context")).toBeNull();
 +  expect(await reviewerRow.findByText("reviewer-model")).toBeVisible();
 +  expect(reviewerRow.queryByText("reviewer-route · configured")).toBeNull();
 +  expect(reviewerRow.queryByText("child-model")).toBeNull();
@@ -8371,10 +8378,10 @@ index 0000000..e4cb497
 +});
 diff --git a/web/src/components/factory/FactoryWorkers.tsx b/web/src/components/factory/FactoryWorkers.tsx
 new file mode 100644
-index 0000000..3e83678
+index 0000000..815a9a9
 --- /dev/null
 +++ b/web/src/components/factory/FactoryWorkers.tsx
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,287 @@
 +import { keepPreviousData, useQuery } from "@tanstack/react-query";
 +import { ArrowUpRightIcon, CodeXmlIcon, ScanEyeIcon } from "lucide-react";
 +import { useEffect, useState } from "react";
@@ -8582,6 +8589,7 @@ index 0000000..3e83678
 +          <p>Observed usage for {observedChildren} of {activity?.subagents_started ?? observedChildren} subagents · {childUsageText}</p>
 +        )}
 +        {sampleText && <p>{sampleText}</p>}
++        {event.data?.context_resumed === true && <p>Resumed Codex context</p>}
 +        {gatewayRequests !== undefined && usageReports < gatewayRequests && (
 +          <p>Token usage reported for {usageReports} of {gatewayRequests} model requests</p>
 +        )}
@@ -8628,8 +8636,14 @@ index 0000000..3e83678
 +export function FactoryWorkers({ run }: { run: FactoryRun }) {
 +  const sessions = new Map<string, RunEvent>();
 +  for (const event of run.events ?? []) {
-+    const path = event.kind === "session" || event.kind === "helper_session" ? nativeSessionPath(event.data?.url) : null;
-+    if (path) sessions.set(path, event);
++    const path = nativeSessionPath(event.data?.url);
++    if (!path) continue;
++    if (event.kind === "session" || event.kind === "helper_session") {
++      sessions.set(path, event);
++    } else if (event.kind === "worker_context_resumed" && event.data?.context_resumed === true) {
++      const session = sessions.get(path);
++      if (session) sessions.set(path, { ...session, data: { ...session.data, context_resumed: true } });
++    }
 +  }
 +  if (!sessions.size) return null;
 +  const entries = [...sessions].reverse();

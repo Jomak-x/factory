@@ -21,7 +21,7 @@ EVENT_FIELDS = (
     "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "role", "model", "route_pinned", "resume",
     "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage", "research",
     "previous_paths", "kept_paths",
-    "helper_kind", "workload", "provider", "model_tier", "activity", "skills", "duration_ms",
+    "helper_kind", "workload", "provider", "model_tier", "activity", "skills", "duration_ms", "context_resumed",
 )
 ACCOUNT_FIELDS = (
     "id", "label", "kind", "provider", "status", "limit_status", "observed_at", "resets_at",
@@ -358,10 +358,12 @@ class ChatFactory:
         ) OR idx IN (
             SELECT idx FROM events WHERE run_id=? AND kind IN ('session','helper_session') ORDER BY idx DESC LIMIT 16
         ) OR idx IN (
+            SELECT idx FROM events WHERE run_id=? AND kind='worker_context_resumed' ORDER BY idx DESC LIMIT 16
+        ) OR idx IN (
             SELECT MAX(idx) FROM events WHERE run_id=? AND kind='account_route'
             AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.workload') IS NOT NULL
             GROUP BY json_extract(data,'$.role')
-        ) ORDER BY idx""", (run["id"], run["id"], run["id"], run["id"], run["attempt"])).fetchall()
+        ) ORDER BY idx""", (run["id"], run["id"], run["id"], run["id"], run["id"], run["attempt"])).fetchall()
         output["events"] = [event_receipt(self.svc.run_event(run["id"], event)) for event in rows]
         totals = {}
         for row in db.execute("SELECT data FROM events WHERE run_id=? AND kind='model_usage'", (run["id"],)):

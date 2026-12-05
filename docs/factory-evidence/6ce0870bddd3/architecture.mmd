@@ -1,0 +1,15 @@
+flowchart TD
+    Mode["Owner selects Mayhem in an Orbit chat"] --> Plan["Discuss scope and save a milestone plan"]
+    Plan --> Start{"Owner selects Start Mayhem on the saved revision"}
+    Start -->|Approved chat, repository and base branch| Queue["Factory queues the approved milestones"]
+    Start -->|Stale revision or changed approval context| Plan
+    Queue --> Ready{"Prerequisites merged into the base?"}
+    Ready -->|Waiting| Queue
+    Ready -->|Ready within Factory limits| Build["Build, independently verify and review the exact commit"]
+    Build --> Draft["Publish or request approval under the saved draft policy"]
+    Draft --> Merge{"Active authorization, exact-head required checks and strict protection?"}
+    Merge -->|Auto policy permits| Land["Merge the verified PR"]
+    Merge -->|Human action needed| Review["Leave the draft for review"]
+    Land --> Ready
+    Exit["Owner selects Plan or Control"] --> Cancel["Cancel pending milestones and revoke automatic repair and merge"]
+    Cancel -->|Admitted work can finish under the draft policy| Draft

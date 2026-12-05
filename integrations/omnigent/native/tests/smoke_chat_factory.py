@@ -32,14 +32,18 @@ def chat(request, origin, title, **session_fields):
     return created.json()["id"]
 
 
-def receipt(request, origin, session):
+def chat_state(request, origin, session):
     result = request.post(
         f"/v1/extensions/factory-chat/{session}",
         headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"},
         data={"action": "state"},
     )
     assert result.ok, (result.status, result.text())
-    return result.json()["projects"][0]
+    return result.json()
+
+
+def receipt(request, origin, session):
+    return chat_state(request, origin, session)["projects"][0]
 
 
 def draft_plan(page, panel, title, mode):
@@ -834,6 +838,232 @@ asyncio.run(main())
     return json.loads(result.stdout)
 
 
+def check_stale_mayhem_exit(browser, mobile, origin, checkout, width, mode, plan_data):
+    source = chat(mobile.request, origin, "Mayhem exit from another browser", labels={"factory_chat_mode": "orbit"})
+    path = f"/v1/extensions/factory-chat/{source}"
+    url = f"/c/{source}"
+    with browser.new_context(base_url=origin, storage_state=mobile.storage_state(),
+                             viewport={"width": width, "height": 844}, is_mobile=True, has_touch=True) as other:
+        chooser = other.new_page()
+        stale = None
+
+        def hold_state(route):
+            nonlocal stale
+            if route.request.post_data_json == {"action": "state"}:
+                if stale is None:
+                    first = route.fetch()
+                    assert first.ok, first.status
+                    stale = first.json()
+                route.fulfill(json=stale)
+            else:
+                route.continue_()
+
+        chooser.route(f"**{path}", hold_state)
+        chooser.goto(url)
+        selector = chooser.get_by_role("group", name="Orbit mode")
+        expect(selector.get_by_role("button", name="Plan", exact=True)).to_have_attribute("aria-pressed", "true")
+
+        assert stale is not None and stale["mayhem_enabled"] is False
+
+        owner = mobile.new_page()
+        owner.goto(url)
+        mayhem = owner.get_by_role("group", name="Orbit mode").get_by_role("button", name="Mayhem")
+        mayhem.tap()
+        expect(mayhem).to_have_attribute("aria-pressed", "true")
+        staged = call_orbit_tool(mobile, origin, checkout, source, {"mayhem": True, "plan": plan_data})["result"]
+        assert staged["state"] == "planning", staged
+        owner.get_by_role("button", name="Send offs", exact=True).tap()
+        panel = owner.get_by_test_id("factory-orbit-cockpit")
+        panel.get_by_role("button", name=plan_data["title"], exact=True).tap()
+        start = panel.get_by_role("button", name="Start Mayhem", exact=True)
+        start.tap()
+        expect(start).to_be_hidden()
+        before = chat_state(mobile.request, origin, source)
+        assert before["mayhem_enabled"] is True
+        dependent = before["projects"][0]["tasks"][1]["run"]
+        assert dependent["state"] == "queued"
+
+        button = selector.get_by_role("button", name=mode.title(), exact=True)
+        expect(selector.get_by_role("button", name="Mayhem")).to_have_attribute("aria-pressed", "false")
+        with chooser.expect_response(lambda response: response.url == origin + path and
+                                     response.request.post_data_json == {"action": "orbit_mode", "mode": mode}) as exit_post:
+            button.tap()
+        assert exit_post.value.ok, exit_post.value.status
+        chooser.unroute(f"**{path}", hold_state)
+        expect(chooser.get_by_test_id("factory-orbit-cockpit")).to_be_visible()
+        expect(button).to_have_attribute("aria-pressed", "true")
+        after = chat_state(other.request, origin, source)
+        assert after["mayhem_enabled"] is False
+        cancelled = after["projects"][0]["tasks"][1]["run"]
+        assert cancelled["id"] == dependent["id"] and cancelled["state"] == "cancelled"
+        owner.close()
+
+
+def check_mayhem(browser, context, origin, checkout, output):
+    for width in (390, 320):
+        with browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                 viewport={"width": width, "height": 844}, is_mobile=True, has_touch=True) as mobile:
+            page = mobile.new_page()
+            source = chat(mobile.request, origin, "Mayhem order milestones", labels={"factory_chat_mode": "orbit"})
+            briefing = "First fix order totals. Then update tags once the totals change has merged."
+            seeded = mobile.request.post(
+                f"/v1/sessions/{source}/events", headers={"Origin": origin},
+                data={"type": "external_assistant_message", "data": {"agent": "fixture", "text": briefing}},
+            )
+            assert seeded.ok, seeded.text()
+            page.goto(f"/c/{source}")
+            expect(page.get_by_text(briefing, exact=True)).to_be_visible()
+            cockpit = page.get_by_test_id("factory-chat-cockpit")
+            selector = cockpit.get_by_role("group", name="Orbit mode")
+            panel = page.get_by_test_id("factory-orbit-cockpit")
+            plan, mayhem, control = (selector.get_by_role("button", name=name, exact=True)
+                                     for name in ("Plan", "Mayhem", "Control"))
+            send_offs = cockpit.get_by_role("button", name="Send offs", exact=True)
+
+            def dismiss():
+                expect(panel).to_be_visible()
+                page.keyboard.press("Escape")
+                expect(panel).to_be_hidden()
+
+            def check_layout():
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+                for button in (plan, mayhem, control, send_offs):
+                    expect(button).to_be_visible()
+                    assert button.evaluate("""node => {
+                        const r = node.getBoundingClientRect();
+                        return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
+                            node.scrollWidth <= node.clientWidth &&
+                            node.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+                    }"""), (width, button.inner_text())
+
+            def check_red():
+                expect(mayhem).to_have_attribute("aria-pressed", "true")
+                assert mayhem.evaluate("""node => {
+                    const ctx = document.createElement("canvas").getContext("2d");
+                    ctx.fillStyle = getComputedStyle(node).backgroundColor;
+                    ctx.fillRect(0, 0, 1, 1);
+                    const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+                    return a === 255 && r > 80 && r > 2 * g && r > 2 * b;
+                }""")
+
+            def focused(button):
+                expect(button).to_be_focused()
+                assert button.evaluate("""node => {
+                    const style = getComputedStyle(node);
+                    return node.matches(":focus-visible") && parseFloat(style.outlineWidth) >= 2 &&
+                        style.outlineStyle !== "none";
+                }""")
+
+            send_offs.tap()
+            dismiss()
+            check_layout()
+            expect(plan).to_have_attribute("aria-pressed", "true")
+            screenshot(page, output / ("before.png" if width == 390 else "mayhem-before-320.png"))
+            mayhem.tap()
+            check_red()
+            page.reload()
+            check_red()
+            check_layout()
+            heading = "Order totals and tags"
+            plan_data = {
+                "title": heading, "goal": briefing, "tasks": [
+                    {"key": "totals", "title": "Fix totals", "description": "Handle empty orders."},
+                    {"key": "tags", "title": "Update tags", "description": "Preserve existing tags.",
+                     "depends": ["totals"]},
+                ],
+            }
+            draft = call_orbit_tool(mobile, origin, checkout, source, {"mayhem": True, "plan": plan_data})["result"]
+            assert draft["state"] == "planning", draft
+            send_offs.tap()
+            panel.get_by_role("button", name=heading, exact=True).tap()
+            start = panel.get_by_role("button", name="Start Mayhem", exact=True)
+            expect(start).to_be_visible()
+            snapshot = receipt(mobile.request, origin, source)
+            assert snapshot["approved_revision"] is None
+            assert all(task["run"] is None for task in snapshot["tasks"])
+            start.tap()
+            expect(start).to_be_hidden()
+            snapshot = receipt(mobile.request, origin, source)
+            assert snapshot["approved_revision"] == draft["revision"]
+            assert snapshot["tasks"][1]["run"]["state"] == "queued"
+            assert snapshot["tasks"][1]["run"]["base_sha"] is None
+            dismiss()
+            mode, choice = ("control", control) if width == 390 else ("plan", plan)
+            path = f"/v1/extensions/factory-chat/{source}"
+            exit_action = {"action": "orbit_mode", "mode": mode}
+            reject_exit = True
+            exit_succeeded = False
+            dependent_id = snapshot["tasks"][1]["run"]["id"]
+
+            def intercept_exit(route):
+                nonlocal exit_succeeded
+                action = route.request.post_data_json
+                if action == exit_action:
+                    if reject_exit:
+                        route.fulfill(status=503, json={"detail": "Exit unavailable. Try again."})
+                    else:
+                        response = route.fetch()
+                        exit_succeeded = response.ok
+                        route.fulfill(response=response)
+                elif exit_succeeded and action == {"action": "state"}:
+                    route.fulfill(status=503, json={"detail": "Status refresh unavailable."})
+                else:
+                    route.continue_()
+
+            page.route(f"**{path}", intercept_exit)
+            check_red()
+            choice.tap()
+            expect(cockpit.get_by_role("alert")).to_have_text("Exit unavailable. Try again.")
+            check_red()
+            before_retry = chat_state(mobile.request, origin, source)
+            assert before_retry["mayhem_enabled"] is True
+            queued = before_retry["projects"][0]["tasks"][1]["run"]
+            assert queued["id"] == dependent_id and queued["state"] == "queued"
+
+            reject_exit = False
+            with page.expect_response(lambda r: r.url == origin + path and
+                                      r.request.post_data_json == exit_action) as exit_post:
+                choice.tap()
+            assert exit_post.value.ok and exit_post.value.json()["mayhem_enabled"] is False
+            expect(panel.get_by_role("alert")).to_contain_text("Status refresh unavailable.")
+            expect(panel.get_by_role("button", name="Retry refresh")).to_be_visible()
+            after_exit = chat_state(mobile.request, origin, source)
+            assert after_exit["mayhem_enabled"] is False
+            cancelled = after_exit["projects"][0]["tasks"][1]["run"]
+            assert cancelled["id"] == dependent_id and cancelled["state"] == "cancelled"
+            expect(choice).to_have_attribute("aria-pressed", "true")
+            expect(mayhem).to_have_attribute("aria-pressed", "false")
+            dismiss()
+            focused(choice)
+            page.unroute(f"**{path}", intercept_exit)
+            plan.tap()
+            expect(plan).to_have_attribute("aria-pressed", "true")
+            dismiss()
+
+            plan.focus()
+            page.keyboard.press("Tab")
+            focused(mayhem)
+            page.keyboard.press("Space")
+            check_red()
+            check_layout()
+            screenshot(page, output / ("after.png" if width == 390 else "mayhem-after-320.png"))
+            page.keyboard.press("Tab")
+            focused(control)
+            page.keyboard.press("Enter")
+            expect(control).to_have_attribute("aria-pressed", "true")
+            dismiss()
+            control.focus()
+            page.keyboard.press("Shift+Tab")
+            page.keyboard.press("Shift+Tab")
+            focused(plan)
+            page.keyboard.press("Enter")
+            expect(plan).to_have_attribute("aria-pressed", "true")
+            dismiss()
+            check_stale_mayhem_exit(browser, mobile, origin, checkout, width,
+                                    "control" if width == 390 else "plan", plan_data)
+    print("Mayhem owner approval, dependency queue, exit, and tap and keyboard selector passed at 390 and 320 px.")
+
+
 def check_orbit(browser, context, origin, checkout, output):
     page = context.new_page()
     page.goto("/")
@@ -1120,7 +1350,7 @@ def check_worker_chat_navigation(browser, context, origin, output):
 
 
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,
-          owner_publish_only=False, orbit_only=False, orbit_routing_only=False, worker_tree_only=False):
+          owner_publish_only=False, orbit_only=False, orbit_routing_only=False, worker_tree_only=False, mayhem_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -1180,6 +1410,11 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
             assert auth.ok, auth.status
             if worker_tree_only:
                 check_worker_chat_navigation(browser, context, base, output)
+                browser.close()
+                return
+            if orbit_only or mayhem_only:
+                check_mayhem(browser, context, base, checkout, output)
+            if mayhem_only:
                 browser.close()
                 return
             if orbit_only:
@@ -1367,10 +1602,11 @@ if __name__ == "__main__":
     filters.add_argument("--profile-routing-only", action="store_true")
     filters.add_argument("--owner-publish-only", action="store_true")
     filters.add_argument("--orbit-only", action="store_true")
+    filters.add_argument("--mayhem-only", action="store_true")
     filters.add_argument("--orbit-routing-only", action="store_true")
     filters.add_argument("--worker-tree-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only,
           work_list_only=args.work_list_only, profile_routing_only=args.profile_routing_only,
           owner_publish_only=args.owner_publish_only, orbit_only=args.orbit_only, orbit_routing_only=args.orbit_routing_only,
-          worker_tree_only=args.worker_tree_only)
+          worker_tree_only=args.worker_tree_only, mayhem_only=args.mayhem_only)

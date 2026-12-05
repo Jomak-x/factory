@@ -147,6 +147,8 @@ class Controller:
         self.execution_guard = threading.Lock()
         self.publish_guard = threading.RLock()
         self.sendoff_deletion_guard = threading.Lock()
+        self.mayhem_builds = set()
+        self.mayhem_merge_locks = WeakValueDictionary()
         self.sync_locks_guard = threading.Lock()
         self.sync_locks = WeakValueDictionary()
         self.github_requests_guard = threading.Lock()
@@ -187,6 +189,9 @@ class Controller:
                     max_minutes INTEGER NOT NULL, approved_at REAL,
                     tasks TEXT NOT NULL, source_session TEXT, created_at TEXT NOT NULL,
                     issue_intake INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS mayhem_chats (
+                    chat_id TEXT PRIMARY KEY
                 );
                 CREATE TABLE IF NOT EXISTS deleted_draft_requests (
                     source_session TEXT NOT NULL, request_id TEXT NOT NULL,
@@ -251,6 +256,7 @@ class Controller:
             project_cols = {row["name"] for row in db.execute("PRAGMA table_info(projects)")}
             for field, declaration in (
                 ("issue_intake", "INTEGER NOT NULL DEFAULT 0"),
+                ("mayhem_exited", "INTEGER NOT NULL DEFAULT 0"),
                 ("profile", "TEXT NOT NULL DEFAULT 'default'"),
                 ("profile_signature", "TEXT"),
                 ("required_ci", "TEXT"),
@@ -287,6 +293,9 @@ class Controller:
             ):
                 if field not in run_cols:
                     db.execute(f"ALTER TABLE runs ADD COLUMN {field} {declaration}")
+            db.execute("""UPDATE runs SET state='needs_you',error=?
+                WHERE state='build' AND project_id IN (SELECT id FROM projects WHERE mayhem_exited=1)""",
+                       ("Mayhem exited before the worker finished",))
             replay_cols = {row["name"] for row in db.execute("PRAGMA table_info(replays)")}
             for field in ("control", "provenance"):
                 if field not in replay_cols:
@@ -525,6 +534,8 @@ class Controller:
             if mode == "plan":
                 raise ValueError("Choose accounts for a runnable Send off plan")
             self.plan_routing(profile, payload)
+        if mode == "mayhem" and (stack or not payload.get("tasks")):
+            raise ValueError("Mayhem requires explicit milestones and non-stacked PRs")
         if issue_intake and (mode != "auto" or not self.issue_intake_available()):
             raise ValueError("Labeled issue intake requires Auto mode and a configured GitHub issue label")
         tasks = payload.get("tasks")
@@ -558,6 +569,9 @@ class Controller:
             sort_keys=True, ensure_ascii=False, separators=(",", ":"),
         ).encode()).hexdigest() if request_id is not None else None
         with self.connect(True) as db:
+            if payload["mode"] == "mayhem":
+                if not snapshot or not self.mayhem_enabled(db, source_session):
+                    raise Conflict("Stage Mayhem milestones in an owned chat with Mayhem selected")
             if request_id is not None:
                 previous = db.execute("""SELECT id,revision,chat_intent_sha FROM projects
                     WHERE source_session=? AND chat_request_id=?""", (source_session, request_id)).fetchone()
@@ -601,7 +615,9 @@ class Controller:
             project = self.row(db, "projects", project_id)
             if project["status"] != "planning" or project["approved_revision"] is not None:
                 raise Conflict("This plan has already been approved")
-            if project["source_session"] and (project.get("policy_scope") or "").startswith("native:"):
+            if project["mode"] == "mayhem" or (
+                project["source_session"] and (project.get("policy_scope") or "").startswith("native:")
+            ):
                 raise Conflict("Edit this plan in its originating chat.")
             policy = effective_policy(db, project.get("policy_scope") or "plan:" + project_id)
             caps = limits(project, policy)
@@ -626,6 +642,10 @@ class Controller:
             if staged_policy is not None and policy != staged_policy:
                 raise Conflict("The Send off policy changed. Save the plan again.")
             payload = self.prepare_plan(payload, policy)
+            if (project["mode"] == "mayhem" or payload["mode"] == "mayhem") and (
+                project["mode"] != payload["mode"] or not self.mayhem_enabled(db, chat_id)
+            ):
+                raise Conflict("Revise Mayhem milestones from Mayhem mode")
             if policy:
                 snapshot = self.snapshot_with_policy(db, snapshot, payload["profile"], policy)
             if snapshot.get("base_sha"):
@@ -865,8 +885,47 @@ class Controller:
                    (time.time(), project["id"]))
         db.execute("UPDATE runs SET capacity_wait=0 WHERE project_id=? AND state='queued'", (project["id"],))
 
+    @staticmethod
+    def mayhem_enabled(db, chat_id):
+        return db.execute("SELECT 1 FROM mayhem_chats WHERE chat_id=?", (chat_id,)).fetchone() is not None
+
+    def set_mayhem(self, chat_id, enabled):
+        # An exit can revoke a merge during GitHub preflight, before the next write.
+        with self.mayhem_merge_lock(chat_id), self.connect(True) as db:
+            if enabled:
+                db.execute("INSERT OR IGNORE INTO mayhem_chats VALUES (?)", (chat_id,))
+            else:
+                db.execute("DELETE FROM mayhem_chats WHERE chat_id=?", (chat_id,))
+                projects = db.execute("""SELECT id FROM projects WHERE source_session=? AND mode='mayhem'
+                    AND status IN ('active','paused','queued','queue_blocked')""", (chat_id,)).fetchall()
+                for (project_id,) in projects:
+                    db.execute("UPDATE projects SET status='complete',mayhem_exited=1,queue_error=NULL WHERE id=?",
+                               (project_id,))
+                    for run in db.execute("""SELECT id, state, pr FROM runs WHERE project_id=?
+                        AND state IN ('queued','build')""", (project_id,)):
+                        if run["id"] not in self.mayhem_builds:
+                            state = "needs_you" if run["pr"] else "cancelled"
+                            db.execute("UPDATE runs SET state=? WHERE id=?", (state, run["id"]))
+                            self.event(db, run["id"], "mayhem_exit", "Mayhem exited before dispatch")
+        self.wakeup.set()
+        if not enabled:
+            self.github_wakeup.set()
+
+    def mayhem_merge_lock(self, chat_id):
+        with self.sync_locks_guard:
+            guard = self.mayhem_merge_locks.get(chat_id)
+            if guard is None:
+                guard = self.mayhem_merge_locks[chat_id] = threading.Lock()
+            return guard
+
+    def mayhem_work_may_finish(self, project, run):
+        return project["mayhem_exited"] and (
+            run["state"] in {"verify", "review", "publish", "ready_to_publish"}
+            or (run["state"] == "build" and run["id"] in self.mayhem_builds)
+        )
+
     def project_action(self, project_id, action, revision=None, minutes=None, *, repeat=False, hold=False,
-                       policy_scope=None, only_if_expired=False):
+                       policy_scope=None, only_if_expired=False, mayhem_chat=None):
         if action == "cancel_queue":
             return self.stop_project(project_id, queued_only=True)
         if action == "stop":
@@ -876,6 +935,12 @@ class Controller:
         with self.publish_guard, self.connect(True) as db:
             project = self.row(db, "projects", project_id)
             if action == "approve":
+                if project["mode"] == "mayhem" and (
+                    not mayhem_chat or project["source_session"] != mayhem_chat
+                    or not self.mayhem_enabled(db, mayhem_chat) or hold
+                    or project["status"] == "complete"
+                ):
+                    raise Conflict("Start Mayhem from its current plan in the originating chat")
                 bound_scope = project.get("policy_scope") or ""
                 if bound_scope.startswith("native:") and bound_scope != policy_scope:
                     raise Conflict("Approve this plan in its originating Omnigent project")
@@ -1082,6 +1147,7 @@ class Controller:
                                                                      include_blockers=True)}
                     for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],))
                 }
+                project["mayhem_draining"] = any(self.mayhem_work_may_finish(project, run) for run in runs.values())
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
             replays = [decode(row, "baseline", "proposed", "control", "provenance") for row in db.execute(
@@ -1300,6 +1366,7 @@ class Controller:
         publisher = self.user_publisher()
         eligible = (
             self.approval_needed_to_publish(project) and run["state"] == "ready_to_publish" and run["candidate_sha"] and run["base_sha"]
+            and (project["status"] == "active" or self.mayhem_work_may_finish(project, run))
             and not run["worker_fence"] and project["approved_revision"] == project["revision"]
             and project["approved_revision"] is not None and (not publisher or project["source_session"])
             and publisher == (project["chat_snapshot"] or {}).get("user_publisher")
@@ -1332,8 +1399,9 @@ class Controller:
                     or (chat_id is None and (project.get("policy_scope") or "").startswith("native:"))
                     or run["project_id"] != project_id):
                 raise KeyError("Run is not in this chat and plan")
-            if (run["candidate_sha"] != candidate_sha or project["status"] != "active"
-                    or not self.user_publication_eligible(db, run, project)):
+            if (run["candidate_sha"] != candidate_sha or (
+                    project["status"] != "active" and not self.mayhem_work_may_finish(project, run)
+                ) or not self.user_publication_eligible(db, run, project)):
                 raise Conflict("Review the current verified candidate before publishing")
             if time.time() >= deadline(project):
                 raise Conflict("Renew the project time window before publishing")
@@ -1790,7 +1858,7 @@ class Controller:
                     return run, project, None, None
                 if fenced:
                     continue
-                if project["status"] != "active" and (
+                if project["status"] != "active" and not self.mayhem_work_may_finish(project, run) and (
                     project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]
                     or (run["pr"] or {}).get("ci_required")
                     or (run["state"] == "verify" and self.parallel_verification)
@@ -1891,7 +1959,7 @@ class Controller:
             or (self.side_executor is not None and self.worker_fenced(db))
             or ((self.parallel_workers or run["state"] == "build" or self.parallel_verification
                  or (run["pr"] or {}).get("ci_required"))
-                and project["status"] != "active")
+                and project["status"] != "active" and not self.mayhem_work_may_finish(project, run))
         )
 
     def update(self, run, kind, message, *, fields=None, require_expired=False, stage_project=None,
@@ -1906,6 +1974,11 @@ class Controller:
                 return False
             if require_expired and time.time() < deadline(self.row(db, "projects", run["project_id"])):
                 return False
+            if fields and kind == "challenge" and fields.get("state") == "build":
+                project = self.row(db, "projects", run["project_id"])
+                if project["mayhem_exited"]:
+                    fields = {"state": "needs_you", "error": "Mayhem exited before the requested repair"}
+                    message = fields["error"]
             if fields:
                 if fields.get("state", run["state"]) != run["state"]:
                     fields = {"infra_retries": 0, "retry_after": None, "capacity_wait": 0, **fields}
@@ -1962,14 +2035,16 @@ class Controller:
                 not self.policy_current(db, project)
                 or current["state"] != run["state"] or current["attempt"] != run["attempt"]
                 or time.time() >= deadline(project)
-                or (bool((run["pr"] or {}).get("ci_required")) and project["status"] != "active")
+                or (bool((run["pr"] or {}).get("ci_required")) and project["status"] != "active"
+                    and not self.mayhem_work_may_finish(project, run))
                 or (run["state"] == "publish" and project["status"] != "active"
+                    and not self.mayhem_work_may_finish(project, run)
                     and (self.user_publisher() or project["policy_snapshot"]))
                 or (self.side_executor is not None and self.worker_fenced(db))
                 or (project["status"] != "active" and (
                     (self.parallel_verification and run["state"] == "verify")
                     or (self.parallel_workers and run["state"] in {"build", "verify", "review"})
-                ))
+                ) and not self.mayhem_work_may_finish(project, run))
             )
 
     def takeover_path(self, run_id, attempt=0):
@@ -2181,6 +2256,7 @@ class Controller:
             run, project
         ) else None
         started = time.monotonic()
+        mayhem_build = project["mode"] == "mayhem" and run["state"] == "build"
         try:
             with self.telemetry.stage(run, project) as span:
                 try:
@@ -2232,6 +2308,12 @@ class Controller:
                     self.telemetry.stage_result(span, current, project, outcome)
         finally:
             with self.connect(True) as db:
+                if mayhem_build:
+                    self.mayhem_builds.discard(run["id"])
+                    current_project = self.row(db, "projects", project["id"])
+                    if current_project["mayhem_exited"]:
+                        db.execute("""UPDATE runs SET state='needs_you',error=?
+                            WHERE id=? AND state='build'""", ("Mayhem exited before another build", run["id"]))
                 if self.repository_write_reservations and not unconfirmed_cleanup:
                     current = self.row(db, "runs", run["id"])
                     if not ((keep_claim and current["state"] == "build") or
@@ -2295,7 +2377,7 @@ class Controller:
             branch, pinned, merged_commits = dep
             with self.git_guard:
                 snapshot = project["chat_snapshot"]
-                approved = snapshot["base_sha"] if snapshot and not task["depends"] else None
+                approved = snapshot["base_sha"] if snapshot and not task["depends"] and project["mode"] != "mayhem" else None
                 root_sha = self.live.prepare() if self.live and not (pinned or approved) else None
                 base = pinned or approved or root_sha or git(self.repo, "rev-parse", "--verify", f"refs/heads/{branch}")
             with self.publish_guard, self.git_guard:
@@ -2304,6 +2386,8 @@ class Controller:
                     with self.connect() as db:
                         if self.dependencies(db, project, task) != dep:
                             return
+                if project["mode"] == "mayhem" and self.live:
+                    merged_commits = [snapshot["base_sha"], *merged_commits]
                 if not pinned and not self.base_contains_merges(base, merged_commits):
                     message = "The selected base no longer contains the recorded merged prerequisites."
                     self.update(run, "stale", message, fields={"state": "needs_you", "error": message})
@@ -2639,6 +2723,13 @@ class Controller:
                                            run["base_sha"], run["candidate_sha"])).fetchone()
         return (row["idx"], json.loads(row["data"])["workspace_sha"]) if row else (0, None)
 
+    def admit_mayhem_build(self, run, project):
+        if project["mode"] == "mayhem":
+            with self.connect(True) as db:
+                if self.stage_obsolete(db, run, self.row(db, "runs", run["id"]), project):
+                    raise Interrupted()
+                self.mayhem_builds.add(run["id"])
+
     def build(self, run, project, task, account=None, *, ci_repair_reservation=None):
         managed = getattr(self.live, "omnigent", None)
         stage_project = project if self.parallel_workers or self.parallel_builder_route(run, project) else None
@@ -2715,6 +2806,11 @@ class Controller:
                 instructions = {}
                 if feedback:
                     instructions["feedback"] = feedback[-5:]
+                if project["mode"] == "mayhem":
+                    instructions["scope"] = (
+                        "Implement only this approved milestone. If a material change to the plan is necessary, "
+                        "raise it for a new Mayhem approval before making the change."
+                    )
                 research = self.research(work, run, project, task, account, cancel, stage_project=stage_project)
                 if research:
                     instructions["research"] = research
@@ -2799,6 +2895,7 @@ class Controller:
                         ci_repair_dispatch = self.recheck_ci_repair(run, project, admit=ci_repair_reservation)
                         if ci_repair_dispatch is None:
                             return
+                    self.admit_mayhem_build(run, project)
                     result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
                     if cancel():
@@ -2829,6 +2926,7 @@ class Controller:
                     return
                 self.record_model_usage(run, account, result.get("usage"))
             else:
+                self.admit_mayhem_build(run, project)
                 demo.apply_patch(work, task["key"], run["round"])
                 result = {}
             if cancel():
@@ -3432,6 +3530,9 @@ class Controller:
             elif project["status"] == "active" and time.time() >= deadline(project):
                 state, kind, message, error = "needs_you", "budget", BUDGET_ERROR, BUDGET_ERROR
                 changes["budget_stage"] = "awaiting_ci"
+            elif receipt["ci"] == "failed" and project["mayhem_exited"]:
+                state, kind, message = "draft", "ci_blocked", "Required CI failed after Mayhem exited"
+                error = message
             elif receipt["ci"] == "failed" and project["status"] == "active":
                 attempted = db.execute("""SELECT 1 FROM events AS reserved WHERE reserved.run_id=?
                     AND reserved.kind='ci_repair' AND json_extract(reserved.data,'$.candidate_sha')=?
@@ -3533,20 +3634,29 @@ class Controller:
                     return {"id": run_id}
             if self.approval_context_changed(project):
                 raise Conflict("The approved repository, checks or policy changed")
-            if not self.live:
-                return self.reconcile_draft(run_id, "merge", policy_merge=True)
-            if not project["required_ci"] or run["pr"].get("ci") != "passed":
+            if self.live and (not project["required_ci"] or run["pr"].get("ci") != "passed"):
                 raise Conflict("Factory-managed merges require configured, passing GitHub checks")
-            if project["stack"] or run["base_branch"] != self.live.base_branch:
+            if self.live and (project["stack"] or run["base_branch"] != self.live.base_branch):
                 raise Conflict("Merge stacked drafts in GitHub")
-            def still_authorized():
-                with self.connect() as db:
+            def still_authorized(*, record_intent=False):
+                with self.connect(record_intent) as db:
                     current = self.row(db, "projects", project["id"])
                     if (self.halt.is_set() or current["status"] != "active" or self.worker_fenced(db)
                             or time.time() >= deadline(current) or not self.policy_current(db, current)):
                         raise Conflict("The approved work window ended or the project is no longer active")
+                    if record_intent:
+                        self.event(db, run_id, "mayhem_merge_intent", "Requested merge of the approved draft",
+                                   candidate_sha=run["candidate_sha"], attempt=run["attempt"])
+            mayhem = project["mode"] == "mayhem"
+            write_guard = self.mayhem_merge_lock(project["source_session"]) if mayhem else nullcontext()
+            if not self.live:
+                with write_guard:
+                    still_authorized()
+                    return self.reconcile_draft(run_id, "merge", policy_merge=True)
+            options = {"write_guard": write_guard, "before_merge": lambda: still_authorized(record_intent=True)} if mayhem else {}
             try:
-                merged = self.live.merge_policy_draft(run["pr"], run_id, project["required_ci"], still_authorized)
+                merged = self.live.merge_policy_draft(run["pr"], run_id, project["required_ci"],
+                                                      still_authorized, **options)
             except (RuntimeError, ValueError) as error:
                 self.update(run, "merge_blocked", str(error), candidate_sha=run["candidate_sha"])
                 raise Conflict(str(error)) from None
@@ -3588,7 +3698,7 @@ class Controller:
                         if active_only:
                             return {"id": run_id}
                         raise
-                if active_only and project["status"] != "active":
+                if active_only and project["status"] != "active" and not project["mayhem_exited"]:
                     return {"id": run_id}
                 if run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]:
                     if active_only:
@@ -3599,7 +3709,8 @@ class Controller:
                 return {"id": run_id}
             result = self.reconcile_draft(run_id, action, observation=(run, project, receipt),
                                           active_only=active_only)
-            if active_only and self.policy_choice(project, "merge") == "auto" and receipt.get("ci") == "passed":
+            if (active_only and project["status"] == "active" and self.policy_choice(project, "merge") == "auto"
+                    and receipt.get("ci") == "passed"):
                 self.try_policy_merge(run_id)
             return result
         finally:
@@ -3693,7 +3804,7 @@ class Controller:
 
     def after_merge(self, db, project, run):
         self.invalidate_children(db, project, run["task_key"])
-        if project["mode"] == "pr" and not db.execute(
+        if project["mode"] in {"pr", "mayhem"} and not db.execute(
             "SELECT 1 FROM runs WHERE project_id=? AND state!='merged'", (project["id"],)
         ).fetchone():
             db.execute("UPDATE projects SET status='complete' WHERE id=?", (project["id"],))
@@ -3934,7 +4045,12 @@ class Controller:
                         with self.connect() as db:
                             drafts = db.execute("""SELECT runs.id,runs.project_id FROM runs
                                 JOIN projects ON projects.id=runs.project_id
-                                WHERE runs.state IN ('draft','awaiting_ci') AND projects.status='active'
+                                WHERE runs.state IN ('draft','awaiting_ci') AND (projects.status='active'
+                                    OR (projects.mayhem_exited=1 AND (runs.state='awaiting_ci' OR EXISTS (
+                                        SELECT 1 FROM events WHERE events.run_id=runs.id AND kind='mayhem_merge_intent'
+                                        AND json_extract(data,'$.candidate_sha')=runs.candidate_sha
+                                        AND json_extract(data,'$.attempt')=runs.attempt
+                                    ))))
                                 ORDER BY (runs.state='awaiting_ci') DESC, runs.rowid""").fetchall()
                         with self.github_requests_guard:
                             requests, self.github_requests = self.github_requests, set()

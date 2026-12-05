@@ -298,7 +298,11 @@ class ChatFactory:
         if action == "delete_sendoff":
             return self.svc.delete_chat_sendoff(self.chat_id, project_id, revision)
         project = self.project(project_id, run_id)
-        if action in {"queue", "send", "publish_as_user", "approve_merge", "retry_claim"}:
+        if (action == "start_mayhem" and project["mode"] != "mayhem") or (
+            action in {"queue", "send"} and project["mode"] == "mayhem"
+        ):
+            raise Conflict("Use the approval action for this plan's mode")
+        if action in {"queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim"}:
             bound_scope = project.get("policy_scope") or ""
             if self.policy_scope != bound_scope:
                 if bound_scope.startswith("native:"):
@@ -308,11 +312,12 @@ class ChatFactory:
                     with self.svc.connect() as db:
                         if effective_policy(db, self.policy_scope) != policy_settings(project.get("policy_snapshot")):
                             raise Conflict("The chat project has a different Send off policy. Save the plan again.")
-        if action in {"queue", "send"}:
+        if action in {"queue", "send", "start_mayhem"}:
             if not project["chat_snapshot"]:
                 raise Conflict("Save the plan in this chat to review the exact base and checks before sending")
             self.svc.project_action(project_id, "approve", revision, repeat=True, hold=action == "queue",
-                                    policy_scope=self.policy_scope)
+                                    policy_scope=self.policy_scope,
+                                    mayhem_chat=self.chat_id if action == "start_mayhem" else None)
         elif action in {"pause", "resume", "stop", "cancel_queue"}:
             self.svc.project_action(project_id, action)
         elif action == "renew":
@@ -374,7 +379,7 @@ class ChatFactory:
             output["model_usage"] = {name: count for name, count in totals.items() if count < 2**53}
         if run["state"] == "ready_to_publish":
             output["publish_review"] = self.svc.user_publication_preview(db, run, project)
-        if (run["state"] == "draft" and self.svc.policy_choice(project, "merge") == "ask"
+        if (project["status"] == "active" and run["state"] == "draft" and self.svc.policy_choice(project, "merge") == "ask"
                 and run["pr"] and run["candidate_sha"] == run["pr"].get("commit")
                 and (not self.svc.live or (project["required_ci"] and run["pr"].get("ci") == "passed"))
                 and not project["stack"] and self.svc.policy_current(db, project)):
@@ -386,6 +391,7 @@ class ChatFactory:
         now = time.time()
         with self.svc.connect() as db:
             db.execute("BEGIN")
+            mayhem_enabled = self.svc.mayhem_enabled(db, self.chat_id)
             writers = self.svc.repository_writers(db, now=now)
             rows = db.execute("""SELECT * FROM projects WHERE source_session=?
                 ORDER BY rowid DESC""", (self.chat_id,))
@@ -399,6 +405,7 @@ class ChatFactory:
                     "approved_profile": approved_profile_receipt(project),
                     "time_window_expired": expires is not None and expires <= now,
                     "can_delete_sendoff": sendoff_can_delete(project["status"], runs.values()),
+                    "mayhem_draining": any(self.svc.mayhem_work_may_finish(project, run) for run in runs.values()),
                 }
                 snapshot = project["chat_snapshot"] or {}
                 project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})
@@ -416,6 +423,7 @@ class ChatFactory:
                               }), None)
         return {
             "backend": "live" if self.svc.live else "demo", "projects": projects,
+            "mayhem_enabled": mayhem_enabled,
             "repository": self.svc.repository_receipt(), "profiles": self.svc.public_profiles(),
             "accounts": self.svc.account_catalog(active_run_id),
             "model_accounts": self.svc.accounts.selectable_model_accounts(),

@@ -21,7 +21,7 @@ from acp.schema import (
 )
 from .codex_credentials import (
     CODEX_BINARY, CREDENTIALS_DIRECTORY, FILE_STORE_CONFIG, CodexCredentialsBusy,
-    CodexCredentialsUnavailable, codex_process_env, credential_store_lease, validate_egress_proxy,
+    CodexCredentialsUnavailable, codex_process_env, codex_turn_lease, validate_egress_proxy,
 )
 from .codex_split_appserver import (
     CodexAccountExpectation, CodexAccountPreflightFailed, CodexCancelled, CodexProtocolError,
@@ -108,7 +108,8 @@ class Binding:
             lease_descriptors = (credential_lease.descriptor,)
         return subprocess.Popen(
             [*command, "app-server", "--listen", "stdio://"], cwd=WORKSPACE,
-            env=codex_process_env(CONTROL / "codex", egress_proxy=self.egress_proxy),
+            env=codex_process_env(CONTROL / "codex", egress_proxy=self.egress_proxy,
+                                  refreshless=credential_lease is not None and credential_lease.snapshot is not None),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
             pass_fds=lease_descriptors,
         )
@@ -182,7 +183,8 @@ class FactoryCodexAgent:
     def _run(self, text, on_event):
         if self.cancelled.is_set():
             raise CodexCancelled("The Factory job was canceled")
-        lease_scope = credential_store_lease(CREDENTIALS_DIRECTORY) if self.binding.account else nullcontext()
+        lease_scope = (codex_turn_lease(CREDENTIALS_DIRECTORY, lifetime=2 * self.binding.timeout_seconds)
+                       if self.binding.account else nullcontext())
         try:
             with lease_scope as lease:
                 if lease is None:

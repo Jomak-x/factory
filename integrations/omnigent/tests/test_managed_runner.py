@@ -1,10 +1,12 @@
 """Managed sandbox, exact handoff, cancellation and PR association checks."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Barrier
 import time
 from types import SimpleNamespace
 import uuid
@@ -458,6 +460,27 @@ class RunnerTests(unittest.TestCase):
                                   role="helper", read_only=True)
             run.assert_awaited_once()
         self.assertEqual(result["reply"], {"findings": "Fixture finding"})
+
+    def test_multiple_managed_turns_can_reach_the_same_login(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription"}, self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace", user_id="user",
+                                  broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="gpt-6.2-sol",
+            policy=SimpleNamespace(low_percent=98),
+        )
+        overlap = Barrier(2, timeout=4)
+
+        def run(host, workspace, instructions, interrupted, on_session, account, role, read_only,
+                capture_interrupted, binding, *placement, **options):
+            overlap.wait()
+            self.assertEqual(binding["split_subscription"]["user_id"], "user")
+            return host
+
+        with patch.object(runner, "_build", side_effect=run), ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(runner.build, self.workspace, f"Job {index}", lambda: False, account=account)
+                    for index in range(2)]
+            self.assertNotEqual(jobs[0].result(), jobs[1].result())
 
     def test_split_broker_quota_receipt_preserves_the_fenced_workspace(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,

@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from .codex_credentials import (
     CODEX_BINARY as CODEX, CodexCredentialsBusy, CodexCredentialsMissing, CodexCredentialsUnavailable,
-    codex_process_env, credential_store_lease,
+    codex_process_env, codex_turn_lease,
 )
 from .codex_split_appserver import (
     CodexAccountExpectation, CodexProtocolError, CodexSplitAppServer, account_probe_status,
@@ -48,8 +48,8 @@ def ipv4_proxy(value):
 
 
 @contextmanager
-def _leased_app_server(proxy, *, expectation=None):
-    with credential_store_lease() as lease, TemporaryDirectory(
+def _leased_app_server(proxy, *, expectation=None, snapshot=True):
+    with codex_turn_lease(lifetime=PROBE_TIMEOUT, snapshot=snapshot) as lease, TemporaryDirectory(
         prefix="factory-codex-status-", dir="/tmp",
     ) as directory:
         home = Path(directory)
@@ -57,9 +57,11 @@ def _leased_app_server(proxy, *, expectation=None):
         codex_home.mkdir(mode=0o700)
         lease.link_into(codex_home)
         (codex_home / "config.toml").write_text(PROBE_CONFIG)
-        env = codex_process_env(codex_home, egress_proxy=proxy)
-        env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / "config"),
-                   XDG_CACHE_HOME=str(home / "cache"), NO_PROXY="")
+        isolated = lease.snapshot is not None
+        env = codex_process_env(codex_home, egress_proxy=proxy, refreshless=isolated)
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"))
+        if not isolated:
+            env["NO_PROXY"] = ""
         with subprocess.Popen(
             [CODEX, "app-server", "--listen", "stdio://"], cwd=home, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -67,14 +69,24 @@ def _leased_app_server(proxy, *, expectation=None):
         ) as process, CodexSplitAppServer(
             process, "factory-account-probe", timeout=PROBE_TIMEOUT, account_expectation=expectation,
         ) as app_server:
-            yield app_server
+            yield app_server, isolated
 
 
 def probe_status(expectation, egress_proxy):
     proxy = ipv4_proxy(egress_proxy)
     try:
-        with _leased_app_server(proxy, expectation=expectation) as app_server:
-            return app_server.probe_account()
+        with _leased_app_server(proxy, expectation=expectation) as (app_server, isolated):
+            try:
+                result = app_server.probe_account()
+            except (CodexProtocolError, TimeoutError):
+                if not isolated:
+                    raise
+                result = account_probe_status("unknown")
+        if isolated and (result["status"] == "unknown"
+                         or (result["status"] == "connected" and result["limit_status"] == "unknown")):
+            with _leased_app_server(proxy, expectation=expectation, snapshot=False) as (app_server, _):
+                return app_server.probe_account()
+        return result
     except CodexCredentialsBusy:
         return account_probe_status("busy")
     except CodexCredentialsMissing:
@@ -86,7 +98,7 @@ def probe_status(expectation, egress_proxy):
 def identify_status(egress_proxy):
     proxy = ipv4_proxy(egress_proxy)
     try:
-        with _leased_app_server(proxy) as app_server:
+        with _leased_app_server(proxy, snapshot=False) as (app_server, _):
             return app_server.identify_account()
     except (CodexCredentialsBusy, CodexCredentialsUnavailable, CodexProtocolError, TimeoutError, OSError, ValueError):
         return {"status": "unknown"}

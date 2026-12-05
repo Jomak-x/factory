@@ -1,6 +1,6 @@
 """Optional managed Omnigent build runner. Docker is the write fence."""
 import asyncio
-from contextlib import aclosing, nullcontext, suppress
+from contextlib import aclosing, suppress
 import hashlib
 import json
 import os
@@ -591,22 +591,20 @@ class OmnigentRunner:
                 raise ValueError("Public search belongs to the approved read-only research worker")
             binding["public_research"] = True
         host_id = uuid.uuid4().hex
-        lock = account.broker_turn_lock() if marker else nullcontext()
-        with lock:
-            if self.uses_neon(account):
-                budget = account.policy.neon_budget
-                try:
-                    with budget.lease(account.budget_scope, account.model, account.neon_cap_cents,
-                                      time.time() + self.timeout) as lease:
-                        return self._build(host_id, workspace, instructions, interrupted, on_session, account,
-                                           role, read_only, capture_interrupted, binding, source_chat, task_title,
-                                           lease=lease, on_activity=on_activity, sendoff_labels=sendoff_labels)
-                except BudgetDenied:
-                    reason = "paid_cap" if budget.ready() else "neon_gateway"
-                    raise AccountPause(reason, account.snapshot) from None
-            return self._build(host_id, workspace, instructions, interrupted, on_session, account,
-                               role, read_only, capture_interrupted, binding, source_chat, task_title,
-                               on_activity=on_activity, sendoff_labels=sendoff_labels)
+        if self.uses_neon(account):
+            budget = account.policy.neon_budget
+            try:
+                with budget.lease(account.budget_scope, account.model, account.neon_cap_cents,
+                                  time.time() + self.timeout) as lease:
+                    return self._build(host_id, workspace, instructions, interrupted, on_session, account,
+                                       role, read_only, capture_interrupted, binding, source_chat, task_title,
+                                       lease=lease, on_activity=on_activity, sendoff_labels=sendoff_labels)
+            except BudgetDenied:
+                reason = "paid_cap" if budget.ready() else "neon_gateway"
+                raise AccountPause(reason, account.snapshot) from None
+        return self._build(host_id, workspace, instructions, interrupted, on_session, account,
+                           role, read_only, capture_interrupted, binding, source_chat, task_title,
+                           on_activity=on_activity, sendoff_labels=sendoff_labels)
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
                role, read_only, capture_interrupted, binding, source_chat, task_title, *,

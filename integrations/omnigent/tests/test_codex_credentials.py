@@ -1,15 +1,19 @@
+import base64
+from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from omnigent_factory_extension.codex_credentials import (
     CODEX_BINARY, FILE_STORE_CONFIG, CodexCredentialsBusy, CodexCredentialsMissing,
-    CodexCredentialsUnavailable, codex_device_login, codex_process_env, credential_store_lease,
+    CodexCredentialsUnavailable, codex_device_login, codex_process_env, codex_turn_lease, credential_store_lease,
 )
 
 
@@ -65,6 +69,59 @@ class CodexCredentialStoreTests(unittest.TestCase):
             child.communicate(timeout=3)
         with credential_store_lease(self.store):
             self.assertEqual(child.returncode, 0)
+
+    def fresh_auth(self, remaining):
+        claims = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + remaining}).encode()).decode().rstrip("=")
+        return json.dumps({"auth_mode": "chatgpt", "last_refresh": datetime.now(timezone.utc).isoformat(), "tokens": {
+            "access_token": "e30." + claims + ".signed_fixture", "id_token": "fixture-id",
+            "refresh_token": "fixture-canonical-refresh", "account_id": "fixture-account",
+            "oauth_provenance": {"issuer": "https://example.invalid", "client_id": "fixture-client"},
+        }, "agent_identity": {"jwt": "fixture-not-needed-for-inference"}}).encode()
+
+    def test_fresh_login_can_run_independent_processes_but_still_excludes_rotation(self):
+        original = self.fresh_auth(3600)
+        write_private(self.auth, original)
+        children = []
+        try:
+            with codex_turn_lease(self.store, lifetime=120) as first, codex_turn_lease(self.store, lifetime=120) as second:
+                self.assertIsNotNone(first.snapshot)
+                self.assertIsNotNone(second.snapshot)
+                self.assertNotEqual(first.snapshot, second.snapshot)
+                for lease in (first, second):
+                    self.assertEqual(stat.S_IMODE(lease.snapshot.stat().st_mode), 0o600)
+                    copy = json.loads(lease.snapshot.read_bytes())
+                    self.assertEqual(copy["tokens"]["refresh_token"], "")
+                    self.assertNotIn("oauth_provenance", copy["tokens"])
+                    self.assertNotIn("agent_identity", copy)
+                    children.append(subprocess.Popen(
+                        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                        stdin=subprocess.PIPE, pass_fds=(lease.descriptor,),
+                    ))
+                self.assertEqual(self.auth.read_bytes(), original)
+                with self.assertRaises(CodexCredentialsBusy), credential_store_lease(self.store):
+                    self.fail("A writer overlapped both shared turns")
+            self.assertFalse(first.snapshot.exists())
+            self.assertFalse(second.snapshot.exists())
+            for child in children:
+                with self.assertRaises(CodexCredentialsBusy), credential_store_lease(self.store):
+                    self.fail("A writer overlapped an inherited shared lease")
+                child.communicate(timeout=3)
+            with credential_store_lease(self.store):
+                self.assertEqual(self.auth.read_bytes(), original)
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate(timeout=3)
+
+    def test_near_expiry_refuses_an_inference_snapshot_and_serializes_managed_refresh(self):
+        write_private(self.auth, self.fresh_auth(419))
+        with codex_turn_lease(self.store, lifetime=120) as lease:
+            self.assertIsNone(lease.snapshot)
+            lease.link_into(self.home)
+            self.assertEqual((self.home / "auth.json").readlink(), self.auth)
+            with self.assertRaises(CodexCredentialsBusy), codex_turn_lease(self.store, lifetime=120):
+                self.fail("A second child overlapped the refresh-capable CLI")
 
     def test_only_an_absent_file_in_a_private_store_can_start_first_login(self):
         with self.assertRaises(CodexCredentialsMissing):

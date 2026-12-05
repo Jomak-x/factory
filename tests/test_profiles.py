@@ -14,6 +14,7 @@ from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, git
 from factory.live import FactoryLive
 from factory.profiles import Profiles
+from factory.research import research_receipt
 
 
 class TrustedProfileTest(TestCase):
@@ -223,6 +224,36 @@ class TrustedProfileTest(TestCase):
         run = self.run_for(staged["id"])
         self.assertEqual(run["state"], "needs_you")
         self.assertIn("did not return a decision", run["error"])
+
+    def test_unsubstantiated_research_stops_before_the_builder(self):
+        self.chat.stage(self.plan("ponytail-pstack"))
+        staged, = self.chat.state()["projects"]
+        self.chat.action("send", staged["id"], staged["revision"])
+        self.live.research = Mock(return_value={"reply": {
+            "approach": "build", "summary": "No reusable code exists.", "paths": ["missing.py"],
+            "sources": ["https://example.invalid/docs"], "public_search_used": True,
+        }})
+        self.live.build = Mock()
+        self.assertTrue(self.service.step())
+        self.assertTrue(self.service.step())
+        self.live.build.assert_not_called()
+        run = self.run_for(staged["id"])
+        self.assertEqual(run["state"], "needs_you")
+        self.assertIn("must cite an existing repository file", run["error"])
+
+    def test_research_accepts_observed_public_search_and_empty_repository_builds(self):
+        workspace = self.root / "empty"
+        workspace.mkdir()
+        (workspace / ".git").mkdir()
+        reply = {"approach": "build", "summary": "Start a new implementation.", "paths": [], "sources": []}
+        self.assertEqual(research_receipt(workspace, {"reply": reply})["scope"], "repository")
+        (workspace / "TEST.md").touch()
+        reply["sources"] = ["https://example.invalid/docs"]
+        with self.assertRaisesRegex(RuntimeError, "must cite"):
+            research_receipt(workspace, {"reply": reply, "public_requested": True})
+        result = research_receipt(workspace, {"reply": reply, "public_requested": True, "public_search_used": True})
+        self.assertEqual(result["sources"], reply["sources"])
+        self.assertEqual(result["scope"], "public")
 
     def test_profile_previews_are_safe_and_approval_details_are_frozen(self):
         skill = self.root / "private-skills" / "owner-only" / "SKILL.md"

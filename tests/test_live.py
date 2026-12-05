@@ -799,6 +799,18 @@ class LivePublishTest(TestCase):
             self.assertNotIn("Codex explorer", review_prompt)
             self.assertTrue(runner.build.call_args.kwargs["read_only"])
 
+    def test_research_preserves_public_approval_without_enabling_search_on_pi(self):
+        account = SimpleNamespace(route=SimpleNamespace(provider="neon"))
+        with patch.object(self.live, "omnigent") as runner:
+            runner.public_research = True
+            runner.uses_split_codex.return_value = False
+            runner.build.return_value = {"reply": {}, "public_search_used": True}
+            result = self.live.research(self.repo, {"title": "Check mode switch"}, "Research skills",
+                                        lambda: False, public=True, account=account)
+        self.assertTrue(result["public_requested"])
+        self.assertFalse(result["public_search_used"])
+        self.assertFalse(runner.build.call_args.kwargs["public_research"])
+
 
 class WorkspaceSnapshotTest(TestCase):
     def test_reject_symlinks_and_keep_controller_git_metadata_out(self):

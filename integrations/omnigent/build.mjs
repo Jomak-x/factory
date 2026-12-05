@@ -15,7 +15,7 @@ const temporary = await mkdtemp(join(tmpdir(), "omnigent-factory-bundle-"));
 try {
   const bundle = join(temporary, "extension.js");
   execFileSync("npx", [
-    "--yes", "esbuild@0.25.12", join(here, "web/main.ts"), "--bundle",
+    "--yes", "esbuild@0.28.2", join(here, "web/main.ts"), "--bundle",
     "--format=iife", "--target=es2022", "--minify",
     `--alias:@omnigent/extension-sdk=${sdk}`, `--outfile=${bundle}`,
   ], { stdio: "inherit" });

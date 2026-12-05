@@ -31,6 +31,8 @@ USAGE_FIELDS = {
     "inputTokens": "input_tokens",
     "outputTokens": "output_tokens",
     "totalTokens": "total_tokens",
+    "cachedInputTokens": "cached_input_tokens",
+    "reasoningOutputTokens": "reasoning_output_tokens",
 }
 TURN_EVENTS = {
     "thread/settings/updated", "thread/environment/disconnected", "thread/tokenUsage/updated",
@@ -38,7 +40,7 @@ TURN_EVENTS = {
 }
 TOOL_KINDS = {
     "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",
-    "imageView", "imageGeneration", "collabAgentToolCall",
+    "imageView", "imageGeneration", "collabAgentToolCall", "subAgentActivity",
 }
 TOOL_STATUS = {"inProgress", "completed", "failed", "declined", "interrupted"}
 ROLLING_RATE_LIMIT = "account/rateLimits/updated"
@@ -112,6 +114,9 @@ class CodexToolEvent:
     status: str | None = None
     exit_code: int | None = None
     file_count: int | None = None
+    action: str | None = None
+    path: str | None = None
+    agents: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -140,6 +145,33 @@ def _tool_event(method, item):
         return None
     exit_code = item.get("exitCode")
     changes = item.get("changes")
+    action = path = None
+    agents = ()
+    if kind == "collabAgentToolCall" and item.get("tool") in (
+        "spawnAgent", "sendInput", "resumeAgent", "wait", "closeAgent", "sendMessage",
+        "followupTask", "interruptAgent", "listAgents",
+    ):
+        action = item["tool"]
+        if action == "spawnAgent" and isinstance(receivers := item.get("receiverThreadIds"), list):
+            agents = tuple(receiver for receiver in receivers[:5] if _identifier(receiver))
+    elif kind == "subAgentActivity" and item.get("kind") in ("started", "interacted", "interrupted", "completed"):
+        action = item["kind"]
+        thread = item.get("agentThreadId")
+        if _identifier(thread):
+            agents = (thread,)
+        if method == "item/completed":
+            status = "completed"
+    elif kind == "commandExecution":
+        actions = item.get("commandActions")
+        if isinstance(actions, list) and len(actions) == 1 and isinstance(actions[0], dict):
+            parsed = actions[0]
+            if parsed.get("type") in ("read", "listFiles", "search"):
+                action = parsed["type"]
+                raw_path = parsed.get("path")
+                if isinstance(raw_path, str) and raw_path.startswith(WORKSPACE + "/"):
+                    relative = raw_path.removeprefix(WORKSPACE + "/")
+                    if re.fullmatch(r"[a-zA-Z0-9_./-]{1,160}", relative) and ".." not in relative.split("/"):
+                        path = relative
     return CodexToolEvent(
         method.removeprefix("item/"),
         kind,
@@ -147,6 +179,9 @@ def _tool_event(method, item):
         status if isinstance(status, str) and status in TOOL_STATUS else None,
         exit_code if kind == "commandExecution" and type(exit_code) is int and -1 <= exit_code <= 255 else None,
         len(changes) if kind == "fileChange" and isinstance(changes, list) else None,
+        action,
+        path,
+        agents,
     )
 
 
@@ -159,6 +194,18 @@ def _usage_totals(params):
         name: total[key] for key, name in USAGE_FIELDS.items()
         if type(total.get(key)) is int and 0 <= total[key] < 2**63
     }
+
+
+def _latest_request_usage(params):
+    envelope = params.get("tokenUsage")
+    if not isinstance(envelope, dict):
+        return {}
+    last = envelope.get("last")
+    context = {
+        "context_window": envelope.get("modelContextWindow"),
+        "last_request_tokens": last.get("totalTokens") if isinstance(last, dict) else None,
+    }
+    return {key: value for key, value in context.items() if type(value) is int and 0 <= value < 2**53}
 
 
 def _reported_window_usage(bucket):
@@ -659,7 +706,8 @@ class CodexSplitAppServer:
         return method, params
 
     def turn(self, prompt: str, *,
-             on_event: Callable[[CodexToolEvent], None] | None = None) -> CodexTurnResult:
+             on_event: Callable[[CodexToolEvent], None] | None = None,
+             on_usage: Callable[[dict[str, int]], None] | None = None) -> CodexTurnResult:
         if self._thread_id is None:
             raise CodexProtocolError("Start the isolated Codex thread before prompting")
         if (
@@ -679,9 +727,9 @@ class CodexSplitAppServer:
             turn_id = turn.get("id")
             if not _identifier(turn_id):
                 raise CodexProtocolError("Codex returned an invalid turn ID")
-            return self._finish_turn(turn_id, iter(pending), deadline, on_event)
+            return self._finish_turn(turn_id, iter(pending), deadline, on_event, on_usage)
 
-    def _finish_turn(self, turn_id, pending, deadline, on_event):
+    def _finish_turn(self, turn_id, pending, deadline, on_event, on_usage):
         text, final_text, totals = "", None, {}
         tool_events = []
         while True:
@@ -700,7 +748,9 @@ class CodexSplitAppServer:
             if params.get("turnId") != turn_id:
                 continue
             if method == "thread/tokenUsage/updated":
-                totals = _usage_totals(params)
+                totals = _usage_totals(params) or totals
+                if on_usage:
+                    on_usage({**totals, **_latest_request_usage(params)})
             elif method in {"item/started", "item/completed"}:
                 item = _object(params.get("item"), "turn item")
                 if method == "item/completed" and item.get("type") == "agentMessage":

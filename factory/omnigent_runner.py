@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from sqlite3 import Error as SQLiteError
 import stat
 from threading import Lock
 import time
@@ -131,12 +132,25 @@ def response_json(output):
         for block in item.get("content", [])
         if block.get("type") == "output_text" and isinstance(block.get("text"), str)
     ]
-    lines = "".join(messages).strip().splitlines()
-    try:
-        reply = json.loads(lines[-1]) if lines else {}
-    except json.JSONDecodeError:
+    text = "".join(messages).strip()
+    if not text:
         return {}
-    return reply if isinstance(reply, dict) else {}
+    lines = text.splitlines()
+    candidates = [text, lines[-1]]
+    if lines[-1].strip() == "```":
+        for index in range(len(lines) - 2, -1, -1):
+            fence = lines[index].strip()
+            if fence.startswith("```"):
+                if fence in {"```", "```json"}:
+                    candidates.append("\n".join(lines[index + 1:-1]))
+                break
+    for candidate in candidates:
+        try:
+            reply = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        return reply if isinstance(reply, dict) else {}
+    return {}
 
 
 class OmnigentRunner:
@@ -447,14 +461,19 @@ class OmnigentRunner:
             return {**turn, "session_id": session.id, "session_url": session_url, "rebuttal": rebuttal,
                     "message": "Omnigent finished on its fenced disposable workspace."}
 
-    async def cancellable(self, host_id, prompt, interrupted, on_session, account=None, role="builder", **placement):
+    async def cancellable(self, host_id, prompt, interrupted, on_session, account=None, role="builder",
+                          *, poll_activity=None, **placement):
         task = asyncio.create_task(self.create_and_run(
             host_id, prompt, on_session, account, role, interrupted=interrupted, **placement,
         ))
         next_check = time.monotonic() + 20
+        activity_poll_at = 0
         try:
             async with asyncio.timeout(self.timeout):
                 while not task.done():
+                    if poll_activity and time.monotonic() >= activity_poll_at:
+                        poll_activity()
+                        activity_poll_at = time.monotonic() + 2
                     if interrupted():
                         raise Interrupted()
                     if (account and account.route.kind == "subscription" and not self.uses_split_codex(account)
@@ -478,7 +497,7 @@ class OmnigentRunner:
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
-              public_research=False):
+              public_research=False, on_activity=None):
         if interrupted():
             raise Interrupted()
         host_id = uuid.uuid4().hex
@@ -502,15 +521,16 @@ class OmnigentRunner:
                                       time.time() + self.timeout) as lease:
                         return self._build(host_id, workspace, instructions, interrupted, on_session, account,
                                            role, read_only, capture_interrupted, binding, source_chat, task_title,
-                                           lease=lease)
+                                           lease=lease, on_activity=on_activity)
                 except BudgetDenied:
                     reason = "paid_cap" if budget.ready() else "neon_gateway"
                     raise AccountPause(reason, account.snapshot) from None
             return self._build(host_id, workspace, instructions, interrupted, on_session, account,
-                               role, read_only, capture_interrupted, binding, source_chat, task_title)
+                               role, read_only, capture_interrupted, binding, source_chat, task_title,
+                               on_activity=on_activity)
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
-               role, read_only, capture_interrupted, binding, source_chat, task_title, *, lease=None):
+               role, read_only, capture_interrupted, binding, source_chat, task_title, *, lease=None, on_activity=None):
         from .live import copy_tree
 
         if interrupted():
@@ -518,6 +538,28 @@ class OmnigentRunner:
         if lease:
             binding = {**binding, "neon": lease.worker_config()}
         job = self.control.create(host_id, expires=time.time() + self.timeout, read_only=read_only, **binding)
+        last_activity = {}
+
+        def poll_activity(*, stopped=False):
+            nonlocal last_activity
+            try:
+                if lease:
+                    activity = account.policy.neon_budget.lease_usage(lease)
+                else:
+                    from omnigent_factory_extension.codex_split_pause import read_worker_activity
+
+                    activity = read_worker_activity(job / "account", host_id)
+                if stopped:
+                    activity.pop("active_tool", None)
+                if activity and activity != last_activity:
+                    on_activity(activity)
+                    last_activity = activity
+            except (OSError, SQLiteError):
+                # Activity is observational. A busy or unavailable ledger or
+                # receipt must not interrupt the turn or the fenced handback.
+                pass
+
+        monitor = bool(on_activity and (lease or binding.get("split_route")))
         pause = None
         failure = None
         stopped = False
@@ -529,9 +571,14 @@ class OmnigentRunner:
                 options = {"account": account, "role": role} if account or role != "builder" else {}
                 if source_chat:
                     options.update(source_chat=source_chat, task_title=task_title)
+                if monitor:
+                    options["poll_activity"] = poll_activity
                 result = asyncio.run(self.cancellable(host_id, instructions, interrupted, on_session, **options))
-                if lease and not account.policy.neon_budget.used(lease):
-                    raise RuntimeError("The Pi worker did not use its approved Neon gateway")
+                if lease:
+                    usage = account.policy.neon_budget.lease_usage(lease)
+                    if not usage.get("model_requests"):
+                        raise RuntimeError("The Pi worker did not use its approved Neon gateway")
+                    result["usage"] = reported_usage(usage)
             except AccountPause as error:
                 pause = error
             except Interrupted:
@@ -559,11 +606,15 @@ class OmnigentRunner:
                     failure = RuntimeError(f"Omnigent builder failed ({type(error).__name__}); inspect its session.")
             finally:
                 self.fence(host_id)
+            if monitor:
+                poll_activity(stopped=True)
+                if failure is None and pause is None and not stopped:
+                    result["usage"] = {**result.get("usage", {}), **reported_usage(last_activity)}
             stopped = stopped or interrupted()
             if stopped and (not seeded or read_only or not capture_interrupted or not capture_interrupted()):
                 raise Interrupted()
             if failure is not None and not stopped and (
-                read_only or role != "builder" or not seeded or self.control.state(job).get("state") != "fenced"
+                read_only or role not in {"builder", "repair"} or not seeded or self.control.state(job).get("state") != "fenced"
             ):
                 raise failure from None
             if read_only:

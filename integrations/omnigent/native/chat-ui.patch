@@ -66,10 +66,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..d4fd5a3
+index 0000000..deab6b1
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1443 @@
+@@ -0,0 +1,1455 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -726,8 +726,10 @@ index 0000000..d4fd5a3
 +
 +  const newPlan = useCallback(() => {
 +    interaction.current += 1;
-+    setEditing({ plan: { ...EMPTY_PLAN }, requestId: crypto.randomUUID() });
-+  }, []);
++    const profile = state.data?.backend === "live" && state.data.profiles?.some(({ id }) => id === "ponytail-pstack")
++      ? "ponytail-pstack" : EMPTY_PLAN.profile;
++    setEditing({ plan: { ...EMPTY_PLAN, profile }, requestId: crypto.randomUUID() });
++  }, [state.data?.backend, state.data?.profiles]);
 +
 +  function show(id: string, displayedRunId?: string) {
 +    interaction.current += 1;
@@ -1004,6 +1006,16 @@ index 0000000..d4fd5a3
 +            run_id: run.id,
 +          })
 +        }
++        onRetryClaim={() => {
++          if (!run.candidate_sha) return;
++          act({
++            action: "retry_claim",
++            project_id: current.id,
++            run_id: run.id,
++            attempt: run.attempt ?? 0,
++            candidate_sha: run.candidate_sha,
++          });
++        }}
 +        onReview={() => {
 +          if (mobile && activeRoute.current.route === route) close();
 +        }}
@@ -1515,10 +1527,10 @@ index 0000000..d4fd5a3
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..0f39639
+index 0000000..06f2637
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,652 @@
+@@ -0,0 +1,676 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1599,6 +1611,14 @@ index 0000000..0f39639
 +  if (run.repository_wait) {
 +    const paths = run.repository_blocked_paths?.filter((path) => path !== ".");
 +    return paths?.length ? "Waiting for " + paths.join(", ") : "Waiting for editing access";
++  }
++  if (run.state === "verify") return "Running independent checks";
++  if (run.state === "review") {
++    const latest = run.events?.findLast(({ kind, data }) =>
++      (kind === "verification" || kind === "check_reproduction_started") &&
++      data?.candidate_sha === run.candidate_sha && data?.round === run.round && data?.attempt === run.attempt,
++    );
++    if (latest?.kind === "check_reproduction_started") return "Re-running a failed check";
 +  }
 +  return (run.state === "draft" && issue) || RUN_LABELS[run.state] || run.state.replaceAll("_", " ");
 +}
@@ -1835,6 +1855,7 @@ index 0000000..0f39639
 +  onAccountResume,
 +  onSync,
 +  onReverify,
++  onRetryClaim,
 +  onRelease,
 +  publishDisabled,
 +  onPublish,
@@ -1856,6 +1877,7 @@ index 0000000..0f39639
 +  onAccountResume: (routeId?: string, cap?: number) => void;
 +  onSync: () => void;
 +  onReverify: () => void;
++  onRetryClaim?: () => void;
 +  onRelease?: () => void;
 +  onReview: () => void;
 +  publishDisabled: boolean;
@@ -1882,11 +1904,13 @@ index 0000000..0f39639
 +    ["account_route", "account_resume", "account_pause"].includes(kind),
 +  )?.data?.route_id;
 +  const route = accounts?.accounts.find(({ id }) => id === routeId);
-+  const model = run.events?.findLast(({ kind }) => kind === "account_route")?.data?.model;
-+  const narrowed = run.events?.findLast(({ kind }) => kind === "repository_narrowed");
++  const modelChoice = run.events?.findLast(({ kind }) => kind === "account_route")?.data;
++  const model = modelChoice?.model;
++  const claim = run.events?.findLast(({ kind }) => kind === "repository_narrowed" || kind === "repository_expanded");
 +  const reportedTokens = (
 +    [
 +      ["input", run.model_usage?.input_tokens],
++      ["cached input", run.model_usage?.cached_input_tokens],
 +      ["output", run.model_usage?.output_tokens],
 +      ["total", run.model_usage?.total_tokens],
 +    ] as const
@@ -1979,15 +2003,26 @@ index 0000000..0f39639
 +        <p className="break-words text-sm text-destructive">{attention.message}</p>
 +      )}
 +      {run.error && <p className="break-words text-sm text-destructive">{run.error}</p>}
++      {run.retry_claim && onRetryClaim && (
++        <Button type="button" variant="outline" size="sm" loading={busy} onClick={onRetryClaim}>
++          Retry from saved candidate
++        </Button>
++      )}
 +      {route && <p className="text-sm text-muted-foreground">Model route · {route.label}{model ? ` · ${model}` : ""}</p>}
-+      {reportedTokens.length > 0 && (
-+        <p className="break-words text-sm text-muted-foreground">
-+          Reported tokens · {reportedTokens.join(" · ")}
++      {modelChoice?.workload && (
++        <p className="text-sm text-muted-foreground">
++          {modelChoice.workload === "complex" ? "Complex workload" : "Routine workload"}
++          {modelChoice.model_tier ? ` · Model rated ${modelChoice.model_tier}` : " · Model rating unavailable"}
 +        </p>
 +      )}
-+      {!!narrowed?.data?.kept_paths?.length && (
++      {reportedTokens.length > 0 && (
 +        <p className="break-words text-sm text-muted-foreground">
-+          Released unused edit paths. Kept {narrowed.data.kept_paths.join(", ")}.
++          Cumulative model usage · {reportedTokens.join(" · ")}
++        </p>
++      )}
++      {!!claim?.data?.kept_paths?.length && (
++        <p className="break-words text-sm text-muted-foreground">
++          {claim.kind === "repository_expanded" ? "Requested edit paths" : "Kept edit paths"} · {claim.data.kept_paths.join(", ")}
 +        </p>
 +      )}
 +      {workspace && (
@@ -2082,6 +2117,7 @@ index 0000000..0f39639
 +                {keyedAttachments(checks, (check) => check.name).map(({ item: check, key }) => (
 +                  <li key={key}>
 +                    {check.name} · {check.code === 0 ? "Passed" : "Failed"}
++                    {check.duration_ms !== undefined && ` · ${processingDuration(check.duration_ms)}`}
 +                  </li>
 +                ))}
 +              </ul>
@@ -5177,10 +5213,10 @@ index 0000000..dd88744
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..5c4bbf2
+index 0000000..fa76ac9
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,387 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5230,6 +5266,13 @@ index 0000000..5c4bbf2
 +  tasks?: PlanTask[];
 +}
 +
++interface WorkerUsage {
++  input_tokens?: number;
++  cached_input_tokens?: number;
++  output_tokens?: number;
++  total_tokens?: number;
++}
++
 +export interface RunEvent {
 +  kind: string;
 +  message: string;
@@ -5257,6 +5300,23 @@ index 0000000..5c4bbf2
 +    question_id?: string;
 +    checks_passed?: boolean | null;
 +    stage?: string;
++    duration_ms?: number;
++    workload?: "routine" | "complex";
++    model_tier?: "routine" | "complex" | null;
++    provider?: string;
++    skills?: Array<{ name: string; digest: string }>;
++    activity?: WorkerUsage & {
++      context_tokens?: number;
++      context_window?: number;
++      last_request_tokens?: number;
++      commands?: number;
++      patches?: number;
++      tool_calls?: number;
++      subagents_started?: number;
++      model_requests?: number;
++      usage_reports?: number;
++      active_tool?: string;
++    };
 +    reproduction?: { name: string; code: number } | null;
 +    research?: {
 +      approach: "reuse" | "adapt" | "build";
@@ -5265,7 +5325,7 @@ index 0000000..5c4bbf2
 +      sources: string[];
 +      scope: "repository" | "public" | "public-unavailable";
 +    };
-+    candidate?: { name: string; code: number }[];
++    candidate?: { name: string; code: number; duration_ms?: number }[];
 +    base?: { name: string; code: number }[];
 +  };
 +}
@@ -5298,15 +5358,12 @@ index 0000000..5c4bbf2
 +  repository_narrowed?: boolean;
 +  repository_blocked_paths?: string[];
 +  repository_reserved?: boolean;
++  retry_claim?: boolean;
 +  session_url?: string | null;
 +  review_session_id?: string | null;
 +  publish_review?: PublishReview | null;
 +  merge_approval?: { candidate_sha: string } | null;
-+  model_usage?: {
-+    input_tokens?: number;
-+    output_tokens?: number;
-+    total_tokens?: number;
-+  };
++  model_usage?: WorkerUsage;
 +  pr?: {
 +    number?: number;
 +    is_draft?: boolean;
@@ -5423,6 +5480,7 @@ index 0000000..5c4bbf2
 +  | { action: "intake"; project_id: string; intake: TaskIntake }
 +  | { action: "pause" | "resume" | "cancel_queue"; project_id: string }
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
++  | { action: "retry_claim"; project_id: string; run_id: string; attempt: number; candidate_sha: string }
 +  | { action: "release"; project_id: string; run_id: string; attempt: number }
 +  | { action: "publish_as_user" | "approve_merge"; project_id: string; run_id: string; candidate_sha: string }
 +  | { action: "renew"; project_id: string; minutes: number; only_if_expired?: boolean }
@@ -7810,10 +7868,10 @@ index 948ab8a..ab07b9e 100644
          session_id: str,
 diff --git a/web/src/components/factory/FactoryWorkers.test.tsx b/web/src/components/factory/FactoryWorkers.test.tsx
 new file mode 100644
-index 0000000..7fd3c7f
+index 0000000..2be1cf8
 --- /dev/null
 +++ b/web/src/components/factory/FactoryWorkers.test.tsx
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,201 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, within } from "@testing-library/react";
 +import type { ComponentPropsWithoutRef } from "react";
@@ -7979,12 +8037,48 @@ index 0000000..7fd3c7f
 +  expect(await reviewer.findByText("Model unavailable")).toBeVisible();
 +  expect(reviewer.queryByRole("meter")).toBeNull();
 +});
++
++it("separates cumulative usage from the latest request and shows the actual work reported by the worker", () => {
++  vi.mocked(identity.authenticatedFetch).mockResolvedValue(Response.json({ id: "repair" }));
++  const run: FactoryRun = {
++    id: "run",
++    title: "Check totals",
++    state: "build",
++    round: 1,
++    attempt: 0,
++    events: [{
++      kind: "session",
++      message: "Repair session opened",
++      data: {
++        url: "/c/repair", role: "repair", stage: "build", round: 1, attempt: 0,
++        skills: [{ name: "ponytail-builder", digest: "pinned" }],
++        activity: {
++          input_tokens: 6_340_640, cached_input_tokens: 6_000_000, output_tokens: 34_927,
++          total_tokens: 6_375_567, context_window: 200_000, last_request_tokens: 100_000,
++          active_tool: "commandExecution", tool_calls: 58, commands: 58, subagents_started: 1,
++        },
++      },
++    }],
++  };
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <FactoryWorkers run={run} />
++    </QueryClientProvider>,
++  );
++  expect(screen.getByRole("link", { name: "Repair · round 2" })).toBeVisible();
++  expect(screen.getByText("6,340,640 input · 6,000,000 cached input · 34,927 output")).toBeVisible();
++  expect(screen.getByRole("meter", { name: "Repair context" })).toHaveAttribute("aria-valuenow", "50");
++  expect(screen.getByText("100,000 / 200,000 context estimate")).toBeVisible();
++  expect(screen.getByText("Running a command")).toBeVisible();
++  expect(screen.getByText("Commands 58 · Patches 0 · Subagents started 1")).toBeVisible();
++  expect(screen.getByText("Instructions supplied · ponytail-builder")).toBeVisible();
++});
 diff --git a/web/src/components/factory/FactoryWorkers.tsx b/web/src/components/factory/FactoryWorkers.tsx
 new file mode 100644
-index 0000000..b584b15
+index 0000000..e5b5898
 --- /dev/null
 +++ b/web/src/components/factory/FactoryWorkers.tsx
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,251 @@
 +import { keepPreviousData, useQuery } from "@tanstack/react-query";
 +import { ArrowUpRightIcon, CodeXmlIcon, ScanEyeIcon } from "lucide-react";
 +import { useEffect, useState } from "react";
@@ -7992,6 +8086,7 @@ index 0000000..b584b15
 +import { Link } from "@/lib/routing";
 +import { getSessionSlim, getSessionUsage } from "@/lib/sessionsApi";
 +import { cn } from "@/lib/utils";
++import type { ModelUsage } from "@/lib/types";
 +import { nativeSessionPath, type FactoryRun, type RunEvent } from "./factoryChatApi";
 +
 +export function processingDuration(milliseconds?: number | null) {
@@ -8023,6 +8118,22 @@ index 0000000..b584b15
 +  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 +}
 +
++const TOOL_ACTIVITY: Record<string, string> = {
++  commandExecution: "Running a command",
++  fileChange: "Applying a patch",
++  mcpToolCall: "Calling an MCP tool",
++  dynamicToolCall: "Calling a tool",
++  webSearch: "Searching public sources",
++  imageView: "Inspecting an image",
++  imageGeneration: "Generating an image",
++  collabAgentToolCall: "Coordinating subagents",
++};
++
++function sumUsage(models: ModelUsage[], key: keyof ModelUsage) {
++  const counts = models.map((model) => model[key]).filter(isTokenCount);
++  return counts.length ? counts.reduce((sum, count) => sum + count, 0) : null;
++}
++
 +function Worker({ path, event, active }: { path: string; event: RunEvent; active: boolean }) {
 +  const sessionId = path.slice("/c/".length);
 +  const sessionQuery = useQuery({
@@ -8042,21 +8153,34 @@ index 0000000..b584b15
 +    placeholderData: keepPreviousData,
 +  });
 +  const session = sessionQuery.data;
-+  const models = Object.values(usageQuery.data?.usageByModel ?? {});
-+  const totals = models.map(({ totalTokens }) => totalTokens).filter(isTokenCount);
-+  const total = totals.length > 0 ? totals.reduce((sum, count) => sum + count, 0) : null;
-+  const contextWindow = session?.contextWindow;
-+  const contextUsed = session?.lastTotalTokens;
++  const activity = event.data?.activity;
++  const gatewayRequests = activity?.model_requests;
++  const usageReports = activity?.usage_reports ?? 0;
++  const models = gatewayRequests === undefined ? Object.values(usageQuery.data?.usageByModel ?? {}) : [];
++  const total = activity?.total_tokens ?? sumUsage(models, "totalTokens");
++  const input = activity?.input_tokens ?? sumUsage(models, "inputTokens");
++  const cached = activity?.cached_input_tokens ?? sumUsage(models, "cacheReadInputTokens");
++  const output = activity?.output_tokens ?? sumUsage(models, "outputTokens");
++  const contextWindow = activity?.context_window ?? session?.contextWindow;
++  const estimatedContext = activity?.context_tokens === undefined && isTokenCount(activity?.last_request_tokens);
++  const contextUsed = activity?.context_tokens ?? activity?.last_request_tokens ?? session?.lastTotalTokens;
++  const usage = [
++    [input, "input"], [cached, "cached input"], [output, "output"],
++  ] as const;
++  const usageText = usage.flatMap(([count, label]) =>
++    isTokenCount(count) ? [`${count.toLocaleString()} ${label}`] : [],
++  ).join(" · ");
++  const activeTool = active && activity?.active_tool ? TOOL_ACTIVITY[activity.active_tool] : null;
 +  const hasContextWindow = isTokenCount(contextWindow) && contextWindow > 0;
 +  const contextFraction =
 +    hasContextWindow && isTokenCount(contextUsed) ? Math.min(1, contextUsed / contextWindow) : null;
 +  const contextPercent = contextFraction === null ? null : Math.round(contextFraction * 100);
 +  const contextText = hasContextWindow
 +    ? isTokenCount(contextUsed)
-+      ? `${contextUsed.toLocaleString()} / ${contextWindow.toLocaleString()} context`
++      ? `${contextUsed.toLocaleString()} / ${contextWindow.toLocaleString()} context${estimatedContext ? " estimate" : ""}`
 +      : `${contextWindow.toLocaleString()} context window`
 +    : isTokenCount(contextUsed)
-+      ? `${contextUsed.toLocaleString()} context tokens`
++      ? `${contextUsed.toLocaleString()} ${estimatedContext ? "tokens in the latest model request" : "context tokens"}`
 +      : null;
 +  const failed = session?.status === "failed";
 +  const duration = useElapsed(active && !failed ? event.created_at : undefined);
@@ -8069,7 +8193,8 @@ index 0000000..b584b15
 +        ? "Reading model…"
 +        : "Model unavailable");
 +  const reviewer = event.data?.role === "reviewer";
-+  const role = reviewer ? "Reviewer" : event.data?.role === "researcher" ? "Researcher" : "Builder";
++  const role = reviewer ? "Reviewer" : event.data?.role === "researcher" ? "Researcher"
++    : event.data?.role === "repair" ? "Repair" : event.data?.role === "helper" ? "Helper" : "Builder";
 +  const RoleIcon = reviewer ? ScanEyeIcon : CodeXmlIcon;
 +  const status = failed
 +    ? "Failed"
@@ -8132,6 +8257,17 @@ index 0000000..b584b15
 +          <span className="min-w-0 grow break-words">{modelLabel}</span>
 +          {total !== null && <span className="shrink-0">{total.toLocaleString()} tokens</span>}
 +        </div>
++        {usageText && <p title="Cumulative model usage across requests. Cached input is part of input.">{usageText}</p>}
++        {gatewayRequests !== undefined && usageReports < gatewayRequests && (
++          <p>Token usage reported for {usageReports} of {gatewayRequests} model requests</p>
++        )}
++        {activeTool && <p>{activeTool}</p>}
++        {activity?.tool_calls !== undefined && (
++          <p>Commands {activity.commands ?? 0} · Patches {activity.patches ?? 0} · Subagents started {activity.subagents_started ?? 0}</p>
++        )}
++        {!!event.data?.skills?.length && (
++          <p>Instructions supplied · {event.data.skills.map(({ name }) => name).join(", ")}</p>
++        )}
 +        {contextText && (
 +          <div className="grid gap-1">
 +            <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
@@ -8167,7 +8303,7 @@ index 0000000..b584b15
 +export function FactoryWorkers({ run }: { run: FactoryRun }) {
 +  const sessions = new Map<string, RunEvent>();
 +  for (const event of run.events ?? []) {
-+    const path = event.kind === "session" ? nativeSessionPath(event.data?.url) : null;
++    const path = event.kind === "session" || event.kind === "helper_session" ? nativeSessionPath(event.data?.url) : null;
 +    if (path) sessions.set(path, event);
 +  }
 +  if (!sessions.size) return null;

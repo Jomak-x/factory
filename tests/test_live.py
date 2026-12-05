@@ -8,6 +8,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -714,6 +715,48 @@ class LivePublishTest(TestCase):
         with patch.object(self.live, "goose", return_value=event):
             result = self.live.build(self.repo, {"title": "Test rebuttal"}, "Review finding", lambda: False)
         self.assertEqual(result["rebuttal"], "Measured delta was zero")
+
+    def test_builder_and_repair_pick_assignments_for_the_approved_scope(self):
+        account = SimpleNamespace(route=SimpleNamespace(provider="codex"))
+        with patch.object(self.live, "omnigent") as runner:
+            runner.build.return_value = {"reply": {}}
+            self.live.build(self.repo, {"title": "Fix mode selector", "write_paths": ["web/src"]},
+                            "Task brief", lambda: False, account=account)
+            builder_prompt = runner.build.call_args.args[1]
+            self.assertIn("repository mapping for cross-module changes", builder_prompt)
+            self.assertIn("find the relevant browser fixture", builder_prompt)
+            self.assertIn("Codex explorer", builder_prompt)
+            self.assertIn("Handle small or serial work directly", builder_prompt)
+            self.assertIs(runner.build.call_args.kwargs["account"], account)
+
+            self.live.build(self.repo, {"title": "Repair queue check", "write_paths": None},
+                            "Failed check receipt", lambda: False, account=account, role="repair")
+            repair_prompt = runner.build.call_args.args[1]
+            self.assertIn("reported failure to choose a reproduction", repair_prompt)
+            self.assertNotIn("find the relevant browser fixture", repair_prompt)
+            self.assertEqual(runner.build.call_args.kwargs["role"], "repair")
+
+    def test_read_only_workers_select_task_specific_evidence_on_pi(self):
+        account = SimpleNamespace(route=SimpleNamespace(provider="neon"))
+        task = {"title": "Check mode switch", "write_paths": ["integrations/omnigent/native/chat-ui.patch"]}
+        with patch.object(self.live, "omnigent") as runner:
+            runner.build.return_value = {"reply": {"approach": "reuse"}}
+            self.live.research(self.repo, task, "Research skills", lambda: False, account=account)
+            research_prompt = runner.build.call_args.args[1]
+            self.assertIn("Compare distinct reuse candidates", research_prompt)
+            self.assertIn("factory_delegate", research_prompt)
+            self.assertIn("analyze supplied evidence on the approved model", research_prompt)
+            self.assertTrue(runner.build.call_args.kwargs["read_only"])
+            self.assertFalse(runner.build.call_args.kwargs["public_research"])
+
+            runner.build.return_value = {"reply": {"verdict": "accept", "finding": "Verified behavior"}}
+            self.live.critique(self.repo, task, "Changed areas and check results", lambda: False, account=account)
+            review_prompt = runner.build.call_args.args[1]
+            self.assertIn("test-gap review", review_prompt)
+            self.assertIn("Run repository and browser checks yourself", review_prompt)
+            self.assertIn("Confirm blocking findings yourself", review_prompt)
+            self.assertNotIn("Codex explorer", review_prompt)
+            self.assertTrue(runner.build.call_args.kwargs["read_only"])
 
 
 class WorkspaceSnapshotTest(TestCase):

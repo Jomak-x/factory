@@ -322,6 +322,152 @@ class ParallelBuildTests(TestCase):
         self.assertTrue(self.controller.step())
         self.assertTrue((self.controller.takeover_path(run_id) / "unused.txt").is_file())
 
+    def test_repair_narrowing_keeps_files_from_the_previous_candidate(self):
+        self.start(reservations=True)
+        run_id = self.approve(0, "primary", paths=["orders.py", "tests", "web"])
+        self.assertTrue(self.controller.step())
+        run = self.row(run_id)
+        with TemporaryDirectory() as scratch:
+            work = Path(scratch) / "repair"
+            self.controller.worktree(work, run["base_sha"])
+            (work / "orders.py").write_text("# Existing candidate implementation\n")
+            git(work, "add", "orders.py")
+            git(work, "commit", "-m", "First candidate")
+            previous = git(work, "rev-parse", "HEAD")
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE runs SET candidate_sha=?,round=1 WHERE id=?", (previous, run_id))
+                db.execute("INSERT INTO repository_reservations VALUES (?,0,'builder',?)",
+                           (run_id, '["orders.py","tests","web"]'))
+                run = self.controller.row(db, "runs", run_id)
+            self.assertTrue(self.controller.narrow_edit_claim(
+                work, run, ["orders.py", "tests", "web"], ["tests"], None,
+            ))
+        self.assertEqual(self.row(run_id)["write_paths"], ["tests", "orders.py"])
+
+    def test_worker_can_request_a_released_path_within_the_approved_plan(self):
+        self.start(reservations=True)
+        self.live.fixture_edits["names"] = "web/held.tsx"
+        self.live.scope_replies["totals"] = lambda _: {"reply": {"keep_write_paths": ["orders.py"]}}
+        run_id, gate, future = self.started_side(paths=["orders.py", "web"])
+        gate.release.set()
+        future.result(timeout=5)
+        self.assertEqual(self.row(run_id)["write_paths"], ["orders.py"])
+        self.live.scope_replies["totals"] = lambda _: {"reply": {"request_write_paths": ["web"]}}
+        requesting = self.live.gates["totals"] = BuilderGate()
+        self.assertTrue(self.controller.step())
+        self.assertTrue(requesting.started.wait(5))
+        requester = self.controller.side_stage.future
+        holder_id, holding, holder = self.started_primary(paths=["web"], source="other-source-chat")
+        requesting.release.set()
+        requester.result(timeout=5)
+        self.assertEqual(self.row(run_id)["write_paths"], ["orders.py", "web"])
+        self.assertEqual(self.row(run_id)["state"], "build")
+        self.assertEqual(self.row(run_id)["repository_blocked_paths"], ["web"])
+        self.assertEqual(self.controller.state()["repository_writers"], [
+            {"kind": "builder", "run_id": holder_id, "paths": ["web"]},
+        ])
+        holding.release.set()
+        self.assertTrue(holder.result(timeout=5))
+        self.assertNotIn("repository_wait", self.row(run_id))
+
+    def test_expansion_does_not_retain_edits_to_an_unclaimed_path(self):
+        self.start(reservations=True)
+        self.live.scope_replies["totals"] = lambda _: {"reply": {"keep_write_paths": ["orders.py"]}}
+        run_id, gate, future = self.started_side(paths=["orders.py", "web"])
+        gate.release.set()
+        future.result(timeout=5)
+
+        def edit_and_request(work):
+            (work / "web").mkdir()
+            (work / "web" / "unclaimed.tsx").write_text("Edit before asking for the path\n")
+            return {"reply": {"request_write_paths": ["web"]}}
+
+        self.live.gates.pop("totals")
+        self.live.scope_replies["totals"] = edit_and_request
+        self.assertTrue(self.controller.step())
+        self.controller.side_stage.future.result(timeout=5)
+        details = self.controller.detail(run_id)
+        self.assertEqual(details["run"]["state"], "needs_you")
+        self.assertEqual(details["run"]["write_paths"], ["orders.py"])
+        self.assertIn("web/unclaimed.tsx", details["run"]["error"])
+        self.assertNotIn("Approve a revised Send off plan", details["run"]["error"])
+        rejection = next(event for event in reversed(details["events"]) if event["kind"] == "error")
+        self.assertEqual(rejection["data"]["stage"], "build")
+        checkpoint = rejection["data"]["workspace_sha"]
+        self.assertEqual(git(self.controller.repo, "ls-tree", checkpoint, "--", "web/unclaimed.tsx"), "")
+        self.assertNotIn("repository_expanded", [event["kind"] for event in details["events"]])
+
+    def test_repair_edit_rejection_retries_from_the_last_approved_candidate(self):
+        self.start(reservations=True)
+        self.live.fixture_edits["totals"] = "orders.py"
+        run_id, gate, future = self.started_side(paths=["orders.py", "web"])
+        gate.release.set()
+        future.result(timeout=5)
+        run = self.row(run_id)
+        candidate = run["candidate_sha"]
+        self.assertIsNotNone(candidate)
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE runs SET state='build',round=1,repair_round=1,repair_attempt=attempt,
+                edit_paths='["orders.py"]' WHERE id=?""", (run_id,))
+        self.live.gates.pop("totals")
+        self.live.fixture_edits["totals"] = "web/released.tsx"
+        self.assertTrue(self.controller.step())
+        rejected = self.row(run_id)
+        self.assertEqual(rejected["state"], "needs_you")
+        self.assertEqual(rejected["candidate_sha"], candidate)
+        self.assertIn("web/released.tsx", rejected["error"])
+        chat = ChatFactory(self.controller, "shared-source-chat")
+        self.assertTrue(chat.state()["projects"][0]["tasks"][0]["run"]["retry_claim"])
+        chat.action("retry_claim", run["project_id"], run_id=run_id, attempt=run["attempt"], candidate_sha=candidate)
+
+        def repair(work):
+            self.assertEqual(git(work, "rev-parse", "HEAD"), candidate)
+            self.assertFalse((work / "web" / "released.tsx").exists())
+            (work / "orders.py").write_text("Recovered approved workspace\n")
+            return {}
+
+        self.live.scope_replies["totals"] = repair
+        self.assertTrue(self.controller.step())
+        resumed = self.row(run_id)
+        self.assertEqual(resumed["state"], "verify")
+        self.assertEqual(resumed["round"], 1)
+        self.assertNotEqual(resumed["candidate_sha"], candidate)
+        self.assertEqual(git(self.controller.repo, "show", f"{resumed['candidate_sha']}:orders.py"),
+                         "Recovered approved workspace")
+
+    def test_retry_claim_binds_the_saved_candidate_and_attempt(self):
+        self.start(reservations=True)
+        self.live.fixture_edits["totals"] = "orders.py"
+        run_id, gate, future = self.started_side(paths=["orders.py", "tests"])
+        gate.release.set()
+        future.result(timeout=5)
+        run = self.row(run_id)
+        candidate = run["candidate_sha"]
+        self.assertIsNotNone(candidate)
+        error = "Changes outside approved edit paths: 'orders.py'"
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE runs SET state='needs_you',round=1,repair_round=1,repair_attempt=attempt,
+                error=? WHERE id=?""", (error, run_id))
+            self.controller.event(db, run_id, "error", error, stage="build", attempt=run["attempt"], round=1,
+                                  candidate_sha=candidate, base_sha=run["base_sha"], workspace_sha=None)
+        chat = ChatFactory(self.controller, "shared-source-chat")
+        status = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertTrue(status["retry_claim"])
+        for attempt, sha in ((run["attempt"] + 1, candidate), (run["attempt"], run["base_sha"])):
+            with self.subTest(attempt=attempt, candidate=sha), self.assertRaises(Conflict):
+                chat.action("retry_claim", run["project_id"], run_id=run_id, attempt=attempt, candidate_sha=sha)
+        self.assertEqual(self.row(run_id)["state"], "needs_you")
+
+        chat.action("retry_claim", run["project_id"], run_id=run_id, attempt=run["attempt"], candidate_sha=candidate)
+        resumed = self.row(run_id)
+        self.assertEqual(resumed["state"], "build")
+        for key in ("attempt", "base_sha", "candidate_sha", "write_paths"):
+            self.assertEqual(resumed[key], run[key])
+        self.assertEqual((resumed["round"], resumed["repair_round"], resumed["repair_attempt"]), (1, 1, run["attempt"]))
+        self.assertNotIn("retry_claim", chat.state()["projects"][0]["tasks"][0]["run"])
+        with self.assertRaises(Conflict):
+            chat.action("retry_claim", run["project_id"], run_id=run_id, attempt=run["attempt"], candidate_sha=candidate)
+
     def test_resumed_worker_cannot_include_a_released_path(self):
         self.start(reservations=True)
         self.live.scope_replies["totals"] = lambda _: {"reply": {"keep_write_paths": ["orders.py"]}}

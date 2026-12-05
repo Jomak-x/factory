@@ -119,6 +119,9 @@ class FactoryDockerLauncher(SandboxHostLauncher):
         command = ["--entrypoint", "/bin/sh", worker.image, "-ec",
                    'umask 077; mkdir -p "$HOME/.pi/agent"; cp /run/factory-pi-models.json "$HOME/.pi/agent/models.json"; '
                    'cp /run/factory-pi-settings.json "$HOME/.pi/agent/settings.json"; '
+                   'extension=/opt/factory-pi/extensions/factory-delegate.mjs; '
+                   'if [ -r "$extension" ]; then mkdir -p "$HOME/.pi/agent/extensions"; '
+                   'ln -s "$extension" "$HOME/.pi/agent/extensions/factory-delegate.js"; fi; '
                    'exec omnigent "$@"', "factory-pi"]
         return worker.network, worker.server_url, env, command
 

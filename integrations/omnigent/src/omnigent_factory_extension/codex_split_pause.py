@@ -3,12 +3,14 @@
 import json
 import os
 import stat
+from tempfile import NamedTemporaryFile
 
 from .worker_control import HOST_ID
 
 
 PAUSE_FILE = "account-pause.json"
 PUBLIC_SEARCH_FILE = "public-search-completed"
+ACTIVITY_FILE = "worker-activity.json"
 PAUSE_REASONS = frozenset({"authorization", "quota", "quota_unknown", "account_busy"})
 
 
@@ -58,3 +60,42 @@ def read_public_search(account_dir, job_id):
                     and info.st_size == len(expected) and receipt.read(len(expected)) == expected)
     except OSError:
         return False
+
+
+ACTIVITY_COUNTS = frozenset({
+    "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens",
+    "last_request_tokens", "context_window", "commands", "patches", "tool_calls", "subagents_started",
+})
+ACTIVITY_TOOLS = frozenset({
+    "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",
+    "imageView", "imageGeneration", "collabAgentToolCall",
+})
+
+
+def worker_activity_fields(activity):
+    result = {key: value for key, value in activity.items()
+              if key in ACTIVITY_COUNTS and type(value) is int and 0 <= value < 2**53}
+    if isinstance(tool := activity.get("active_tool"), str) and tool in ACTIVITY_TOOLS:
+        result["active_tool"] = tool
+    return result
+
+
+def record_worker_activity(account_dir, job_id, activity):
+    with NamedTemporaryFile(dir=account_dir, mode="w", encoding="utf-8", delete_on_close=False) as receipt:
+        json.dump({"job_id": job_id, **worker_activity_fields(activity)}, receipt)
+        receipt.close()
+        os.replace(receipt.name, account_dir / ACTIVITY_FILE)
+
+
+def read_worker_activity(account_dir, job_id):
+    try:
+        descriptor = os.open(account_dir / ACTIVITY_FILE, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(descriptor, "rb") as receipt:
+            info = os.fstat(receipt.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or not 0 < info.st_size <= 2048):
+                return {}
+            data = json.loads(receipt.read(2048))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return worker_activity_fields(data) if isinstance(data, dict) and data.get("job_id") == job_id else {}

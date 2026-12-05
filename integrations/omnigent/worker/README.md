@@ -95,6 +95,8 @@ For an offline build, set `FACTORY_ACP_WHEEL` to a prefetched PyPI wheel. The sc
 
 The `factorycodex` fixture provider launches three separate instances of the image. The native Omnigent chat host sees its own configuration and a read-only bind of the one-job ACP socket directory. The account broker runs the ACP adapter and official Codex AppServer on a dedicated internal mock-model network. The Codex tool executor alone receives the repository and has no network. Factory stops all three before returning the sealed workspace.
 
+The split broker allows five open Codex subagent threads per session. Codex V1 limits nesting to one level. Builders delegate independent discovery while keeping edits in the primary worker. Reviewers can delegate focused regression analysis and confirm each blocking finding themselves. Worker chats show typed collaboration events when Codex reports them. The recorded usage comes from the primary thread's AppServer notifications. [Pinned Codex agent settings](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/config.schema.json)
+
 Run the isolated fixture from the Factory checkout with the digest-pinned `models.json` in `evidence/codex-exec-fixture` of the review bundle. Install the same pinned Omnigent CLI and preload the Python relay image referenced in `deploy/smoke.py`.
 
 ```sh
@@ -125,6 +127,16 @@ docker run --rm --network none --read-only --cap-drop ALL \
 Use the same bind owner verified for your daemon. The dedicated rootless VPS pilot uses `0:0`.
 
 [Omnigent custom ACP agents](https://github.com/omnigent-ai/omnigent/blob/b4d8705dd968b128a50344d66ca866643fd9ef5b/docs/AGENT_YAML_SPEC.md#custom-acp-agents) · [Agent Client Protocol 1.1.0 on PyPI](https://pypi.org/project/agent-client-protocol/1.1.0/)
+
+## Delegation in the managed Pi image
+
+The managed Pi image registers `factory_delegate`. A builder or reviewer can send up to three focused questions with bounded repository excerpts to fresh model contexts. Each delegate returns a text finding and reported usage. All requests share the parent worker's exact model, Neon lease, and approved spending cap. The worker continues with available evidence when a delegated request is denied or interrupted. Rebuild and pin the managed Pi image to make the tool available.
+
+Run the delegation fixture from the Factory checkout with Node 22.
+
+```sh
+node --test deploy/omnigent/pi-neon/factory-delegate.test.mjs
+```
 
 ## Repeat the Cloud worker smoke
 

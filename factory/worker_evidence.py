@@ -41,3 +41,8 @@ def render_worker_evidence(evidence):
             check["output"] = {"index": indexes[output]}
     rendered = OUTPUT_REFERENCE_GUIDE + json.dumps(compact, ensure_ascii=False)
     return rendered if len(rendered.encode()) < len(original.encode()) else original
+
+
+def render_worker_brief(task, evidence):
+    brief = "\n\n".join(part for part in (task["title"], task.get("description")) if part)
+    return f"## Approved task\n{brief}\n\n## Run evidence\n\n{render_worker_evidence(evidence)}"

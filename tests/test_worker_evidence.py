@@ -1,10 +1,17 @@
 import json
 import unittest
 
-from factory.worker_evidence import render_worker_evidence
+from factory.worker_evidence import render_worker_brief, render_worker_evidence
 
 
 class WorkerEvidenceTests(unittest.TestCase):
+    def test_brief_renders_the_task_once_as_text_and_keeps_the_structured_evidence(self):
+        task = {"title": "Fix the order table", "description": "Preserve rows.\n\nCheck empty state."}
+        result = render_worker_brief(task, {"write_paths": ["orders.py"]})
+        self.assertEqual(result.count(task["title"]), 1)
+        self.assertIn(task["description"], result)
+        self.assertEqual(json.loads(result.rsplit("\n\n", 1)[1]), {"write_paths": ["orders.py"]})
+
     def test_distinct_short_and_legacy_outputs_keep_original_format(self):
         evidence = {
             "base": [{"output": "clean"}, {"output": "α" * 300}],

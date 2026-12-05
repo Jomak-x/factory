@@ -27,7 +27,7 @@ from .codex_split_appserver import (
     CodexAccountExpectation, CodexAccountPreflightFailed, CodexCancelled, CodexProtocolError,
     CodexSplitAppServer, CodexTurnFailed,
 )
-from .codex_split_pause import record_account_pause, record_public_search
+from .codex_split_pause import record_account_pause, record_public_search, record_worker_activity
 from .worker_control import validate_split_subscription
 
 
@@ -35,7 +35,17 @@ CONTROL = Path("/run/factory-account")
 WORKSPACE = "/workspace"
 TOOL_LABELS = {"commandExecution": ("Run command in worker", "execute"),
                "fileChange": ("Apply patch in worker", "edit"),
-               "webSearch": ("Search public sources", "other")}
+               "webSearch": ("Search public sources", "other"),
+               "collabAgentToolCall": ("Coordinate a Codex subagent", "other"),
+               "subAgentActivity": ("Codex subagent activity", "other")}
+SUBAGENT_LABELS = {"spawnAgent": "Start Codex subagent", "sendInput": "Send work to Codex subagent",
+                   "resumeAgent": "Resume Codex subagent", "wait": "Wait for Codex subagents",
+                   "closeAgent": "Close Codex subagent", "sendMessage": "Message Codex subagent",
+                   "followupTask": "Assign follow-up to Codex subagent", "interruptAgent": "Interrupt Codex subagent",
+                   "listAgents": "List Codex subagents"}
+SUBAGENT_ACTIVITY_LABELS = {"started": "Started Codex subagent", "interacted": "Messaged Codex subagent",
+                            "interrupted": "Interrupted Codex subagent", "completed": "Completed Codex subagent"}
+COMMAND_LABELS = {"read": "Read repository file", "listFiles": "List repository files", "search": "Search repository"}
 
 
 @dataclass(frozen=True)
@@ -81,7 +91,10 @@ class Binding:
         # control runner and must never reach the app-server or its tool messages.
         if (self.account is not None) != (credential_lease is not None):
             raise CodexCredentialsUnavailable()
-        command = [CODEX_BINARY]
+        command = [
+            CODEX_BINARY, "-c", "agents.max_concurrent_threads_per_session=5",
+            "-c", "agents.max_depth=1",
+        ]
         lease_descriptors = ()
         if credential_lease is not None:
             command.extend(("-c", FILE_STORE_CONFIG))
@@ -137,6 +150,14 @@ class FactoryCodexAgent:
 
     async def _tool_update(self, event):
         title, kind = TOOL_LABELS.get(event.kind, ("Worker tool", "other"))
+        if event.kind == "collabAgentToolCall":
+            title = SUBAGENT_LABELS.get(event.action, title)
+        elif event.kind == "subAgentActivity":
+            title = SUBAGENT_ACTIVITY_LABELS.get(event.action, title)
+        elif event.kind == "commandExecution" and event.action:
+            title = COMMAND_LABELS.get(event.action, title)
+            if event.path:
+                title += f" · {event.path}"
         if event.item_id not in self.started_tools:
             self.started_tools.add(event.item_id)
             await self.connection.session_update(self.session_id, ToolCallStart(
@@ -167,7 +188,44 @@ class FactoryCodexAgent:
                         timeout=self.binding.timeout_seconds, account_expectation=self.binding.account,
                     ) as client:
                         client.start()
-                        result = client.turn(text, on_event=on_event)
+                        activity = {"tool_calls": 0, "commands": 0, "patches": 0, "subagents_started": 0}
+                        active_tools = {}
+                        started_agents = set()
+
+                        def report():
+                            snapshot = activity.copy()
+                            if active_tools:
+                                snapshot["active_tool"] = next(reversed(active_tools.values()))
+                            try:
+                                record_worker_activity(CONTROL, self.binding.job_id, snapshot)
+                            except OSError:
+                                pass
+
+                        def usage_update(usage):
+                            activity.update(usage)
+                            report()
+
+                        def tool_update(event):
+                            if event.event == "started":
+                                active_tools[event.item_id] = event.kind
+                            else:
+                                active_tools.pop(event.item_id, None)
+                                if event.kind != "subAgentActivity":
+                                    activity["tool_calls"] += 1
+                                if event.kind == "commandExecution":
+                                    activity["commands"] += 1
+                                elif event.kind == "fileChange":
+                                    activity["patches"] += 1
+                                if event.status == "completed" and event.action in ("spawnAgent", "started"):
+                                    new_agents = set(event.agents) - started_agents
+                                    started_agents.update(new_agents)
+                                    activity["subagents_started"] += len(new_agents) if event.agents else (
+                                        1 if event.action == "spawnAgent" else 0
+                                    )
+                            report()
+                            on_event(event)
+
+                        result = client.turn(text, on_event=tool_update, on_usage=usage_update)
                 finally:
                     if process.poll() is None:
                         process.kill()
@@ -230,7 +288,9 @@ class FactoryCodexAgent:
         usage = None
         if {"input_tokens", "output_tokens", "total_tokens"} <= result.usage.keys():
             usage = Usage(input_tokens=result.usage["input_tokens"], output_tokens=result.usage["output_tokens"],
-                          total_tokens=result.usage["total_tokens"])
+                          total_tokens=result.usage["total_tokens"],
+                          cached_read_tokens=result.usage.get("cached_input_tokens"),
+                          thought_tokens=result.usage.get("reasoning_output_tokens"))
         return PromptResponse(stop_reason="end_turn", usage=usage)
 
 

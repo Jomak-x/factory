@@ -3,13 +3,31 @@
 import os
 import sys
 from types import SimpleNamespace
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 from httpx import ConnectError
 
 from factory.gitops import Interrupted
-from factory.omnigent_runner import OmnigentRunner
+from factory.omnigent_runner import OmnigentRunner, response_json
+
+
+class WorkerReceiptTests(TestCase):
+    def test_accepts_pretty_printed_and_final_decisions(self):
+        for text in (
+            '{\n  "approach": "adapt"\n}',
+            'Research complete.\n{"approach": "adapt"}',
+            'Research complete.\n```json\n{\n  "approach": "adapt"\n}\n```',
+        ):
+            with self.subTest(text=text):
+                item = {"type": "message", "content": [{"type": "output_text", "text": text}]}
+                self.assertEqual(response_json([item]), {"approach": "adapt"})
+
+    def test_earlier_decision_is_not_a_final_receipt(self):
+        item = {"type": "message", "content": [
+            {"type": "output_text", "text": '{"approach": "reuse"}\nI still need to review the tests.'},
+        ]}
+        self.assertEqual(response_json([item]), {})
 
 
 class OmnigentError(Exception):

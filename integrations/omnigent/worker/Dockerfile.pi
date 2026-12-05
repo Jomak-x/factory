@@ -6,6 +6,7 @@ FROM ${NODE_IMAGE} AS pi
 WORKDIR /opt/factory-pi
 COPY deploy/omnigent/pi-neon/package*.json ./
 RUN npm ci --omit=dev --ignore-scripts
+COPY deploy/omnigent/pi-neon/factory-delegate.mjs ./extensions/
 
 FROM ${OMNIGENT_WORKER} AS omnigent
 

@@ -5,7 +5,7 @@ Factory separates evidence preparation from judgment. The approved planner, buil
 ## Changes in this draft
 
 - Long, identical verifier logs share one verbatim entry in the reviewer or repair prompt. Every distinct output stays in the prompt. Short prompts retain their existing representation when references would make them larger. Stored receipts continue to carry the original output, independently of the prompt.
-- A challenge that names a check reruns that check on a fresh snapshot of the pinned candidate. The controller resolves the original check position, validates its name and command, and compares its failure against the receipt before allowing repair. In the two-check integration fixture, reproduction goes from two container invocations to one. Full baseline and candidate verification, repair verification, replay, and required GitHub checks still run their approved check sets.
+- A challenge that names a check reruns that check on a fresh snapshot of the pinned candidate. The controller resolves the original check position, validates its name and command, and compares its failure against the receipt before allowing repair. In the two-check integration fixture, reproduction goes from two container invocations to one. Live verification runs every approved candidate check and runs checks on the base when the approval names an expected regression. Replay runs deferred base controls on the pinned commit.
 - The experimental System One selector runs separately on synthetic fixtures. It suggests exact log windows to preload for a strong reviewer. The reviewer can see which window IDs remain and request the complete original log. Selector and reviewer decisions are measured separately.
 
 ## Where to use smaller models
@@ -54,6 +54,16 @@ The paired trial presents the same task, candidate diff, and exit code to GPT-6.
 Jev forwarded the full log on five cases. The reviewer asked for the full log on a sixth, where a passing check had a material warning. The extra call explains the slowest indexed run. The indexed path used 14.6% fewer reviewer input tokens and cost an estimated 9.2% less. It preserved the expected verdicts and required citations in this small trial, while the extra round trip made the tail slower. The production draft uses exact compaction and targeted reproduction. Selector results are available for further shadow evaluation.
 
 In the short-log selector comparison, Jev fell back on five of eight cases at a 241 ms median, and OpenJev fell back on eight at a 255 ms median. A local keyword filter missed required evidence from a quiet skip and a setup failure. Those results favor trying span extraction on long outputs with actual diagnostic diversity before adding a serial selection step.
+
+### Compare recorded runs
+
+Pass the Factory SQLite path and run ID for a single report. Add a second pair to compare before and after. Run from the repository root with Python 3.12.
+
+```sh
+python -m scripts.benchmark_sendoff_runs before.sqlite 111111111111 after.sqlite 222222222222
+```
+
+The read-only report includes plan and check identities, exact commits, worker timing and available usage, verification receipts, draft and recorded CI alignment, and stage timing. Its worker clock starts at session open. The recorded wall clock ends at the latest ledger event. Token deltas require reporting from every listed worker in both runs. The output contains structured metadata only.
 
 ## Production evaluation
 

@@ -280,6 +280,30 @@ class RoutingTests(unittest.TestCase):
             pinned={"route": "alternate", "model": "fixture-builder"}, **context)
         self.assertEqual(account.route.id, "alternate")
 
+    def test_reviewer_prefers_an_independent_model_only_with_a_matching_rating(self):
+        self.configure_account_pool()
+        budget = self.engine.accounts.neon_budget
+        included = self.config["send_off_routing"]["builder"].copy()
+        self.config["send_off_routing"]["reviewer"] = included
+        self.config["send_off_model_choices"]["reviewer"] = [
+            included, {"route": "paid", "model": "neon/fixture"},
+        ]
+        context = {"project_id": "plan", "revision": 1, "run_id": "run"}
+        for rating, expected_route in (("routine", "paid"), (None, "codex"), ("complex", "codex")):
+            with self.subTest(rating=rating):
+                tiers = {"fixture-builder": "routine"}
+                if rating is not None:
+                    tiers["neon/fixture"] = rating
+                self.config["send_off_model_tiers"] = tiers
+                self.configure()
+                self.engine.accounts.neon_budget = budget
+                receipt = self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "paid"]})
+                account, workload = self.engine.accounts.bind_smart_role(
+                    receipt, "reviewer", {"title": "Fix a label"},
+                    builder_route="codex", builder_model="fixture-builder", **context,
+                )
+                self.assertEqual((account.route.id, workload), (expected_route, "routine"))
+
     def test_orbit_tool_keeps_the_approved_pool_model_overrides_and_cap(self):
         self.configure_account_pool()
         choice = {"route": "paid", "model": "neon/fixture"}

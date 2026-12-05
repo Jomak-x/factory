@@ -162,6 +162,19 @@ class ParallelVerificationTests(TestCase):
         gate.release.set()
         self.assertTrue(self.controller.wakeup.wait(5), "Verifier did not retire")
 
+    def test_candidate_only_verification_keeps_the_entire_candidate_check_set(self):
+        self.start(parallel=False)
+        self.live.baseline_check_names = lambda task, names: []
+        run_id, = self.send(demo.TASKS[0])
+        pinned = self.advance(run_id, "verify")
+        self.advance(run_id, "review")
+        self.assertEqual(self.live.checked, [("totals", pinned["candidate_sha"])])
+        proof, = self.proofs(run_id)
+        approved = [check["name"] for check in self.live.verify_checks if "totals" in check["task_keys"]]
+        self.assertEqual([check["name"] for check in proof["candidate"]], approved)
+        self.assertEqual(proof["base"], [])
+        self.assertTrue(proof["base_controls_deferred"])
+
     def test_one_verifier_overlaps_another_chat_build_and_reserves_replay(self):
         self.start()
         first, = self.send(demo.TASKS[0])

@@ -18,6 +18,13 @@ MAX_PATHS = 16
 ALL_PATHS = ["."]
 
 
+class EditScopeError(ValueError):
+    def __init__(self, paths):
+        self.paths = paths
+        excerpt = ", ".join(ascii(name) for name in paths[:4])
+        super().__init__(f"Changes outside approved edit paths: {excerpt}")
+
+
 def path_key(path):
     return unicodedata.normalize("NFC", path).casefold()
 
@@ -119,14 +126,21 @@ def run_status(run, paths, writers):
 def check_changes(work, base, paths, candidate=None, *, evidence_paths=()):
     if not paths or paths == ALL_PATHS:
         return
+    outside = outside_paths(changed_paths(work, base, candidate), paths, evidence_paths)
+    if outside:
+        raise EditScopeError(outside)
+
+
+def changed_paths(work, base, candidate=None):
     revisions = [base, candidate] if candidate else ["--cached", base]
     names, truncated = git_prefix(work, "diff", "--name-only", "--no-renames", "-z",
                                   *revisions, "--", byte_limit=1_000_000)
     if truncated or (names and not names.endswith(b"\x00")):
         raise ValueError("Factory could not check every changed path against the approved edit scope")
-    allowed = [path_key(path) for path in paths]
-    outside = [name for name in names.decode(errors="surrogateescape").split("\x00")[:-1]
+    return names.decode(errors="surrogateescape").split("\x00")[:-1]
+
+
+def outside_paths(names, paths, evidence_paths=()):
+    allowed = [path_key(path) for path in (paths or ALL_PATHS)]
+    return [name for name in names
                if name not in evidence_paths and not any(contains(parent, path_key(name)) for parent in allowed)]
-    if outside:
-        excerpt = ", ".join(ascii(name) for name in outside[:4])
-        raise ValueError(f"Changes outside approved edit paths: {excerpt}")

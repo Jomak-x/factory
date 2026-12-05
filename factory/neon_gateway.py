@@ -121,7 +121,7 @@ def create_gateway(budget, token, *, transport=None):
                     if line.startswith("data:"):
                         data = line[5:].strip()
                         if data == "[DONE]":
-                            budget.settle(scope, charge, model, maximum, usage)
+                            budget.settle(scope, charge, model, maximum, usage, lease_key=match[1])
                             yield "data: [DONE]\n\n"
                             return
                         try:

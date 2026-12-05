@@ -159,7 +159,12 @@ class RequiredCILifecycleTests(TestCase):
         live = FactoryLive.__new__(FactoryLive)
         live.repository, live.base_branch, live.remote = self.forge.repository, "main", str(bare)
         live.github, live.omnigent, live.protected, live.config = self.forge, None, [".github"], {}
-        live.required_ci_checks, live.verify_checks, live.verifier_image = [RULE], [{"name": "local", "command": ["test"]}], "fixture"
+        live.required_ci_checks, live.verifier_image = [RULE], "fixture"
+        live.verify_checks = [{
+            "name": "local",
+            "command": [sys.executable, "-I", "-c", "import runpy; assert runpy.run_path('orders.py')['total'](None) == 0"],
+            "base_failure_contains": "TypeError",
+        }]
         live.prepare = lambda: self.base
         self.build_prompts = []
 
@@ -175,11 +180,13 @@ class RequiredCILifecycleTests(TestCase):
             write_fixture_evidence(work, prompt)
             return {}
 
-        def verify(work, task, cancel):
-            command = [sys.executable, "-I", "-c", "import runpy; assert runpy.run_path('orders.py')['total'](None) == 0"]
-            code, output = execute(command, cwd=work, interrupted=cancel)
-            return [{"name": "local", "command": command, "code": code, "output": output,
-                     "expected_base_failure": "TypeError"}]
+        def verify(work, task, cancel, *, check_names=None):
+            receipts = []
+            for check in live.verifier_checks_for(task, check_names):
+                code, output = execute(check["command"], cwd=work, interrupted=cancel)
+                receipts.append({"name": check["name"], "command": check["command"], "code": code, "output": output,
+                                 "expected_base_failure": check.get("base_failure_contains")})
+            return receipts
 
         live.build = build
         live.verify = verify
@@ -219,6 +226,12 @@ class RequiredCILifecycleTests(TestCase):
 
     def fail_ci(self):
         self.forge.report = lambda commit: [check_run(commit, conclusion="failure")]
+
+    def use_demo_checks(self):
+        self.live.verify_checks = [
+            {"name": name, "command": [sys.executable, "-c", command], "task_keys": [key]}
+            for key, checks in demo.CHECKS.items() for name, command in checks
+        ]
 
     def test_first_draft_proof_refreshes_during_another_projects_build(self):
         self.approve()
@@ -515,7 +528,7 @@ class RequiredCILifecycleTests(TestCase):
         self.configure_independent_subscriptions(pin_roles=True)
         self.controller.accounts.validate_profile_routing(profiles)
         self.addCleanup(self.controller.close_verification)
-        self.live.verify = self.controller.demo_checks
+        self.use_demo_checks()
         self.forge.report = lambda commit: [check_run(commit, status="queued", conclusion=None)]
         entered = {key: threading.Event() for key in choices}
         release_builds = threading.Event()
@@ -619,7 +632,7 @@ class RequiredCILifecycleTests(TestCase):
         git(self.controller.repo, "checkout", "--detach", self.base)
         self.live.repo_path = self.controller.repo
         self.live.prepare = FactoryLive.prepare.__get__(self.live)
-        self.live.verify = self.controller.demo_checks
+        self.use_demo_checks()
 
         def build(work, task, prompt, *args, **kwargs):
             demo.apply_patch(work, task["key"], 99)
@@ -999,7 +1012,7 @@ class RequiredCILifecycleTests(TestCase):
         events = self.controller.detail(original["id"])["events"]
         self.assertEqual([e["data"]["model"] for e in events if e["kind"] == "account_route"],
                          ["test-builder", "test-reviewer", "test-builder", "test-reviewer"])
-        self.assertEqual(json.loads(self.build_prompts[1])["feedback"], [])
+        self.assertEqual(json.loads(self.build_prompts[1].rsplit("\n\n", 1)[-1])["feedback"], [])
         self.assertNotIn("stale-feedback", self.live.critique.call_args.args[2])
 
     def test_missing_pending_infra_and_neutral_withhold_handback(self):

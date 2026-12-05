@@ -1,5 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
+from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import time
 import unittest
@@ -7,7 +10,7 @@ import unittest
 from fastapi.testclient import TestClient
 import httpx
 
-from factory.neon_budget import BudgetDenied, NeonBudget
+from factory.neon_budget import BudgetDenied, Lease, NeonBudget
 from factory.neon_gateway import create_gateway
 
 
@@ -71,6 +74,55 @@ class NeonGatewayTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertIn("data: [DONE]", response.text)
                 self.assertTrue(self.budget.used(lease))
+                self.assertEqual(self.budget.lease_usage(lease), {
+                    "model_requests": 1, "usage_reports": 1, "input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
+                })
                 self.assertEqual(self.budget.remaining("plan:1", 1), 9380)
             self.assertEqual(client.post(path, json=payload, headers=headers).status_code, 429)
             self.assertEqual(len(calls), 1)
+
+    def test_worker_usage_groups_parent_and_delegates_without_counting_another_lease(self):
+        reports = [
+            {"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": {"cached_tokens": 15}},
+            {"prompt_tokens": 30, "completion_tokens": 12, "prompt_tokens_details": {"cached_tokens": 4}},
+            None,
+            {"prompt_tokens": 70, "completion_tokens": 2},
+        ]
+
+        def upstream(_request):
+            report = reports.pop(0)
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                content=f'data: {json.dumps({"usage": report})}\n\ndata: [DONE]\n\n')
+
+        with TestClient(create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))) as client:
+            payload = {"model": "fixture", "stream": True, "max_tokens": 128,
+                       "messages": [{"role": "user", "content": "A test request"}]}
+            with self.budget.lease("plan:1", "neon/fixture", 10, time.time() + 30) as first, (
+                self.budget.lease("plan:1", "neon/fixture", 10, time.time() + 30)
+            ) as second:
+                for lease in (first, first, first, second):
+                    response = client.post("/v1/chat/completions", json=payload,
+                                           headers={"Authorization": f"Bearer {lease.key}"})
+                    self.assertEqual(response.status_code, 200)
+                self.assertEqual(self.budget.lease_usage(first), {
+                    "model_requests": 3, "usage_reports": 2, "input_tokens": 130, "output_tokens": 32,
+                    "total_tokens": 162, "cached_input_tokens": 19,
+                })
+                self.assertEqual(self.budget.lease_usage(second), {
+                    "model_requests": 1, "usage_reports": 1, "input_tokens": 70, "output_tokens": 2, "total_tokens": 72,
+                })
+                charge_for_missing_usage = self.budget.config.models["fixture"].price(1024, 128)
+                self.assertEqual(self.budget.remaining("plan:1", 10), 100_000 - (1234 + charge_for_missing_usage))
+
+    def test_migrates_live_lease_without_inventing_historical_usage(self):
+        with TemporaryDirectory() as root:
+            lease = Lease("fixture", CONFIG["worker_origin"], "fixture-key", 1024, 128)
+            with sqlite3.connect(Path(root) / self.budget.path.name) as db:
+                db.execute("""CREATE TABLE leases (
+                    token TEXT PRIMARY KEY, scope TEXT, model TEXT, expires REAL, config_digest TEXT,
+                    requests INTEGER DEFAULT 0)""")
+                db.execute("INSERT INTO leases VALUES (?,?,?,?,?,?)",
+                           (sha256(lease.key.encode()).hexdigest(), "plan:1", lease.model, time.time() + 30,
+                            self.budget.config_digest, 2))
+            migrated = NeonBudget(root, CONFIG)
+            self.assertEqual(migrated.lease_usage(lease), {"model_requests": 2, "usage_reports": 0})

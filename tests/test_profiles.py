@@ -237,7 +237,7 @@ class TrustedProfileTest(TestCase):
         self.chat.action("send", project["id"], project["revision"])
         self.assertEqual(self.chat.state()["projects"][0]["approved_profile"], expected)
 
-    def test_selected_checks_verify_both_commits_and_repeat_for_review_and_replay(self):
+    def test_selected_checks_verify_the_candidate_and_confirm_expected_base_failure(self):
         self.chat.stage({**self.plan(), "max_rounds": 1})
         staged = self.chat.state()["projects"][0]
         snapshot = staged["chat_snapshot"]
@@ -277,26 +277,30 @@ class TrustedProfileTest(TestCase):
         details = self.service.detail(run["id"])
         verifications = [e["data"] for e in details["events"] if e["kind"] == "verification"]
         self.assertEqual([receipt["passed"] for receipt in verifications], [False, True])
-        self.assertEqual(verifications[0]["base"][0]["output"], lint_output)
+        self.assertEqual([(check["name"], check["output"]) for check in verifications[0]["base"]],
+                         [("Regression", "missing totals")])
         self.assertEqual(verifications[0]["candidate"][0]["output"], lint_output)
         challenge = next(e["data"] for e in details["events"] if e["kind"] == "challenge")
         self.assertEqual(challenge["reproduction"]["name"], "Regression")
         self.assertEqual(challenge["reproduction"]["output"], failure_output)
         reviewer = json.loads(self.live.critique.call_args_list[0].args[2].split("\n\n")[-1])
-        self.assertEqual(reviewer["shared_check_outputs"], [lint_output])
-        self.assertEqual(reviewer["base"][0]["output"], {"index": 0})
-        self.assertEqual(reviewer["candidate"][0]["output"], {"index": 0})
+        self.assertEqual(reviewer["base"][0]["output"], "missing totals")
+        self.assertEqual(reviewer["candidate"][0]["output"], lint_output)
         self.assertEqual(reviewer["candidate"][1]["output"], failure_output)
         repair = json.loads(self.live.build.call_args_list[1].args[2].split("\n\n")[-1])
-        self.assertEqual(repair["shared_check_outputs"], [lint_output, failure_output])
-        self.assertEqual(repair["feedback"][0]["candidate"][1]["output"], {"index": 1})
-        self.assertEqual(repair["feedback"][1]["reproduction"]["output"], {"index": 1})
+        self.assertEqual(repair["shared_check_outputs"], [failure_output])
+        self.assertEqual(repair["feedback"][0]["candidate"][1]["output"], {"index": 0})
+        self.assertEqual(repair["feedback"][1]["reproduction"]["output"], {"index": 0})
         check_pair = [("/trusted/lint", []), ("/trusted/regression", ["--orders"])]
-        full_checks = [(version, path, args) for version in [0, 1, 0, 2] for path, args in check_pair]
-        self.assertEqual(invocations, full_checks[:4] + [(1, *check_pair[1])] + full_checks[4:])
+        self.assertEqual(invocations, [
+            (0, *check_pair[1]), (1, *check_pair[0]), (1, *check_pair[1]), (1, *check_pair[1]),
+            (0, *check_pair[1]), (2, *check_pair[0]), (2, *check_pair[1]),
+        ])
         invocations.clear()
         replay = self.service.replay(run["id"])
         self.assertEqual(replay["provenance"]["checks_sha256"], snapshot["checks_sha256"])
+        self.assertEqual(replay["control"]["status"], "passed")
+        self.assertEqual([check["name"] for check in replay["control"]["checks"]], ["Lint"])
         self.assertEqual(invocations, [(version, path, args) for version in [1, 2, 0] for path, args in check_pair])
 
     def test_reproduction_rejects_check_drift_before_starting_a_container(self):

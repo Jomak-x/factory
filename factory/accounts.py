@@ -180,6 +180,8 @@ def reported_usage(usage):
         "input_tokens": ("input_tokens", "inputTokens"),
         "output_tokens": ("output_tokens", "outputTokens"),
         "total_tokens": ("total_tokens", "totalTokens"),
+        "cached_input_tokens": ("cached_input_tokens", "cachedInputTokens", "cached_read_tokens"),
+        "reasoning_output_tokens": ("reasoning_output_tokens", "reasoningOutputTokens", "thought_tokens"),
     }
     result = {}
     for key, aliases in keys.items():
@@ -551,7 +553,8 @@ class AccountRoutes:
         account = self.bind(route.id, run_id=run_id, require_recovered=True)
         return replace(account, model=choice["model"])
 
-    def bind_smart_role(self, receipt, role, task, *, pinned=None, builder_route=None, repair_exclude=None, **scope):
+    def bind_smart_role(self, receipt, role, task, *, pinned=None, builder_route=None, builder_model=None,
+                        repair_exclude=None, **scope):
         complex_work = bool(COMPLEX_WORK.search(f"{task['title']} {task.get('description', '')}"))
         tier = "complex" if complex_work or role == "repair" else "routine"
         tiers = receipt["model_tiers"]
@@ -570,7 +573,12 @@ class AccountRoutes:
             shared_account = builder is not None and (route.id == builder.id or (
                 route.broker_identity is not None and route.broker_identity == builder.broker_identity
             ))
-            return fit, paid, shared_account, price
+            # Prefer an independent model when the operator rated both models
+            # for this workload. A budget alone is not a capability rating.
+            same_rated_model = builder_model is not None and tiers.get(builder_model) == tier and (
+                choice["model"] == builder_model
+            )
+            return fit, same_rated_model, paid, shared_account, price
 
         if pinned:
             if pinned not in candidates:

@@ -21,7 +21,7 @@ EVENT_FIELDS = (
     "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "role", "model", "route_pinned", "resume",
     "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage", "research",
     "previous_paths", "kept_paths",
-    "helper_kind", "workload",
+    "helper_kind", "workload", "provider", "model_tier", "activity", "skills", "duration_ms",
 )
 ACCOUNT_FIELDS = (
     "id", "label", "kind", "provider", "status", "limit_status", "observed_at", "resets_at",
@@ -39,7 +39,7 @@ def pick(mapping, fields):
 
 
 def check_receipt(value):
-    return pick(value, ("name", "code", "worker")) if isinstance(value, dict) else None
+    return pick(value, ("name", "code", "worker", "duration_ms")) if isinstance(value, dict) else None
 
 
 def account_receipt(snapshot):
@@ -296,7 +296,7 @@ class ChatFactory:
         if action == "delete_draft":
             return self.svc.delete_chat_draft(self.chat_id, project_id, revision)
         project = self.project(project_id, run_id)
-        if action in {"queue", "send", "publish_as_user", "approve_merge"}:
+        if action in {"queue", "send", "publish_as_user", "approve_merge", "retry_claim"}:
             bound_scope = project.get("policy_scope") or ""
             if self.policy_scope != bound_scope:
                 if bound_scope.startswith("native:"):
@@ -324,6 +324,8 @@ class ChatFactory:
             self.svc.approve_user_publication(self.chat_id, project_id, run_id, options["candidate_sha"])
         elif action == "release":
             self.svc.run_action(run_id, action, attempt=options["attempt"])
+        elif action == "retry_claim":
+            self.svc.run_action(run_id, action, attempt=options["attempt"], candidate_sha=options["candidate_sha"])
         elif action == "approve_merge":
             self.svc.merge_with_policy(run_id, candidate=options["candidate_sha"], chat_id=self.chat_id)
         elif action in {"takeover", "sync", "reverify"}:
@@ -332,6 +334,8 @@ class ChatFactory:
     def run_receipt(self, db, row, project, writers):
         run = self.svc.run_with_duration(db, row)
         output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
+        if project["status"] == "active" and not run["worker_fence"] and self.svc.rejected_claim(db, run):
+            output["retry_claim"] = True
         checkpoint = self.account_checkpoint(db, run, project)
         if checkpoint:
             output["account_pause"] = checkpoint
@@ -345,7 +349,8 @@ class ChatFactory:
         ) OR idx IN (
             SELECT MAX(idx) FROM events WHERE run_id=? AND kind IN (
                 'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume',
-                'repository_narrowed',
+                'repository_narrowed', 'repository_expanded', 'repository_retained',
+                'verification_started', 'check_reproduction_started',
                 'budget_checkpoint', 'delivery_evidence'
             ) GROUP BY kind
         ) OR idx IN (

@@ -50,21 +50,43 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             await self.agent.prompt(self.session, self.text("Different instructions"))
         self.process.assert_not_called()
 
-        def complete(text, *, on_event):
+        def complete(text, *, on_event, on_usage):
             self.assertEqual(text, self.prompt)
-            on_event(SimpleNamespace(item_id="tool-1", kind="commandExecution",
+            on_usage({"input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4,
+                      "total_tokens": 11, "context_window": 20, "last_request_tokens": 8})
+            on_event(SimpleNamespace(item_id="tool-1", kind="commandExecution", action=None,
                                      event="completed", status="completed"))
+            on_event(SimpleNamespace(item_id="tool-2", kind="collabAgentToolCall", action="spawnAgent",
+                                     event="completed", status="completed", agents=("child-1",)))
+            on_event(SimpleNamespace(item_id="tool-3", kind="subAgentActivity", action="started",
+                                     event="completed", status="completed", agents=("child-1",)))
+            on_event(SimpleNamespace(item_id="tool-4", kind="subAgentActivity", action="started",
+                                     event="completed", status="completed", agents=("child-2",)))
             return CodexTurnResult("thread", "turn", '{"message":"done"}',
                                    dict(input_tokens=7, output_tokens=4, total_tokens=11), (),
                                    model="confirmed-model")
 
         self.client.turn.side_effect = complete
-        result = await self.agent.prompt(self.session, self.text(self.prompt))
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "omnigent_factory_extension.codex_split_acp.CONTROL", Path(temporary),
+        ):
+            result = await self.agent.prompt(self.session, self.text(self.prompt))
+            from omnigent_factory_extension.codex_split_pause import read_worker_activity
+
+            usage = read_worker_activity(Path(temporary), "d" * 32)
+            self.assertEqual(usage["cached_input_tokens"], 5)
+            self.assertEqual(usage["last_request_tokens"], 8)
+            self.assertEqual(usage["commands"], 1)
+            self.assertEqual(usage["subagents_started"], 2)
+            self.assertEqual(usage["tool_calls"], 2)
         self.assertEqual(result.usage.total_tokens, 11)
         self.assertEqual(self.client_factory.call_args.args[1], f"factory-{'d' * 32}")
         updates = [entry.args[1] for entry in self.connection.session_update.await_args_list]
         self.assertEqual([update.session_update for update in updates],
-                         ["tool_call", "tool_call_update", "agent_message_chunk", "config_option_update"])
+                         ["tool_call", "tool_call_update", "tool_call", "tool_call_update",
+                          "tool_call", "tool_call_update", "tool_call", "tool_call_update",
+                          "agent_message_chunk", "config_option_update"])
+        self.assertEqual(updates[2].title, "Start Codex subagent")
         self.assertEqual(updates[-2].content.text, '{"message":"done"}')
         model, = updates[-1].config_options
         self.assertEqual(model.current_value, "confirmed-model")
@@ -213,7 +235,9 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
                 await self.agent.prompt(self.session, self.text(self.prompt))
             self.assertEqual(
                 spawn.call_args.args[0],
-                [CODEX_BINARY, "-c", FILE_STORE_CONFIG, "app-server", "--listen", "stdio://"],
+                [CODEX_BINARY, "-c", "agents.max_concurrent_threads_per_session=5",
+                 "-c", "agents.max_depth=1", "-c", FILE_STORE_CONFIG,
+                 "app-server", "--listen", "stdio://"],
             )
             self.assertEqual(len(spawn.call_args.kwargs["pass_fds"]), 1)
             spawn.return_value.kill.assert_called_once()

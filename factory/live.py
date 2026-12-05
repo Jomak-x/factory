@@ -879,7 +879,7 @@ class FactoryLive:
         return [check["name"] for check in self.verifier_checks_for(task, check_names)
                 if check.get("base_failure_contains")]
 
-    def reproduce_check(self, workspace, task, interrupted, *, check_names, index, observed):
+    def reproduce_check(self, workspace, task, interrupted, *, check_names, index, observed, prepare_workspace=None):
         checks = self.verifier_checks_for(task, check_names)
         if not 0 <= index < len(checks):
             raise RuntimeError("Approved verifier check is missing at reproduction")
@@ -888,6 +888,8 @@ class FactoryLive:
             raise RuntimeError("Approved verifier check changed before reproduction")
         worker = observed.get("worker", "local")
         with self.verification_slot(task, check_names, preferred=worker):
+            if prepare_workspace is not None:
+                prepare_workspace()
             if worker == "oracle":
                 return self.run_verifier_check(workspace, check, interrupted, worker=worker)
             return self.run_verifier_check(workspace, check, interrupted)

@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
+from inspect import signature
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -2976,15 +2977,25 @@ class Controller:
                     raise Interrupted()
                 with TemporaryDirectory(dir=self.root) as scratch:
                     work = Path(scratch) / "challenge"
-                    with self.git_guard:
-                        self.worktree(work, run["candidate_sha"])
+
+                    def checkout():
+                        with self.git_guard:
+                            self.worktree(work, run["candidate_sha"])
+
                     cancel = lambda: self.interrupted(run)
                     reproduce = getattr(self.live, "reproduce_check", None)
+                    options = {}
+                    # Older adapters expect a populated worktree on entry.
+                    if reproduce is not None and "prepare_workspace" in signature(reproduce).parameters:
+                        options["prepare_workspace"] = checkout
+                    else:
+                        checkout()
                     if reproduce is None:
                         repeat = self.verification_for(project["profile"])(work, task, cancel)[index]
                     else:
                         check_names = self.profiles.require(project["profile"])["checks"]
-                        repeat = reproduce(work, task, cancel, check_names=check_names, index=index, observed=observed)
+                        repeat = reproduce(work, task, cancel, check_names=check_names, index=index,
+                                           observed=observed, **options)
                 finding["reproduction"] = repeat
                 reproduced = (observed["code"] != 0 and repeat["code"] == observed["code"]
                               and check_identity(repeat) == check_identity(observed)

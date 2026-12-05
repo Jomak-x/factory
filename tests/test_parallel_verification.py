@@ -308,9 +308,14 @@ class ParallelVerificationTests(TestCase):
         self.live.delay_reproduction = True
         run_id, = self.send(demo.TASKS[0])
         before = self.advance(run_id, "review")
-        self.assertTrue(self.controller.step())
+        with patch.object(self.controller, "worktree", wraps=self.controller.worktree) as checkout:
+            self.assertTrue(self.controller.step())
+            waiting = self.row(run_id)
+            self.assertTrue(waiting["capacity_wait"])
+            with patch("factory.engine.time.time", return_value=waiting["retry_after"] + 1):
+                self.assertTrue(self.controller.step())
+            self.assertEqual([call.args[0].name for call in checkout.call_args_list], ["reviewer"])
         waiting = self.row(run_id)
-        self.assertTrue(waiting["capacity_wait"])
         self.assertEqual(self.live.reviews, [before["candidate_sha"]])
         self.assertEqual(self.live.published, [])
 
@@ -318,8 +323,13 @@ class ParallelVerificationTests(TestCase):
         self.controller = Controller(self.root, self.live)
         self.controller.chat_fixture_model = True
         self.live.available = 2000
-        with patch("factory.engine.time.time", return_value=waiting["retry_after"] + 1):
+        with patch("factory.engine.time.time", return_value=waiting["retry_after"] + 1), patch.object(
+            self.controller, "worktree", wraps=self.controller.worktree,
+        ) as checkout:
             self.assertTrue(self.controller.step())
+            checkout.assert_called_once()
+            self.assertEqual(checkout.call_args.args[0].name, "challenge")
+            self.assertEqual(checkout.call_args.args[1], before["candidate_sha"])
         self.assertEqual(self.live.reviews, [before["candidate_sha"]])
         self.assertEqual(self.row(run_id)["state"], "build")
         challenge, = [event["data"] for event in self.controller.run_record(run_id)["events"]

@@ -258,6 +258,16 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(self.current_run()["state"], "draft")
         self.assertNotEqual(self.current_run()["candidate_sha"], run["candidate_sha"])
 
+    def test_ui_scope_does_not_follow_checkout_symlinks(self):
+        with TemporaryDirectory() as root:
+            work, outside = Path(root) / "work", Path(root) / "outside"
+            work.mkdir()
+            (outside / "components").mkdir(parents=True)
+            (work / "frontend").symlink_to(outside, target_is_directory=True)
+            for path in ("frontend", "frontend/components", "frontend/proposed"):
+                with self.subTest(path=path):
+                    self.assertFalse(change_evidence.builder_scope_includes_ui(work, [path]))
+
     def test_mixed_changes_include_both_attachments_and_use_the_ui_reviewer_skill(self):
         reviewer, = [key for key, skill in self.client.get("/api/policies").json()["skills"].items()
                      if skill["name"] == "evidence-first"]
@@ -290,6 +300,8 @@ class PolicyTest(unittest.TestCase):
         self.assertIn(f"/blob/{run['candidate_sha']}/docs/factory-evidence/{run_id}/after.png?raw=true", body)
         self.assertIn("```mermaid\nsequenceDiagram", body)
         self.assertEqual(change_evidence.classify(["web/tests/order.tsx", "test_totals.py", "docs/setup.md"]), set())
+        self.assertEqual(change_evidence.classify(["frontend"], directories={"frontend"}), {"ui"})
+        self.assertEqual(change_evidence.classify(["web/tests", "."], directories={"web/tests", "."}), set())
 
         critique = Mock(return_value={"verdict": "accept", "finding": "Accepted in fixture."})
         self.service.live = SimpleNamespace(critique=critique)

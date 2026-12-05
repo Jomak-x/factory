@@ -112,6 +112,7 @@ class FactoryDockerLauncher(SandboxHostLauncher):
             "defaultProvider": "neon",
             "defaultModel": model,
             "enabledModels": [f"neon/{model}"],
+            **({"retry": {"enabled": False}} if grant.get("gateway_retries_429") is True else {}),
         }))
         env = ["--mount", f"type=bind,src={models},dst=/run/factory-pi-models.json,readonly",
                "--mount", f"type=bind,src={settings},dst=/run/factory-pi-settings.json,readonly",

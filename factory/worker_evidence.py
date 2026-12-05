@@ -7,6 +7,7 @@ import re
 
 
 MIN_SHARED_OUTPUT_LENGTH = 256
+REVIEW_PASS_OUTPUT_TAIL = 1200
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,119}")
 WORKER_ROLES = {"researcher", "builder", "helper", "repair", "reviewer"}
 PROVIDER_NAMES = {"codex": "Codex", "neon": "Neon", "paid": "the approved gateway"}
@@ -27,6 +28,35 @@ def checks_in_evidence(evidence):
         yield from record.get("candidate", [])
         if record.get("reproduction"):
             yield record["reproduction"]
+
+
+def shorten_check_output(check, marker=None):
+    output = check.get("output")
+    if not isinstance(output, str) or len(output) <= REVIEW_PASS_OUTPUT_TAIL:
+        return
+    start = len(output) - REVIEW_PASS_OUTPUT_TAIL
+    if marker and marker not in output[start:]:
+        context = min(300, max(0, REVIEW_PASS_OUTPUT_TAIL - len(marker)))
+        start = max(0, output.rfind(marker) - context)
+    check["output"] = output[start:start + REVIEW_PASS_OUTPUT_TAIL]
+    check["output_truncated"] = True
+
+
+def review_evidence(evidence):
+    """Shorten confirmed checks in the reviewer prompt while retaining failures."""
+    compact = deepcopy(evidence)
+    base = compact.get("base", [])
+    for check in checks_in_evidence(compact):
+        if check.get("code") == 0 and not (check.get("expected_base_failure") and check in base):
+            shorten_check_output(check)
+    if not compact.get("missing_regressions"):
+        for check in base:
+            output, marker = check.get("output"), check.get("expected_base_failure")
+            process_code = check.get("process_exit_code", check.get("code"))
+            if (type(process_code) is int and process_code != 0
+                    and isinstance(output, str) and isinstance(marker, str) and marker and marker in output):
+                shorten_check_output(check, marker)
+    return compact
 
 
 def render_shared_outputs(evidence, occurrences, sections, guide=""):

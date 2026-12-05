@@ -1,6 +1,7 @@
 """Collect the delivery evidence attached to an exact candidate."""
 from pathlib import PurePosixPath
 import re
+import stat
 import struct
 from urllib.parse import quote
 
@@ -16,20 +17,45 @@ SCRIPT_SUFFIXES = {".cjs", ".js", ".mjs", ".ts"}
 MERMAID = re.compile(r"^(?:(?:flowchart|graph)\s+(?:TD|TB|BT|RL|LR)\b|sequenceDiagram\b|classDiagram\b|stateDiagram-v2\b|erDiagram\b)")
 
 
-def classify(paths):
+def classify(paths, *, directories=()):
     kinds = set()
     for path in paths:
         file = PurePosixPath(path.lower())
-        folders = set(file.parts[:-1])
+        is_directory = path in directories
+        folders = set(file.parts if is_directory else file.parts[:-1])
         if (folders & SKIP_DIRS or file.name.startswith("test_") or file.stem.endswith((".spec", ".test"))
                 or file.name.endswith("_test.go") or file.name.endswith(".d.ts")):
             continue
         if (path == NATIVE_UI_PATCH or file.suffix in UI_SUFFIXES
-                or (file.suffix in SCRIPT_SUFFIXES and folders & UI_DIRS and not folders & SERVER_DIRS)):
+                or ((is_directory or file.suffix in SCRIPT_SUFFIXES) and folders & UI_DIRS and not folders & SERVER_DIRS)):
             kinds.add("ui")
         elif file.suffix in SERVER_SUFFIXES or (file.suffix in SCRIPT_SUFFIXES and folders & SERVER_DIRS):
             kinds.add("backend")
     return kinds
+
+
+def builder_scope_includes_ui(work, paths):
+    if "ui" in classify(paths):
+        return True
+    for path in paths:
+        if "ui" not in classify([path], directories={path}):
+            continue
+        relative = PurePosixPath(path)
+        target = work
+        try:
+            for part in relative.parts:
+                target = target / part
+                if not stat.S_ISDIR(target.lstat().st_mode):
+                    break
+            else:
+                return True
+        except FileNotFoundError:
+            # A new directory can be approved before it exists in the checkout.
+            if not relative.suffix:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def attachment_paths(run_id):

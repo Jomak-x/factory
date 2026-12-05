@@ -40,13 +40,18 @@ def builder_scope_includes_ui(work, paths):
     for path in paths:
         if "ui" not in classify([path], directories={path}):
             continue
-        target = work / path
+        relative = PurePosixPath(path)
+        target = work
         try:
-            if stat.S_ISDIR(target.stat().st_mode):
+            for part in relative.parts:
+                target = target / part
+                if not stat.S_ISDIR(target.lstat().st_mode):
+                    break
+            else:
                 return True
         except FileNotFoundError:
             # A new directory can be approved before it exists in the checkout.
-            if not target.suffix:
+            if not relative.suffix:
                 return True
         except OSError:
             continue

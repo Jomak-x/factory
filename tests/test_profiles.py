@@ -293,16 +293,16 @@ class TrustedProfileTest(TestCase):
 
                 self.live.build = Mock(side_effect=build)
                 self.assertTrue(self.service.step())
-                original_stat = Path.stat
+                original_lstat = Path.lstat
                 denied = []
 
-                def check_stat(path, *args, **kwargs):
-                    if path.parts[-2:] == ("web", "probe"):
+                def check_lstat(path):
+                    if path.parts[-2:] == ("builder", "web"):
                         denied.append(path)
                         raise PermissionError("fixture cannot inspect UI path")
-                    return original_stat(path, *args, **kwargs)
+                    return original_lstat(path)
 
-                with patch.object(Path, "stat", check_stat):
+                with patch.object(Path, "lstat", check_lstat):
                     self.assertTrue(self.service.step())
                 self.assertEqual(bool(denied), paths == ["web/probe"] and not legacy)
                 self.live.build.assert_called_once()

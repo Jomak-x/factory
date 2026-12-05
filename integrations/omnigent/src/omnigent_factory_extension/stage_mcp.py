@@ -22,6 +22,7 @@ class Task(BaseModel):
     title: Annotated[str, Field(min_length=1, max_length=100)]
     description: Annotated[str, Field(min_length=1, max_length=4_000)]
     depends: list[str] = Field(default_factory=list, max_length=12)
+    write_paths: list[str] | None = Field(None, max_length=16, description="Repository files and directories the task will edit")
 
 
 class StagedPlan(BaseModel):
@@ -129,7 +130,7 @@ def stage_factory_plan(
     if source_session:
         payload["source_session"] = source_session
     if tasks is not None:
-        payload["tasks"] = [task.model_dump() for task in tasks]
+        payload["tasks"] = [task.model_dump(exclude_none=True) for task in tasks]
     return _stage(payload)
 
 

@@ -212,7 +212,7 @@ class OperationsTest(unittest.TestCase):
         self.controller.reverify_takeover(run_id)
         final = self.current()
         self.assertEqual(final["state"], "verify")
-        self.assertIsNone(self.controller.state()["repository_writer"])
+        self.assertEqual(self.controller.state()["repository_writers"], [])
         reviewed = git(self.controller.repo, "show", f"{final['candidate_sha']}:orders.py")
         self.assertIn("Managed attempt 1", reviewed)
         self.assertIn("Operator review", reviewed)

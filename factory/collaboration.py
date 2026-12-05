@@ -249,7 +249,7 @@ class Collaboration:
                 return
             raise Conflict("Another actor holds this task")
         if role == "builder" and not row["managed"] and self.controller.repository_write_reservations:
-            if self.controller.worker_fenced(db) or self.controller.repository_writer(db, now=now):
+            if self.controller.worker_fenced(db) or self.controller.repository_writers(db, now=now):
                 raise Conflict("Another task holds the repository for editing")
         fence = row["fence"] + 1
         db.execute(

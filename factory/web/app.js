@@ -141,7 +141,10 @@ function profileFor(id) {
 
 function taskPosition(project, task) {
   if (!task.run) return {status: "planned"};
-  if (task.run.repository_wait) return {status: "blocked", reason: "Waiting for repository"};
+  if (task.run.repository_wait) {
+    const paths = task.run.repository_blocked_paths?.filter(path => path !== ".");
+    return {status: "blocked", reason: paths?.length ? "Waiting for " + paths.join(", ") : "Waiting for editing access"};
+  }
   if (task.run.state !== "queued") return {status: task.run.state};
   const parents = task.depends.map(key => project.tasks.find(item => item.key === key)).filter(Boolean);
   const pending = parents.filter(parent => parent.run?.state !== "merged");
@@ -525,6 +528,7 @@ function taskFields(task = {}, removable = true) {
     ${removable ? button("Remove", "remove-task", "", "quiet", true) : ""}</div>
     <label>Title<input name="task-title" maxlength="160" value="${esc(task.title)}" placeholder="Handle empty order totals"></label>
     <label>Description<textarea name="task-description" maxlength="2000" placeholder="Include an expected behavior or acceptance check.">${esc(task.description)}</textarea></label>
+    <label>Files and folders to edit<textarea name="task-write-paths" maxlength="6500" placeholder="One repository path per line">${esc(task.write_paths?.join("\n"))}</textarea></label>
     <label>Dependency keys<input name="task-depends" placeholder="totals, names" value="${esc(task.depends?.join(", "))}"></label>
   </fieldset>`;
 }
@@ -807,7 +811,8 @@ function formTasks(form) {
     const depends = get("task-depends").split(",").map(key => key.trim()).filter(Boolean);
     if (!key || !title || !description) throw new Error("Each task needs a key, title, and description.");
     if (!/^[a-z][a-z0-9-]{0,31}$/.test(key)) throw new Error("A task key starts with a lowercase letter and uses up to 32 lowercase letters, digits, or hyphens.");
-    return {key, title, description, depends};
+    const write_paths = get("task-write-paths").split("\n").map(path => path.trim()).filter(Boolean);
+    return {key, title, description, depends, ...(write_paths.length ? {write_paths} : {})};
   });
 }
 

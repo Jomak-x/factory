@@ -1,60 +1,116 @@
-"""Exclusive write ownership for the controller's one configured repository."""
+"""Track editable paths for the controller's configured repository."""
+import json
 import time
+import unicodedata
+
+from .gitops import git_prefix
 
 
 SCHEMA = """
-    CREATE TABLE IF NOT EXISTS repository_writer (
-        slot INTEGER PRIMARY KEY CHECK(slot = 1),
-        run_id TEXT NOT NULL REFERENCES runs(id),
+    CREATE TABLE IF NOT EXISTS repository_reservations (
+        run_id TEXT PRIMARY KEY REFERENCES runs(id),
         attempt INTEGER NOT NULL,
-        kind TEXT NOT NULL CHECK(kind IN ('builder', 'takeover'))
+        kind TEXT NOT NULL CHECK(kind IN ('builder', 'takeover')),
+        paths TEXT NOT NULL
     );
 """
+MAX_PATHS = 16
+ALL_PATHS = ["."]
 
 
-def current_writer(db, *, now=None):
-    writer = db.execute("SELECT run_id,attempt,kind FROM repository_writer WHERE slot=1").fetchone()
-    if writer:
-        return dict(writer)
-    # The collaboration board is optional for callers that only use the controller.
-    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='collaboration_tasks' AND type='table'").fetchone():
-        return None
-    manual = db.execute("""
-        SELECT 1 FROM collaboration_tasks task
-        WHERE task.role='builder' AND task.holder IS NOT NULL AND task.expires>?
-          AND NOT EXISTS (SELECT 1 FROM collaboration_links link WHERE link.task_id=task.id)
-        LIMIT 1
-    """, (time.time() if now is None else now,)).fetchone()
-    return {"kind": "board_claim", "run_id": None} if manual else None
+def path_key(path):
+    return unicodedata.normalize("NFC", path).casefold()
 
 
-def reserve(db, run, kind):
+def contains(parent, path):
+    return parent == "." or path == parent or path.startswith(parent + "/")
+
+
+def approved_paths(paths):
+    if paths is None or paths == []:
+        return []
+    if not isinstance(paths, list) or len(paths) > MAX_PATHS:
+        raise ValueError(f"Choose up to {MAX_PATHS} file or directory paths")
+    normalized = {}
+    for entry in paths:
+        if not isinstance(entry, str):
+            raise ValueError("Editable paths must be text")
+        path = entry.strip().rstrip("/")
+        if path == ".":
+            normalized["."] = "."
+            continue
+        if (len(path) > 400 or any(part.casefold() in {"", ".", "..", ".git"} for part in path.split("/"))
+                or any(char in "\\*?[]{}" or ord(char) < 32 for char in path)):
+            raise ValueError("Use literal repository-relative file or directory paths")
+        normalized.setdefault(path_key(path), path)
+    return [path for key, path in normalized.items()
+            if not any(other != key and contains(other, key) for other in normalized)]
+
+
+def current_writers(db, *, now=None):
+    writers = [{"run_id": row["run_id"], "attempt": row["attempt"], "kind": row["kind"],
+                "paths": json.loads(row["paths"])}
+               for row in db.execute("SELECT run_id,attempt,kind,paths FROM repository_reservations ORDER BY rowid")]
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='collaboration_tasks' AND type='table'").fetchone():
+        manual = db.execute("""
+            SELECT 1 FROM collaboration_tasks task
+            WHERE task.role='builder' AND task.holder IS NOT NULL AND task.expires>?
+              AND NOT EXISTS (SELECT 1 FROM collaboration_links link WHERE link.task_id=task.id)
+            LIMIT 1
+        """, (time.time() if now is None else now,)).fetchone()
+        if manual:
+            writers.append({"kind": "board_claim", "run_id": None, "paths": ALL_PATHS})
+    return writers
+
+
+def blocked_paths(paths, writers, run_id):
+    held = [path_key(path) for writer in writers if writer["run_id"] != run_id for path in writer["paths"]]
+    return [path for path in (paths or ALL_PATHS)
+            if any(contains(other, path_key(path)) or contains(path_key(path), other) for other in held)]
+
+
+def reserve(db, run, kind, paths):
     """The caller holds a SQLite write transaction through the check and insert."""
-    writer = current_writer(db)
-    if writer:
-        return (writer["run_id"] == run["id"] and writer.get("attempt") == run["attempt"]
-                and writer["kind"] == kind)
-    db.execute("INSERT INTO repository_writer(slot,run_id,attempt,kind) VALUES(1,?,?,?)",
-               (run["id"], run["attempt"], kind))
+    writers = current_writers(db)
+    existing = next((entry for entry in writers if entry["run_id"] == run["id"]), None)
+    if existing:
+        return existing["attempt"] == run["attempt"] and existing["kind"] == kind
+    if blocked_paths(paths, writers, run["id"]):
+        return False
+    db.execute("INSERT INTO repository_reservations(run_id,attempt,kind,paths) VALUES(?,?,?,?)",
+               (run["id"], run["attempt"], kind, json.dumps(paths or ALL_PATHS)))
     return True
 
 
 def release(db, run, kind):
-    return db.execute("DELETE FROM repository_writer WHERE run_id=? AND attempt=? AND kind=?",
+    return db.execute("DELETE FROM repository_reservations WHERE run_id=? AND attempt=? AND kind=?",
                       (run["id"], run["attempt"], kind)).rowcount == 1
 
 
-def needs_repository(run):
-    return run["state"] in {"queued", "build"} or (
-        run["state"] == "stopping" and run["stop_action"] == "takeover"
-    )
+def run_status(run, paths, writers):
+    result = {}
+    if paths:
+        result["write_paths"] = paths
+    if any(writer["run_id"] == run["id"] and writer["kind"] == "takeover" for writer in writers):
+        result["repository_reserved"] = True
+    if (run["state"] in {"queued", "build"} or
+            (run["state"] == "stopping" and run["stop_action"] == "takeover")):
+        if blocked := blocked_paths(paths, writers, run["id"]):
+            result.update(repository_wait=True, repository_blocked_paths=blocked)
+    return result
 
 
-def run_status(run, writer):
-    if not writer:
-        return {}
-    if writer["run_id"] != run["id"]:
-        return {"repository_wait": True} if needs_repository(run) else {}
-    if writer["kind"] == "takeover":
-        return {"repository_reserved": True}
-    return {}
+def check_changes(work, base, paths, candidate=None):
+    if not paths or paths == ALL_PATHS:
+        return
+    revisions = [base, candidate] if candidate else ["--cached", base]
+    names, truncated = git_prefix(work, "diff", "--name-only", "--no-renames", "-z",
+                                  *revisions, "--", byte_limit=1_000_000)
+    if truncated or (names and not names.endswith(b"\x00")):
+        raise ValueError("Factory could not check every changed path against the approved edit scope")
+    allowed = [path_key(path) for path in paths]
+    outside = [name for name in names.decode(errors="surrogateescape").split("\x00")[:-1]
+               if not any(contains(parent, path_key(name)) for parent in allowed)]
+    if outside:
+        excerpt = ", ".join(ascii(name) for name in outside[:4])
+        raise ValueError(f"Changes outside approved edit paths: {excerpt}")

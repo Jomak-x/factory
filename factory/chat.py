@@ -3,7 +3,7 @@ import time
 
 from . import repository_writes
 from .accounts import reported_usage
-from .engine import Conflict, deadline, decode
+from .engine import Conflict, deadline, decode, task_paths
 
 RUN_FIELDS = (
     "id", "task_key", "title", "state", "round", "base_sha", "candidate_sha", "base_branch",
@@ -224,9 +224,9 @@ class ChatFactory:
         elif action in {"takeover", "sync", "reverify"}:
             self.svc.run_action(run_id, action)
 
-    def run_receipt(self, db, row, project, writer=None):
+    def run_receipt(self, db, row, project, writers):
         run = self.svc.run_with_duration(db, row)
-        output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(run, writer)}
+        output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(run, task_paths(project, run), writers)}
         output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
         if run["pr"]:
             output["review_session_id"] = run["pr"].get("review_session_id")
@@ -258,13 +258,13 @@ class ChatFactory:
         now = time.time()
         with self.svc.connect() as db:
             db.execute("BEGIN")
-            writer = self.svc.repository_writer(db, now=now)
+            writers = self.svc.repository_writers(db, now=now)
             rows = db.execute("""SELECT * FROM projects WHERE source_session=?
                 ORDER BY rowid DESC""", (self.chat_id,))
             for row in rows:
                 project = decode(row, "tasks", "chat_snapshot", "routing", "model_accounts")
                 expires = deadline(project)
-                runs = {run["task_key"]: self.run_receipt(db, run, project, writer) for run in db.execute(
+                runs = {run["task_key"]: self.run_receipt(db, run, project, writers) for run in db.execute(
                     "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
                 project = {
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],

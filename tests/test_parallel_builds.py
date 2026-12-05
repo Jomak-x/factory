@@ -31,6 +31,7 @@ class BuildLive(OfflineLive):
         self.parallel_builds = enabled
         self.repository_write_reservations = reservations
         self.gates = {}
+        self.fixture_edits = {}
 
     def build(self, work, task, prompt, interrupted, *, account=None, on_session=None, **options):
         gate = self.gates.get(task["key"])
@@ -42,6 +43,12 @@ class BuildLive(OfflineLive):
                 raise RuntimeError("Fixture builder release did not arrive")
             if gate.error:
                 raise gate.error
+        if edit := self.fixture_edits.get(task["key"]):
+            path = work / edit
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("Fixture edit\n")
+            self.built.append(task["key"])
+            return {}
         return super().build(work, task, prompt, interrupted, **options)
 
 
@@ -96,8 +103,10 @@ class ParallelBuildTests(TestCase):
         self.controller.close_verification()
         self.controller.telemetry.close()
 
-    def approve(self, index, profile, source="shared-source-chat"):
+    def approve(self, index, profile, source="shared-source-chat", paths=None):
         tasks = [{**demo.TASKS[index], "depends": []}]
+        if paths:
+            tasks[0]["write_paths"] = paths
         project = self.controller.create(
             {"title": "Fixture plan", "goal": "Exercise the approved route", "mode": "pr",
              "profile": profile, "tasks": tasks},
@@ -110,9 +119,9 @@ class ParallelBuildTests(TestCase):
     def row(self, run_id):
         return self.controller.detail(run_id)["run"]
 
-    def started_side(self, *, error=None):
+    def started_side(self, *, error=None, paths=None):
         gate = self.live.gates["totals"] = BuilderGate(error)
-        first = self.approve(0, "primary")
+        first = self.approve(0, "primary", paths=paths)
         self.assertTrue(self.controller.step())  # Pin.
         dispatch = self.callers.submit(self.controller.step)
         self.assertTrue(gate.started.wait(3))
@@ -120,9 +129,9 @@ class ParallelBuildTests(TestCase):
         self.assertEqual(gate.route, "primary")
         return first, gate, self.controller.side_stage.future
 
-    def started_primary(self):
+    def started_primary(self, *, paths=None, source="shared-source-chat"):
         gate = self.live.gates["names"] = BuilderGate()
-        second = self.approve(1, "backup")
+        second = self.approve(1, "backup", source, paths)
         self.assertTrue(self.controller.step())  # Pin.
         dispatch = self.callers.submit(self.controller.step)
         self.assertTrue(gate.started.wait(3))
@@ -155,7 +164,8 @@ class ParallelBuildTests(TestCase):
         first, gate, future = self.started_side()
         second = self.approve(1, "backup", "another-source-chat")
         self.assertFalse(self.controller.step())
-        self.assertEqual(self.controller.state()["repository_writer"], {"kind": "builder", "run_id": first})
+        self.assertEqual(self.controller.state()["repository_writers"],
+                         [{"kind": "builder", "run_id": first, "paths": ["."]}])
         self.assertEqual(self.row(second)["state"], "queued")
         self.assertTrue(self.row(second)["repository_wait"])
         self.assertEqual(self.live.built, [])
@@ -170,6 +180,42 @@ class ParallelBuildTests(TestCase):
                 break
         self.assertEqual(self.live.built, ["totals", "names"])
 
+    def test_disjoint_paths_build_in_parallel_and_overlapping_paths_wait(self):
+        self.start(reservations=True)
+        self.live.fixture_edits = {"totals": "web/card.tsx", "names": "api/records.py"}
+        first, web_gate, web = self.started_side(paths=["web/"])
+        overlap = self.approve(2, "backup", "overlapping-chat", ["web/card.tsx"])
+        second, api_gate, api = self.started_primary(paths=["api"], source="backend-chat")
+        writers = self.controller.state()["repository_writers"]
+        self.assertEqual({writer["run_id"]: writer["paths"] for writer in writers},
+                         {first: ["web"], second: ["api"]})
+        self.assertEqual(self.row(overlap)["repository_blocked_paths"], ["web/card.tsx"])
+        self.assertNotIn("repository_wait", self.row(second))
+        api_gate.release.set()
+        self.assertTrue(api.result(timeout=3))
+        self.assertEqual(self.row(second)["state"], "verify")
+        self.assertTrue(self.row(overlap)["repository_wait"])
+        web_gate.release.set()
+        web.result(timeout=3)
+        self.assertEqual(self.row(first)["state"], "verify")
+        self.assertNotIn("repository_wait", self.row(overlap))
+        for run_id, path in ((first, "web/card.tsx"), (second, "api/records.py")):
+            run = self.row(run_id)
+            self.assertEqual(git(self.controller.repo, "diff", "--name-only", run["base_sha"],
+                                 run["candidate_sha"]), path)
+
+    def test_builder_cannot_submit_changes_outside_approved_paths(self):
+        self.start(reservations=True)
+        self.live.fixture_edits = {"totals": "api/outside.py"}
+        run_id, gate, future = self.started_side(paths=["web"])
+        gate.release.set()
+        future.result(timeout=3)
+        run = self.row(run_id)
+        self.assertEqual(run["state"], "needs_you")
+        self.assertIn("Changes outside approved edit paths", run["error"])
+        self.assertIsNone(run["candidate_sha"])
+        self.assertEqual(self.controller.state()["repository_writers"], [])
+
     def test_unconfirmed_cleanup_holds_the_reservation_until_recovery(self):
         self.start(reservations=True)
         first, gate, future = self.started_side(error=WorkerFenceError("Unconfirmed teardown"))
@@ -182,7 +228,7 @@ class ParallelBuildTests(TestCase):
         self.assertTrue(self.row(second)["repository_wait"])
         self.controller.recover_fences(("docker",))
         self.controller.recover_repository_writer()
-        self.assertIsNone(self.controller.state()["repository_writer"])
+        self.assertEqual(self.controller.state()["repository_writers"], [])
         self.assertTrue(self.controller.step())
 
     def test_shared_user_workspace_or_credentials_cannot_open_a_second_slot(self):

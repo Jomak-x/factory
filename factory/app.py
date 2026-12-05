@@ -41,6 +41,7 @@ class Task(BaseModel):
     title: Title
     description: Goal
     depends: list[Key] = Field(default_factory=list, max_length=12)
+    write_paths: list[str] | None = Field(None, max_length=16)
 
 
 class Plan(BaseModel):

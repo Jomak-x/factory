@@ -61,10 +61,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..988bbf3
+index 0000000..e8f4ee4
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1393 @@
+@@ -0,0 +1,1394 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -817,11 +817,12 @@ index 0000000..988bbf3
 +    const started = interaction.current;
 +    const { plan, projectId, revision, followUp, requestId } = editing;
 +    const tasks = plan.tasks?.length
-+      ? plan.tasks.map(({ key, title, description, depends }) => ({
++      ? plan.tasks.map(({ key, title, description, depends, write_paths }) => ({
 +          key,
 +          title,
 +          description,
 +          depends,
++          write_paths,
 +        }))
 +      : undefined;
 +    const normalized: PlanDraft = { ...plan, tasks };
@@ -1460,10 +1461,10 @@ index 0000000..988bbf3
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..ae3c74c
+index 0000000..26b0508
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,614 @@
+@@ -0,0 +1,617 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1539,7 +1540,10 @@ index 0000000..ae3c74c
 +}
 +
 +export function factoryRunLabel(run: FactoryRun, issue: DraftIssue) {
-+  if (run.repository_wait) return "Waiting for repository";
++  if (run.repository_wait) {
++    const paths = run.repository_blocked_paths?.filter((path) => path !== ".");
++    return paths?.length ? "Waiting for " + paths.join(", ") : "Waiting for editing access";
++  }
 +  return (run.state === "draft" && issue) || RUN_LABELS[run.state] || run.state.replaceAll("_", " ");
 +}
 +
@@ -3206,10 +3210,10 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..b52c0e1
+index 0000000..e2717cd
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,635 @@
+@@ -0,0 +1,687 @@
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -3264,11 +3268,12 @@ index 0000000..b52c0e1
 +    ...(project.model_accounts?.length
 +      ? { model_accounts: project.model_accounts }
 +      : { model_account: project.model_account ?? null }),
-+    tasks: project.tasks.map(({ key, title, description, depends }) => ({
++    tasks: project.tasks.map(({ key, title, description, depends, write_paths }) => ({
 +      key,
 +      title,
 +      description,
 +      depends,
++      write_paths,
 +      editorId: key,
 +    })),
 +  };
@@ -3370,6 +3375,29 @@ index 0000000..b52c0e1
 +        </dd>
 +      </div>
 +    </dl>
++  );
++}
++
++function EditPathsField({ paths, disabled, onChange }: {
++  paths?: string[];
++  disabled: boolean;
++  onChange: (paths: string[]) => void;
++}) {
++  return (
++    <label className="block space-y-1">
++      <span className="text-sm font-medium">Files and folders to edit</span>
++      <Textarea
++        rows={2}
++        maxLength={6500}
++        placeholder={"web/src/\nfactory/engine.py"}
++        defaultValue={paths?.join("\n")}
++        disabled={disabled}
++        onChange={(event) => onChange(event.target.value.split("\n").map((path) => path.trim()).filter(Boolean))}
++      />
++      <span className="text-sm text-muted-foreground">
++        One repository path per line. Leave blank to reserve the whole repository.
++      </span>
++    </label>
 +  );
 +}
 +
@@ -3622,6 +3650,24 @@ index 0000000..b52c0e1
 +        </label>
 +      )}
 +
++      {singlePullRequest && (
++        <EditPathsField
++          paths={singleTask?.write_paths}
++          disabled={disabled}
++          onChange={(write_paths) => {
++            if (singleTask) updateTask(singleTask.editorId, { write_paths });
++            else if (write_paths.length) update("tasks", [{
++              editorId: "implementation",
++              key: demo ? "totals" : "implementation",
++              title: plan.title,
++              description: plan.goal,
++              depends: [],
++              write_paths,
++            }]);
++          }}
++        />
++      )}
++
 +      {!singlePullRequest && (
 +        <TaskSection
 +          className="border-border border-t pt-3"
@@ -3677,6 +3723,11 @@ index 0000000..b52c0e1
 +                    onChange={(event) => updateTask(task.editorId, { key: event.target.value })}
 +                  />
 +                </label>
++                <EditPathsField
++                  paths={task.write_paths}
++                  disabled={disabled}
++                  onChange={(write_paths) => updateTask(task.editorId, { write_paths })}
++                />
 +                {demo && (
 +                  <p className="text-sm text-muted-foreground">
 +                    Fixture keys are totals, names, and tags.
@@ -3834,6 +3885,11 @@ index 0000000..b52c0e1
 +                    {task.title}
 +                  </summary>
 +                  <p className="mt-1 whitespace-pre-wrap break-words">{task.description}</p>
++                  {task.write_paths?.length ? (
++                    <p className="mt-1 break-words text-sm text-muted-foreground">
++                      Editing {task.write_paths.join(", ")}
++                    </p>
++                  ) : null}
 +                </details>
 +              ) : (
 +                task.title
@@ -4046,10 +4102,10 @@ index 0000000..28f4724
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..43588ec
+index 0000000..cdb482d
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,848 @@
+@@ -0,0 +1,857 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -4107,7 +4163,7 @@ index 0000000..43588ec
 +interface BoardData {
 +  backend: "demo" | "live";
 +  projects: Project[];
-+  repository_writer?: { run_id: string | null; kind: "builder" | "takeover" | "board_claim" } | null;
++  repository_writers?: { run_id: string | null; kind: "builder" | "takeover" | "board_claim"; paths: string[] }[];
 +  source_chats?: string[];
 +  source_chat_info?: Record<string, { title: string; project_id: string | null; project_name: string | null; orbit: boolean }>;
 +  denied?: string;
@@ -4437,8 +4493,7 @@ index 0000000..43588ec
 +  const runs = projects.flatMap((project) =>
 +    project.tasks.flatMap((task) => (task.run ? [{ project, task, run: task.run }] : [])),
 +  );
-+  const writer = snapshot.isError ? undefined : snapshot.data?.repository_writer;
-+  const writerRun = writer?.run_id && runs.find(({ run }) => run.id === writer.run_id);
++  const writers = snapshot.isError ? [] : snapshot.data?.repository_writers ?? [];
 +  function sourceTitle(source: string | undefined) {
 +    return source ? chatInfo?.[source]?.title?.trim() || recent.find((s) => s.id === source)?.title?.trim() : undefined;
 +  }
@@ -4569,16 +4624,26 @@ index 0000000..43588ec
 +          )}
 +        </header>
 +        {suspension && retryStatus}
-+        {writer && (
-+          <p className="text-sm text-muted-foreground">
-+            {writer.kind === "takeover" ? "Repository reserved for handback" : "Repository being edited"}
-+            {" · "}
-+            {writerRun ? (
-+              <Link className="underline" to={projectPath(writerRun.project, writerRun.run)}>
-+                {writerRun.project.title} · {writerRun.run.title}
-+              </Link>
-+            ) : "Board builder"}
-+          </p>
++        {writers.length > 0 && (
++          <section aria-label="Editing access" className="space-y-1 text-sm">
++            <h2 className="font-medium">Editing access</h2>
++            <ul className="space-y-1">
++              {writers.map((writer) => {
++                const entry = runs.find(({ run }) => run.id === writer.run_id);
++                return (
++                  <li key={writer.run_id ?? "board"} className="break-words text-muted-foreground">
++                    {entry ? (
++                      <Link className="underline" to={projectPath(entry.project, entry.run)}>
++                        {entry.project.title} · {entry.run.title}
++                      </Link>
++                    ) : "Board builder"}
++                    {" · "}{writer.kind === "takeover" ? "Handed back" : "Editing"}
++                    {" · "}{writer.paths.includes(".") ? "Whole repository" : writer.paths.join(", ")}
++                  </li>
++                );
++              })}
++            </ul>
++          </section>
 +        )}
 +        {board && !suspension && (
 +          <nav aria-label="Factory views" className="flex flex-wrap gap-1">
@@ -4900,10 +4965,10 @@ index 0000000..43588ec
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..dd92d92
+index 0000000..b6ba9e3
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,315 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -4912,6 +4977,7 @@ index 0000000..dd92d92
 +  title: string;
 +  description: string;
 +  depends: string[];
++  write_paths?: string[];
 +}
 +
 +export interface TaskIntake {
@@ -4989,7 +5055,9 @@ index 0000000..dd92d92
 +  candidate_sha?: string | null;
 +  error?: string | null;
 +  worker_fence?: string | null;
++  write_paths?: string[];
 +  repository_wait?: boolean;
++  repository_blocked_paths?: string[];
 +  repository_reserved?: boolean;
 +  session_url?: string | null;
 +  review_session_id?: string | null;
@@ -7185,10 +7253,10 @@ index 7dcfe9f..057c53e 100644
          runner_body["agent_revision"] = agent_revision
 diff --git a/omnigent/tools/factory_orbit.py b/omnigent/tools/factory_orbit.py
 new file mode 100644
-index 0000000..65a6c25
+index 0000000..35bb3e3
 --- /dev/null
 +++ b/omnigent/tools/factory_orbit.py
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,173 @@
 +"""Orbit's session-bound plan tool for Omnigent runners."""
 +
 +import json
@@ -7307,6 +7375,12 @@ index 0000000..65a6c25
 +                                    "title": {"type": "string"},
 +                                    "description": {"type": "string"},
 +                                    "depends": {"type": "array", "items": {"type": "string"}},
++                                    "write_paths": {
++                                        "type": "array",
++                                        "maxItems": 16,
++                                        "items": {"type": "string"},
++                                        "description": "Repository-relative files and directories this task will edit.",
++                                    },
 +                                },
 +                            },
 +                        },

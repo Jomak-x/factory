@@ -1762,6 +1762,27 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual((dispatched["attempt"], dispatched["candidate_sha"]),
                          (retried["attempt"], retried["candidate_sha"]))
 
+    def test_ci_repair_refusal_rolls_back_the_unused_route_on_interruption(self):
+        repair, runner, _ = self.stage_split_codex_repair(routed=True)
+        record = self.controller.event
+
+        def interrupt_refusal(db, run_id, kind, message, **data):
+            record(db, run_id, kind, message, **data)
+            if kind == "error":
+                raise SystemExit()
+
+        with patch.object(runner, "split_prompt_bytes", side_effect=ValueError("Prompt refused")), patch.object(
+            self.controller, "event", side_effect=interrupt_refusal,
+        ), self.assertRaises(SystemExit):
+            self.controller.step()
+
+        runner._build.assert_not_called()
+        current = self.run_row()
+        for field in ("state", "error", "repair_round", "repair_attempt"):
+            self.assertEqual(current[field], repair[field], field)
+        events = self.controller.detail(repair["id"])["events"]
+        self.assertFalse(any(event["kind"] in {"error", "ci_repair_dispatched"} for event in events))
+
     def test_ci_turning_green_during_setup_wins_over_an_oversize_repair_prompt(self):
         repair, runner, _ = self.stage_split_codex_repair(routed=True)
 

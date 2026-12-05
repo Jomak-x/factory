@@ -3571,21 +3571,25 @@ class Controller:
                 if preflight is not None:
                     try:
                         preflight()
-                    except ValueError:
-                        self.release_unused_ci_repair_allowance(run, project, admit)
-                        raise
+                    except ValueError as exc:
+                        self.refuse_ci_repair(run, project, admit, str(exc)[:1500])
+                        return None
                 return self.record_ci_repair_dispatch(run, project, admit)
 
-    def release_unused_ci_repair_allowance(self, run, project, reservation_id):
+    def refuse_ci_repair(self, run, project, reservation_id, error):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
-            if (current["pr"] != run["pr"] or self.stage_obsolete(db, run, current, project)
-                    or (current["repair_round"], current["repair_attempt"]) != (run["round"], run["attempt"])):
-                return
+            if current["pr"] != run["pr"] or self.stage_obsolete(db, run, current, project):
+                raise Interrupted()
             reservation = self.ci_repair_reservation(db, current, project)
-            if (reservation and reservation["reservation_only"] and reservation["idx"] == reservation_id
+            if reservation is None or not reservation["reservation_only"] or reservation["idx"] != reservation_id:
+                raise Interrupted()
+            if ((current["repair_round"], current["repair_attempt"]) == (run["round"], run["attempt"])
                     and self.last_ci_repair_dispatch(db, current, reservation_id) is None):
                 db.execute("UPDATE runs SET repair_round=NULL,repair_attempt=NULL WHERE id=?", (run["id"],))
+            db.execute("""UPDATE runs SET state='needs_you',error=?,infra_retries=0,retry_after=NULL,capacity_wait=0
+                WHERE id=?""", (error, run["id"]))
+            self.event(db, run["id"], "error", "Stage stopped for operator review")
 
     def apply_ci_repair_observation(self, run, project, receipt, reservation, dispatch_id, may_dispatch):
         if reservation is None:

@@ -32,6 +32,10 @@ class MissingNeonUsage(RuntimeError):
     """The completed Pi turn has no request recorded on its approved lease."""
 
 
+class MissingPiTerminalReceiptSupport(RuntimeError):
+    """The Omnigent host cannot attest completion of a paid Pi turn."""
+
+
 def endpoint(value, *, local=False):
     url = urlsplit(value)
     if (
@@ -514,6 +518,10 @@ class OmnigentRunner:
                 raise RuntimeError("This Omnigent server cannot choose an exact managed host ID")
             split = self.uses_split_codex(account)
             neon = self.uses_neon(account)
+            if neon and info.get("factory_pi_terminal_receipt_v1") is not True:
+                raise MissingPiTerminalReceiptSupport(
+                    "Upgrade the Omnigent host to support Factory's paid Pi completion receipts."
+                )
             agent_id = account.route.agent_id if account else self.agent_id
             if interrupted():
                 raise Interrupted()
@@ -789,7 +797,7 @@ class OmnigentRunner:
                                "account_busy": {"status": "busy"},
                                "quota": {"limit_status": "low"}, "quota_unknown": {"limit_status": "unknown"}}
                     pause = AccountPause(reason, {**account.snapshot, **changes[reason]})
-                elif isinstance(error, MissingNeonUsage):
+                elif isinstance(error, (MissingNeonUsage, MissingPiTerminalReceiptSupport)):
                     failure = error
                 elif isinstance(error, TimeoutError):
                     failure = RuntimeError(f"The {worker} exceeded its time budget.")

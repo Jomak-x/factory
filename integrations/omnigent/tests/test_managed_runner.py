@@ -289,6 +289,55 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(calls[-2:], [("GET", "/v1/sessions/conv_build/stream"),
                                       ("POST", "/v1/sessions/conv_build/events")])
 
+    def test_paid_pi_requires_exact_host_receipt_capability_before_admission(self):
+        for capability in ({}, {"factory_pi_terminal_receipt_v1": False},
+                           {"factory_pi_terminal_receipt_v1": 1}, {"factory_pi_terminal_receipt_v1": "true"}):
+            with self.subTest(capability=capability):
+                account = SimpleNamespace(route=SimpleNamespace(kind="paid", provider="neon", agent_id="pi"))
+                sessions = SimpleNamespace(create_from_agent_id=AsyncMock(), get=AsyncMock(), post_event=AsyncMock())
+                info = AsyncMock(return_value={"request_managed_sandbox_host_id": True, **capability})
+
+                @asynccontextmanager
+                async def client_factory(*_args, **_options):
+                    yield SimpleNamespace(info=info, sessions=sessions)
+
+                runner = OmnigentRunner(self.config, self.live, client_factory=client_factory)
+                with self.assertRaisesRegex(RuntimeError, "Upgrade the Omnigent host"):
+                    asyncio.run(runner.create_and_run(HOST, "Approved review", None, account, role="reviewer"))
+                info.assert_awaited_once_with()
+                sessions.create_from_agent_id.assert_not_awaited()
+                sessions.get.assert_not_awaited()
+                sessions.post_event.assert_not_awaited()
+
+    def test_paid_pi_admits_an_approved_profile_on_a_receipt_capable_host(self):
+        account = SimpleNamespace(model="neon/approved", route=SimpleNamespace(
+            kind="paid", provider="neon", agent_id="pi",
+        ))
+        sessions = SimpleNamespace(
+            create_from_agent_id=AsyncMock(return_value=SimpleNamespace(id="conv_pi")),
+            get=AsyncMock(return_value=SimpleNamespace(
+                status="idle", sandbox_status=None, host_id=HOST, runner_id="runner_pi", agent_id="pi",
+            )),
+        )
+        info = AsyncMock(return_value={"request_managed_sandbox_host_id": True, "factory_pi_terminal_receipt_v1": True})
+
+        @asynccontextmanager
+        async def client_factory(*_args, **_options):
+            yield SimpleNamespace(info=info, sessions=sessions)
+
+        runner = OmnigentRunner(self.config, self.live, client_factory=client_factory)
+        with (
+            patch.object(runner.control, "state", return_value={"state": "running", "neon": {"model": "approved"}}),
+            patch.object(runner, "session_agent", return_value={"id": "pi", "harness": "pi-native"}),
+            patch.object(runner, "complete_turn", return_value={"reply": {"verdict": "accept"}, "usage": {}}),
+        ):
+            result = asyncio.run(runner.create_and_run(HOST, "Approved review", None, account, role="reviewer"))
+        info.assert_awaited_once_with()
+        sessions.create_from_agent_id.assert_awaited_once_with(
+            "pi", title="Factory reviewer", host_id=HOST, host_type="managed", sandbox_provider="factorydocker",
+        )
+        self.assertEqual(result["reply"], {"verdict": "accept"})
+
     def test_live_runner_rejects_the_local_codex_fixture_provider(self):
         config = {**self.config, "split_codex": True}
         with self.assertRaisesRegex(ValueError, "credential-free fixture"):

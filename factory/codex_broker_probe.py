@@ -21,12 +21,15 @@ class BrokerRoute:
     image: str
     network: str
     egress_proxy: str
+    allow_prepaid_credits: bool = False
 
     @classmethod
     def from_config(cls, config):
-        if (not isinstance(config, dict)
-                or set(config) != {"credential_directory", "image", "network", "egress_proxy", "overage_disabled"}
-                or config.get("overage_disabled") is not True):
+        required = {"credential_directory", "image", "network", "egress_proxy", "overage_disabled"}
+        if (not isinstance(config, dict) or not required <= config.keys()
+                or config.keys() - required - {"allow_prepaid_credits"}
+                or config.get("overage_disabled") is not True
+                or type(config.get("allow_prepaid_credits", False)) is not bool):
             raise ValueError("A broker subscription requires its settings and provider overage disabled")
         folder, image, network, proxy = (config[key] for key in (
             "credential_directory", "image", "network", "egress_proxy",
@@ -43,7 +46,7 @@ class BrokerRoute:
         IPv4Address(origin.hostname)
         if not 1 <= origin.port <= 65535:
             raise ValueError("Use the exact internal Codex proxy port")
-        return cls(Path(folder), image, network, proxy)
+        return cls(Path(folder), image, network, proxy, config.get("allow_prepaid_credits", False))
 
 
 class BrokerAccountProbe:
@@ -86,7 +89,8 @@ class BrokerAccountProbe:
                     "--entrypoint", "/opt/omnigent/bin/python", config.image,
                     "-m", "omnigent_factory_extension.codex_split_probe", "--workspace-id", route.workspace_id,
                     "--user-id", route.user_id, "--pause-at-used-percent", str(threshold),
-                    "--egress-proxy", config.egress_proxy, timeout=45,
+                    "--egress-proxy", config.egress_proxy,
+                    *(("--allow-prepaid-credits",) if config.allow_prepaid_credits else ()), timeout=45,
                 )
         finally:
             # A Docker client timeout can leave its bounded disposable invocation alive.

@@ -1,6 +1,7 @@
 """Run Send off and its recovery paths without an account or model service."""
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -332,6 +333,24 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual([event["data"]["reason"] for event in run["events"] if event["kind"] == "account_pause"],
                          ["paid_cap"])
         self.assertFalse(any(event["kind"] == "account_route" for event in run["events"]))
+        self.assertEqual(run["account_pause"]["action"], "approve_new_plan")
+        overview = chat.control_status(project["id"])["send_offs"][0]["runs"][0]
+        self.assertEqual(overview["account_pause"], run["account_pause"])
+        with self.engine.connect(True) as db:
+            for _ in range(30):
+                self.engine.event(db, run["id"], "model_usage", "Reported fixture usage",
+                                  usage={"input_tokens": 1}, credential="private-fixture-marker")
+        history = chat.control_run(project["id"], run["id"], 0)
+        self.assertEqual(history["account_pause"]["reason"], "paid_cap")
+        self.assertEqual(len(history["events"]), 25)
+        cursor = history["next_after_event"]
+        self.assertIsInstance(cursor, int)
+        self.assertTrue(all(event["idx"] > cursor for event in chat.control_run(
+            project["id"], run["id"], cursor,
+        )["events"]))
+        self.assertNotIn("private-fixture-marker", json.dumps(history))
+        with self.assertRaises(KeyError):
+            ChatFactory(self.engine, "conv_unrelated").control_run(project["id"], run["id"], 0)
         with self.assertRaisesRegex(Conflict, "within its spend cap"):
             self.engine.resume_account(run["id"])
 

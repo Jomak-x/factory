@@ -67,6 +67,26 @@ def methods(client):
 
 
 class AppServerProbeTests(unittest.TestCase):
+    def test_prepaid_credits_can_extend_the_pinned_account_but_cannot_override_spend_controls(self):
+        bucket = {**QUOTA["rateLimitsByLimitId"]["codex"], "primary": {"usedPercent": 100},
+                  "rateLimitReachedType": "rate_limit_reached",
+                  "credits": {"hasCredits": True, "unlimited": False, "balance": "2500.0123456789",
+                              "private": "omit"}}
+        limits = {**QUOTA, "ordinaryUsageAllowed": False, "rateLimitsByLimitId": {"codex": bucket}}
+        client = client_with(IDENTITY, limits)
+        self.assertEqual(client.probe_account()["limit_status"], "low")
+        client._account_expectation = CodexAccountExpectation(
+            EXPECTATION.workspace_id, EXPECTATION.user_id, 98, allow_prepaid_credits=True,
+        )
+        snapshot = client.probe_account()
+        self.assertEqual(snapshot["limit_status"], "reported")
+        self.assertEqual(snapshot["credit_balance"], "2500.0123456789")
+        self.assertIs(snapshot["credit_usage_allowed"], True)
+        self.assertNotIn("private", json.dumps(snapshot))
+        bucket["spendControlReached"] = True
+        self.assertEqual(client.probe_account()["limit_status"], "low")
+        self.assertNotIn("credit_usage_allowed", client.probe_account())
+
     def test_observation_reports_only_bounded_included_quota(self):
         client = client_with(IDENTITY, QUOTA)
         snapshot = client.probe_account()

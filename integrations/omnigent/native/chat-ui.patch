@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..7b9bf4f
 --- /dev/null
 +++ b/web/src/components/factory/FactoryAccountInfo.tsx
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,60 @@
 +import type { FactoryAccounts } from "./factoryChatApi";
 +
 +export function accountResetTime(timestamp: number) {
@@ -37,6 +37,9 @@ index 0000000..7b9bf4f
 +              {route.plan && ` · ${route.plan}`}
 +              {route.limit_status === "unknown" && " · Limit unknown"}
 +            </p>
++            {route.credit_balance !== undefined && (
++              <p>Codex credits · {Number(route.credit_balance).toLocaleString(undefined, { maximumFractionDigits: 8 })}</p>
++            )}
 +            {route.observed_at && (
 +              <p>Last reported {accountResetTime(route.observed_at)}</p>
 +            )}
@@ -51,8 +54,10 @@ index 0000000..7b9bf4f
 +        ))}
 +        {catalog.neon && (
 +          <p>
-+            Neon credits ·{" "}
-+            {catalog.neon.reported_credits ?? catalog.neon.status.replaceAll("_", " ")}
++            {catalog.neon.reported_credits == null ? (
++              <a className="underline" href="https://console.neon.tech/"
++                target="_blank" rel="noreferrer">View Neon credits in Billing</a>
++            ) : `Neon credits · ${catalog.neon.reported_credits.toLocaleString()}`}
 +          </p>
 +        )}
 +      </div>
@@ -1513,7 +1518,7 @@ new file mode 100644
 index 0000000..0f39639
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,651 @@
+@@ -0,0 +1,652 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1962,6 +1967,7 @@ index 0000000..0f39639
 +          key={checkpoint}
 +          runId={run.id}
 +          event={attention}
++          accountPause={run.account_pause}
 +          catalog={accounts}
 +          busy={busy}
 +          draft={checkpointDraft?.checkpoint === checkpoint ? checkpointDraft.draft : undefined}
@@ -4026,7 +4032,7 @@ new file mode 100644
 index 0000000..fa81aa8
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,227 @@
 +import { useId, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
@@ -4130,9 +4136,25 @@ index 0000000..fa81aa8
 +
 +export type AccountDraft = { routeId: string | undefined; cap: string };
 +
++const PAUSE_REASONS: Record<string, string> = {
++  quota: "Waiting on Codex quota",
++  quota_unknown: "Waiting for a fresh Codex quota reading",
++  account_busy: "Model account is busy",
++  authorization: "Model account needs sign-in",
++  paid_cap: "Neon spend cap reached",
++  neon_gateway: "Managed Neon gateway unavailable",
++};
++
++const CHECKPOINT_ACTIONS: Record<string, string> = {
++  approve_new_plan: "Approve a new Send off plan to run with the current account policy.",
++  renew_time_window: "Renew the time window, then resume this checkpoint.",
++  confirm_worker_stopped: "Confirm the prior worker has stopped before resuming.",
++};
++
 +export function FactoryRunAccount({
 +  runId,
 +  event,
++  accountPause,
 +  catalog,
 +  busy,
 +  draft,
@@ -4141,6 +4163,7 @@ index 0000000..fa81aa8
 +}: {
 +  runId: string;
 +  event: RunEvent;
++  accountPause?: FactoryRun["account_pause"];
 +  catalog?: FactoryAccounts | undefined;
 +  busy: boolean;
 +  draft: AccountDraft | undefined;
@@ -4153,16 +4176,28 @@ index 0000000..fa81aa8
 +  const cap = draft && draft.routeId === selected ? draft.cap : "";
 +  const accounts = (catalog?.accounts ?? []).filter(({ id }) => !event.data?.route_pinned || id === previous);
 +  const route = accounts.find(({ id: routeId }) => routeId === selected);
-+  const reset = accounts.find(({ id: routeId }) => routeId === previous)?.resets_at;
++  const pinned = accountPause?.routing_pinned ?? event.data?.route_pinned;
++  const pauseAccount = accountPause?.account ?? event.data?.account;
++  const reason = accountPause?.reason ?? event.data?.reason;
++  const reset = accounts.find(({ id: routeId }) => routeId === previous)?.resets_at ?? pauseAccount?.resets_at;
++  const action = accountPause?.action;
++  const approveCap = route?.kind === "paid" && !pinned;
 +
 +  function resume(submit: FormEvent<HTMLFormElement>) {
 +    submit.preventDefault();
-+    onResume(selected, route?.kind === "paid" && cap ? Number(cap) : undefined);
++    onResume(pinned ? undefined : selected, approveCap && cap ? Number(cap) : undefined);
 +  }
 +
 +  return (
 +    <form className="space-y-2 rounded-lg border border-border p-2" onSubmit={resume}>
-+      <p className="break-words text-sm">{event.message}</p>
++      <p className="break-words text-sm font-medium">{(reason && PAUSE_REASONS[reason]) || event.message}</p>
++      {pauseAccount && <p className="text-sm text-muted-foreground">{pauseAccount.label}</p>}
++      {accountPause?.neon_remaining_cents !== undefined && (
++        <p className="text-sm text-muted-foreground">
++          {new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" })
++            .format(accountPause.neon_remaining_cents / 100)} remaining in this Send off's Neon cap
++        </p>
++      )}
 +      <Checkpoint event={event} />
 +      <details className="space-y-1 text-sm text-muted-foreground">
 +        <summary className="cursor-pointer">Checkpoint details</summary>
@@ -4179,7 +4214,7 @@ index 0000000..fa81aa8
 +      {reset && (
 +        <p className="text-sm text-muted-foreground">Expected reset {accountResetTime(reset)}</p>
 +      )}
-+      {accounts.length > 0 && (
++      {!pinned && accounts.length > 0 && (
 +        <div className="space-y-1">
 +          <label htmlFor={id} className="text-sm">
 +            Resume using
@@ -4203,7 +4238,7 @@ index 0000000..fa81aa8
 +          </Select>
 +        </div>
 +      )}
-+      {route?.kind === "paid" && (
++      {approveCap && (
 +        <label className="block space-y-1 text-sm">
 +          <span>Approved spend cap (USD cents)</span>
 +          <Input
@@ -4215,9 +4250,13 @@ index 0000000..fa81aa8
 +          />
 +        </label>
 +      )}
-+      <Button size="sm" type="submit" variant="outline" loading={busy}>
-+        {route?.kind === "paid" ? "Approve cap and resume" : "Resume checkpoint"}
-+      </Button>
++      {action && CHECKPOINT_ACTIONS[action] ? (
++        <p role="status" className="text-sm text-muted-foreground">{CHECKPOINT_ACTIONS[action]}</p>
++      ) : (
++        <Button size="sm" type="submit" variant="outline" loading={busy}>
++          {approveCap ? "Approve cap and resume" : "Resume checkpoint"}
++        </Button>
++      )}
 +    </form>
 +  );
 +}
@@ -5140,7 +5179,7 @@ new file mode 100644
 index 0000000..5c4bbf2
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,364 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5204,6 +5243,7 @@ index 0000000..5c4bbf2
 +    reason?: string;
 +    route_id?: string;
 +    route_pinned?: boolean;
++    account?: FactoryAccount | null;
 +    model?: string;
 +    role?: string;
 +    round?: number;
@@ -5280,6 +5320,14 @@ index 0000000..5c4bbf2
 +    ci?: string | { status?: string; conclusion?: string | null };
 +  } | null;
 +  events?: RunEvent[];
++  account_pause?: {
++    reason: string;
++    action: string;
++    routing_pinned: boolean;
++    account?: FactoryAccount | null;
++    neon_cap_cents?: number;
++    neon_remaining_cents?: number;
++  };
 +}
 +
 +export interface ProfilePreview {
@@ -5335,6 +5383,8 @@ index 0000000..5c4bbf2
 +  resets_at?: number | null;
 +  observed_at?: number | null;
 +  ordinary_usage_allowed?: boolean | null;
++  credit_balance?: string;
++  credit_usage_allowed?: boolean;
 +}
 +
 +export interface FactoryAccounts {
@@ -7537,7 +7587,7 @@ new file mode 100644
 index 0000000..35bb3e3
 --- /dev/null
 +++ b/omnigent/tools/factory_orbit.py
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,179 @@
 +"""Orbit's session-bound plan tool for Omnigent runners."""
 +
 +import json
@@ -7561,8 +7611,10 @@ index 0000000..35bb3e3
 +            'Orbit Control mode. Call sys_factory_plan with {"view":"control"} for fresh cockpit status '
 +            "across Drafts, In flight, and Review. Use the section counts, recent entries, and run "
 +            "states to distinguish work waiting for approval, queued work, active work, and review. "
-+            "For full draft details, read the requested draft by project_id. Report status and "
-+            "review feedback in Control. A demo receipt represents local simulated publication. "
++            "For a paused run, read account_pause for the reason, account, and recovery action. "
++            "To investigate what happened, read the run event history with project_id and run_id. "
++            "Follow next_after_event until you have the relevant history. Report status and review "
++            "feedback in Control. A demo receipt represents local simulated publication. "
 +            "Save edits in Plan and leave execution to approved Send offs."
 +        )
 +        if isinstance(draft_id, str) and re.fullmatch(r"[0-9a-f]{12}", draft_id):
@@ -7612,6 +7664,8 @@ index 0000000..35bb3e3
 +            'when asked about existing work, call with {"view":"control"} to inspect Drafts, In flight, '
 +            "and Review. It gives total counts and up to 12 entries in each section. "
 +            "Supply project_id with the control view to read one known item, including its checks and review. "
++            "Supply project_id and run_id in Control to read the run's event history and current account pause. "
++            "Pass next_after_event as after_event to read additional events. "
 +            "For a new draft, send a concise goal and one task with the implementation and "
 +            "verification steps in its description. Use stack=true with several dependent "
 +            "tasks only when the user asks for stacked PRs. To edit, read the specific draft "
@@ -7630,6 +7684,8 @@ index 0000000..35bb3e3
 +                    "description": "Read draft, in-flight, and review status for this Orbit chat.",
 +                },
 +                "project_id": {"type": "string", "description": "An existing draft or Send off ID in this chat."},
++                "run_id": {"type": "string", "description": "The run ID of this Send off in Control."},
++                "after_event": {"type": "integer", "minimum": 0, "description": "Event history continuation cursor."},
 +                "revision": {"type": "integer", "description": "Existing draft revision."},
 +                "stack": {"type": "boolean", "description": "Choose stacked PRs when creating a draft."},
 +                "request_id": {
@@ -12068,7 +12124,7 @@ new file mode 100644
 index 0000000..ebb7049
 --- /dev/null
 +++ b/web/src/components/factory/FactoryAccountPool.tsx
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,210 @@
 +import { useId } from "react";
 +
 +import { QuotaWindows } from "@/components/QuotaWindows";
@@ -12161,10 +12217,21 @@ index 0000000..ebb7049
 +                <div className="mt-2 pl-6">
 +                  {account.provider === "neon" ? (
 +                    <p className="text-xs tabular-nums text-muted-foreground">
-+                      {catalog.neon?.reported_credits == null ? "Credit balance unavailable" :
-+                        `${catalog.neon.reported_credits.toLocaleString()} credits remaining`}
++                      {catalog.neon?.reported_credits == null ? (
++                        <a className="underline" href="https://console.neon.tech/"
++                          target="_blank" rel="noreferrer">View Neon credits in Billing</a>
++                      ) : `${catalog.neon.reported_credits.toLocaleString()} credits remaining`}
 +                    </p>
-+                  ) : <QuotaWindows quota={{ ...account, stale: account.status !== "connected" }} compact />}
++                  ) : (
++                    <>
++                      <QuotaWindows quota={{ ...account, stale: account.status !== "connected" }} compact />
++                      {account.credit_balance !== undefined && (
++                        <p className="text-xs tabular-nums text-muted-foreground">
++                          {Number(account.credit_balance).toLocaleString(undefined, { maximumFractionDigits: 8 })} Codex credits
++                        </p>
++                      )}
++                    </>
++                  )}
 +                </div>
 +              )}
 +            </div>

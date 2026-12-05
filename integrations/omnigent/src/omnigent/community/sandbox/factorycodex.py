@@ -69,6 +69,7 @@ class SubscriptionAccountConfig(BaseModel):
     pause_at_used_percent: int = Field(strict=True, ge=1, le=100)
     egress_proxy: str
     overage_disabled: StrictBool
+    allow_prepaid_credits: StrictBool = False
     allowed_models: list[MODEL_ID] = Field(default_factory=list, max_length=16)
     model: MODEL_ID = "gpt-6.2-sol"
     timeout_seconds: int = Field(default=180, ge=10, le=1800)
@@ -84,6 +85,8 @@ class SubscriptionAccountConfig(BaseModel):
 
     def binding(self, model=None):
         binding = self.model_dump(include={"workspace_id", "user_id", "pause_at_used_percent"})
+        if self.allow_prepaid_credits:
+            binding["allow_prepaid_credits"] = True
         if model is not None:
             if model != self.model and model not in self.allowed_models:
                 raise PermissionError("The approved model is unavailable on this subscription route")

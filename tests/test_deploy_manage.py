@@ -172,7 +172,7 @@ class DeploymentPreflightTests(unittest.TestCase):
             with patch("sys.argv", arguments):
                 main()
             self.assertEqual(self.probe.call_args.args[0].id, route_id)
-            self.assertEqual(self.probe.call_args.args[1], 90)
+            self.assertEqual(self.probe.call_args.args[1], 98)
         self.assertEqual(self.probe.call_count, 2)
         output = self.output.getvalue()
         self.assertIn("reported included usage passed", output)

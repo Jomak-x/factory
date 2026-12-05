@@ -1,6 +1,6 @@
 # Model accounts and quota checkpoints
 
-Factory can require named Codex subscriptions for managed Omnigent model stages. In **Send off**, review the configured accounts' remaining allowance, reset times, and last observation. Missing readings display as **Quota unavailable**. With role routing enabled, choose the accounts a plan can use and Factory selects the models for the work. The saved revision pins the pool and the broker checks the selected route before model work. Deployments without role routing use a single account for build and review. [Send off routing policy](send-off-neon.md)
+Factory can require named Codex subscriptions for managed Omnigent model stages. In **Send off**, review the configured accounts' remaining allowance, reset times, prepaid Codex credit balance when reported, and last observation. Missing readings display as **Quota unavailable**. With role routing enabled, choose the accounts a plan can use and Factory selects the models for the work. The saved revision pins the pool and the broker checks the selected route before model work. Deployments without role routing use a single account for build and review. [Send off routing policy](send-off-neon.md)
 
 Planning and review mount the pinned repository read-only. The account broker starts the exact approved prompt after AppServer verifies the ChatGPT user, workspace and included usage. Factory reads the matching native transcript and provider-reported token counts when available.
 
@@ -16,7 +16,7 @@ For this mode, configure the independent verifier image and repository checks in
 {
   "accounts": {
     "default": "codex",
-    "pause_at_used_percent": 90,
+    "pause_at_used_percent": 98,
     "routes": [
       {
         "id": "codex",
@@ -50,7 +50,7 @@ sandbox:
         credential_directory: /home/factory/private/codex-primary
         workspace_id: approved_workspace_id
         user_id: approved_user_id
-        pause_at_used_percent: 90
+        pause_at_used_percent: 98
         egress_proxy: http://10.213.77.2:3128
         overage_disabled: true
 ```
@@ -67,6 +67,8 @@ resources:
 `cpus` accepts numbers from 0.1 to 8. `memory_mb` accepts integer MiB from 256 to 16384. `pids_limit` accepts integers from 1 to 4096.
 
 Factory and Omnigent must agree on the account identity and pause threshold. Add further routes with their own credential directories and immutable identity. They can share the same registered split profile. Select a backup explicitly if the primary pauses. Existing `codex-native` deployments can retain a dedicated `codex_socket` per account with split mode disabled. [Codex AppServer](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/app-server/README.md)
+
+Set `allow_prepaid_credits: true` in both the controller's `codex_broker` and the corresponding Omnigent subscription settings to allow the provider to draw down an existing, finite balance. Keep automatic refill off at the provider. Build the split worker with the same extension version as the controller and Omnigent. The default cutoff is 98% used. A verified positive prepaid balance can keep the approved account eligible at or past that cutoff. The broker still honors provider spend controls and rejects a mismatched account. [How Codex credits are used](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-personal-plans)
 
 The experimental Codex exec-server supports a separate stdio execution environment. On Cloud and the VPS, Codex 0.172.0 ran this executor inside a disposable worker with its standard isolation and networking disabled. The tool wrote to the mounted workspace. The synthetic account file and Docker socket were outside its reach. This was a direct executor RPC.
 
@@ -100,4 +102,4 @@ In the original chat, open **Run details** and expand **Checkpoint details** to 
 
 A VPS fixture raised synthetic usage at the repair worker's native Codex preflight, then confirmed that the worker was fenced before repair inference. The browser refused resume both while usage was high and after recovery with an expired window. A mobile-width browser renewed the 30-minute window, then separately resumed the same run, attempt, account and workspace. The independent verifier checked the repair before the local forge attached the simulated draft and CI.
 
-Paid routes require a per-run operator amount and a separate enforcement permit for that exact route, run and cap. The bundled controller supplies no paid permit, so paid routes remain disabled. A Neon credit report grants no permission to run that route or incur additional charges.
+Neon requires a configured managed Pi route and an approved cap for the Send off. The gateway enforces the cap across all workers in the plan revision. [Send off models and Neon](send-off-neon.md)

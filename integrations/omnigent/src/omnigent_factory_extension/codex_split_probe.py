@@ -103,16 +103,20 @@ def main():
     parser.add_argument("--workspace-id")
     parser.add_argument("--user-id")
     parser.add_argument("--pause-at-used-percent", type=int)
+    parser.add_argument("--allow-prepaid-credits", action="store_true")
     parser.add_argument("--egress-proxy", required=True)
     args = parser.parse_args()
     try:
         if args.identify:
-            if any(value is not None for value in (args.workspace_id, args.user_id, args.pause_at_used_percent)):
+            if args.allow_prepaid_credits or any(
+                value is not None for value in (args.workspace_id, args.user_id, args.pause_at_used_percent)
+            ):
                 parser.error("The setup mode does not accept expected IDs or a threshold")
             result = identify_status(args.egress_proxy)
         else:
             expectation = CodexAccountExpectation(
                 args.workspace_id, args.user_id, args.pause_at_used_percent,
+                allow_prepaid_credits=args.allow_prepaid_credits,
             )
             result = probe_status(expectation, args.egress_proxy)
     except ValueError:

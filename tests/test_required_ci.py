@@ -721,7 +721,7 @@ class RequiredCILifecycleTests(TestCase):
                 on_session("https://fixture.example/c/conv_worker_alpha")
                 path = work / "orders.py"
                 path.write_text(path.read_text() + "\n# Partial edit in project alpha\n")
-                used[route] = 95
+                used[route] = 98
                 raise AccountPause("quota", {**account.snapshot, "limit_status": "low"})
             session_url = "https://fixture.example/c/conv_worker_beta"
             on_session(session_url)
@@ -805,7 +805,7 @@ class RequiredCILifecycleTests(TestCase):
         used = self.configure_independent_subscriptions(pin_roles=True)
         alpha, alpha_id = self.send_chat_stack("conv_review_quota")
         beta, _ = self.send_chat_stack("conv_eligible_builder")
-        used["codex-primary"] = 95
+        used["codex-primary"] = 98
 
         for _ in range(4):
             self.assertTrue(self.controller.step())

@@ -77,14 +77,20 @@ class OrbitDraft(BaseModel):
     view: Literal["drafts", "control"] = "drafts"
     plan: Edit | None = None
     project_id: RecordId | None = None
+    run_id: RecordId | None = None
+    after_event: int = Field(0, ge=0, le=2**53 - 1)
     revision: int | None = Field(None, ge=1)
     request_id: RequestId | None = None
     stack: bool = False
 
     @model_validator(mode="after")
     def edit_target(self):
-        if self.view == "control" and self.model_fields_set - {"view", "project_id"}:
+        if self.view == "control" and self.model_fields_set - {"view", "project_id", "run_id", "after_event"}:
             raise ValueError("Control only reads Send off status")
+        if self.model_fields_set & {"run_id", "after_event"} and not (
+            self.view == "control" and self.project_id and self.run_id
+        ):
+            raise ValueError("Read run history in Control with both the Send off ID and run ID")
         editing = self.plan is not None and self.project_id is not None
         if editing != (self.revision is not None):
             raise ValueError("Provide the draft ID and its current revision together when updating a plan")
@@ -446,6 +452,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
             raise ValueError("Invalid chat project policy scope")
         chat = ChatFactory(svc, chat_id, policy_scope)
         if body.view == "control":
+            if body.run_id:
+                return chat.control_run(body.project_id, body.run_id, body.after_event)
             return chat.control_status(body.project_id)
         if body.plan is None:
             return {"drafts": chat.editable_drafts(body.project_id)}

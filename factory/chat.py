@@ -23,6 +23,10 @@ EVENT_FIELDS = (
     "previous_paths", "kept_paths",
     "helper_kind", "workload",
 )
+ACCOUNT_FIELDS = (
+    "id", "label", "kind", "provider", "status", "limit_status", "observed_at", "resets_at",
+    "ordinary_usage_allowed", "credit_balance", "credit_usage_allowed",
+)
 PROJECT_FIELDS = (
     "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
     "max_rounds", "max_minutes", "issue_intake", "profile", "source_session", "created_at",
@@ -38,6 +42,15 @@ def check_receipt(value):
     return pick(value, ("name", "code", "worker")) if isinstance(value, dict) else None
 
 
+def account_receipt(snapshot):
+    if not isinstance(snapshot, dict):
+        return None
+    return {**pick(snapshot, ACCOUNT_FIELDS), "limits": [
+        pick(limit, ("name", "used_percent", "resets_at", "window_minutes"))
+        for limit in (snapshot.get("limits") or []) if isinstance(limit, dict)
+    ]}
+
+
 def event_receipt(event):
     data = event["data"]
     public = pick(data, EVENT_FIELDS)
@@ -48,6 +61,8 @@ def event_receipt(event):
         public["base"] = [check_receipt(item) for item in data.get("base", [])]
     if "reproduction" in data:
         public["reproduction"] = check_receipt(data["reproduction"])
+    if event["kind"] in {"account_pause", "account_resume", "account_route"}:
+        public["account"] = account_receipt(data.get("snapshot"))
     event["data"] = {key: value[:500] if isinstance(value, str) else value for key, value in public.items()}
     return event
 
@@ -112,6 +127,63 @@ class ChatFactory:
             raise KeyError("Editable draft not found in this chat")
         return drafts
 
+    def account_checkpoint(self, db, run, project):
+        if run["state"] != "needs_you":
+            return None
+        history = self.svc.account_history(db, run)
+        pause = history.get("account_pause")
+        if (not pause or run["error"] != pause["message"]
+                or history.get("account_resume", {}).get("event_id", 0) > pause["event_id"]):
+            return None
+        routing = project["routing"] or {}
+        stage = pause["stage"]
+        role = "reviewer" if stage == "review" else "builder"
+        if stage == "build" and run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"]:
+            role = "repair"
+        cap = routing.get("neon_cap_cents")
+        budget = self.svc.accounts.neon_budget if cap and pause["reason"] == "paid_cap" else None
+        additional = {}
+        if budget:
+            scope = f"{project['id']}:{project['approved_revision']}"
+            additional = {"neon_cap_cents": cap, "neon_remaining_cents": budget.remaining(scope, cap) // 10_000}
+        choice = history.get("account_route", {})
+        same_stage = choice.get("role") == role and choice.get("round") == pause.get("round")
+        alternatives = routing.get("candidates", {}).get(role, [])
+        if run["worker_fence"]:
+            action = "confirm_worker_stopped"
+        elif not self.svc.routing_is_current(project):
+            action = "approve_new_plan"
+        elif budget and (same_stage or len(alternatives) <= 1):
+            action = "approve_new_plan"
+        elif (expires := deadline(project)) is not None and expires <= time.time():
+            action = "renew_time_window"
+        else:
+            action = "resume_checkpoint"
+        return {**pick(pause, ("reason", "message", "route_id", "stage", "round", "attempt",
+                              "workspace_sha", "checks_passed", "worker_session_url")),
+                "account": account_receipt(pause.get("snapshot")), "action": action,
+                "routing_pinned": bool(routing), **additional}
+
+    def control_run(self, project_id, run_id, after_event):
+        with self.svc.connect() as db:
+            db.execute("BEGIN")
+            project = self.svc.row(db, "projects", project_id)
+            run = self.svc.row(db, "runs", run_id)
+            if project["source_session"] != self.chat_id or run["project_id"] != project_id:
+                raise KeyError("Run is not in this chat")
+            rows = db.execute("""SELECT idx,kind,created_at,message,data FROM events
+                WHERE run_id=? AND idx>? ORDER BY idx LIMIT 26""", (run_id, after_event)).fetchall()
+            output = pick(run, RUN_FIELDS)
+            fields = PR_FIELDS if self.svc.live else ("number", "state", "ci")
+            output["pr"] = pick(run["pr"], fields) if run["pr"] else None
+            checkpoint = self.account_checkpoint(db, run, project)
+            return {
+                "backend": "live" if self.svc.live else "demo", "project_id": project_id,
+                "run": output, "account_pause": checkpoint,
+                "events": [event_receipt(self.svc.run_event(run_id, row)) for row in rows[:25]],
+                "next_after_event": rows[24]["idx"] if len(rows) > 25 else None,
+            }
+
     def control_status(self, project_id=None):
         with self.svc.connect() as db:
             db.execute("BEGIN")
@@ -140,7 +212,9 @@ class ChatFactory:
                 if counts[section] > 12:
                     continue
                 runs = []
-                for row in db.execute("""SELECT id,title,state,pr,base_sha,candidate_sha,attempt FROM runs WHERE project_id=?
+                for row in db.execute("""SELECT id,title,state,pr,base_sha,candidate_sha,attempt,error,worker_fence,
+                    round,repair_round,repair_attempt
+                    FROM runs WHERE project_id=?
                     ORDER BY rowid LIMIT 30""", (project["id"],)):
                     run = decode(row, "pr")
                     pr = run["pr"]
@@ -161,6 +235,9 @@ class ChatFactory:
                     elif run["candidate_sha"] and run["base_sha"]:
                         run.update(self.control_evidence(db, run))
                     if run["state"] == "needs_you":
+                        checkpoint = self.account_checkpoint(db, run, self.svc.row(db, "projects", project["id"]))
+                        if checkpoint:
+                            run["account_pause"] = checkpoint
                         question = db.execute("""SELECT kind,data FROM events
                             WHERE run_id=? AND kind IN ('question','answer')
                             AND json_extract(data,'$.attempt')=? ORDER BY idx DESC LIMIT 1""",
@@ -169,6 +246,10 @@ class ChatFactory:
                             run["question"] = str(decode(question, "data")["data"].get("question", ""))[:240]
                     run.pop("attempt")
                     run.pop("base_sha")
+                    run.pop("error")
+                    run.pop("worker_fence")
+                    run.pop("repair_round")
+                    run.pop("repair_attempt")
                     runs.append(run)
                 fields = dict(project)
                 fields.pop("in_flight")
@@ -251,6 +332,9 @@ class ChatFactory:
     def run_receipt(self, db, row, project, writers):
         run = self.svc.run_with_duration(db, row)
         output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
+        checkpoint = self.account_checkpoint(db, run, project)
+        if checkpoint:
+            output["account_pause"] = checkpoint
         output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
         if run["pr"]:
             output["review_session_id"] = run["pr"].get("review_session_id")

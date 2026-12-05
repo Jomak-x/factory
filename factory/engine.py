@@ -2997,7 +2997,8 @@ class Controller:
         if self.approval_context_changed(project) or not self.has_publication_approval(run, project):
             raise Conflict("This candidate needs exact publication approval in its originating chat")
         delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
-        if delivery or self.acceptance_checks([run["task_key"]]):
+        scoped_review = delivery or self.acceptance_checks([run["task_key"]])
+        if scoped_review:
             with self.connect() as db:
                 if not self.accepted_exact_candidate(db, run, evidence=delivery):
                     message = "The approved candidate needs valid PR evidence and an accepted review" if delivery else (
@@ -3009,9 +3010,15 @@ class Controller:
             body = f"Factory run: {run['id']}\n\nPlan revision {project['approved_revision']}\n\n"
             body += f"Verified candidate: `{run['candidate_sha']}`\n\n{task['description']}"
             events = self.run_record(run["id"])["events"]
-            checks = next(e["data"]["candidate"] for e in reversed(events) if e["kind"] == "verification"
-                          and all(e["data"].get(field) == run[field]
-                                  for field in ("attempt", "round", "base_sha", "candidate_sha")))
+            latest = next((e for e in reversed(events) if e["kind"] in {"candidate", "verification"}), None)
+            proof = latest["data"] if latest and latest["kind"] == "verification" else {}
+            fields = ("base_sha", "candidate_sha", "round", "attempt")
+            # Early verification receipts pinned both commits but did not record attempt or round.
+            if not scoped_review and "round" not in proof and "attempt" not in proof:
+                fields = ("base_sha", "candidate_sha")
+            if proof.get("passed") is not True or not all(proof.get(field) == run[field] for field in fields):
+                raise Conflict("The candidate needs a passing verification receipt for this publication")
+            checks = proof["candidate"]
             check_summary = []
             for check in checks:
                 check_summary.append(f"- {check['name']}")

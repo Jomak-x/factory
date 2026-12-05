@@ -386,6 +386,40 @@ class TrustedProfileTest(TestCase):
         self.service.require_check_coverage("orders", ["names"])
         self.service.require_check_coverage("default", ["totals"])
 
+    def test_plain_check_publication_resumes_from_a_legacy_receipt(self):
+        self.config["live"]["checks"] = self.config["live"]["checks"][:1]
+        self.config["profiles"] = {}
+        self.connect(self.config)
+        project_id = self.direct_approval("default")
+
+        def build(work, *args, **options):
+            (work / "README.md").write_text("Document the order total.\n")
+            return {}
+
+        self.live.build = build
+        self.live.run_container = Mock(return_value=(0, "OK"))
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": "Reviewed"})
+        for _ in range(4):
+            self.assertTrue(self.service.step())
+        run = self.run_for(project_id)
+        self.assertEqual(run["state"], "publish")
+        current = self.service.run_record(run["id"])
+        with self.service.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_set(data, '$.attempt', ?)
+                          WHERE run_id=? AND kind='verification'""", (run["attempt"] + 1, run["id"]))
+        with self.assertRaisesRegex(Conflict, "passing verification receipt"):
+            self.service.publish(current["run"], current["project"], demo.TASKS[0])
+        with self.service.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_remove(data, '$.round', '$.attempt')
+                          WHERE run_id=? AND kind='verification'""", (run["id"],))
+        self.connect(self.config)
+        self.live.publish = Mock(return_value={"commit": run["candidate_sha"], "number": 1})
+        self.assertTrue(self.service.step())
+        current = self.run_for(project_id)
+        self.assertEqual(current["state"], "draft", current["error"])
+        self.assertEqual(current["pr"]["commit"], run["candidate_sha"])
+        self.assertIn("Required checks passed:\n- Global", self.live.publish.call_args.args[5])
+
     def test_check_drift_blocks_direct_approval_but_unselected_drift_does_not(self):
         project_id = self.direct_approval()
         initial = self.service.repository_receipt(profile="orders")["checks_sha256"]

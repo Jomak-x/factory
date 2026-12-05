@@ -297,8 +297,8 @@ class Controller:
                 seed.rename(self.repo)
 
     @contextmanager
-    def connect(self, write=False):
-        db = sqlite3.connect(self.database, timeout=10)
+    def connect(self, write=False, *, timeout=10):
+        db = sqlite3.connect(self.database, timeout=timeout)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         try:
@@ -1423,7 +1423,8 @@ class Controller:
     def record_worker_activity(self, run_id, url, activity):
         if url is None:
             return
-        with self.connect(True) as db:
+        # Activity polling runs on the worker's event loop.
+        with self.connect(True, timeout=0) as db:
             db.execute("""UPDATE events SET data=json_set(data,'$.activity',json(?))
                 WHERE idx=(SELECT MAX(idx) FROM events WHERE run_id=? AND kind IN ('session','helper_session')
                            AND json_extract(data,'$.url')=?)""", (json_dump(activity), run_id, url))

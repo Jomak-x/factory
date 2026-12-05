@@ -2,7 +2,9 @@ import hashlib
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from sqlite3 import OperationalError
 from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -36,6 +38,24 @@ class OperationsTest(unittest.TestCase):
         self.assertTrue(self.controller.step())
         self.assertTrue(self.controller.step())
         self.assertEqual(self.current()["state"], "verify")
+
+    def test_busy_activity_ledger_does_not_wait_for_the_writer(self):
+        self.start()
+        run_id = self.current()["id"]
+        url = "https://native.example/c/conv_builder"
+        activity = {"input_tokens": 65}
+        with self.controller.connect(True) as db:
+            self.controller.event(db, run_id, "session", "Opened worker", url=url)
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            with self.controller.connect(True):
+                sample = workers.submit(self.controller.record_worker_activity, run_id, url, activity)
+                with self.assertRaises(OperationalError):
+                    sample.result(timeout=1)
+
+        self.controller.record_worker_activity(run_id, url, activity)
+        session = next(event for event in self.controller.detail(run_id)["events"] if event["kind"] == "session")
+        self.assertEqual(session["data"]["activity"], activity)
 
     def test_chat_question_retains_partial_edits_and_requires_the_current_question(self):
         project = self.controller.create({

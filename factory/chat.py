@@ -4,7 +4,7 @@ import time
 from . import repository_writes
 from .accounts import reported_usage
 from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links, sendoff_can_delete, task_paths
-from .policies import effective_policy, policy_settings
+from .policies import SkillRegistration, effective_policy, policy_settings
 
 RUN_FIELDS = (
     "id", "task_key", "title", "state", "round", "base_sha", "candidate_sha", "base_branch",
@@ -85,6 +85,12 @@ def approved_profile_receipt(project):
     return None
 
 
+def learning_note(note):
+    if not isinstance(note, str) or not 1 <= len(note.strip()) <= 1200:
+        raise ValueError("Enter a workflow note of up to 1200 characters")
+    return note.strip()
+
+
 class ChatFactory:
     def __init__(self, controller, chat_id, policy_scope=None):
         self.svc = controller
@@ -117,6 +123,67 @@ class ChatFactory:
                                           policy_scope=scope, staged_policy=policy)
         return self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
                                request_id=request_id, policy_scope=scope, staged_policy=policy)
+
+    def collect_learning(self, pr_number):
+        if not self.svc.live:
+            raise Conflict("Connect a live GitHub repository to collect review feedback")
+        return self.svc.live.review_feedback(pr_number, expected_commit=None)
+
+    def learning_reference(self, source):
+        if source is None:
+            return None
+        if not self.svc.live:
+            raise Conflict("Connect a live GitHub repository to verify review feedback")
+        number, commit, feedback_id = (source[key] for key in ("pr_number", "commit", "feedback_id"))
+        review = self.svc.live.review_feedback(number, expected_commit=commit)
+        if review["number"] != number or review["commit"] != commit or not any(
+                item["id"] == feedback_id for item in review["items"]):
+            raise Conflict("This feedback is no longer available on the reviewed commit")
+        return f"GitHub PR #{number}, commit {commit}, feedback {feedback_id}"
+
+    def stage_learning(self, note, paths, request_id, source=None):
+        if not self.svc.live:
+            raise Conflict("Connect a live repository to draft a workflow improvement")
+        if not request_id:
+            raise ValueError("A request ID is required to draft a workflow improvement")
+        note = learning_note(note)
+        paths = repository_writes.approved_paths(paths)
+        if not paths or paths == repository_writes.ALL_PATHS:
+            raise ValueError("Choose specific files or directories for the workflow improvement")
+        reference = self.learning_reference(source)
+        description = (
+            f"{note}\n\n"
+            "Check the request against the pinned base. Reproduce confirmed behavioral problems and add or "
+            "strengthen a regression check. For a reusable workflow change, record the procedure and verify "
+            "it through its normal entry point. Report any result you cannot confirm and summarize the "
+            "verification evidence in the PR."
+        )
+        if reference:
+            description += f"\n\nSource for the PR summary: {reference}."
+        plan = {
+            "title": "Evaluate workflow feedback",
+            "goal": "Verify a workflow improvement and document the evidence in a pull request.",
+            "mode": "pr",
+            "profile": "ponytail-pstack",
+            "tasks": [{
+                "key": "apply-workflow-feedback", "title": "Evaluate workflow feedback",
+                "description": description, "depends": [], "write_paths": paths,
+            }],
+        }
+        if pool := self.svc.accounts.default_account_pool(self.svc.profiles.require(plan["profile"]).get("builder")):
+            plan["send_off_account_pool"] = pool
+        receipt = self.stage(plan, request_id=request_id)
+        return pick(receipt, ("id", "revision"))
+
+    def save_learning(self, name, note, source=None):
+        note = learning_note(note)
+        reference = self.learning_reference(source)
+        description = "Owner-curated workflow lesson."
+        if reference:
+            description = f"{description} {reference}."
+        skill = SkillRegistration(name=name, description=description, roles=["builder", "reviewer"], instructions=note)
+        library = self.svc.register_skill(**skill.model_dump())
+        return {"id": library["skill_id"], "name": skill.name}
 
     def editable_drafts(self, project_id=None):
         with self.svc.connect() as db:

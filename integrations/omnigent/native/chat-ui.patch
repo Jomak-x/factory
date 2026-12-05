@@ -14128,7 +14128,7 @@ index 0000000..5626f94
 +    extension.id === "jomak.factory-board" && extension.distribution === "omnigent-factory-board" &&
 +    extension.status === "enabled"
 +  );
-+  const setting = useQuery({
++  const setting = useQuery<CreditSetting>({
 +    queryKey,
 +    enabled: factoryEnabled,
 +    retry: false,

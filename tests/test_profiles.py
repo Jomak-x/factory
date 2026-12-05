@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from evidence_fixture import write_fixture_evidence
 
@@ -269,6 +269,7 @@ class TrustedProfileTest(TestCase):
     def test_builder_keeps_review_only_approval_and_excludes_unrelated_scopes(self):
         ui = self.service.profiles.ui_review_skill
         for paths, legacy in ((["integrations/omnigent/native/chat-ui.patch"], True),
+                              (["web/probe"], True), (["web/probe"], False),
                               (["orders.py"], False), ([], False)):
             with self.subTest(paths=paths, legacy=legacy):
                 plan = self.plan()
@@ -292,7 +293,18 @@ class TrustedProfileTest(TestCase):
 
                 self.live.build = Mock(side_effect=build)
                 self.assertTrue(self.service.step())
-                self.assertTrue(self.service.step())
+                original_stat = Path.stat
+                denied = []
+
+                def check_stat(path, *args, **kwargs):
+                    if path.parts[-2:] == ("web", "probe"):
+                        denied.append(path)
+                        raise PermissionError("fixture cannot inspect UI path")
+                    return original_stat(path, *args, **kwargs)
+
+                with patch.object(Path, "stat", check_stat):
+                    self.assertTrue(self.service.step())
+                self.assertEqual(bool(denied), paths == ["web/probe"] and not legacy)
                 self.live.build.assert_called_once()
                 events = self.service.run_record(self.run_for(project["id"])["id"])["events"]
                 worker, = [event["data"] for event in events if event["kind"] == "session"]

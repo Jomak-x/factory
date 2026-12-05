@@ -1,6 +1,7 @@
 """Collect the delivery evidence attached to an exact candidate."""
 from pathlib import PurePosixPath
 import re
+import stat
 import struct
 from urllib.parse import quote
 
@@ -31,6 +32,25 @@ def classify(paths, *, directories=()):
         elif file.suffix in SERVER_SUFFIXES or (file.suffix in SCRIPT_SUFFIXES and folders & SERVER_DIRS):
             kinds.add("backend")
     return kinds
+
+
+def builder_scope_includes_ui(work, paths):
+    if "ui" in classify(paths):
+        return True
+    for path in paths:
+        if "ui" not in classify([path], directories={path}):
+            continue
+        target = work / path
+        try:
+            if stat.S_ISDIR(target.stat().st_mode):
+                return True
+        except FileNotFoundError:
+            # A new directory can be approved before it exists in the checkout.
+            if not target.suffix:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def attachment_paths(run_id):

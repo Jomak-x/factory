@@ -13,6 +13,7 @@ Use a dedicated, quota-limited scratch filesystem. Set GitHub Actions for Factor
 branches to run with read-only credentials and no privileged secrets.
 """
 import base64
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 from http.client import HTTPException
@@ -34,8 +35,10 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 
+from .capacity import Capacity, CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, TransientFailure, WorkerFenceError, execute, git, git_prefix, safe_ref
 from .profiles import check_applies, select_checks
+from .remote_verifier import RemoteVerifier
 from .required_ci import check_receipt, combined_state, required_checks
 
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -440,6 +443,8 @@ class FactoryLive:
     owner_publish_user_id = None
     owner_publish_repository_id = None
     owner_publish_identity = None
+    capacity = None
+    remote_verifier = None
 
     def __init__(self, config: dict, repo_path: Path):
         self.config = config
@@ -463,6 +468,11 @@ class FactoryLive:
         omnigent_config = config.get("omnigent")
         split_subscription = isinstance(omnigent_config, dict) and omnigent_config.get("split_codex") == "subscription"
         self.verifier_image = self.pinned_image(config["verifier_image"])
+        self.capacity = Capacity(config["capacity"]) if "capacity" in config else None
+        self.remote_verifier = (RemoteVerifier(config["remote_verifier"], self.pinned_image)
+                                if "remote_verifier" in config else None)
+        if self.remote_verifier and not self.capacity:
+            raise ValueError("An overflow verifier requires a local capacity policy")
         self.verifier_pids_limit = config.get("verifier_pids_limit", 128)
         if type(self.verifier_pids_limit) is not int or not 1 <= self.verifier_pids_limit <= 4096:
             raise ValueError("verifier_pids_limit must be an integer from 1 to 4096")
@@ -509,6 +519,10 @@ class FactoryLive:
             marker = check.get("base_failure_contains")
             if marker is not None and (not isinstance(marker, str) or not 1 <= len(marker) <= 500):
                 raise ValueError("Expected base failure marker must be a short non-empty string")
+        if self.remote_verifier and not self.remote_verifier.check_names <= {
+            check["name"] for check in self.verify_checks
+        }:
+            raise ValueError("Overflow verifier names must match trusted verification checks")
             keys = check.get("task_keys")
             if keys is not None and (
                 not isinstance(keys, list) or not keys
@@ -609,7 +623,13 @@ class FactoryLive:
         if executable is not None:
             command += ["--entrypoint", executable]
         try:
-            return bounded_runner([*command, image, *args], self.timeout, interrupted)
+            code, output = bounded_runner([*command, image, *args], self.timeout, interrupted)
+            if code == 137:
+                inspected, state = execute([*self.docker, "inspect", "--format", "{{.State.OOMKilled}}", name],
+                                           timeout=10, interrupted=interrupted)
+                if inspected == 0 and state.strip() == "true":
+                    return 125, "Container reached its configured memory limit"
+            return code, output
         finally:
             self.stop_container(name)
 
@@ -744,9 +764,34 @@ class FactoryLive:
             on_usage(usage)
         return value.get("tasks")
 
-    def verify(self, workspace: Path, task: dict, interrupted, *, check_names=None):
+    def local_slot(self, kind):
+        return self.capacity.slot(kind) if self.capacity else nullcontext()
+
+    @contextmanager
+    def verification_slot(self, task, check_names, *, preferred=None):
         checks = self.verifier_checks_for(task, check_names)
-        return [self.run_verifier_check(workspace, check, interrupted) for check in checks]
+        eligible = self.remote_verifier and all(check["name"] in self.remote_verifier.check_names for check in checks)
+        if preferred == "oracle" and not eligible:
+            raise RuntimeError("The approved Oracle verifier for this receipt is unavailable")
+        if preferred == "oracle":
+            yield "oracle"
+        else:
+            with ExitStack() as slots:
+                try:
+                    slots.enter_context(self.local_slot("verifier"))
+                except CapacityWait:
+                    if not eligible or preferred == "local":
+                        raise
+                    yield "oracle"
+                else:
+                    yield "local"
+
+    def verify(self, workspace: Path, task: dict, interrupted, *, check_names=None, worker=None):
+        checks = self.verifier_checks_for(task, check_names)
+        if worker is None:
+            with self.local_slot("verifier"):
+                return [self.run_verifier_check(workspace, check, interrupted) for check in checks]
+        return [self.run_verifier_check(workspace, check, interrupted, worker=worker) for check in checks]
 
     def verifier_checks_for(self, task, check_names):
         return [check for check in select_checks(self.verify_checks, check_names)
@@ -759,9 +804,13 @@ class FactoryLive:
         check = checks[index]
         if check["name"] != observed["name"] or check["command"] != observed["command"]:
             raise RuntimeError("Approved verifier check changed before reproduction")
-        return self.run_verifier_check(workspace, check, interrupted)
+        worker = observed.get("worker", "local")
+        with self.verification_slot(task, check_names, preferred=worker):
+            if worker == "oracle":
+                return self.run_verifier_check(workspace, check, interrupted, worker=worker)
+            return self.run_verifier_check(workspace, check, interrupted)
 
-    def run_verifier_check(self, workspace, check, interrupted):
+    def run_verifier_check(self, workspace, check, interrupted, *, worker="local"):
         container_options = {}
         if "verifier_pids_limit" in self.config:
             container_options["pids_limit"] = self.verifier_pids_limit
@@ -769,15 +818,21 @@ class FactoryLive:
             snapshot = Path(tmp) / "snapshot"
             copy_tree(workspace, snapshot)
             command = check["command"].copy()
-            code, output = self.run_container(
-                snapshot, self.verifier_image, command[1:], executable=command[0],
-                interrupted=interrupted, **container_options,
-            )
+            if worker == "oracle":
+                commit = sha(git(workspace, "rev-parse", "HEAD"))
+                code, output = self.remote_verifier.check(snapshot, commit, check, self.timeout,
+                                                          self.verifier_pids_limit, interrupted)
+            else:
+                code, output = self.run_container(
+                    snapshot, self.verifier_image, command[1:], executable=command[0],
+                    interrupted=interrupted, **container_options,
+                )
         if code in (124, 125, 126, 127):
             raise RuntimeError(f"Verifier could not complete {check['name']}: {output[:500]}")
         return {
             "name": check["name"], "command": command, "code": code, "output": output,
             "expected_base_failure": check.get("base_failure_contains"),
+            **({"worker": worker} if self.remote_verifier else {}),
         }
 
     def critique(self, workspace: Path, task: dict, prompt: str, interrupted, *, account=None,

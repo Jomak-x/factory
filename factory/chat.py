@@ -8,7 +8,7 @@ from .policies import effective_policy, policy_settings
 
 RUN_FIELDS = (
     "id", "task_key", "title", "state", "round", "base_sha", "candidate_sha", "base_branch",
-    "session_url", "attempt", "created_at", "worker_fence", "processing_ms", "budget_stage",
+    "session_url", "attempt", "created_at", "worker_fence", "processing_ms", "budget_stage", "capacity_wait",
 )
 PR_FIELDS = (
     "url", "number", "title", "state", "is_draft", "base", "base_sha", "head", "commit", "ci",
@@ -35,7 +35,7 @@ def pick(mapping, fields):
 
 
 def check_receipt(value):
-    return pick(value, ("name", "code")) if isinstance(value, dict) else None
+    return pick(value, ("name", "code", "worker")) if isinstance(value, dict) else None
 
 
 def event_receipt(event):

@@ -109,6 +109,16 @@ Set `live.parallel_ci_observations` to `true` to let GitHub status reads for two
 
 Parallel mode uses SQLite rollback journaling on runtimes that report a version older than the upstream WAL-reset fix, including distributions whose version strings can hide backports. The journal switches during exclusive startup after the runtime check and worker cleanup. [SQLite WAL-reset advisory](https://sqlite.org/wal.html)
 
+### Reserve memory and use an overflow verifier
+
+On Linux, set `live.capacity` to enable admission control. For a host with roughly 19 GiB of RAM, a starting policy is `{"headroom_mib": 4096, "pool_mib": 12288, "model_mib": 6144, "verifier_mib": 2048}`. Size the model reservation for the sum of the configured executor, broker, and chat limits. Size the verifier reservation to cover `runner_memory`. Reservations are held until the stage exits. Protect Omnigent and Factory with systemd `MemoryLow` on their services and enough protection in each ancestor cgroup.
+
+An approved Send off waits in the queue if the primary worker has insufficient memory at intake. A stage that later runs short waits and retries every 15 seconds. If an approved host has capacity, Factory resumes work from the saved stage. Existing approved time windows still govern active runs.
+
+For verification overflow, configure `live.remote_verifier` with `host` (`username@host`), absolute `identity_file` and `known_hosts` paths, the remote `image` pinned by digest, `check_names` matching the trusted checks that work there, and `memory_mib`. Changing the remote image or the eligible check list requires a fresh approval. Factory keeps both sides of a verification on the same worker for each attempt. Builder and reviewer stages run on the primary host.
+
+Run `python -m factory.remote_verifier --state /path/to/private-state --image sha256:…` as the forced command on a dedicated unprivileged SSH account with rootless Podman. Restrict the SSH key and network ingress to the controller, and preload the digest-pinned image that implements the named checks. Give the worker no model or GitHub credentials. It accepts one bounded snapshot at a time and runs it with the network disabled. Verify the same fixture checks on the remote architecture before enabling that image for new approvals.
+
 ## Back up and restore
 
 Back up the complete data directory when the controller is stopped. The helper holds the controller lock and checks SQLite and Git integrity before archiving. Store the private archive separately. Back up the operator config and secrets using the account's secure secret backup mechanism. Keep private keys out of the Factory data directory.

@@ -310,16 +310,19 @@ class Controller:
         return record is None or bool(record["enabled"])
 
     def codex_credit_setting(self, enabled=None):
-        available = any(route.broker and route.broker.allow_prepaid_credits for route in self.accounts.routes.values())
-        state = {"available": available, "remaining_percent": 100 - self.accounts.low_percent}
-        if enabled is None:
-            return {**state, "enabled": available and self.codex_credits_enabled()}
-        if not available:
-            raise Conflict("Prepaid Codex credits are unavailable for this Factory deployment")
-        with self.connect(write=True) as db:
-            db.execute("""INSERT INTO codex_credit_preference(id, enabled) VALUES(1, ?)
-                ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled""", (enabled,))
-        return {**state, "enabled": enabled}
+        routes = [route for route in self.accounts.routes.values() if route.broker and route.broker.allow_prepaid_credits]
+        if enabled is not None:
+            if not routes:
+                raise Conflict("Prepaid Codex credits are unavailable for this Factory deployment")
+            with self.connect(write=True) as db:
+                db.execute("""INSERT INTO codex_credit_preference(id, enabled) VALUES(1, ?)
+                    ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled""", (enabled,))
+        return {
+            "available": bool(routes),
+            "enabled": bool(routes) and (self.codex_credits_enabled() if enabled is None else enabled),
+            "remaining_percent": 100 - self.accounts.low_percent,
+            "accounts": [self.accounts.broker_catalog_snapshot(route) for route in routes],
+        }
 
     def event(self, db, run_id, kind, message, **data):
         db.execute("INSERT INTO events(run_id,kind,created_at,message,data) VALUES(?,?,?,?,?)",

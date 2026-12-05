@@ -14102,18 +14102,21 @@ new file mode 100644
 index 0000000..5626f94
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCodexCreditSetting.tsx
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,93 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useId } from "react";
 +
++import { QuotaWindows } from "@/components/QuotaWindows";
 +import { Switch } from "@/components/ui/switch";
 +import { useExtensions } from "@/extensions/ExtensionProvider";
 +import { factoryBoard, FactoryBoardRequestError } from "@/extensions/services/factoryBoard";
++import type { FactoryAccount } from "./factoryChatApi";
 +
 +type CreditSetting = {
 +  available: boolean;
 +  enabled: boolean;
 +  remaining_percent: number;
++  accounts?: FactoryAccount[];
 +};
 +
 +const queryKey = ["factory-codex-credit-setting"];
@@ -14129,6 +14132,9 @@ index 0000000..5626f94
 +    queryKey,
 +    enabled: factoryEnabled,
 +    retry: false,
++    refetchInterval: (query) => query.state.data?.accounts?.some(
++      (account) => account.status === "unknown" && account.observed_at == null,
++    ) ? 3_000 : 15_000,
 +    queryFn: async ({ signal }) =>
 +      await factoryBoard({ operation: "getCodexCreditSetting" }, signal, new Set()) as CreditSetting,
 +  });
@@ -14139,13 +14145,16 @@ index 0000000..5626f94
 +        new AbortController().signal,
 +        new Set(),
 +      ) as CreditSetting,
-+    onSuccess: (data) => client.setQueryData(queryKey, data),
++    onSuccess: async (data) => {
++      await client.cancelQueries({ queryKey });
++      client.setQueryData(queryKey, data);
++    },
 +  });
 +  if (!factoryEnabled || setting.isPending) return null;
 +  if (setting.error instanceof FactoryBoardRequestError && [401, 403, 404].includes(setting.error.status)) {
 +    return null;
 +  }
-+  if (setting.isError) {
++  if (setting.isError && !setting.data) {
 +    return <p role="status" className="mt-4 text-sm text-muted-foreground">Send off credit setting unavailable.</p>;
 +  }
 +  if (!setting.data?.available) return null;
@@ -14163,6 +14172,26 @@ index 0000000..5626f94
 +        <Switch id={id} aria-describedby={`${id}-description`} checked={setting.data.enabled}
 +          disabled={save.isPending} onCheckedChange={(enabled) => save.mutate(enabled)} />
 +      </div>
++      {setting.data.accounts?.map((account) => {
++        const stale = setting.isRefetchError || account.status !== "connected" ||
++          !account.observed_at || Date.now() / 1_000 - account.observed_at > 60;
++        return (
++          <section key={account.id} aria-label={`${account.label} Send off usage`}
++            className="mt-3 border-t border-border pt-3">
++            <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
++              <h3 className="text-sm font-medium text-foreground">{account.label} · Send offs</h3>
++              <p className="text-sm tabular-nums text-muted-foreground">
++                {account.credit_balance === undefined ? "Codex credit balance unavailable" : (
++                  <><span className="font-medium text-foreground">
++                    {Number(account.credit_balance).toLocaleString(undefined, { maximumFractionDigits: 2 })}
++                  </span>{stale ? " Codex credits last reported" : " Codex credits remaining"}</>
++                )}
++              </p>
++            </div>
++            <QuotaWindows quota={{ ...account, stale }} />
++          </section>
++        );
++      })}
 +      {save.isError && <p role="alert" className="mt-2 text-sm text-destructive">Could not save the credit setting.</p>}
 +    </div>
 +  );

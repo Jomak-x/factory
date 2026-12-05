@@ -67,10 +67,16 @@ class RouterTests(unittest.TestCase):
     def test_credit_setting_is_owner_only_and_requires_deployment_support(self):
         self.assertFalse(self.call("getCodexCreditSetting").json()["available"])
         self.assertEqual(self.call("saveCodexCreditSetting", body={"enabled": True}).status_code, 409)
-        self.factory.state.service.accounts.routes["codex"] = SimpleNamespace(
+        accounts = self.factory.state.service.accounts
+        accounts.routes["codex"] = SimpleNamespace(
             broker=SimpleNamespace(allow_prepaid_credits=True),
         )
+        accounts.broker_catalog_snapshot = lambda route: {"label": "Send off Codex", "credit_balance": "2500",
+                                                          "limits": [{"used_percent": 83, "resets_at": 2000000010}]}
         self.assertTrue(self.call("getCodexCreditSetting").json()["enabled"])
+        account, = self.call("getCodexCreditSetting").json()["accounts"]
+        self.assertEqual(account["credit_balance"], "2500")
+        self.assertEqual(account["limits"][0]["resets_at"], 2000000010)
         self.assertEqual(self.call("saveCodexCreditSetting", body={"enabled": "false"}).status_code, 422)
         self.client.cookies.set("actor", "second-user")
         self.assertEqual(self.call("saveCodexCreditSetting", body={"enabled": False}).status_code, 403)

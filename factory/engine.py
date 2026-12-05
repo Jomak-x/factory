@@ -932,9 +932,21 @@ class Controller:
         return (project["mayhem_exited"] and not run["worker_fence"] and run["state"] == "needs_you"
                 and run["budget_stage"] in MAYHEM_DRAIN_STAGES)
 
-    def mayhem_has_drain(self, project, runs):
+    @staticmethod
+    def mayhem_account_may_resume(project, run, history):
+        pause = history.get("account_pause")
+        return (project["mayhem_exited"] and project["status"] == "complete"
+                and project["approved_revision"] == project["revision"]
+                and run["state"] == "needs_you" and not run["worker_fence"]
+                and pause and pause["stage"] in MAYHEM_DRAIN_STAGES and run["error"] == pause["message"]
+                and history.get("account_resume", {}).get("event_id", 0) < pause["event_id"]
+                and all(pause.get(key) == run[key] for key in ("attempt", "round", "base_sha", "candidate_sha")))
+
+    def mayhem_has_drain(self, db, project, runs):
         return bool(project["mayhem_exited"]) and any(
-            self.mayhem_work_may_finish(project, run) or self.mayhem_waiting_for_time(project, run) for run in runs
+            self.mayhem_work_may_finish(project, run) or self.mayhem_waiting_for_time(project, run)
+            or (run["state"] == "needs_you" and self.mayhem_account_may_resume(project, run, self.account_history(db, run)))
+            for run in runs
         )
 
     def project_action(self, project_id, action, revision=None, minutes=None, *, repeat=False, hold=False,
@@ -1002,8 +1014,8 @@ class Controller:
                 if only_if_expired and not expired:
                     raise Conflict("This time window is already active. Refresh to see the current run.")
                 if project["status"] not in {"active", "paused"} and not (
-                    draining and expired and self.mayhem_has_drain(project, db.execute(
-                        "SELECT id,state,budget_stage,worker_fence FROM runs WHERE project_id=?", (project_id,)
+                    draining and expired and self.mayhem_has_drain(db, project, db.execute(
+                        "SELECT * FROM runs WHERE project_id=?", (project_id,)
                     ))
                 ):
                     raise Conflict("Only active or paused projects and expired Mayhem drains can renew")
@@ -1068,7 +1080,7 @@ class Controller:
         if project["revision"] != revision:
             raise Conflict("The Sendoff changed. Refresh it before deleting.")
         runs = [dict(row) for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project_id,))]
-        if not sendoff_can_delete(project["status"], runs):
+        if not sendoff_can_delete(project["status"], runs) or self.mayhem_has_drain(db, project, runs):
             raise Conflict("Stop the Sendoff and wait for its workers to finish before deleting it.")
         if db.execute("""SELECT 1 FROM repository_reservations claim JOIN runs ON runs.id=claim.run_id
             WHERE runs.project_id=? AND claim.kind='takeover' LIMIT 1""", (project_id,)).fetchone():
@@ -1177,7 +1189,7 @@ class Controller:
                                                                      include_blockers=True)}
                     for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],))
                 }
-                project["mayhem_draining"] = self.mayhem_has_drain(project, runs.values())
+                project["mayhem_draining"] = self.mayhem_has_drain(db, project, runs.values())
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
             replays = [decode(row, "baseline", "proposed", "control", "provenance") for row in db.execute(
@@ -1639,10 +1651,14 @@ class Controller:
             raise Conflict("This run is not waiting for an account")
         if prior_resume > pause["event_id"]:
             raise Conflict("This account checkpoint has already been resumed")
+        if project["status"] == "complete" and not self.mayhem_account_may_resume(project, run, history):
+            raise Conflict("This completed Sendoff has no resumable account checkpoint")
         selected = route_id or pause["route_id"]
         if not self.routing_is_current(project):
             raise Conflict("Start a new plan to approve the current routing and skill profile")
-        if project["routing"] and (selected != pause["route_id"] or approved_cap_cents is not None):
+        if (project["routing"] or project["mayhem_exited"]) and (
+            selected != pause["route_id"] or approved_cap_cents is not None
+        ):
             raise Conflict("This revision pins its model route and budget. Approve a new plan to change them.")
         routing = project["routing"] or {}
         try:
@@ -1661,19 +1677,24 @@ class Controller:
             raise Conflict(str(error)) from None
         with self.connect(True) as db:
             current = self.row(db, "runs", run_id)
-            project = self.row(db, "projects", current["project_id"])
+            latest = self.row(db, "projects", current["project_id"])
             if (
                 current["state"] != "needs_you" or current["attempt"] != run["attempt"]
                 or self.account_history(db, current) != history
-                or current["worker_fence"] or project["status"] == "complete"
+                or current["worker_fence"]
+                or (latest["status"] == "complete" and (
+                    not self.mayhem_account_may_resume(latest, current, history)
+                    or any(latest[key] != project[key] for key in STAGE_APPROVAL)
+                    or account.route.id != pause["route_id"] or approved_cap_cents is not None
+                ))
             ):
                 raise Conflict("The paused run changed before resuming")
-            if time.time() >= deadline(project):
+            if time.time() >= deadline(latest):
                 raise Conflict("Renew the project time window before resuming")
             db.execute("UPDATE runs SET state=?,error=NULL,infra_retries=0,retry_after=NULL WHERE id=?",
                        (pause["stage"], run_id))
-            if pause["project_paused"] and project["status"] == "paused":
-                db.execute("UPDATE projects SET status='active' WHERE id=?", (project["id"],))
+            if pause["project_paused"] and latest["status"] == "paused":
+                db.execute("UPDATE projects SET status='active' WHERE id=?", (latest["id"],))
             self.event(db, run_id, "account_resume", "Operator resumed the same work and selected its route",
                        route_id=account.route.id, snapshot=account.snapshot, attempt=run["attempt"],
                        stage=pause["stage"], approved_cap_cents=approved_cap_cents,

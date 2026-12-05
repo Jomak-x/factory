@@ -151,6 +151,8 @@ class ChatFactory:
         alternatives = routing.get("candidates", {}).get(role, [])
         if run["worker_fence"]:
             action = "confirm_worker_stopped"
+        elif project["status"] == "complete" and not self.svc.mayhem_account_may_resume(project, run, history):
+            action = "approve_new_plan"
         elif not self.svc.routing_is_current(project):
             action = "approve_new_plan"
         elif budget and (same_stage or len(alternatives) <= 1):
@@ -398,14 +400,15 @@ class ChatFactory:
             for row in rows:
                 project = decode(row, "tasks", "chat_snapshot", "routing", "model_accounts")
                 expires = deadline(project)
-                runs = {run["task_key"]: self.run_receipt(db, run, project, writers) for run in db.execute(
-                    "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
+                run_rows = db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],)).fetchall()
+                runs = {run["task_key"]: self.run_receipt(db, run, project, writers) for run in run_rows}
+                mayhem_draining = self.svc.mayhem_has_drain(db, project, run_rows)
                 project = {
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],
                     "approved_profile": approved_profile_receipt(project),
                     "time_window_expired": expires is not None and expires <= now,
-                    "can_delete_sendoff": sendoff_can_delete(project["status"], runs.values()),
-                    "mayhem_draining": self.svc.mayhem_has_drain(project, runs.values()),
+                    "can_delete_sendoff": not mayhem_draining and sendoff_can_delete(project["status"], runs.values()),
+                    "mayhem_draining": mayhem_draining,
                 }
                 snapshot = project["chat_snapshot"] or {}
                 project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})

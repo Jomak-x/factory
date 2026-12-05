@@ -583,6 +583,69 @@ class RequiredCILifecycleTests(TestCase):
         with self.assertRaises(Conflict):
             chat.action("renew", project_id, minutes=5)
 
+    def test_mayhem_account_checkpoint_resumes_only_the_admitted_review_after_exit(self):
+        self.configure_independent_subscriptions(pin_roles=True)
+        source = "conv_mayhem_account"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order milestones", "goal": "Verify orders and then tags",
+                             "mode": "mayhem", "tasks": [demo.TASKS[0], demo.TASKS[2]]})
+        project_id = staged["id"]
+        chat.action("start_mayhem", project_id, staged["revision"])
+        self.advance("review")
+        receipt = self.run_row()
+        self.controller.set_mayhem(source, False)
+        reviewer_bindings = []
+
+        def review(work, task, prompt, cancel, *, account, **options):
+            reviewer_bindings.append((account.route.id, account.model))
+            if len(reviewer_bindings) <= 2:
+                raise AccountPause("quota", account.snapshot)
+            return {"verdict": "accept", "finding": "Checked"}
+
+        def resume(*, route_id=None, cap=None):
+            return chat.action("account_resume", project_id, run_id=receipt["id"],
+                               route_id=route_id, approved_cap_cents=cap)
+
+        with patch.object(self.live, "critique", side_effect=review):
+            self.advance("needs_you")
+            paused = self.run_row()
+            self.assertEqual(paused["candidate_sha"], receipt["candidate_sha"])
+            with self.assertRaises(KeyError):
+                ChatFactory(self.controller, "unrelated").action(
+                    "account_resume", project_id, run_id=receipt["id"], route_id=None, approved_cap_cents=None)
+            with self.assertRaisesRegex(Conflict, "pins its model route and budget"):
+                resume(route_id="codex-backup")
+            with self.assertRaisesRegex(Conflict, "pins its model route and budget"):
+                resume(cap=100)
+            resume()
+            self.assertEqual((chat.project(project_id)["status"], self.run_row()["state"]), ("complete", "review"))
+            self.advance("needs_you")
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET budget_renewed_at=? WHERE id=?", (time.time() - 86401, project_id))
+
+            project, = chat.state()["projects"]
+            parent, child = (task["run"] for task in project["tasks"])
+            self.assertEqual(parent["account_pause"]["action"], "renew_time_window")
+            self.assertTrue(project["mayhem_draining"])
+            self.assertFalse(project["can_delete_sendoff"])
+            with self.assertRaisesRegex(Conflict, "Renew the project time window"):
+                resume()
+            chat.action("renew", project_id, minutes=5, only_if_expired=True)
+            self.assertEqual(self.run_row()["state"], "needs_you")
+            resume()
+            self.advance("awaiting_ci")
+
+        project, = chat.state()["projects"]
+        parent, child = (task["run"] for task in project["tasks"])
+        self.assertEqual(reviewer_bindings, [("codex-primary", "test-reviewer")] * 3)
+        self.assertEqual((project["status"], child["state"], len(self.build_prompts)), ("complete", "cancelled", 1))
+        for key in ("id", "attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(parent[key], receipt[key])
+        self.assertEqual(parent["pr"]["commit"], receipt["candidate_sha"])
+        self.assertTrue(self.forge.pull["draft"])
+        self.assertEqual(self.forge.writes, ["POST"])
+
     def test_github_worker_recovers_an_outstanding_mayhem_merge_after_exit(self):
         self.controller.save_policy("global", 0, {"publish": "auto", "merge": "auto"})
         source = "conv_mayhem_lost_receipt"

@@ -390,10 +390,7 @@ class ChatFactory:
             output["publish_review"] = self.svc.user_publication_preview(db, run, project)
             if output["publish_review"] is None and (error := self.svc.ready_publication_error(run, project)):
                 output["error"] = error
-        if (project["status"] == "active" and run["state"] == "draft" and self.svc.policy_choice(project, "merge") == "ask"
-                and run["pr"] and run["candidate_sha"] == run["pr"].get("commit")
-                and (not self.svc.live or (project["required_ci"] and run["pr"].get("ci") == "passed"))
-                and not project["stack"] and self.svc.policy_current(db, project)):
+        if run["state"] == "draft" and not self.svc.policy_merge_error(db, run, project, candidate=run["candidate_sha"]):
             output["merge_approval"] = {"candidate_sha": run["candidate_sha"]}
         return output
 
@@ -407,7 +404,7 @@ class ChatFactory:
             rows = db.execute("""SELECT * FROM projects WHERE source_session=?
                 ORDER BY rowid DESC""", (self.chat_id,))
             for row in rows:
-                project = decode(row, "tasks", "chat_snapshot", "routing", "model_accounts")
+                project = decode(row, "tasks", "chat_snapshot", "required_ci", "routing", "model_accounts")
                 expires = deadline(project)
                 run_rows = db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],)).fetchall()
                 runs = {run["task_key"]: self.run_receipt(db, run, project, writers) for run in run_rows}

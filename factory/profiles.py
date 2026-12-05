@@ -79,13 +79,14 @@ class Profiles:
                 skills = bundled_override["skills"]
             else:
                 skills = [self.load_skill(skills_root, entry) for entry in entries]
-            if name == "ponytail-pstack":
-                if not any("researcher" in skill["roles"] for skill in skills):
-                    raise ValueError("Ponytail + P-Stack requires a researcher skill. Use a separate profile ID to omit research.")
-                if not bundled_override:
-                    self.ui_review_skill = next(skill for skill in skills if skill["name"] == "unslop-ui-review")
             if len({skill["name"] for skill in skills}) != len(skills):
                 raise ValueError("Profile skill names must be unique")
+            if name == "ponytail-pstack":
+                if not bundled_override:
+                    self.ui_review_skill = next(skill for skill in skills if skill["name"] == "unslop-ui-review")
+                elif not any("researcher" in skill["roles"] for skill in skills):
+                    researcher = next(skill for skill in bundled_override["skills"] if "researcher" in skill["roles"])
+                    skills = [skill for skill in skills if skill["name"] != researcher["name"]] + [researcher]
             checks = profile.get("checks")
             if "checks" in profile and (
                 not isinstance(checks, list) or not 1 <= len(checks) <= 12

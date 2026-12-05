@@ -1958,7 +1958,11 @@ class Controller:
                             or not self.different_brokers(side.route, route)):
                         continue
                 task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
-                if time.time() >= deadline(project):
+                now = time.time()
+                retry_pending = run["retry_after"] is not None and now < run["retry_after"]
+                if now >= deadline(project):
+                    if run["state"] == "publish" and retry_pending:
+                        continue
                     return run, project, task, None
                 if (pool_full and run["state"] in {"queued", "build", "verify", "review"}
                         or (running and run["state"] == "verify" and not self.parallel_verification)
@@ -1966,7 +1970,7 @@ class Controller:
                     continue
                 if repository_writes.run_status(run, task_paths(project, run), writers).get("repository_wait"):
                     continue
-                if run["retry_after"] is not None and time.time() < run["retry_after"]:
+                if retry_pending:
                     continue
                 dep = self.dependencies(db, project, task) if run["state"] == "queued" else None
                 if run["state"] != "queued" or dep:
@@ -3485,8 +3489,17 @@ class Controller:
             return False
         try:
             receipt = self.live.recover_published_draft(intent, run["id"])
-        except (RuntimeError, ValueError):
-            return False
+        except (RuntimeError, ValueError) as error:
+            if not getattr(error, "retryable", False):
+                return False
+            retries = min(run["infra_retries"] + 1, 3)
+            delay = (8, 25, 60)[retries - 1]
+            if isinstance(hint := getattr(error, "retry_after", None), (int, float)):
+                delay = max(delay, hint)
+            self.update(run, "infra_retry", "GitHub was unavailable. Retrying the read-only draft lookup.",
+                        fields={"infra_retries": retries, "retry_after": time.time() + delay},
+                        retry=retries, stage=run["state"])
+            return True
         if receipt is None:
             return False
         return self.record_draft(run, project, receipt, recovery=recovery)
@@ -3744,6 +3757,24 @@ class Controller:
                 guard = self.sync_locks[run_id] = threading.Lock()
             return guard
 
+    def policy_merge_error(self, db, run, project, *, candidate=None, automatic=False):
+        if self.policy_choice(project, "merge") != ("auto" if automatic else "ask"):
+            return "The saved policy does not authorize this merge"
+        if (self.halt.is_set() or project["status"] != "active" or self.worker_fenced(db)
+                or time.time() >= deadline(project) or not self.policy_current(db, project)):
+            return "The run must be active under its approved policy and time limit"
+        if (run["state"] != "draft" or not run["pr"] or run["pr"].get("commit") != run["candidate_sha"]
+                or (not automatic and candidate != run["candidate_sha"])
+                or self.accepted_verification(db, run) is None):
+            return "Review the current verified draft before merging"
+        if self.stage_approval_change(project):
+            return "The approved repository, checks or policy changed"
+        if self.live and (not project["required_ci"] or run["pr"].get("ci") != "passed"):
+            return "Factory-managed merges require configured, passing GitHub checks"
+        if self.live and (project["stack"] or run["base_branch"] != self.live.base_branch):
+            return "Merge stacked drafts in GitHub"
+        return None
+
     def merge_with_policy(self, run_id, *, candidate=None, chat_id=None, automatic=False):
         with self.publish_guard:
             with self.connect() as db:
@@ -3752,25 +3783,12 @@ class Controller:
                 if (not automatic and ((chat_id and project["source_session"] != chat_id)
                         or (not chat_id and (project.get("policy_scope") or "").startswith("native:")))):
                     raise KeyError("Open the run in its originating chat")
-                if self.policy_choice(project, "merge") != ("auto" if automatic else "ask"):
-                    raise Conflict("The saved policy does not authorize this merge")
-                if (self.halt.is_set() or project["status"] != "active" or self.worker_fenced(db)
-                        or time.time() >= deadline(project) or not self.policy_current(db, project)):
-                    raise Conflict("The run must be active under its approved policy and time limit")
-                if (run["state"] != "draft" or not run["pr"] or run["pr"].get("commit") != run["candidate_sha"]
-                        or (not automatic and candidate != run["candidate_sha"])
-                        or self.accepted_verification(db, run) is None):
-                    raise Conflict("Review the current verified draft before merging")
+                if error := self.policy_merge_error(db, run, project, candidate=candidate, automatic=automatic):
+                    raise Conflict(error)
                 if automatic and db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='merge_blocked'
                     AND json_extract(data,'$.candidate_sha')=? LIMIT 1""",
                     (run_id, run["candidate_sha"])).fetchone():
                     return {"id": run_id}
-            if self.stage_approval_change(project):
-                raise Conflict("The approved repository, checks or policy changed")
-            if self.live and (not project["required_ci"] or run["pr"].get("ci") != "passed"):
-                raise Conflict("Factory-managed merges require configured, passing GitHub checks")
-            if self.live and (project["stack"] or run["base_branch"] != self.live.base_branch):
-                raise Conflict("Merge stacked drafts in GitHub")
             def still_authorized(*, record_intent=False):
                 with self.connect(record_intent) as db:
                     current = self.row(db, "projects", project["id"])

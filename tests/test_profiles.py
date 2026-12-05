@@ -368,19 +368,24 @@ class TrustedProfileTest(TestCase):
             self.chat.action("send", stale["id"], stale["revision"])
         self.assertIsNone(self.chat.project(stale["id"])["approved_revision"])
 
-    def test_explicit_bundled_profile_skill_replacement_requires_a_researcher(self):
+    def test_explicit_bundled_profile_skill_replacement_retains_research(self):
         profile = "ponytail-pstack"
         built_in = self.service.profiles
         skills = {skill["name"]: skill for skill in built_in.require(profile)["skills"]}
         builder = {"file": "ponytail-pstack/build/SKILL.md", "sha256": skills["ponytail-build"]["digest"],
                    "roles": ["builder"]}
         config = {"skills_dir": str(BUNDLED_SKILLS), "profiles": {profile: {"skills": [builder]}}}
-        with self.assertRaisesRegex(ValueError, "requires a researcher skill.*separate profile ID"):
-            Profiles(config)
+        self.assertEqual(Profiles(config).require(profile)["skills"],
+                         [skills["ponytail-build"], skills["pstack-research"]])
+        empty = Profiles({"profiles": {profile: {"skills": []}}})
+        self.assertEqual(empty.require(profile)["skills"], [skills["pstack-research"]])
+        self.assertNotEqual(empty.signature(profile), built_in.signature("default"))
         self.assertEqual(Profiles({**config, "profiles": {"custom": {"skills": [builder]}}}).require("custom")["skills"],
                          [skills["ponytail-build"]])
         researcher = {"file": "ponytail-pstack/research/SKILL.md", "sha256": skills["pstack-research"]["digest"],
                       "roles": ["researcher"]}
+        same_name = {"profiles": {profile: {"skills": [{**researcher, "roles": ["builder"]}]}}}
+        self.assertEqual(Profiles({**config, **same_name}).require(profile)["skills"], [skills["pstack-research"]])
         config["profiles"][profile]["skills"].append(researcher)
         replacement = Profiles(config)
         self.assertEqual(replacement.require(profile)["skills"], [skills["ponytail-build"], skills["pstack-research"]])

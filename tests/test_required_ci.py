@@ -22,7 +22,7 @@ from factory.collaboration import Collaboration
 from factory import demo
 from factory.engine import Conflict, Controller, STALE_BASE_ERROR
 from factory.gitops import DraftBaseMoved, Interrupted, execute, git
-from factory.live import FactoryLive, GitHubApp, GitHubError
+from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited
 from factory.profiles import Profiles
 from factory.required_ci import check_receipt, combined_state, repeated_failed_check, required_checks
 
@@ -228,13 +228,12 @@ class RequiredCILifecycleTests(TestCase):
     def fail_ci(self):
         self.forge.report = lambda commit: [check_run(commit, conclusion="failure")]
 
-    def stage_legacy_publication(self, *, ask=False, auto_merge=False):
+    def stage_legacy_publication(self, *, ask=False, merge="manual"):
         profile = "ponytail-pstack"
-        profiles = {"profiles": {profile: {"checks": ["local"]}}}
+        profiles = {"profiles": {profile: {"checks": ["local"], "skills": []}}}
         self.controller.profiles = Profiles(profiles)
         self.controller.profiles.require(profile)["skills"] = []
-        self.controller.save_policy("global", 0, {"publish": "ask" if ask else "auto",
-                                                  "merge": "auto" if auto_merge else "manual"})
+        self.controller.save_policy("global", 0, {"publish": "ask" if ask else "auto", "merge": merge})
         plan = {"title": "Fix orders", "goal": "Preserve totals", "mode": "pr", "profile": profile,
                 "tasks": demo.TASKS[:1]}
         if ask:
@@ -248,7 +247,7 @@ class RequiredCILifecycleTests(TestCase):
         return profiles, project, self.run_row()
 
     def test_restored_research_recovers_the_already_written_draft_without_new_writes(self):
-        profiles, _, run = self.stage_legacy_publication(auto_merge=True)
+        profiles, _, run = self.stage_legacy_publication(merge="auto")
         with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
             with self.assertRaises(SystemExit):
                 self.controller.step()
@@ -269,6 +268,42 @@ class RequiredCILifecycleTests(TestCase):
             self.sync()
         self.assertEqual(self.run_row()["state"], "draft")
         merge.assert_not_called()
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_unavailable_github_preserves_the_expired_publication_lookup(self):
+        profiles, project, run = self.stage_legacy_publication()
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+
+        request = self.forge.request
+
+        def limit_read(method, path, *args):
+            if method == "GET" and "/pulls?" in path:
+                raise GitHubRateLimited(method, path, 429, 120)
+            return request(method, path, *args)
+
+        started = time.time()
+        with patch.object(self.forge, "request", side_effect=limit_read) as read:
+            self.assertTrue(self.controller.step())
+            self.assertFalse(self.controller.step())
+            self.assertEqual(read.call_count, 1)
+        delayed = self.run_row()
+        self.assertEqual(delayed["state"], "publish")
+        self.assertIsNone(delayed["pr"])
+        self.assertGreaterEqual(delayed["retry_after"], started + 120)
+        self.assertEqual(self.forge.writes, ["POST"])
+
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET retry_after=0 WHERE id=?", (run["id"],))
+        self.assertTrue(self.controller.step())
+        recovered = self.run_row()
+        self.assertEqual(recovered["state"], "awaiting_ci")
+        self.assertEqual(recovered["pr"]["commit"], run["candidate_sha"])
         self.assertEqual(self.forge.writes, ["POST"])
         self.assertEqual(len(self.build_prompts), 1)
 
@@ -308,6 +343,26 @@ class RequiredCILifecycleTests(TestCase):
             chat.action("publish_as_user", project["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
         self.assertEqual(self.forge.writes, [])
         self.assertEqual(len(self.build_prompts), 1)
+
+    def test_native_merge_offer_uses_the_same_approved_configuration_as_merge(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True, merge="ask")
+        chat_id = "conv_legacy_publication"
+        action = {"run_id": run["id"], "candidate_sha": run["candidate_sha"]}
+        chat = ChatFactory(self.controller, chat_id)
+        chat.action("publish_as_user", project["id"], **action)
+        self.advance("awaiting_ci")
+        self.sync()
+        visible = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(visible["merge_approval"], {"candidate_sha": run["candidate_sha"]})
+
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        chat = ChatFactory(self.controller, chat_id)
+        stale = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(stale["state"], "draft")
+        self.assertNotIn("merge_approval", stale)
+        with self.assertRaisesRegex(Conflict, "The approved repository, checks or policy changed"):
+            chat.action("approve_merge", project["id"], **action)
+        self.assertEqual(self.forge.writes, ["POST"])
 
     def use_demo_checks(self):
         self.live.verify_checks = [

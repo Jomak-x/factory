@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from evidence_fixture import write_fixture_evidence
 
@@ -15,7 +15,7 @@ from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, git
 from factory.live import FactoryLive, bounded_runner
-from factory.profiles import Profiles
+from factory.profiles import BUNDLED_SKILLS, Profiles
 from factory.research import research_receipt
 
 
@@ -223,6 +223,138 @@ class TrustedProfileTest(TestCase):
         self.assertEqual([call.kwargs["executable"] for call in self.live.run_container.call_args_list],
                          ["/trusted/scoped"] * 2)
 
+    def test_custom_profile_with_same_ui_skill_preserves_its_builder_approval(self):
+        config = deepcopy(self.config)
+        config["skills_dir"] = str(BUNDLED_SKILLS)
+        bundle = json.loads((BUNDLED_SKILLS / "ponytail-pstack/profiles.json").read_text())
+        entry, = (skill for skill in bundle["profiles"]["ponytail-pstack"]["skills"] if "paths" in skill)
+        config["profiles"]["orders"]["skills"] = [{**entry, "summary": "Review the Orders interface."}]
+        self.connect(config)
+        self.chat.stage(self.plan())
+        project, = self.chat.state()["projects"]
+        preview, = project["chat_snapshot"]["approval_preview"]["skills"]
+        self.assertEqual(preview["roles"], ["builder", "reviewer"])
+        self.chat.action("send", project["id"], project["revision"])
+        self.assertEqual(self.chat.project(project["id"])["approved_ui_builder_digest"], preview["digest"])
+        _, receipt = self.service.worker_instructions(self.chat.project(project["id"]), "reviewer",
+                                                      changed_paths=["web/app.tsx"], ui_changed=True)
+        self.assertEqual(receipt, [{"name": preview["name"], "digest": preview["digest"]}])
+
+    def test_direct_approval_retains_unslop_for_candidate_review_only(self):
+        plan = self.plan()
+        plan["tasks"] = [{**plan["tasks"][0], "write_paths": ["frontend"]}]
+        project = self.service.create(plan)
+        self.service.project_action(project["id"], "approve", project["revision"])
+        with self.service.connect() as db:
+            approved = self.service.row(db, "projects", project["id"])
+        self.assertIsNone(approved["chat_snapshot"])
+        self.assertIsNone(approved["approved_ui_builder_digest"])
+        ui = self.service.profiles.ui_review_skill
+        # Exercise a queued run with a digest left by the previous approval path.
+        with self.service.connect(True) as db:
+            db.execute("UPDATE projects SET approved_ui_builder_digest=? WHERE id=?", (ui["digest"], project["id"]))
+
+        def build(work, task, prompt, cancelled, **options):
+            self.assertNotIn(ui["content"], prompt)
+            options["on_session"]("https://omni.invalid/c/direct-builder")
+            (work / "frontend").mkdir()
+            (work / "frontend/app.tsx").write_text("export const title = 'Orders';\n")
+            write_fixture_evidence(work, prompt, ui=True)
+            return {}
+
+        def verify(work, image, args, *, executable, interrupted):
+            if executable == "/trusted/regression" and not (work / "frontend").exists():
+                return 1, "missing totals"
+            return 0, "passed"
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(side_effect=verify)
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": ""})
+        self.live.publish = Mock(side_effect=lambda repo, branch, base, sha, *args, **options: {
+            "commit": sha, "number": 1, "url": "https://github.com/example/orders/pull/1",
+        })
+        for _ in range(5):
+            self.assertTrue(self.service.step())
+        self.assertIn(ui["content"], self.live.critique.call_args.args[2])
+        run = self.run_for(project["id"])
+        self.assertEqual(run["state"], "draft")
+        self.assertEqual(run["pr"]["commit"], run["candidate_sha"])
+        builder, = [event["data"] for event in self.service.run_record(run["id"])["events"]
+                    if event["kind"] == "session"]
+        self.assertNotIn(ui["name"], [skill["name"] for skill in builder["skills"]])
+
+    def test_orbit_approval_supplies_unslop_to_scoped_ui_repair(self):
+        scope = "frontend"
+        plan = self.plan("default")
+        plan["tasks"] = [{**plan["tasks"][0], "write_paths": [scope]}]
+        self.chat.stage(plan)
+        project, = self.chat.state()["projects"]
+        self.chat.action("send", project["id"], project["revision"])
+        self.assertTrue(self.service.step())
+        run = self.run_for(project["id"])
+        with self.service.connect(True) as db:
+            db.execute("UPDATE runs SET repair_round=round,repair_attempt=attempt WHERE id=?", (run["id"],))
+
+        def repair(work, task, prompt, cancelled, **options):
+            self.assertFalse((work / scope).exists())
+            options["on_session"]("https://omni.invalid/c/scoped-ui-repair")
+            self.assertIn(self.service.profiles.ui_review_skill["content"], prompt)
+            raise Interrupted()
+
+        self.live.build = Mock(side_effect=repair)
+        self.assertTrue(self.service.step())
+        self.live.build.assert_called_once()
+        worker, = [event["data"] for event in self.service.run_record(run["id"])["events"]
+                   if event["kind"] == "session"]
+        ui = self.service.profiles.ui_review_skill
+        self.assertEqual(worker["role"], "repair")
+        self.assertIn({"name": ui["name"], "digest": ui["digest"]}, worker["skills"])
+
+    def test_builder_keeps_review_only_approval_and_excludes_unrelated_scopes(self):
+        ui = self.service.profiles.ui_review_skill
+        for paths, legacy in ((["integrations/omnigent/native/chat-ui.patch"], True),
+                              (["web/probe"], True), (["web/probe"], False),
+                              (["orders.py"], False), ([], False)):
+            with self.subTest(paths=paths, legacy=legacy):
+                plan = self.plan()
+                plan["tasks"] = [{**plan["tasks"][0], "write_paths": paths}]
+                self.chat.stage(plan)
+                project = self.chat.state()["projects"][0]
+                if legacy:
+                    snapshot = project["chat_snapshot"]
+                    selected = next(skill for skill in snapshot["approval_preview"]["skills"]
+                                    if skill["name"] == ui["name"])
+                    selected["roles"] = ["reviewer"]
+                    with self.service.connect(True) as db:
+                        db.execute("UPDATE projects SET chat_snapshot=? WHERE id=?",
+                                   (json.dumps(snapshot), project["id"]))
+                self.chat.action("send", project["id"], project["revision"])
+
+                def build(work, task, prompt, cancelled, **options):
+                    self.assertNotIn(ui["content"], prompt)
+                    options["on_session"]("https://omni.invalid/c/scoped-builder")
+                    return {"reply": {"question": "Which state needs review?"}}
+
+                self.live.build = Mock(side_effect=build)
+                self.assertTrue(self.service.step())
+                original_lstat = Path.lstat
+                denied = []
+
+                def check_lstat(path):
+                    if path.parts[-2:] == ("builder", "web"):
+                        denied.append(path)
+                        raise PermissionError("fixture cannot inspect UI path")
+                    return original_lstat(path)
+
+                with patch.object(Path, "lstat", check_lstat):
+                    self.assertTrue(self.service.step())
+                self.assertEqual(bool(denied), paths == ["web/probe"] and not legacy)
+                self.live.build.assert_called_once()
+                events = self.service.run_record(self.run_for(project["id"])["id"])["events"]
+                worker, = [event["data"] for event in events if event["kind"] == "session"]
+                self.assertNotIn(ui["name"], [skill["name"] for skill in worker["skills"]])
+                self.chat = ChatFactory(self.service, "conv_" + project["id"])
+
     def test_ponytail_pstack_research_is_retained_across_worker_restart_and_routes_ui_review(self):
         profile = "ponytail-pstack"
         self.live.research = Mock()
@@ -231,7 +363,10 @@ class TrustedProfileTest(TestCase):
         self.service.account_binding = Mock(return_value=SimpleNamespace(
             route=SimpleNamespace(id="codex", provider="codex"), model="gpt-6.2-sol",
         ))
-        self.chat.stage(self.plan(profile))
+        plan = self.plan(profile)
+        overlay_path = "integrations/omnigent/native/chat-ui.patch"
+        plan["tasks"] = [{**plan["tasks"][0], "write_paths": [overlay_path]}]
+        self.chat.stage(plan)
         staged, = self.chat.state()["projects"]
         self.live.research.assert_not_called()
         self.live.build.assert_not_called()
@@ -261,7 +396,9 @@ class TrustedProfileTest(TestCase):
         self.connect(self.config)
         self.live.research = Mock(side_effect=AssertionError("research should survive restart"))
 
-        def build(work, task, prompt, cancelled, **_):
+        def build(work, task, prompt, cancelled, **options):
+            options["on_session"]("https://omni.invalid/c/scoped-ui-builder")
+            self.assertIn(self.service.profiles.ui_review_skill["content"], prompt)
             self.assertIn("name: ponytail-build", prompt)
             self.assertIn("Reuse the existing Orders check.", prompt)
             self.assertNotIn("unproven.example", prompt)
@@ -290,6 +427,10 @@ class TrustedProfileTest(TestCase):
             profile, "reviewer", changed_paths=["factory/engine.py", "docs/README.md"],
         ))
         run = self.chat.state()["projects"][0]["tasks"][0]["run"]
+        builder, = [event["data"] for event in run["events"] if event["kind"] == "session"
+                    and event["data"]["role"] == "builder"]
+        ui = self.service.profiles.ui_review_skill
+        self.assertIn({"name": ui["name"], "digest": ui["digest"]}, builder["skills"])
         evidence, = [event["data"]["research"] for event in run["events"] if event["kind"] == "research"]
         self.assertEqual(evidence["paths"], ["orders.py"])
         self.assertEqual(evidence["sources"], [])
@@ -402,7 +543,7 @@ class TrustedProfileTest(TestCase):
         ]
         self.connect(config)
         ui = self.service.profiles.ui_review_skill
-        ui_preview = {key: ui[key] for key in ("name", "roles", "paths", "digest")}
+        ui_preview = {key: ui[key] for key in ("name", "paths", "digest")} | {"roles": ["builder", "reviewer"]}
         expected = {
             "profile": "orders", "check_source": "selected",
             "checks": [{"name": "Lint", "task_keys": None}, {"name": "Regression", "task_keys": None},
@@ -476,7 +617,7 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(project["chat_snapshot"]["checks"], [])
         ui = self.service.profiles.ui_review_skill
         expected = {"profile": "orders", "check_source": "selected",
-                    "skills": [{key: ui[key] for key in ("name", "roles", "paths", "digest")}],
+                    "skills": [{key: ui[key] for key in ("name", "paths", "digest")} | {"roles": ["builder", "reviewer"]}],
                     "checks": [{"name": "Names", "task_keys": ["names"]}]}
         self.assertEqual(project["chat_snapshot"]["approval_preview"], expected)
         self.chat.action("send", project["id"], project["revision"])

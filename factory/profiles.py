@@ -194,15 +194,18 @@ class Profiles:
             selected[skill.get("original_id") or skill_identity(skill)] = skill
         return list(selected.values())
 
+    def is_ui_review_skill(self, skill):
+        return all(skill.get(key) == self.ui_review_skill[key] for key in ("name", "digest", "roles", "paths"))
+
     def instruction_skills(self, profile, role, skills=(), *, registered=(), changed_paths=(),
                            paths_incomplete=False, ui_changed=None):
         documents = [skill for skill in self.selected_skills(profile, skills, registered=registered) if role in skill["roles"]
-                     and not (skill is self.ui_review_skill and ui_changed is not None) and (
+                     and not (ui_changed is not None and self.is_ui_review_skill(skill)) and (
             "paths" not in skill or paths_incomplete or any(
                 fnmatchcase(path, pattern) for path in changed_paths for pattern in skill["paths"]
             )
         )]
-        if role == "reviewer" and ui_changed:
+        if role in {"builder", "reviewer"} and ui_changed:
             documents.append(self.ui_review_skill)
         return documents
 

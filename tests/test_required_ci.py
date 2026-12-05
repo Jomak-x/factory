@@ -23,6 +23,7 @@ from factory import demo
 from factory.engine import Conflict, Controller, STALE_BASE_ERROR
 from factory.gitops import DraftBaseMoved, Interrupted, execute, git
 from factory.live import FactoryLive, GitHubApp, GitHubError
+from factory.omnigent_runner import OmnigentRunner
 from factory.profiles import Profiles
 from factory.required_ci import check_receipt, combined_state, repeated_failed_check, required_checks
 
@@ -1689,6 +1690,137 @@ class RequiredCILifecycleTests(TestCase):
         self.sync()
         self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("needs_you", 1))
         self.assertEqual(self.forge.writes, ["POST"])
+
+    def stage_split_codex_repair(self, *, routed=False):
+        if routed:
+            self.enable_model_routing()
+            chat = ChatFactory(self.controller, "conv_split_codex_repair")
+            draft = chat.stage({"title": "Fix orders", "goal": "Preserve totals", "mode": "pr", "tasks": demo.TASKS[:1]})
+            chat.action("send", draft["id"], draft["revision"])
+            self.advance("awaiting_ci")
+        else:
+            self.approve()
+        self.fail_ci()
+        self.sync()
+        if routed:
+            self.forge.report = lambda commit: [check_run(commit, id=43, conclusion="failure")]
+            self.assertTrue(self.controller.step())
+        repair = self.run_row()
+        builder = self.live.build
+        del self.live.build  # Exercise the real Live prompt wrapper for the repair.
+        runner = OmnigentRunner.__new__(OmnigentRunner)
+        runner.split_codex = True
+        runner.subscription_split = False
+        runner.spool = self.root
+        runner._build = Mock()
+        self.live.omnigent = runner
+        account = SimpleNamespace(route=SimpleNamespace(id="codex", kind="subscription", provider="codex",
+                                                         agent_id="fixture-agent", workspace_id=None, user_id=None),
+                                  model="fixture-builder")
+        sources = Path(__file__).resolve().parents[1] / "integrations" / "omnigent" / "src"
+        self.enterContext(patch.object(sys, "path", [str(sources), *sys.path]))
+        self.enterContext(patch.object(self.controller, "account_binding", return_value=account))
+        return repair, runner, builder
+
+    def test_oversize_final_codex_prompt_does_not_dispatch_ci_repair(self):
+        repair, runner, builder = self.stage_split_codex_repair(routed=True)
+        self.assertEqual((repair["repair_round"], repair["repair_attempt"]), (repair["round"], repair["attempt"]))
+        # The brief fits in bytes by itself. Live's instructions cross the runner's limit.
+        brief = "é" * (64 * 1024 - 32)
+        with patch("factory.engine.render_worker_brief", return_value=brief):
+            self.assertTrue(self.controller.step())
+
+        runner._build.assert_not_called()
+        current = self.run_row()
+        self.assertEqual(current["state"], "needs_you")
+        self.assertIn("The approved Codex prompt is too large", current["error"])
+        self.assertEqual((current["repair_round"], current["repair_attempt"]), (None, None))
+        events = self.controller.detail(repair["id"])["events"]
+        self.assertFalse(any(event["kind"] == "ci_repair_dispatched" for event in events))
+        self.controller.run_action(repair["id"], "retry")
+        self.assertEqual(self.run_row()["state"], "queued")
+
+        def launch(host_id, work, instructions, interrupted, on_session, *args, **options):
+            result = builder(work, {}, instructions, interrupted)
+            if "required_ci_failure" not in instructions:
+                orders = work / "orders.py"
+                orders.write_text(orders.read_text() + "\n# Retried implementation.\n")
+            return result
+
+        runner._build.side_effect = launch
+        self.advance("awaiting_ci")
+        retried = self.run_row()
+        self.assertEqual(retried["attempt"], repair["attempt"] + 1)
+        self.assertNotEqual(retried["candidate_sha"], repair["candidate_sha"])
+        self.sync()
+        self.assertEqual(self.run_row()["state"], "build")
+        self.forge.report = lambda commit: [check_run(commit, id=44, conclusion="failure")]
+        self.advance("awaiting_ci")
+        self.assertEqual(runner._build.call_count, 2)
+        events = self.controller.detail(repair["id"])["events"]
+        dispatched, = [event["data"] for event in events if event["kind"] == "ci_repair_dispatched"]
+        self.assertEqual((dispatched["attempt"], dispatched["candidate_sha"]),
+                         (retried["attempt"], retried["candidate_sha"]))
+
+    def test_ci_repair_refusal_rolls_back_the_unused_route_on_interruption(self):
+        repair, runner, _ = self.stage_split_codex_repair(routed=True)
+        record = self.controller.event
+
+        def interrupt_refusal(db, run_id, kind, message, **data):
+            record(db, run_id, kind, message, **data)
+            if kind == "error":
+                raise SystemExit()
+
+        with patch.object(runner, "split_prompt_bytes", side_effect=ValueError("Prompt refused")), patch.object(
+            self.controller, "event", side_effect=interrupt_refusal,
+        ), self.assertRaises(SystemExit):
+            self.controller.step()
+
+        runner._build.assert_not_called()
+        current = self.run_row()
+        for field in ("state", "error", "repair_round", "repair_attempt"):
+            self.assertEqual(current[field], repair[field], field)
+        events = self.controller.detail(repair["id"])["events"]
+        self.assertFalse(any(event["kind"] in {"error", "ci_repair_dispatched"} for event in events))
+
+    def test_ci_turning_green_during_setup_wins_over_an_oversize_repair_prompt(self):
+        repair, runner, _ = self.stage_split_codex_repair(routed=True)
+
+        def green_during_setup(*_):
+            self.forge.report = lambda commit: [check_run(commit, id=44)]
+            return "é" * (64 * 1024)
+
+        with patch("factory.engine.render_worker_brief", side_effect=green_during_setup), patch.object(
+            runner, "split_prompt_bytes", wraps=runner.split_prompt_bytes,
+        ) as preflight:
+            self.assertTrue(self.controller.step())
+        self.assertEqual(preflight.call_count, 0)
+        runner._build.assert_not_called()
+        current = self.run_row()
+        self.assertEqual((current["state"], current["round"], current["repair_round"]), ("awaiting_ci", 0, None))
+        self.sync()
+        ready = self.run_row()
+        self.assertEqual((ready["state"], ready["candidate_sha"]), ("draft", repair["candidate_sha"]))
+        self.assertEqual(ready["pr"]["ci"], "passed")
+        self.assertEqual(self.forge.writes, ["POST"])
+        events = self.controller.detail(repair["id"])["events"]
+        self.assertFalse(any(event["kind"] == "ci_repair_dispatched" for event in events))
+
+    def test_valid_final_codex_prompt_dispatches_ci_repair_before_worker_launch(self):
+        repair, runner, builder = self.stage_split_codex_repair()
+
+        def launch(host_id, work, instructions, interrupted, on_session, *args, **options):
+            events = self.controller.detail(repair["id"])["events"]
+            dispatched, = (event["data"] for event in events if event["kind"] == "ci_repair_dispatched")
+            self.assertEqual(dispatched["candidate_sha"], repair["candidate_sha"])
+            self.assertIn("Implement the approved task in this disposable workspace.", instructions)
+            self.assertIn("required_ci_failure", instructions)
+            return builder(work, {}, instructions, interrupted)
+
+        runner._build.side_effect = launch
+        self.advance("awaiting_ci")
+        runner._build.assert_called_once()
+        self.assertEqual(self.forge.writes, ["POST", "PATCH"])
 
     def test_restart_does_not_repeat_a_dispatched_repair_with_no_outcome(self):
         self.approve()

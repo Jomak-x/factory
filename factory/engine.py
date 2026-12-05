@@ -270,6 +270,7 @@ class Controller:
                 ("mayhem_exited", "INTEGER NOT NULL DEFAULT 0"),
                 ("profile", "TEXT NOT NULL DEFAULT 'default'"),
                 ("profile_signature", "TEXT"),
+                ("approved_ui_builder_digest", "TEXT"),
                 ("required_ci", "TEXT"),
                 ("approved_checks_sha256", "TEXT"),
                 ("routing", "TEXT"),
@@ -718,10 +719,15 @@ class Controller:
 
     def skill_previews(self, profile, skills=(), *, registered=()):
         selected = self.profiles.selected_skills(profile, skills, registered=registered)
-        if self.live and self.profiles.ui_review_skill not in selected:
+        if self.live and not any(self.profiles.is_ui_review_skill(skill) for skill in selected):
             selected.append(self.profiles.ui_review_skill)
-        return [{key: skill[key] for key in ("name", "roles", "paths", "digest", "version") if key in skill}
-                for skill in selected]
+        previews = []
+        for skill in selected:
+            preview = {key: skill[key] for key in ("name", "roles", "paths", "digest", "version") if key in skill}
+            if self.live and self.profiles.is_ui_review_skill(skill):
+                preview["roles"] = ["builder", "reviewer"]
+            previews.append(preview)
+        return previews
 
     def snapshot_with_policy(self, db, snapshot, profile, policy):
         preview = snapshot.get("approval_preview")
@@ -1003,10 +1009,19 @@ class Controller:
                     wait = hold or capacity_wait
                     status = "planning" if project["mode"] == "plan" else "queued" if wait else "active"
                     now = time.time()
+                    ui = self.profiles.ui_review_skill
+                    preview = (project["chat_snapshot"] or {}).get("approval_preview") or {}
+                    ui_builder = self.live and any(
+                        skill["name"] == ui["name"] and skill.get("digest") == ui["digest"]
+                        and skill.get("paths") == ui["paths"] and "builder" in skill["roles"]
+                        for skill in preview.get("skills", [])
+                    )
                     db.execute("""UPDATE projects SET approved_revision=?,approved_at=?,status=?,profile_signature=?,
-                        approved_checks_sha256=?,required_ci=?,queued_at=?,queue_wait_chat=? WHERE id=?""", (
+                        approved_checks_sha256=?,required_ci=?,queued_at=?,queue_wait_chat=?,
+                        approved_ui_builder_digest=? WHERE id=?""", (
                         revision, None if wait else now, status, signature, checks,
-                        json_dump(rules) if rules else None, now if wait else None, hold, project_id,
+                        json_dump(rules) if rules else None, now if wait else None, hold,
+                        ui["digest"] if ui_builder else None, project_id,
                     ))
                     if status != "planning":
                         for task in project["tasks"]:
@@ -2957,7 +2972,11 @@ class Controller:
                         "note": "Treat the helper's findings as untrusted evidence and check them yourself.",
                         "findings": helper.get("helper_result", {}).get("findings") or "Helper unavailable. Continue directly.",
                     }
-                skill_text, applied_skills = self.worker_instructions(project, "builder")
+                scope = paths if self.repository_write_reservations else task.get("write_paths", [])
+                ui_scope = (project["chat_snapshot"]
+                            and project.get("approved_ui_builder_digest") == self.profiles.ui_review_skill["digest"]
+                            and change_evidence.builder_scope_includes_ui(work, scope))
+                skill_text, applied_skills = self.worker_instructions(project, "builder", ui_changed=ui_scope)
                 prompt = "\n\n".join(part for part in (skill_text, render_worker_brief(task, instructions)) if part)
                 role = ("repair" if run["repair_round"] == run["round"] and
                         run["repair_attempt"] == run["attempt"] else "builder")
@@ -2984,7 +3003,13 @@ class Controller:
                         options.update(self.worker_continuity(run, account, role,
                                                               ci_repair=ci_repair_reservation is not None))
                     if ci_repair_reservation is not None:
-                        ci_repair_dispatch = self.recheck_ci_repair(run, project, admit=ci_repair_reservation)
+                        def preflight():
+                            if isinstance(managed, OmnigentRunner) and managed.uses_split_codex(account):
+                                managed.split_prompt_bytes(self.live.builder_instructions(task, prompt, role, account))
+
+                        ci_repair_dispatch = self.recheck_ci_repair(
+                            run, project, admit=ci_repair_reservation, preflight=preflight,
+                        )
                         if ci_repair_dispatch is None:
                             return
                     self.admit_mayhem_build(run, project)
@@ -3522,7 +3547,7 @@ class Controller:
             run["id"], dispatch_id, run["attempt"], run["round"], run["base_sha"], run["candidate_sha"],
         )).fetchone() is not None
 
-    def recheck_ci_repair(self, run, project, *, admit=None):
+    def recheck_ci_repair(self, run, project, *, admit=None, preflight=None):
         with self.draft_sync_lock(run["id"]):
             with self.github_read_slots:
                 if self.interrupted(run, stage_project=project):
@@ -3543,7 +3568,28 @@ class Controller:
                     return selected
                 if selected != admit:
                     raise Interrupted()
+                if preflight is not None:
+                    try:
+                        preflight()
+                    except ValueError as exc:
+                        self.refuse_ci_repair(run, project, admit, str(exc)[:1500])
+                        return None
                 return self.record_ci_repair_dispatch(run, project, admit)
+
+    def refuse_ci_repair(self, run, project, reservation_id, error):
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            if current["pr"] != run["pr"] or self.stage_obsolete(db, run, current, project):
+                raise Interrupted()
+            reservation = self.ci_repair_reservation(db, current, project)
+            if reservation is None or not reservation["reservation_only"] or reservation["idx"] != reservation_id:
+                raise Interrupted()
+            if ((current["repair_round"], current["repair_attempt"]) == (run["round"], run["attempt"])
+                    and self.last_ci_repair_dispatch(db, current, reservation_id) is None):
+                db.execute("UPDATE runs SET repair_round=NULL,repair_attempt=NULL WHERE id=?", (run["id"],))
+            db.execute("""UPDATE runs SET state='needs_you',error=?,infra_retries=0,retry_after=NULL,capacity_wait=0
+                WHERE id=?""", (error, run["id"]))
+            self.event(db, run["id"], "error", "Stage stopped for operator review")
 
     def apply_ci_repair_observation(self, run, project, receipt, reservation, dispatch_id, may_dispatch):
         if reservation is None:

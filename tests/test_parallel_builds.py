@@ -228,6 +228,17 @@ class ParallelBuildTests(TestCase):
         self.advance_until(lambda: self.row(run_id)["state"] == "draft")
         self.assertEqual(self.row(run_id)["attempt"], 0)
 
+    def test_pool_skips_paused_direct_build_when_other_sendoff_can_run(self):
+        self.start(reservations=True, workers=3)
+        paused = self.approve(0, "primary", paths=["orders.py"])
+        self.assertTrue(self.controller.step())
+        self.controller.project_action(self.row(paused)["project_id"], "pause")
+        healthy = self.approve(1, "primary", paths=["orders.py"])
+        self.advance_until(lambda: self.row(healthy)["state"] == "draft")
+        self.assertEqual(self.live.built, ["names"])
+        self.assertEqual(self.row(paused)["state"], "build")
+        self.assertEqual(self.row(paused)["attempt"], 0)
+
     def started_side(self, *, error=None, paths=None):
         gate = self.live.gates["totals"] = BuilderGate(error)
         first = self.approve(0, "primary", paths=paths)

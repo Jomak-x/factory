@@ -1787,6 +1787,7 @@ class Controller:
                     project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]
                     or (run["pr"] or {}).get("ci_required")
                     or (run["state"] == "verify" and self.parallel_verification)
+                    or (self.parallel_workers and run["state"] in {"build", "verify", "review"})
                 ):
                     continue
                 if side is not None and side.route is not None:

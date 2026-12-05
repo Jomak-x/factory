@@ -332,16 +332,19 @@ class OperationsTest(unittest.TestCase):
         native.review_session_id = review_id
         native.api_token = lambda _minimum: ""
         labels = {"factory_source_chat": chat_id, "factory_sendoff_id": project_id, "factory_run_id": run["id"]}
+        host_id = "b" * 32
         worker_ids = {"conv_builder", "conv_lost_response"}
-        present = worker_ids | {chat_id, review_id, "conv_other_run"}
+        present = worker_ids | {chat_id, review_id, "conv_other_run", "conv_copied_metadata"}
 
         async def list_chats(**options):
             self.assertEqual(options["visibility"], "mine")
             self.assertTrue(options["include_archived"])
-            return [SimpleNamespace(id="conv_lost_response", labels=labels),
-                    SimpleNamespace(id=chat_id, labels=labels),
-                    SimpleNamespace(id=review_id, labels=labels),
-                    SimpleNamespace(id="conv_other_run", labels={**labels, "factory_run_id": "0" * 12})]
+            return [SimpleNamespace(id="conv_lost_response", host_id=host_id, labels=labels),
+                    SimpleNamespace(id=chat_id, host_id=host_id, labels=labels),
+                    SimpleNamespace(id=review_id, host_id=host_id, labels=labels),
+                    SimpleNamespace(id="conv_copied_metadata", host_id="c" * 32, labels=labels),
+                    SimpleNamespace(id="conv_other_run", host_id=host_id,
+                                    labels={**labels, "factory_run_id": "0" * 12})]
 
         failures = [503]
 
@@ -359,6 +362,7 @@ class OperationsTest(unittest.TestCase):
         native.client_factory = Mock(return_value=transport)
 
         def build(work, task, prompt, interrupted, *, on_session, **options):
+            self.controller.record_sendoff_launch(project_id, run["id"], host_id)
             self.controller.project_action(project_id, "stop")
             self.assertTrue(interrupted())
             on_session(f"{native.ui_url}/c/conv_builder")
@@ -377,7 +381,7 @@ class OperationsTest(unittest.TestCase):
             self.assertIn("conv_lost_response", present)
             self.assertEqual(self.current()["id"], run["id"])
             self.controller.delete_chat_sendoff(chat_id, project_id, 1)
-        self.assertEqual(present, {chat_id, review_id, "conv_other_run"})
+        self.assertEqual(present, {chat_id, review_id, "conv_other_run", "conv_copied_metadata"})
         self.assertEqual(self.controller.state()["projects"], [])
 
     def test_worker_fence_failure_blocks_retries_until_verified_recovery(self):

@@ -21,7 +21,7 @@ from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
-from .omnigent_runner import FencedBuildFailure
+from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import MAX_SKILL_BYTES, Profiles, check_applies, check_identity, select_checks, skill_identity, skill_instructions
 from .required_ci import repeated_failed_check
@@ -52,7 +52,7 @@ _UNCHECKED_RUNTIME = object()
 
 def sendoff_can_delete(status, runs):
     return status == "complete" and not any(
-        run["worker_fence"] or run["state"] in WORKING | {"needs_you"} for run in runs
+        run["worker_fence"] or run["state"] in WORKING for run in runs
     )
 
 
@@ -125,6 +125,8 @@ class Controller:
         self.database = self.root / "factory.sqlite3"
         self.repo = self.root / "repository"
         self.live = live
+        if isinstance(runner := getattr(live, "omnigent", None), OmnigentRunner):
+            runner.record_sendoff_launch = self.record_sendoff_launch
         if worker_runtime is not _UNCHECKED_RUNTIME:
             self.check_worker_runtime(worker_runtime)
         elif not live and not self.repo.exists():
@@ -964,16 +966,19 @@ class Controller:
                 session_urls.update(row[0] for row in db.execute("""SELECT json_extract(events.data,'$.url')
                     FROM events JOIN runs ON runs.id=events.run_id WHERE runs.project_id=?
                     AND events.kind IN ('session','helper_session')""", (project_id,)) if row[0])
+                launches = {row[0]: row[1] for row in db.execute("""SELECT json_extract(events.data,'$.host_id'), runs.id
+                    FROM events JOIN runs ON runs.id=events.run_id WHERE runs.project_id=?
+                    AND events.kind='worker_launch'""", (project_id,))}
         finally:
             self.execution_guard.release()
 
         runner = getattr(self.live, "omnigent", None)
-        if runner is not None and runs:
+        if runner is not None and (session_urls or launches):
             try:
-                runner.delete_sendoff_sessions(chat_id, project_id, {run["id"] for run in runs}, session_urls)
+                runner.delete_sendoff_sessions(chat_id, project_id, launches, session_urls)
             except (RuntimeError, ValueError) as exc:
                 raise Conflict(str(exc)) from None
-        elif session_urls:
+        elif session_urls or launches:
             raise Conflict("Reconnect the original Omnigent server to delete this Sendoff's worker chats.")
 
         with self.publish_guard, self.connect(True) as db:
@@ -985,7 +990,11 @@ class Controller:
                         'Factory builder · ' || runs.id, 'Factory reviewer · ' || runs.id
                     )
                 )""", (iso(), project_id))
-                db.execute("UPDATE collaboration_links SET project_id=NULL WHERE project_id=?", (project_id,))
+                db.execute("""UPDATE collaboration_tasks SET role='investigator',candidate=NULL,builder=NULL,updated_at=?
+                    WHERE role IS NOT NULL AND holder IS NULL AND id IN (
+                        SELECT task_id FROM collaboration_links WHERE project_id=?
+                    )""", (iso(), project_id))
+                db.execute("DELETE FROM collaboration_links WHERE project_id=?", (project_id,))
             for table in ("events", "stage_samples", "repository_reservations", "demo_drafts"):
                 db.execute(f"DELETE FROM {table} WHERE run_id IN (SELECT id FROM runs WHERE project_id=?)", (project_id,))
             db.execute("DELETE FROM intake WHERE project_id=?", (project_id,))
@@ -1833,6 +1842,13 @@ class Controller:
                 db.execute("UPDATE runs SET session_url=? WHERE id=?", (url, run["id"]))
             self.event(db, run["id"], kind, message, url=url, **data)
 
+    def record_sendoff_launch(self, sendoff_id, run_id, host_id):
+        with self.connect(True) as db:
+            run = self.row(db, "runs", run_id)
+            if run["project_id"] != sendoff_id or not re.fullmatch(r"[0-9a-f]{32}", host_id):
+                raise RuntimeError("Worker launch does not belong to the approved Sendoff")
+            self.event(db, run_id, "worker_launch", "Reserved the managed worker host", host_id=host_id)
+
     def wait_for_capacity(self, run, project, reason):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
@@ -2273,8 +2289,9 @@ class Controller:
         kind = request["helper_kind"]
         choice = project["routing"]["helpers"][kind]
         audit = {"helper_kind": kind, "route_id": choice["route"], "model": choice["model"], "role": "helper",
-                 "attempt": run["attempt"], "round": run["round"], "stage_project": stage_project}
-        if cancel() or not self.update(run, "helper_dispatched", "Started the approved read-only helper", **audit):
+                 "attempt": run["attempt"], "round": run["round"]}
+        if cancel() or not self.update(run, "helper_dispatched", "Started the approved read-only helper",
+                                       stage_project=stage_project, **audit):
             return
         question = request["helper_question"]
         purpose = "Locate relevant code and constraints" if kind == "inspect" else "Inspect the proposed approach and identify verification gaps"
@@ -2308,7 +2325,7 @@ class Controller:
         findings = reply.get("findings") if isinstance(reply, dict) else None
         findings = findings.strip()[:1600] if isinstance(findings, str) else ""
         self.update(run, "helper_result", "Received the read-only helper result" if findings else "No helper result was available",
-                    findings=findings, **audit)
+                    findings=findings, stage_project=stage_project, **audit)
 
     def answer_question(self, run_id, question_id, answer):
         with self.connect(True) as db:
@@ -3232,6 +3249,8 @@ class Controller:
                     error = STALE_BASE_ERROR
                 receipt = {**previous, "ci": "stale", "ci_checks": []}
                 message = error
+                if project["status"] == "complete":
+                    state = run["state"]
             elif receipt["ci"] == "passed":
                 state, kind, message = "draft", "ci_ready", "Exact draft commit passed all required GitHub checks"
             elif project["status"] == "active" and time.time() >= deadline(project):
@@ -3284,8 +3303,9 @@ class Controller:
             project = self.observed_draft_project(db, run, project, active_only=active_only)
             if project is None:
                 return
-            db.execute("""UPDATE runs SET state='needs_you',error=?,pr=?,infra_retries=0,retry_after=NULL
-                WHERE id=?""", (error, json_dump({**receipt, "ci": "stale"}), run["id"]))
+            state = run["state"] if project["status"] == "complete" else "needs_you"
+            db.execute("""UPDATE runs SET state=?,error=?,pr=?,infra_retries=0,retry_after=NULL
+                WHERE id=?""", (state, error, json_dump({**receipt, "ci": "stale"}), run["id"]))
             self.event(db, run["id"], "stale", message)
             self.invalidate_children(db, project, run["task_key"])
 

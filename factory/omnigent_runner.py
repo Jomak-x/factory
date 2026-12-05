@@ -179,6 +179,7 @@ class OmnigentRunner:
         self.review_transport = review_transport
         self.repository = live.repository
         self.client_factory = client_factory
+        self.record_sendoff_launch = None
         self.url = endpoint(config["url"], local=True)
         ui_url = config.get("ui_url", self.url)
         api, ui = urlsplit(self.url), urlsplit(ui_url)
@@ -231,7 +232,7 @@ class OmnigentRunner:
             return self.accounts_credential.token(minimum_lifetime)
         return os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "")
 
-    def delete_sendoff_sessions(self, source_chat, sendoff_id, run_ids, session_urls):
+    def delete_sendoff_sessions(self, source_chat, sendoff_id, launches, session_urls):
         prefix = f"{self.ui_url}/c/"
         protected = {source_chat, self.review_session_id}
         session_ids = set()
@@ -241,9 +242,10 @@ class OmnigentRunner:
                 raise RuntimeError("Reconnect the original Omnigent server to delete this Sendoff's worker chats.")
             if session_id not in protected:
                 session_ids.add(session_id)
-        asyncio.run(self._delete_sendoff_sessions(source_chat, sendoff_id, run_ids, session_ids, protected))
+        if session_ids or launches:
+            asyncio.run(self._delete_sendoff_sessions(source_chat, sendoff_id, launches, session_ids, protected))
 
-    async def _delete_sendoff_sessions(self, source_chat, sendoff_id, run_ids, session_ids, protected):
+    async def _delete_sendoff_sessions(self, source_chat, sendoff_id, launches, session_ids, protected):
         from httpx import HTTPError
         from omnigent_client import OmnigentError
 
@@ -254,13 +256,14 @@ class OmnigentRunner:
                 async with self.client_factory(self.url, headers=headers) as client:
                     # Also find a worker whose native create committed before its response reached Factory.
                     after = None
-                    while True:
+                    while launches:
                         sessions = await client.sessions.list(limit=200, after=after, visibility="mine", include_archived=True)
                         for session in sessions:
                             labels = session.labels
-                            if (labels.get("factory_source_chat") == source_chat
+                            run_id = launches.get(session.host_id)
+                            if (run_id and labels.get("factory_source_chat") == source_chat
                                     and labels.get("factory_sendoff_id") == sendoff_id
-                                    and labels.get("factory_run_id") in run_ids
+                                    and labels.get("factory_run_id") == run_id
                                     and session.id not in protected):
                                 session_ids.add(session.id)
                         if len(sessions) < 200:
@@ -465,6 +468,8 @@ class OmnigentRunner:
                 placement["labels"] = labels
             if interrupted():
                 raise Interrupted()
+            if placement and sendoff_labels and self.record_sendoff_launch:
+                self.record_sendoff_launch(sendoff_labels["factory_sendoff_id"], sendoff_labels["factory_run_id"], host_id)
             session = await client.sessions.create_from_agent_id(
                 agent_id, title=(f"{role.title()} · {task_title}"[:100] if task_title else f"Factory {role}"),
                 host_id=host_id, host_type="managed",

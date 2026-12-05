@@ -89,6 +89,7 @@ class WorkerPlacementTests(IsolatedAsyncioTestCase):
         self.runner.agent_id = "managed-agent"
         self.runner.split_codex = False
         self.runner.accounts_credential = None
+        self.runner.record_sendoff_launch = Mock()
         self.runner.url = "http://127.0.0.1:3010"
         self.runner.ui_url = "https://omnigent.example"
         connection = AsyncMock()
@@ -131,6 +132,12 @@ class WorkerPlacementTests(IsolatedAsyncioTestCase):
             "factory_sendoff_title": "Run acceptance checks",
             "factory_run_id": "b" * 12,
         }
+
+        async def create_worker(*args, **kwargs):
+            self.runner.record_sendoff_launch.assert_called_once_with("a" * 12, "b" * 12, self.host_id)
+            return self.session
+
+        self.client.sessions.create_from_agent_id.side_effect = create_worker
         await self.runner.create_and_run(
             self.host_id, "Approved task", None, role="reviewer", source_chat=self.source_id,
             task_title="Check the candidate", sendoff_labels=placement,

@@ -335,6 +335,38 @@ class CollaborationTest(unittest.TestCase):
         self.assertEqual(sum(note["data"]["outcome"] == "changes_requested" for note in handoffs), 2)
         self.assertFalse(link.reconcile())
         self.assertEqual(self.board.state(self.owner, self.scope, task["id"])["thread"], thread)
+        chat.action("stop", project_id)
+        chat.action("delete_sendoff", project_id, project["revision"])
+        detached = self.board.state(self.owner, self.scope, task["id"])["thread"]
+        self.assertFalse(detached["task"]["linked"])
+        self.assertEqual((detached["task"]["state"], detached["task"]["candidate"]),
+                         ("completed", thread["task"]["candidate"]))
+        self.assertEqual(detached["notes"], thread["notes"])
+
+    def test_deleted_sendoff_releases_board_task_and_allows_a_fresh_plan(self):
+        task = self.create()
+        workflow = BoardWorkflow(self.board)
+        staged = workflow.stage_task(self.owner, self.scope, "operator", task["id"])
+        project_id = staged["project_id"]
+        chat = ChatFactory(self.controller, self.scope)
+        chat.action("send", project_id, 1)
+        self.assertTrue(self.controller.step())
+        self.assertTrue(workflow.reconcile())
+        running = self.board.state(self.owner, self.scope, task["id"])["thread"]["task"]
+        self.assertTrue(running["claim"]["actor"].startswith("Factory builder"))
+        chat.action("stop", project_id)
+        self.assertTrue(self.controller.step())
+        chat.action("delete_sendoff", project_id, 1)
+        detached = self.board.state(self.owner, self.scope, task["id"])["thread"]["task"]
+        self.assertEqual((detached["state"], detached["role"], detached["claim"]), ("ready", "investigator", None))
+        self.assertFalse(detached["linked"])
+        self.assertIsNone(detached["project_id"])
+        self.assertEqual(self.claim(detached, "independent-worker")["actor"], "independent-worker")
+        self.now += 16
+        fresh = workflow.stage_task(self.owner, self.scope, "operator", task["id"])
+        self.assertNotEqual(fresh["project_id"], project_id)
+        self.assertEqual(fresh["task"]["role"], "builder")
+        self.assertEqual([item["id"] for item in chat.state()["projects"]], [fresh["project_id"]])
 
     def test_deleting_an_orbit_draft_preserves_an_existing_board_link(self):
         task = self.create()

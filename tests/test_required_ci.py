@@ -401,6 +401,21 @@ class RequiredCILifecycleTests(TestCase):
     def test_stop_discards_an_inflight_manual_observation(self):
         self.assert_stop_discards_observation(active_only=False)
 
+    def test_refreshing_a_closed_pr_keeps_a_stopped_sendoff_deletable(self):
+        self.approve()
+        chat = ChatFactory(self.controller, "scope")
+        chat.action("stop", self.project_id)
+        self.forge.pull["state"] = "closed"
+        self.sync()
+        project, = chat.state()["projects"]
+        self.assertEqual(project["status"], "complete")
+        self.assertTrue(project["can_delete_sendoff"])
+        self.assertEqual(self.run_row()["state"], "awaiting_ci")
+        self.assertEqual(self.run_row()["pr"]["ci"], "stale")
+        chat.action("delete_sendoff", self.project_id, project["revision"])
+        self.assertEqual(chat.state()["projects"], [])
+        self.assertEqual(self.forge.writes, ["POST"])
+
     def test_stop_preempts_the_launch_boundary_repair_read(self):
         self.approve()
         self.fail_ci()

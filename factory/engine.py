@@ -529,8 +529,6 @@ class Controller:
             raise ValueError("Save the selected Send off routing in its source chat")
         if staged_policy is not None and policy != staged_policy:
             raise Conflict("The Send off policy changed. Save the plan again.")
-        if snapshot is not None and policy:
-            snapshot = {**snapshot, "policy": policy}
         intent = hashlib.sha256(json.dumps(
             [parent_id, {key: value for key, value in payload.items()
                          if key not in {"model_account", "model_accounts", *SEND_OFF_OPTIONS} or value is not None}],
@@ -550,6 +548,8 @@ class Controller:
                     raise Conflict("This request belonged to a deleted draft. Start a new draft.")
             if effective_policy(db, policy_scope) != policy:
                 raise Conflict("The Send off policy changed. Save the plan again.")
+            if snapshot is not None and policy:
+                snapshot = self.snapshot_with_policy(db, snapshot, payload["profile"], policy)
             if snapshot and snapshot.get("base_sha"):
                 self.retain_plan_base(project_id, 1, snapshot["base_sha"])
             db.execute("""
@@ -604,7 +604,7 @@ class Controller:
                 raise Conflict("The Send off policy changed. Save the plan again.")
             payload = self.prepare_plan(payload, policy)
             if policy:
-                snapshot = {**snapshot, "policy": policy}
+                snapshot = self.snapshot_with_policy(db, snapshot, payload["profile"], policy)
             if snapshot.get("base_sha"):
                 self.retain_plan_base(project_id, revision + 1, snapshot["base_sha"])
             db.execute("""UPDATE projects SET title=?,goal=?,mode=?,stack=?,max_tasks=?,max_rounds=?,
@@ -661,6 +661,18 @@ class Controller:
         return [{**profile, "approval_preview": self.profile_preview(profile["id"])}
                 for profile in self.profiles.public()]
 
+    def skill_previews(self, profile, skills=(), *, registered=()):
+        return [{key: skill[key] for key in ("name", "roles", "paths", "digest", "version") if key in skill}
+                for skill in self.profiles.selected_skills(profile, skills, registered=registered)]
+
+    def snapshot_with_policy(self, db, snapshot, profile, policy):
+        preview = snapshot.get("approval_preview")
+        if preview and (skills := policy.get("skills")):
+            snapshot = {**snapshot, "approval_preview": {**preview, "skills": self.skill_previews(
+                profile, skills, registered=self.registered_skills(db),
+            )}}
+        return {**snapshot, "policy": policy}
+
     def profile_preview(self, profile, *, checks=None):
         item = self.profiles.require(profile)
         selection = item["checks"]
@@ -678,8 +690,7 @@ class Controller:
             source = "fixture"
             scope = [{"name": name, "task_keys": [key]} for key, entries in demo.CHECKS.items()
                      for name, _ in entries]
-        skills = [{"name": skill["name"], "roles": list(skill["roles"]),
-                   **({"paths": skill["paths"]} if "paths" in skill else {})} for skill in item["skills"]]
+        skills = self.skill_previews(profile)
         research = {}
         if any("researcher" in skill["roles"] for skill in skills):
             runner = getattr(self.live, "omnigent", None)

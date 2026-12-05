@@ -181,12 +181,15 @@ class Profiles:
             raise ValueError("A selected skill is unavailable. Update the Send off policy.")
         return [catalog[key] for key in ids]
 
-    def instruction_skills(self, profile, role, skills=(), *, registered=(), changed_paths=(),
-                           paths_incomplete=False, ui_changed=None):
+    def selected_skills(self, profile, skills=(), *, registered=()):
         selected = {skill_identity(skill): skill for skill in self.require(profile)["skills"]}
         for skill in self.policy_skills(skills, registered):
             selected[skill.get("original_id") or skill_identity(skill)] = skill
-        documents = [skill for skill in selected.values() if role in skill["roles"]
+        return list(selected.values())
+
+    def instruction_skills(self, profile, role, skills=(), *, registered=(), changed_paths=(),
+                           paths_incomplete=False, ui_changed=None):
+        documents = [skill for skill in self.selected_skills(profile, skills, registered=registered) if role in skill["roles"]
                      and not (skill["name"] == "unslop-ui-review" and ui_changed is not None) and (
             "paths" not in skill or paths_incomplete or any(
                 fnmatchcase(path, pattern) for path in changed_paths for pattern in skill["paths"]

@@ -166,7 +166,8 @@ class TrustedProfileTest(TestCase):
             "profile": "orders", "check_source": "selected",
             "checks": [{"name": "Lint", "task_keys": None}, {"name": "Regression", "task_keys": None},
                        {"name": "Names", "task_keys": ["names"]}],
-            "skills": [{"name": "orders-review", "roles": ["planner", "reviewer"]}],
+            "skills": [{"name": "orders-review", "roles": ["planner", "reviewer"],
+                        "digest": hashlib.sha256(skill.read_bytes()).hexdigest()}],
         }
         registry = {profile["id"]: profile["approval_preview"] for profile in self.service.state()["profiles"]}
         self.assertEqual(registry["orders"], expected)
@@ -198,7 +199,7 @@ class TrustedProfileTest(TestCase):
         state = self.service.state()
         previews = {profile["id"]: profile["approval_preview"] for profile in chat["profiles"]}
         self.assertEqual(previews["orders"]["checks"], [{"name": "Global", "task_keys": None}])
-        self.assertEqual(previews["orders"]["skills"], [{"name": "orders-review", "roles": ["builder"]}])
+        self.assertEqual(previews["orders"]["skills"], [{**expected["skills"][0], "roles": ["builder"]}])
         self.assertEqual(chat["projects"][0]["approved_profile"], expected)
         self.assertEqual(chat["projects"][0]["chat_snapshot"], snapshot)
         projects = {project["id"]: project for project in state["projects"]}

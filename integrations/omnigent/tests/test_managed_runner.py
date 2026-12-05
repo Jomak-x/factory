@@ -416,12 +416,13 @@ class RunnerTests(unittest.TestCase):
                 })
 
     @staticmethod
-    def pi_status(status, turn_id, completed_output_sha256=None):
+    def pi_status(status, turn_id, completed_output_sha256=None, *, outcome=None):
         from omnigent_client._sessions import _try_parse_envelope
 
         return _try_parse_envelope(json.dumps({
             "type": "session.status", "conversation_id": "conv_worker", "status": status,
             "response_id": turn_id, "completed_output_sha256": completed_output_sha256,
+            "pi_turn_outcome": outcome,
         }))
 
     def test_pi_ignores_queue_ack_and_waits_for_the_exact_completed_native_response(self):
@@ -436,11 +437,11 @@ class RunnerTests(unittest.TestCase):
                 id="queue_ack", status="completed", output=[], usage=None,
             ))
             yield self.pi_status("running", current_turn)
-            yield self.pi_status("idle", stale_turn, "b" * 64)
-            yield self.pi_status("failed", stale_turn)
+            yield self.pi_status("idle", stale_turn, "b" * 64, outcome="completed")
+            yield self.pi_status("failed", stale_turn, outcome="failed")
             yield self.pi_status("idle", current_turn)  # preliminary subagent.status
             client.sessions.list_items.assert_not_awaited()
-            yield self.pi_status("idle", current_turn, completed)
+            yield self.pi_status("idle", current_turn, completed, outcome="completed")
 
         def item(response_id, text):
             return {"type": "message", "role": "assistant", "response_id": response_id,
@@ -459,16 +460,21 @@ class RunnerTests(unittest.TestCase):
         client.sessions.list_items.assert_awaited_once_with("conv_worker", order="desc", limit=50)
 
     def test_pi_refuses_a_second_native_turn_or_an_unretained_reply(self):
-        for terminal, reason in (
-            (self.pi_status("running", "pi-1780000000002-2"), "More than one Pi turn"),
-            (self.pi_status("idle", "pi-1780000000001-1", "b" * 64),
-             "No assistant response matched"),
+        turn = "pi-1780000000001-1"
+        for observed_start, terminal, reason in (
+            (True, self.pi_status("running", "pi-1780000000002-2"), "More than one Pi turn"),
+            (True, self.pi_status("idle", turn, "b" * 64, outcome="completed"), "No assistant response matched"),
+            (True, self.pi_status("idle", turn, outcome="completed"), "did not report verifiable final output"),
+            (True, self.pi_status("idle", turn, outcome="cancelled"), "reported a cancelled turn"),
+            (False, self.pi_status("idle", turn, outcome="completed"), "reported an outcome before its turn start"),
         ):
             with self.subTest(reason=reason):
                 async def events(_):
                     yield self.pi_status("idle", None)
-                    yield self.pi_status("running", "pi-1780000000001-1")
+                    if observed_start:
+                        yield self.pi_status("running", turn)
                     yield terminal
+                    self.fail("A confirmed invalid terminal event should fail promptly")
 
                 client = SimpleNamespace(sessions=SimpleNamespace(
                     stream=events, post_event=AsyncMock(), list_items=AsyncMock(return_value=SimpleNamespace(data=[])),

@@ -386,9 +386,17 @@ class OmnigentRunner:
                             if active_turn is not None and active_turn != turn:
                                 raise RuntimeError("More than one Pi turn ran on the Factory worker")
                             active_turn = turn
-                        completed = getattr(event, "completed_output_sha256", None)
-                        if event.status == "idle" and active_turn is not None and turn == active_turn and completed:
-                            return await cls.native_pi_receipt(client, session_id, completed)
+                        outcome = getattr(event, "pi_turn_outcome", None)
+                        if pi_turn and outcome:
+                            if active_turn is None:
+                                raise RuntimeError("Pi reported an outcome before its turn start")
+                            if turn == active_turn:
+                                if outcome != "completed":
+                                    raise RuntimeError(f"Pi reported a {outcome} turn")
+                                completed = getattr(event, "completed_output_sha256", None)
+                                if not completed:
+                                    raise RuntimeError("Pi did not report verifiable final output")
+                                return await cls.native_pi_receipt(client, session_id, completed)
                         if event.status == "failed" and pi_turn and active_turn is not None and turn != active_turn:
                             event = await anext(events, None)
                             continue

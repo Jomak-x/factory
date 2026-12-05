@@ -1850,6 +1850,9 @@ class Controller:
                 db.execute(f"UPDATE runs SET {clause} WHERE id=?", (*fields.values(), run["id"]))
             if release_takeover:
                 repository_writes.release(db, run, "takeover")
+            elif kind == "taken_over":
+                db.execute("""UPDATE repository_reservations SET kind='takeover'
+                    WHERE run_id=? AND attempt=? AND kind='builder'""", (run["id"], run["attempt"]))
             self.event(db, run["id"], kind, message, **data)
             return True
 
@@ -2130,11 +2133,8 @@ class Controller:
             with self.connect(True) as db:
                 if self.repository_write_reservations and not unconfirmed_cleanup:
                     current = self.row(db, "runs", run["id"])
-                    if reserve_writer and current["state"] == "taken_over":
-                        db.execute("""UPDATE repository_reservations SET kind='takeover'
-                            WHERE run_id=? AND attempt=? AND kind='builder'""", (run["id"], run["attempt"]))
-                    elif not ((keep_claim and current["state"] == "build") or
-                              (current["state"] == "stopping" and current["stop_action"] == "takeover")):
+                    if not ((keep_claim and current["state"] == "build") or
+                            (current["state"] == "stopping" and current["stop_action"] == "takeover")):
                         repository_writes.release(db, run, "builder")
                 db.execute("INSERT INTO stage_samples(stage,elapsed_ms,run_id) VALUES(?,?,?)",
                            (run["state"], round((time.monotonic() - started) * 1000), run["id"]))

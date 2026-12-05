@@ -180,6 +180,28 @@ class OperationsTest(unittest.TestCase):
         self.assertEqual(verification["base"][0]["output"], base)
         self.assertEqual(verification["candidate"][0]["output"], failure["workspace_sha"])
 
+    def test_takeover_claim_can_be_released_as_soon_as_handback_is_visible(self):
+        self.start()
+        run = self.current()
+        self.assertTrue(self.controller.step())
+        self.controller.run_action(run["id"], "takeover")
+        update = self.controller.update
+        handback = []
+
+        def release_on_handback(run, kind, message, **options):
+            changed = update(run, kind, message, **options)
+            if changed and kind == "taken_over":
+                handback.append(self.current())
+                self.controller.run_action(run["id"], "release", attempt=run["attempt"])
+            return changed
+
+        with patch.object(self.controller, "update", side_effect=release_on_handback):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "taken_over")
+        self.assertEqual(self.controller.state()["repository_writers"], [])
+        visible, = handback
+        self.assertTrue(visible["repository_reserved"])
+
     def test_takeover_preserves_late_edits_in_a_separate_workspace_per_attempt(self):
         self.start()
         run_id = self.current()["id"]

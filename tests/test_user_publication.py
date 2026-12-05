@@ -136,8 +136,11 @@ class OwnerPublicationTest(unittest.TestCase):
         builder = accounts.role_routes["builder"]
         original = builder["model"]
         builder["model"] = "changed-builder"
-        self.assertIsNone(self.current()["publish_review"])
-        with self.assertRaisesRegex(Conflict, "Review the current verified candidate"):
+        blocked = self.current()
+        guidance = "Stop this Sendoff and approve a new plan"
+        self.assertIsNone(blocked["publish_review"])
+        self.assertIn(guidance, blocked["error"])
+        with self.assertRaisesRegex(Conflict, guidance):
             self.approve(project, run)
         self.live.publish.assert_not_called()
 

@@ -3003,6 +3003,9 @@ class Controller:
                         options.update(self.worker_continuity(run, account, role,
                                                               ci_repair=ci_repair_reservation is not None))
                     if ci_repair_reservation is not None:
+                        if isinstance(managed, OmnigentRunner) and managed.uses_split_codex(account):
+                            # An oversized prompt cannot start a worker or consume a CI repair dispatch.
+                            managed.split_prompt_bytes(self.live.builder_instructions(task, prompt, role, account))
                         ci_repair_dispatch = self.recheck_ci_repair(run, project, admit=ci_repair_reservation)
                         if ci_repair_dispatch is None:
                             return

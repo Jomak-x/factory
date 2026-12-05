@@ -643,6 +643,15 @@ class OmnigentRunner:
                 with suppress(asyncio.CancelledError):
                     await task
 
+    @staticmethod
+    def split_prompt_bytes(instructions):
+        from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
+
+        encoded = instructions.encode("utf-8")
+        if len(encoded) > MAX_PROMPT:
+            raise ValueError("The approved Codex prompt is too large. Shorten the skill instructions or split the task.")
+        return encoded
+
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
               public_research=False, on_activity=None, sendoff_labels=None, worker_context=None, on_context_resume=None):
@@ -651,11 +660,7 @@ class OmnigentRunner:
         binding = {}
         context = None
         if self.uses_split_codex(account):
-            from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
-
-            encoded = instructions.encode()
-            if len(encoded) > MAX_PROMPT:
-                raise ValueError("The approved Codex prompt is too large. Shorten the skill instructions or split the task.")
+            encoded = self.split_prompt_bytes(instructions)
             binding = {"split_route": account.route.id,
                        "prompt_sha256": hashlib.sha256(encoded).hexdigest()}
             if worker_context:

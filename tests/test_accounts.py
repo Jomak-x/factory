@@ -190,7 +190,8 @@ class AccountPolicyTests(unittest.TestCase):
             permitted = route.broker.allow_prepaid_credits
             return {"status": "connected", "observed_at": now, "ordinary_usage_allowed": True,
                     "limit_status": "reported" if permitted or used < cutoff else "low",
-                    "limits": [{"name": "primary", "used_percent": used}],
+                    "limits": [{"name": "primary", "used_percent": used, "window_minutes": 10080,
+                                "resets_at": now + 300}],
                     "credit_usage_allowed": permitted, "credit_balance": "2500"}
 
         with tempfile.TemporaryDirectory() as root:
@@ -199,9 +200,16 @@ class AccountPolicyTests(unittest.TestCase):
                                                 credit_preference=controller.codex_credits_enabled)
             existing = controller.accounts.bind()
             self.assertIs(existing.route.broker.allow_prepaid_credits, True)
-            self.assertEqual(controller.codex_credit_setting(), {
-                "available": True, "enabled": True, "remaining_percent": 2,
-            })
+            setting = controller.codex_credit_setting()
+            self.assertTrue(setting["available"])
+            self.assertTrue(setting["enabled"])
+            self.assertEqual(setting["remaining_percent"], 2)
+            account, = setting["accounts"]
+            self.assertEqual(account["label"], "Codex primary")
+            self.assertEqual(account["credit_balance"], "2500")
+            self.assertEqual(account["limits"], [
+                {"name": "primary", "used_percent": 98, "window_minutes": 10080, "resets_at": now + 300},
+            ])
             controller.codex_credit_setting(enabled=False)
             with self.assertRaises(AccountPause) as stopped:
                 controller.accounts.bind()

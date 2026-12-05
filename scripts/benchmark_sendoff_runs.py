@@ -79,6 +79,8 @@ def workers_for(events):
                 active["instructions_supplied"] = [fields(skill, ("name", "digest")) for skill in skills
                                                    if isinstance(skill, dict)]
             coverage = ("commands", "patches", "tool_calls", "subagents_started", "subagents_completed",
+                        "subagent_input_tokens", "subagent_cached_input_tokens", "subagent_output_tokens",
+                        "subagent_total_tokens", "subagents_usage_reported", "subagents_cache_reported",
                         "model_requests", "usage_reports",
                         "usage_samples", "last_request_tokens", "peak_request_tokens", "context_window")
             active.update(fields(activity, coverage))

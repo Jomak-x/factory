@@ -58,8 +58,10 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             on_event(CodexToolEvent("completed", "commandExecution", "tool-1", "completed"))
             on_event(CodexToolEvent("completed", "collabAgentToolCall", "tool-2", "completed",
                                     action="spawnAgent", agents=("child-1",)))
-            on_event(CodexToolEvent("completed", "subAgentActivity", "tool-3", "completed",
-                                    action="started", agents=("child-1",)))
+            on_event(_tool_event("item/completed", {
+                "id": "tool-3", "type": "subAgentActivity", "kind": "started", "agentThreadId": "child-1",
+                "agentPath": "/root/test_scout", "model": "fixture-model",
+            }))
             on_event(CodexToolEvent("completed", "subAgentActivity", "tool-4", "completed",
                                     action="started", agents=("child-2",)))
             on_event(_tool_event("item/completed", {
@@ -109,6 +111,7 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([update.session_update for update in updates],
                          ["tool_call", "tool_call_update"] * 7 + ["agent_message_chunk", "config_option_update"])
         self.assertEqual(updates[2].title, "Start Codex subagent")
+        self.assertEqual(updates[4].title, "Started Codex subagent · test scout · fixture-model")
         self.assertEqual(updates[-2].content.text, '{"message":"done"}')
         model, = updates[-1].config_options
         self.assertEqual(model.current_value, "confirmed-model")

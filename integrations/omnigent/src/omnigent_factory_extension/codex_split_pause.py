@@ -66,6 +66,8 @@ ACTIVITY_COUNTS = frozenset({
     "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens",
     "last_request_tokens", "peak_request_tokens", "context_window", "usage_samples",
     "commands", "patches", "tool_calls", "subagents_started", "subagents_completed",
+    "subagent_input_tokens", "subagent_cached_input_tokens", "subagent_output_tokens", "subagent_total_tokens",
+    "subagents_usage_reported", "subagents_cache_reported",
 })
 ACTIVITY_TOOLS = frozenset({
     "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",

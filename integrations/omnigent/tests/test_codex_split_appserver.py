@@ -236,6 +236,27 @@ while True:
             "totalTokens": turns * 40,
             "hidden": "fixture-private-marker",
         }})
+    if scenario == "child_usage":
+        def child_usage(thread, incoming, outgoing, **extra):
+            write({"method": "thread/tokenUsage/updated", "params": {
+                "threadId": thread, "turnId": "unrelated-to-parent-turn", "tokenUsage": {"total": {
+                    "inputTokens": incoming, "outputTokens": outgoing,
+                    "totalTokens": incoming + outgoing, **extra,
+                }},
+            }})
+
+        child_usage("unrelated", 900, 100)
+        child_usage("known-before-spawn", 6, 2, cachedInputTokens=4)
+        event("item/completed", turnId=turn_id, item={
+            "type": "subAgentActivity", "id": "native-start", "kind": "started",
+            "agentThreadId": "known-before-spawn",
+        })
+        event("item/completed", turnId=turn_id, item={
+            "type": "collabAgentToolCall", "id": "native-spawn", "tool": "spawnAgent", "status": "completed",
+            "receiverThreadIds": ["known-later", "known-with-no-usage"],
+        })
+        child_usage("known-before-spawn", 5, 1)
+        child_usage("known-later", 10, 6)
     event("turn/completed", turn={"id": turn_id, "status": "completed", "error": None})
 """
 
@@ -289,6 +310,20 @@ class CodexSplitAppServerTests(unittest.TestCase):
         with CodexSplitAppServer(process, "fixture-worker", timeout=3) as app_server:
             app_server.start()
             self.assertEqual(app_server.turn("prompt 1").usage, {})
+
+    def test_reports_observed_child_usage_separately_and_only_for_confirmed_ids(self):
+        process = self.start_process("child_usage")
+        samples = []
+        with CodexSplitAppServer(process, "fixture-worker", timeout=3) as app_server:
+            app_server.start()
+            result = app_server.turn("prompt 1", on_usage=samples.append)
+        self.assertEqual(result.usage, {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40})
+        self.assertEqual(samples[-1], {
+            **result.usage, "usage_samples": 1,
+            "subagent_input_tokens": 16, "subagent_cached_input_tokens": 4, "subagent_output_tokens": 8,
+            "subagent_total_tokens": 24, "subagents_usage_reported": 2, "subagents_cache_reported": 1,
+        })
+        self.assertEqual(samples[1]["subagents_usage_reported"], 1)
 
     def test_reports_distinct_increasing_usage_samples_and_valid_request_peaks(self):
         process = self.start_process("usage_samples")

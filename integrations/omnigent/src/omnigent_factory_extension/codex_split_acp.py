@@ -156,6 +156,7 @@ class FactoryCodexAgent:
             title = SUBAGENT_LABELS.get(event.action, title)
         elif event.kind == "subAgentActivity":
             title = SUBAGENT_ACTIVITY_LABELS.get(event.action, title)
+            title = " · ".join(filter(None, (title, event.agent_name, event.agent_model)))
         elif event.kind == "commandExecution" and event.action:
             title = COMMAND_LABELS.get(event.action, title)
             if event.path:
@@ -206,6 +207,8 @@ class FactoryCodexAgent:
                                 pass
 
                         def usage_update(usage):
+                            if "subagent_cached_input_tokens" not in usage:
+                                activity.pop("subagent_cached_input_tokens", None)
                             activity.update(usage)
                             report()
 
@@ -220,9 +223,8 @@ class FactoryCodexAgent:
                                     activity["commands"] += 1
                                 elif event.kind == "fileChange":
                                     activity["patches"] += 1
-                                if event.status == "completed" and event.action in ("spawnAgent", "started"):
-                                    started_agents.update(event.agents)
-                                    activity["subagents_started"] = len(started_agents)
+                                started_agents.update(event.started_agents)
+                                activity["subagents_started"] = len(started_agents)
                                 completed_agents.update(agent for agent in event.completed_agents if agent in started_agents)
                                 activity["subagents_completed"] = len(completed_agents)
                             report()

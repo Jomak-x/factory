@@ -5257,10 +5257,10 @@ index 0000000..401e4ed
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..7d5b75c
+index 0000000..bc5a38b
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,396 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5360,6 +5360,11 @@ index 0000000..7d5b75c
 +      tool_calls?: number;
 +      subagents_started?: number;
 +      subagents_completed?: number;
++      subagent_input_tokens?: number;
++      subagent_cached_input_tokens?: number;
++      subagent_output_tokens?: number;
++      subagents_usage_reported?: number;
++      subagents_cache_reported?: number;
 +      model_requests?: number;
 +      usage_reports?: number;
 +      active_tool?: string;
@@ -8130,10 +8135,10 @@ index 948ab8a..ab07b9e 100644
          session_id: str,
 diff --git a/web/src/components/factory/FactoryWorkers.test.tsx b/web/src/components/factory/FactoryWorkers.test.tsx
 new file mode 100644
-index 0000000..183ddd1
+index 0000000..e4cb497
 --- /dev/null
 +++ b/web/src/components/factory/FactoryWorkers.test.tsx
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,215 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, within } from "@testing-library/react";
 +import type { ComponentPropsWithoutRef } from "react";
@@ -8326,7 +8331,9 @@ index 0000000..183ddd1
 +          input_tokens: 6_340_640, cached_input_tokens: 6_000_000, output_tokens: 34_927,
 +          total_tokens: 6_375_567, context_window: 200_000, last_request_tokens: 100_000,
 +          usage_samples: 61, peak_request_tokens: 132_000,
-+          active_tool: "commandExecution", tool_calls: 58, commands: 58, subagents_started: 1,
++          active_tool: "commandExecution", tool_calls: 58, commands: 58, subagents_started: 1, subagents_completed: 1,
++          subagents_usage_reported: 1, subagents_cache_reported: 1,
++          subagent_input_tokens: 20, subagent_cached_input_tokens: 13, subagent_output_tokens: 3,
 +        },
 +      },
 +    }],
@@ -8342,15 +8349,17 @@ index 0000000..183ddd1
 +  expect(screen.getByRole("meter", { name: "Repair context" })).toHaveAttribute("aria-valuenow", "50");
 +  expect(screen.getByText("100,000 / 200,000 context estimate")).toBeVisible();
 +  expect(screen.getByText("Running a command")).toBeVisible();
-+  expect(screen.getByText("Commands 58 · Patches 0 · Subagents started 1")).toBeVisible();
++  expect(screen.getByText("Commands 58 · Patches 0 · Subagents started 1 · Completed 1")).toBeVisible();
++  expect(screen.getByText("Usage covers the primary Codex thread")).toBeVisible();
++  expect(screen.getByText("Observed usage for 1 of 1 subagents · 20 input · 13 cached input · 3 output")).toBeVisible();
 +  expect(screen.getByText("Instructions supplied · ponytail-builder")).toBeVisible();
 +});
 diff --git a/web/src/components/factory/FactoryWorkers.tsx b/web/src/components/factory/FactoryWorkers.tsx
 new file mode 100644
-index 0000000..07dea80
+index 0000000..3e83678
 --- /dev/null
 +++ b/web/src/components/factory/FactoryWorkers.tsx
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,280 @@
 +import { keepPreviousData, useQuery } from "@tanstack/react-query";
 +import { ArrowUpRightIcon, CodeXmlIcon, ScanEyeIcon } from "lucide-react";
 +import { useEffect, useState } from "react";
@@ -8448,6 +8457,15 @@ index 0000000..07dea80
 +  const usageText = usage.flatMap(([count, label]) =>
 +    isTokenCount(count) ? [`${count.toLocaleString()} ${label}`] : [],
 +  ).join(" · ");
++  const observedChildren = activity?.subagents_usage_reported ?? 0;
++  const childUsage = [
++    [activity?.subagent_input_tokens, "input"],
++    [activity?.subagents_cache_reported === observedChildren ? activity?.subagent_cached_input_tokens : null, "cached input"],
++    [activity?.subagent_output_tokens, "output"],
++  ] as const;
++  const childUsageText = childUsage.flatMap(([count, label]) =>
++    isTokenCount(count) ? [`${count.toLocaleString()} ${label}`] : [],
++  ).join(" · ");
 +  const usageSamples = activity?.usage_samples;
 +  const peakRequest = activity?.peak_request_tokens;
 +  const sampleText = [
@@ -8541,14 +8559,21 @@ index 0000000..07dea80
 +          <span className="min-w-0 grow break-words">{modelLabel}</span>
 +          {total !== null && <span className="shrink-0">{total.toLocaleString()} tokens</span>}
 +        </div>
-+        {usageText && <p title="Cumulative model usage across requests. Cached input is part of input.">{usageText}</p>}
++        {usageText && (
++          <p title="Cumulative usage across worker requests. Cached input is part of input.">{usageText}</p>
++        )}
++        {!!activity?.subagents_started && usageText && <p>Usage covers the primary Codex thread</p>}
++        {observedChildren > 0 && childUsageText && (
++          <p>Observed usage for {observedChildren} of {activity?.subagents_started ?? observedChildren} subagents · {childUsageText}</p>
++        )}
 +        {sampleText && <p>{sampleText}</p>}
 +        {gatewayRequests !== undefined && usageReports < gatewayRequests && (
 +          <p>Token usage reported for {usageReports} of {gatewayRequests} model requests</p>
 +        )}
 +        {activeTool && <p>{activeTool}</p>}
 +        {activity?.tool_calls !== undefined && (
-+          <p>Commands {activity.commands ?? 0} · Patches {activity.patches ?? 0} · Subagents started {activity.subagents_started ?? 0}</p>
++          <p>Commands {activity.commands ?? 0} · Patches {activity.patches ?? 0} · Subagents started {activity.subagents_started ?? 0}
++            {isTokenCount(activity.subagents_completed) ? ` · Completed ${activity.subagents_completed}` : ""}</p>
 +        )}
 +        {!!event.data?.skills?.length && (
 +          <p>Instructions supplied · {event.data.skills.map(({ name }) => name).join(", ")}</p>

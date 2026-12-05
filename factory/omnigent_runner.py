@@ -1,12 +1,14 @@
 """Optional managed Omnigent build runner. Docker is the write fence."""
 import asyncio
-from contextlib import aclosing, nullcontext, suppress
+from contextlib import aclosing, suppress
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+from sqlite3 import Error as SQLiteError
+from sqlite3 import SQLITE_BUSY, SQLITE_LOCKED
 import stat
 from threading import Lock
 import time
@@ -131,12 +133,43 @@ def response_json(output):
         for block in item.get("content", [])
         if block.get("type") == "output_text" and isinstance(block.get("text"), str)
     ]
-    lines = "".join(messages).strip().splitlines()
-    try:
-        reply = json.loads(lines[-1]) if lines else {}
-    except json.JSONDecodeError:
+    text = "".join(messages).strip()
+    if not text:
         return {}
-    return reply if isinstance(reply, dict) else {}
+    lines = text.splitlines()
+    candidates = [text, lines[-1]]
+    if lines[-1].strip() == "```":
+        for index in range(len(lines) - 2, -1, -1):
+            fence = lines[index].strip()
+            if fence.startswith("```"):
+                if fence in {"```", "```json"}:
+                    candidates.append("\n".join(lines[index + 1:-1]))
+                break
+    for candidate in candidates:
+        try:
+            reply = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        return reply if isinstance(reply, dict) else {}
+    return {}
+
+
+def split_codex_usage(value):
+    """Normalize the Omnigent ACP cache buckets to Factory's inclusive input."""
+    usage = reported_usage(value)
+    cached = (value.get("cache_read_input_tokens") if isinstance(value, dict)
+              else getattr(value, "cache_read_input_tokens", None))
+    incoming, output, total = (usage.get(key) for key in ("input_tokens", "output_tokens", "total_tokens"))
+    if incoming is None or type(cached) is not int or not 0 < cached < 2**53 - incoming:
+        return usage
+    combined = incoming + cached
+    if total and output is not None and combined + output > total:
+        # A prior split worker can have reported inclusive input alongside the
+        # cache bucket. Preserve that count when the provider total confirms it.
+        if incoming + output != total or cached > incoming:
+            return usage
+        combined = incoming
+    return {**usage, "input_tokens": combined, "cached_input_tokens": cached}
 
 
 class OmnigentRunner:
@@ -147,6 +180,7 @@ class OmnigentRunner:
         self.review_transport = review_transport
         self.repository = live.repository
         self.client_factory = client_factory
+        self.record_sendoff_launch = None
         self.url = endpoint(config["url"], local=True)
         ui_url = config.get("ui_url", self.url)
         api, ui = urlsplit(self.url), urlsplit(ui_url)
@@ -194,10 +228,81 @@ class OmnigentRunner:
             if not static_token and self.accounts_credential is None:
                 raise ValueError("Bind the dedicated Omnigent account token to the Factory controller")
 
+    @property
+    def continuity_enabled(self):
+        return self.split_codex
+
+    def worker_context_path(self, scope, account):
+        run_id, attempt, base_sha, role = scope
+        if (not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{12}", run_id)
+                or type(attempt) is not int or attempt < 0 or not re.fullmatch(r"[0-9a-f]{40}", base_sha or "")
+                or role not in {"builder", "reviewer", "ci-repair"}):
+            raise ValueError("Invalid approved worker context scope")
+        route = account.route
+        identity = json.dumps([attempt, base_sha, role, route.id, route.agent_id,
+                               route.workspace_id, route.user_id, account.model])
+        return self.spool / "worker-contexts" / run_id / hashlib.sha256(identity.encode()).hexdigest()
+
+    def delete_worker_contexts(self, run_ids):
+        for run_id in run_ids:
+            if not re.fullmatch(r"[0-9a-f]{12}", run_id):
+                raise ValueError("Invalid run context identifier")
+            directory = self.spool / "worker-contexts" / run_id
+            if directory.resolve() != directory:
+                raise ValueError("A Codex context directory cannot contain symlinks")
+            if directory.exists():
+                shutil.rmtree(directory)
+
     def api_token(self, minimum_lifetime=0):
         if self.accounts_credential is not None:
             return self.accounts_credential.token(minimum_lifetime)
         return os.environ.get("FACTORY_OMNIGENT_API_TOKEN", "")
+
+    def delete_sendoff_sessions(self, source_chat, sendoff_id, launches, session_urls):
+        prefix = f"{self.ui_url}/c/"
+        protected = {source_chat, self.review_session_id}
+        session_ids = set()
+        for url in session_urls:
+            session_id = url.removeprefix(prefix) if isinstance(url, str) and url.startswith(prefix) else ""
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,180}", session_id):
+                raise RuntimeError("Reconnect the original Omnigent server to delete this Sendoff's worker chats.")
+            if session_id not in protected:
+                session_ids.add(session_id)
+        if session_ids or launches:
+            asyncio.run(self._delete_sendoff_sessions(source_chat, sendoff_id, launches, session_ids, protected))
+
+    async def _delete_sendoff_sessions(self, source_chat, sendoff_id, launches, session_ids, protected):
+        from httpx import HTTPError
+        from omnigent_client import OmnigentError
+
+        try:
+            async with asyncio.timeout(85):
+                token = await asyncio.to_thread(self.api_token, 85)
+                headers = {"Authorization": f"Bearer {token}"} if token else None
+                async with self.client_factory(self.url, headers=headers) as client:
+                    # Also find a worker whose native create committed before its response reached Factory.
+                    after = None
+                    while launches:
+                        sessions = await client.sessions.list(limit=200, after=after, visibility="mine", include_archived=True)
+                        for session in sessions:
+                            labels = session.labels
+                            run_id = launches.get(session.host_id)
+                            if (run_id and labels.get("factory_source_chat") == source_chat
+                                    and labels.get("factory_sendoff_id") == sendoff_id
+                                    and labels.get("factory_run_id") == run_id
+                                    and session.id not in protected):
+                                session_ids.add(session.id)
+                        if len(sessions) < 200:
+                            break
+                        after = sessions[-1].id
+                    for session_id in sorted(session_ids):
+                        try:
+                            await client.sessions.delete(session_id)
+                        except OmnigentError as error:
+                            if error.status_code != 404:
+                                raise
+        except (HTTPError, OmnigentError, TimeoutError):
+            raise RuntimeError("Omnigent did not finish deleting the worker chats. Try deleting this Sendoff again.") from None
 
     def fence(self, host_id):
         try:
@@ -247,9 +352,10 @@ class OmnigentRunner:
                         if split_codex and not reply:
                             message = await cls.retained_response(client, session_id, event.response.id)
                             reply = response_json([message])
+                        metrics = getattr(event.response, "usage", None)
                         return {
                             "reply": reply,
-                            "usage": reported_usage(getattr(event.response, "usage", None)),
+                            "usage": split_codex_usage(metrics) if split_codex else reported_usage(metrics),
                         }
                     if native_codex and event.type == "session.status":
                         turn = getattr(event, "response_id", None)
@@ -344,7 +450,8 @@ class OmnigentRunner:
             raise RuntimeError("Omnigent did not confirm the approved split Codex agent profile")
 
     async def create_and_run(self, host_id, prompt, on_session, account=None, role="builder",
-                             *, interrupted=lambda: False, source_chat=None, task_title=None):
+                             *, interrupted=lambda: False, source_chat=None, task_title=None,
+                             sendoff_labels=None):
         from httpx import HTTPError
 
         if self.accounts_credential:
@@ -370,7 +477,7 @@ class OmnigentRunner:
             if source_chat and re.fullmatch(r"(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})", source_chat):
                 from omnigent_client import OmnigentError
 
-                labels = {"factory_source_chat": source_chat, "factory_worker_role": role}
+                labels = {**(sendoff_labels or {}), "factory_source_chat": source_chat, "factory_worker_role": role}
                 try:
                     async with asyncio.timeout(5):
                         source = await client.sessions.get(
@@ -387,6 +494,8 @@ class OmnigentRunner:
                 placement["labels"] = labels
             if interrupted():
                 raise Interrupted()
+            if placement and sendoff_labels and self.record_sendoff_launch:
+                self.record_sendoff_launch(sendoff_labels["factory_sendoff_id"], sendoff_labels["factory_run_id"], host_id)
             session = await client.sessions.create_from_agent_id(
                 agent_id, title=(f"{role.title()} · {task_title}"[:100] if task_title else f"Factory {role}"),
                 host_id=host_id, host_type="managed",
@@ -447,14 +556,19 @@ class OmnigentRunner:
             return {**turn, "session_id": session.id, "session_url": session_url, "rebuttal": rebuttal,
                     "message": "Omnigent finished on its fenced disposable workspace."}
 
-    async def cancellable(self, host_id, prompt, interrupted, on_session, account=None, role="builder", **placement):
+    async def cancellable(self, host_id, prompt, interrupted, on_session, account=None, role="builder",
+                          *, poll_activity=None, **placement):
         task = asyncio.create_task(self.create_and_run(
             host_id, prompt, on_session, account, role, interrupted=interrupted, **placement,
         ))
         next_check = time.monotonic() + 20
+        activity_poll_at = 0
         try:
             async with asyncio.timeout(self.timeout):
                 while not task.done():
+                    if poll_activity and time.monotonic() >= activity_poll_at:
+                        poll_activity()
+                        activity_poll_at = time.monotonic() + 2
                     if interrupted():
                         raise Interrupted()
                     if (account and account.route.kind == "subscription" and not self.uses_split_codex(account)
@@ -478,14 +592,26 @@ class OmnigentRunner:
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
-              public_research=False):
+              public_research=False, on_activity=None, sendoff_labels=None, worker_context=None, on_context_resume=None):
         if interrupted():
             raise Interrupted()
-        host_id = uuid.uuid4().hex
         binding = {}
+        context = None
         if self.uses_split_codex(account):
+            from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
+
+            encoded = instructions.encode()
+            if len(encoded) > MAX_PROMPT:
+                raise ValueError("The approved Codex prompt is too large. Shorten the skill instructions or split the task.")
             binding = {"split_route": account.route.id,
-                       "prompt_sha256": hashlib.sha256(instructions.encode()).hexdigest()}
+                       "prompt_sha256": hashlib.sha256(encoded).hexdigest()}
+            if worker_context:
+                context = self.worker_context_path(worker_context, account)
+                binding["continuity"] = True
+        if role == "helper":
+            if not (read_only and binding.get("split_route")):
+                raise ValueError("An approved helper requires a read-only split Codex worker")
+            binding["no_delegation"] = True
         marker = self.subscription_marker(account)
         if marker:
             binding["split_subscription"] = marker
@@ -493,45 +619,110 @@ class OmnigentRunner:
             if not (self.public_research and marker and read_only and role == "researcher"):
                 raise ValueError("Public search belongs to the approved read-only research worker")
             binding["public_research"] = True
-        lock = account.broker_turn_lock() if marker else nullcontext()
-        with lock:
-            if self.uses_neon(account):
-                budget = account.policy.neon_budget
-                try:
-                    with budget.lease(account.budget_scope, account.model, account.neon_cap_cents,
-                                      time.time() + self.timeout) as lease:
-                        return self._build(host_id, workspace, instructions, interrupted, on_session, account,
-                                           role, read_only, capture_interrupted, binding, source_chat, task_title,
-                                           lease=lease)
-                except BudgetDenied:
-                    reason = "paid_cap" if budget.ready() else "neon_gateway"
-                    raise AccountPause(reason, account.snapshot) from None
-            return self._build(host_id, workspace, instructions, interrupted, on_session, account,
-                               role, read_only, capture_interrupted, binding, source_chat, task_title)
+        host_id = uuid.uuid4().hex
+        if self.uses_neon(account):
+            budget = account.policy.neon_budget
+            try:
+                with budget.lease(account.budget_scope, account.model, account.neon_cap_cents,
+                                  time.time() + self.timeout) as lease:
+                    return self._build(host_id, workspace, instructions, interrupted, on_session, account,
+                                       role, read_only, capture_interrupted, binding, source_chat, task_title,
+                                       lease=lease, on_activity=on_activity, sendoff_labels=sendoff_labels)
+            except BudgetDenied:
+                reason = "paid_cap" if budget.ready() else "neon_gateway"
+                raise AccountPause(reason, account.snapshot) from None
+        result = self._build(host_id, workspace, instructions, interrupted, on_session, account,
+                             role, read_only, capture_interrupted, binding, source_chat, task_title,
+                             on_activity=on_activity, sendoff_labels=sendoff_labels, context=context)
+        if on_context_resume and result.get("context_resumed"):
+            on_context_resume(result["session_url"])
+        return result
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
-               role, read_only, capture_interrupted, binding, source_chat, task_title, *, lease=None):
-        from .live import copy_tree
+               role, read_only, capture_interrupted, binding, source_chat, task_title, *,
+               lease=None, on_activity=None, sendoff_labels=None, context=None):
+        from .live import copy_tree, workspace_handoff
 
         if interrupted():
             raise Interrupted()
         if lease:
             binding = {**binding, "neon": lease.worker_config()}
         job = self.control.create(host_id, expires=time.time() + self.timeout, read_only=read_only, **binding)
+        last_activity = {}
+
+        def poll_activity(*, stopped=False):
+            nonlocal last_activity
+            activity = {}
+            try:
+                if lease:
+                    activity = account.policy.neon_budget.lease_usage(lease)
+                else:
+                    from omnigent_factory_extension.codex_split_pause import read_worker_activity
+
+                    activity = read_worker_activity(job / "account", host_id)
+                if stopped:
+                    activity.pop("active_tool", None)
+                if activity and activity != last_activity:
+                    # After fencing, a short retry can retain the final snapshot
+                    # without delaying an active model stream.
+                    deadline = time.monotonic() + 1 if stopped else 0
+                    while True:
+                        try:
+                            on_activity(activity)
+                        except SQLiteError as error:
+                            code = getattr(error, "sqlite_errorcode", 0) & 0xff
+                            if code not in (SQLITE_BUSY, SQLITE_LOCKED) or time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.05)
+                        else:
+                            last_activity = activity
+                            break
+            except (OSError, SQLiteError):
+                # Activity is observational. A busy or unavailable ledger or
+                # receipt must not interrupt the turn or the fenced handback.
+                pass
+            return activity
+
+        monitor = bool(on_activity and (lease or binding.get("split_route")))
         pause = None
         failure = None
         stopped = False
         seeded = False
+        resuming = False
+
+        def completed(result):
+            if context is not None:
+                from omnigent_factory_extension.codex_continuity import retain_context
+
+                retained = retain_context(job, context)
+                if resuming and not retained:
+                    raise RuntimeError("The broker did not confirm the retained Codex conversation")
+                if resuming:
+                    result["context_resumed"] = True
+            return result
+
         try:
             try:
                 copy_tree(workspace, job / "snapshot")
                 seeded = True
+                if context is not None and context.exists():
+                    from omnigent_factory_extension.codex_continuity import JOB_HISTORY
+
+                    os.link(context, job / JOB_HISTORY, follow_symlinks=False)
+                    resuming = True
                 options = {"account": account, "role": role} if account or role != "builder" else {}
                 if source_chat:
                     options.update(source_chat=source_chat, task_title=task_title)
+                    if sendoff_labels:
+                        options["sendoff_labels"] = sendoff_labels
+                if monitor:
+                    options["poll_activity"] = poll_activity
                 result = asyncio.run(self.cancellable(host_id, instructions, interrupted, on_session, **options))
-                if lease and not account.policy.neon_budget.used(lease):
-                    raise RuntimeError("The Pi worker did not use its approved Neon gateway")
+                if lease:
+                    usage = account.policy.neon_budget.lease_usage(lease)
+                    if not usage.get("model_requests"):
+                        raise RuntimeError("The Pi worker did not use its approved Neon gateway")
+                    result["usage"] = usage
             except AccountPause as error:
                 pause = error
             except Interrupted:
@@ -559,11 +750,20 @@ class OmnigentRunner:
                     failure = RuntimeError(f"Omnigent builder failed ({type(error).__name__}); inspect its session.")
             finally:
                 self.fence(host_id)
+            if monitor:
+                final_activity = poll_activity(stopped=True)
+                if final_activity and failure is None and pause is None and not stopped:
+                    final_usage = result.get("usage", {})
+                    if lease:
+                        result["usage"] = final_activity
+                    elif all(final_activity.get(key, -1) >= amount for key, amount in final_usage.items()
+                             if key in ("input_tokens", "output_tokens", "total_tokens")):
+                        result["usage"] = reported_usage(final_activity)
             stopped = stopped or interrupted()
             if stopped and (not seeded or read_only or not capture_interrupted or not capture_interrupted()):
                 raise Interrupted()
             if failure is not None and not stopped and (
-                read_only or role != "builder" or not seeded or self.control.state(job).get("state") != "fenced"
+                read_only or role not in {"builder", "repair"} or not seeded or self.control.state(job).get("state") != "fenced"
             ):
                 raise failure from None
             if read_only:
@@ -573,7 +773,7 @@ class OmnigentRunner:
                     from omnigent_factory_extension.codex_split_pause import read_public_search
 
                     result["public_search_used"] = read_public_search(job / "account", host_id)
-                return result
+                return completed(result)
             sealed = job / "sealed"
             if not sealed.is_dir():
                 if stopped:
@@ -581,28 +781,20 @@ class OmnigentRunner:
                 if failure:
                     raise failure from None
                 raise RuntimeError("No fenced Omnigent candidate workspace was returned")
-            staged = job / "handoff"
-            try:
-                copy_tree(sealed, staged)
-            except (OSError, ValueError):
-                if failure and not stopped:
-                    raise failure from None
-                raise
-            for entry in workspace.iterdir():
-                if entry.name == ".git":
-                    continue
-                if entry.is_dir() and not entry.is_symlink():
-                    shutil.rmtree(entry)
-                else:
-                    entry.unlink()
-            copy_tree(staged, workspace)
+            with workspace_handoff(workspace) as staged:
+                try:
+                    copy_tree(sealed, staged)
+                except (OSError, ValueError):
+                    if failure and not stopped:
+                        raise failure from None
+                    raise
             if stopped:
                 raise Interrupted()
             if pause:
                 raise pause
             if failure:
                 raise FencedBuildFailure(str(failure)) from None
-            return result
+            return completed(result)
         finally:
             if self.control.state(job).get("state") == "fenced":
                 shutil.rmtree(job)
@@ -611,8 +803,12 @@ class OmnigentRunner:
         """Attach an already-published draft to the configured online review chat."""
         if not self.review_session_id:
             return {}
-        if not re.fullmatch(rf"https://github\.com/{re.escape(self.repository)}/pull/[1-9][0-9]*", pr_url):
+        repository = re.escape(self.repository)
+        draft = re.fullmatch(rf"https://github\.com/{repository}/pull/([1-9][0-9]*)", pr_url)
+        if draft is None:
             raise ValueError("Only drafts from the configured repository can be attached")
+        # Omnigent stores the GitHub owner and repository in lowercase.
+        attached_url = re.compile(rf"https://github\.com/(?ai:{repository})/pull/{draft[1]}")
         import httpx
 
         session = f"{self.url}/v1/sessions/{quote(self.review_session_id, safe='')}"
@@ -624,7 +820,8 @@ class OmnigentRunner:
                 request = client.get(f"{session}/pull-requests", params={"limit": 100})
                 request.raise_for_status()
                 linked = request.json().get("data", [])
-                if not any(isinstance(pr, dict) and pr.get("url") == pr_url for pr in linked):
+                if not any(isinstance(pr, dict) and isinstance(pr.get("url"), str)
+                           and attached_url.fullmatch(pr["url"]) for pr in linked):
                     raise ValueError("Draft absent from the native review session")
         except (httpx.HTTPError, TypeError, ValueError, AttributeError) as error:
             raise RuntimeError("Omnigent did not confirm the draft in its native review chat") from error

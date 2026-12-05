@@ -1,10 +1,17 @@
 import json
 import unittest
 
-from factory.worker_evidence import render_worker_evidence
+from factory.worker_evidence import render_worker_brief, render_worker_evidence
 
 
 class WorkerEvidenceTests(unittest.TestCase):
+    def test_brief_renders_the_task_once_as_text_and_keeps_the_structured_evidence(self):
+        task = {"title": "Fix the order table", "description": "Preserve rows.\n\nCheck empty state."}
+        result = render_worker_brief(task, {"write_paths": ["orders.py"]})
+        self.assertEqual(result.count(task["title"]), 1)
+        self.assertIn(task["description"], result)
+        self.assertEqual(json.loads(result.rsplit("\n\n", 1)[1]), {"write_paths": ["orders.py"]})
+
     def test_distinct_short_and_legacy_outputs_keep_original_format(self):
         evidence = {
             "base": [{"output": "clean"}, {"output": "α" * 300}],
@@ -38,3 +45,41 @@ class WorkerEvidenceTests(unittest.TestCase):
         self.assertEqual(compacted["prior_challenges"][0]["check"], 1)
         self.assertEqual(compacted["prior_challenges"][0]["reproduction"]["output"], {"index": 1})
         self.assertEqual(json.dumps(evidence, ensure_ascii=False), original)
+
+    def test_near_identical_logs_preserve_unique_diagnostics_and_check_order(self):
+        setup = "".join(f'Collected fixture group {i:02d}\r\n' for i in range(24))
+        progress = "".join(f'Executed fixture group {i:02d}\n' for i in range(24))
+        base = {"name": "totals", "command": ["verify", "totals"], "code": 1,
+                "output": setup + "clean control missing configuration\n" + progress + "exit 1"}
+        candidate = {**base, "output": "candidate only\n" + setup + "AssertionError: expected €10\n" + progress +
+                     "warning: cleanup skipped"}
+        reproduced = {**base, "output": setup + "AssertionError: expected €10\n" + progress + "reproduced in 2.1s"}
+        receipt = {"base_sha": "a" * 40, "candidate_sha": "b" * 40, "attempt": 2, "round": 1,
+                   "base": [base], "candidate": [{"name": "lint", "command": ["lint"], "code": 0,
+                                                  "output": "ok"}, candidate]}
+        challenge = {"check": 1, "finding": "Cleanup was skipped", "reproduction": reproduced}
+        for evidence in ({**receipt, "prior_challenges": [challenge]}, {"feedback": [receipt, challenge]}):
+            with self.subTest(keys=list(evidence)):
+                original = json.dumps(evidence, ensure_ascii=False)
+                rendered = render_worker_evidence(evidence)
+                self.assertLess(len(rendered.encode()), len(original.encode()))
+                self.assertEqual(rendered.count("Collected fixture group 00"), 1)
+                result = json.loads(rendered.rsplit("\n\n", 1)[1])
+                shared = result.pop("shared_check_outputs")
+
+                def expand(value):
+                    if isinstance(value, str):
+                        return value
+                    if "index" in value:
+                        return shared[value["index"]]
+                    return "".join(expand(part) for part in value["parts"])
+
+                records = result.get("feedback", [result, *result.get("prior_challenges", [])])
+                for record in records:
+                    checks = [*record.get("base", []), *record.get("candidate", [])]
+                    if "reproduction" in record:
+                        checks.append(record["reproduction"])
+                    for check in checks:
+                        check["output"] = expand(check["output"])
+                self.assertEqual(json.dumps(result, ensure_ascii=False), original)
+                self.assertEqual(json.dumps(evidence, ensure_ascii=False), original)

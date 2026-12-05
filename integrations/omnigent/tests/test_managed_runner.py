@@ -1,10 +1,12 @@
 """Managed sandbox, exact handoff, cancellation and PR association checks."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Barrier
 import time
 from types import SimpleNamespace
 import uuid
@@ -15,8 +17,9 @@ import httpx
 
 from deploy.smoke import fixture_container_user
 from factory.gitops import Interrupted, WorkerFenceError
-from factory.omnigent_runner import FencedBuildFailure, OmnigentRunner
+from factory.omnigent_runner import FencedBuildFailure, OmnigentRunner, response_json
 from factory.accounts import AccountPause
+from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
 from omnigent_factory_extension.codex_split_pause import record_account_pause
 from omnigent_factory_extension.worker_control import WorkerControl
 
@@ -149,6 +152,13 @@ class ProviderTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_plain_text_reply_has_no_structured_result(self):
+        reply = response_json([{
+            "type": "message",
+            "content": [{"type": "output_text", "text": "Implemented the change."}],
+        }])
+        self.assertEqual(reply, {})
+
     def setUp(self):
         sandbox = tempfile.TemporaryDirectory()
         self.addCleanup(sandbox.cleanup)
@@ -270,6 +280,7 @@ class RunnerTests(unittest.TestCase):
             result = runner.build(self.workspace, "Implement approved task", lambda: False,
                                   on_session=session_url.append)
         self.assertEqual(result["session_id"], "conv_build")
+        self.assertIsNone(result["rebuttal"])
         self.assertEqual((self.workspace / "app.py").read_text(), "candidate\n")
         self.assertTrue((self.workspace / ".git").is_dir())
         self.assertFalse(host_status["running"])
@@ -382,6 +393,95 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result, {"reply": {"result": "current"}, "usage": {"input_tokens": 2}})
         client.sessions.list_items.assert_awaited_once_with("conv_worker", order="desc", limit=50)
 
+    def test_split_codex_completed_response_normalizes_disjoint_input_and_cache(self):
+        for incoming in (2, 7):
+            with self.subTest(incoming=incoming):
+                async def events(_):
+                    yield SimpleNamespace(type="session.status", status="idle")
+                    yield SimpleNamespace(type="response.completed", response=SimpleNamespace(
+                        id="resp_current", status="completed",
+                        output=[{"type": "message", "content": [{"type": "output_text", "text": '{"done":true}'}]}],
+                        usage=SimpleNamespace(input_tokens=incoming, output_tokens=4, total_tokens=11,
+                                              cache_read_input_tokens=5),
+                    ))
+
+                client = SimpleNamespace(sessions=SimpleNamespace(stream=events, post_event=AsyncMock()))
+                turn = asyncio.run(OmnigentRunner.complete_turn(
+                    client, "conv_worker", "Approved prompt", native_codex=False, split_codex=True,
+                ))
+                self.assertEqual(turn["reply"], {"done": True})
+                self.assertEqual(turn["usage"], {
+                    "input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4, "total_tokens": 11,
+                })
+
+    def test_stale_worker_activity_cannot_replace_completed_response_usage(self):
+        runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,
+                                client_factory=object, allow_split_fixture=True)
+        account = SimpleNamespace(route=SimpleNamespace(id="codex", kind="subscription"))
+        early = {"input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4, "total_tokens": 11}
+        final = {"input_tokens": 20, "output_tokens": 6, "total_tokens": 26}
+
+        async def completed(*args, poll_activity, **kwargs):
+            poll_activity()
+            return {"usage": final}
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        for last in (early, OSError("receipt unavailable"), final):
+            with self.subTest(last=last), patch.object(runner, "cancellable", side_effect=completed), patch.object(
+                runner.control, "call", return_value=absent,
+            ), patch("omnigent_factory_extension.codex_split_pause.read_worker_activity", side_effect=[early, last]):
+                seen = []
+                result = runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                                      read_only=True, on_activity=seen.append)
+                self.assertEqual(seen[0], early)
+                self.assertEqual(result["usage"], final)
+
+    def test_dedicated_helper_requires_single_worker_codex_binding(self):
+        runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,
+                                client_factory=object, allow_split_fixture=True)
+        account = SimpleNamespace(route=SimpleNamespace(id="codex", kind="subscription"))
+
+        async def run_helper(host_id, prompt, interrupted, on_session, **options):
+            state = runner.control.state(runner.control.job(host_id))
+            self.assertEqual(options["role"], "helper")
+            self.assertIs(state["read_only"], True)
+            self.assertIs(state["no_delegation"], True)
+            return {"reply": {"findings": "Fixture finding"}}
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        with patch.object(runner, "cancellable", side_effect=run_helper) as run, patch.object(
+            runner.control, "call", return_value=absent,
+        ):
+            with self.assertRaisesRegex(ValueError, "read-only split Codex"):
+                runner.build(self.workspace, "Approved prompt", lambda: False, account=account, role="helper")
+            with self.assertRaisesRegex(ValueError, "read-only split Codex"):
+                runner.build(self.workspace, "Approved prompt", lambda: False, role="helper", read_only=True)
+            result = runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                                  role="helper", read_only=True)
+            run.assert_awaited_once()
+        self.assertEqual(result["reply"], {"findings": "Fixture finding"})
+
+    def test_multiple_managed_turns_can_reach_the_same_login(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription"}, self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace", user_id="user",
+                                  broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="gpt-6.2-sol",
+            policy=SimpleNamespace(low_percent=98),
+        )
+        overlap = Barrier(2, timeout=4)
+
+        def run(host, workspace, instructions, interrupted, on_session, account, role, read_only,
+                capture_interrupted, binding, *placement, **options):
+            overlap.wait()
+            self.assertEqual(binding["split_subscription"]["user_id"], "user")
+            return host
+
+        with patch.object(runner, "_build", side_effect=run), ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(runner.build, self.workspace, f"Job {index}", lambda: False, account=account)
+                    for index in range(2)]
+            self.assertNotEqual(jobs[0].result(), jobs[1].result())
+
     def test_split_broker_quota_receipt_preserves_the_fenced_workspace(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,
                                 client_factory=object, allow_split_fixture=True)
@@ -405,6 +505,18 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((self.workspace / "app.py").read_text(), "partial candidate\n")
         self.assertTrue((self.workspace / ".git").is_dir())
         self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_split_codex_rejects_oversized_prompt_before_launch(self):
+        runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,
+                                client_factory=object, allow_split_fixture=True)
+        account = SimpleNamespace(route=SimpleNamespace(id="codex", kind="subscription"))
+        exact = "é" * (MAX_PROMPT // 2)
+        with patch.object(runner, "_build", return_value={}) as launch:
+            with self.assertRaisesRegex(ValueError, "Codex prompt is too large"):
+                runner.build(self.workspace, exact + "x", lambda: False, account=account)
+            launch.assert_not_called()
+            runner.build(self.workspace, exact, lambda: False, account=account)
+            self.assertEqual(launch.call_args.args[2], exact)
 
     def test_failed_builder_imports_only_validated_source_after_fencing(self):
         runner = OmnigentRunner(self.config, self.live, client_factory=object)

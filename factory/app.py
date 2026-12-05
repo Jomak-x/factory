@@ -75,6 +75,7 @@ class OrbitDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     view: Literal["drafts", "control"] = "drafts"
+    mayhem: StrictBool = False
     plan: Edit | None = None
     project_id: RecordId | None = None
     run_id: RecordId | None = None
@@ -91,6 +92,8 @@ class OrbitDraft(BaseModel):
             self.view == "control" and self.project_id and self.run_id
         ):
             raise ValueError("Read run history in Control with both the Send off ID and run ID")
+        if "mayhem" in self.model_fields_set and (self.plan is None or self.view != "drafts" or self.stack):
+            raise ValueError("Mayhem saves an explicit non-stacked milestone plan")
         editing = self.plan is not None and self.project_id is not None
         if editing != (self.revision is not None):
             raise ValueError("Provide the draft ID and its current revision together when updating a plan")
@@ -112,6 +115,7 @@ class CodexCreditSetting(BaseModel):
 
 
 class ChatPlan(Project):
+    mode: Literal["plan", "pr", "auto", "mayhem"]
     send_off_account: Key | None = None
     send_off_account_pool: list[Key] | None = Field(None, min_length=1, max_length=8)
     send_off_models: dict[Literal["builder", "reviewer", "repair"], SendOffModel] | None = None
@@ -150,9 +154,10 @@ class Replay(BaseModel):
 class ChatAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["state", "stage", "delete_draft", "queue", "send", "follow_up", "pause", "resume",
+    action: Literal["state", "stage", "delete_draft", "delete_sendoff", "queue", "send", "follow_up", "pause", "resume",
                     "takeover", "sync", "reverify", "release", "stop", "cancel_queue", "renew",
-                    "account_resume", "answer", "intake", "publish_as_user", "approve_merge"]
+                    "account_resume", "answer", "intake", "publish_as_user", "approve_merge", "start_mayhem", "orbit_mode", "retry_claim"]
+    mode: Literal["plan", "control", "mayhem"] | None = None
     plan: ChatPlan | None = None
     intake: Intake | None = None
     project_id: RecordId | None = None
@@ -172,8 +177,11 @@ class ChatAction(BaseModel):
     def shape(self):
         required = {
             "state": set(),
+            "orbit_mode": {"mode"},
+            "start_mayhem": {"project_id", "revision"},
             "stage": {"plan", "project_id", "revision"} if self.project_id else {"plan"},
             "delete_draft": {"project_id", "revision"},
+            "delete_sendoff": {"project_id", "revision"},
             "follow_up": {"plan", "project_id"},
             "intake": {"project_id", "intake"},
             "queue": {"project_id", "revision"},
@@ -186,6 +194,7 @@ class ChatAction(BaseModel):
             "takeover": {"project_id", "run_id"},
             "sync": {"project_id", "run_id"},
             "reverify": {"project_id", "run_id"},
+            "retry_claim": {"project_id", "run_id", "attempt", "candidate_sha"},
             "release": {"project_id", "run_id", "attempt"},
             "account_resume": {"project_id", "run_id"},
             "answer": {"project_id", "run_id", "question_id", "answer"},
@@ -444,9 +453,14 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         if policy_scope is not None and not policy_scope.startswith("native:"):
             raise ValueError("Invalid chat project policy scope")
         chat = ChatFactory(svc, chat_id, policy_scope)
+        if body.action == "orbit_mode":
+            svc.set_mayhem(chat_id, body.mode == "mayhem")
+            return chat.state()
         if body.action in {"stage", "follow_up"}:
             plan = body.plan.model_dump(exclude={key for key in SEND_OFF_OPTIONS
                                                  if getattr(body.plan, key) is None})
+            if not body.project_id and "profile" not in body.plan.model_fields_set and svc.live:
+                plan["profile"] = "ponytail-pstack"
             receipt = chat.stage(plan, body.project_id, body.revision, body.request_id,
                                  follow_up=body.action == "follow_up")
             return {**chat.state(), "draft_receipt": {"id": receipt["id"], "revision": receipt["revision"]}}
@@ -479,10 +493,17 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 "mode", "stack", "issue_intake", "profile", "model_account", "model_accounts",
                 "max_tasks", "max_rounds", "max_minutes",
             )}
+            if body.mayhem and existing["mode"] != "mayhem":
+                raise Conflict("Create a separate Mayhem milestone plan")
             snapshot = existing["chat_snapshot"] or {}
             plan.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})
         else:
-            plan = Project(**fields, mode="pr", stack=body.stack).model_dump()
+            plan = Project(**fields, mode="pr", stack=body.stack,
+                           profile="ponytail-pstack" if svc.live else "default").model_dump()
+            if svc.live and (pool := svc.accounts.default_account_pool(svc.profiles.require(plan["profile"]).get("builder"))):
+                plan["send_off_account_pool"] = pool
+            if body.mayhem:
+                plan["mode"] = "mayhem"
         receipt = chat.stage({**plan, **fields}, body.project_id, body.revision, body.request_id)
         status = chat.project(receipt["id"])["status"] if body.request_id else "planning"
         return {"id": receipt["id"], "revision": receipt["revision"], "state": status}

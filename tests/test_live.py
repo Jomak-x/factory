@@ -1,6 +1,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import errno
 from io import BytesIO
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -196,6 +198,39 @@ class LivePublishTest(TestCase):
         with self.assertRaisesRegex(RuntimeError, "broker subscription"):
             live.goose(self.repo, "test", lambda: False)
 
+    def test_goose_handoff_rolls_back_to_the_linked_worktree_if_install_fails(self):
+        workspace = self.root / "workspace"
+        git(self.repo, "worktree", "add", "--detach", str(workspace), self.candidate)
+        metadata = (workspace / ".git").stat()
+
+        def run_container(snapshot, *args, **kwargs):
+            self.assertFalse((snapshot / ".git").exists())
+            (snapshot / "main.py").unlink()
+            (snapshot / "new.py").write_text("candidate\n")
+            return 0, "ok"
+
+        rename = Path.rename
+
+        def fail_install(path, destination):
+            if destination == workspace and path.name == "staged":
+                raise OSError(errno.ENOSPC, "injected install failure")
+            return rename(path, destination)
+
+        with (patch("factory.live.execute", return_value=(0, "true")),
+              patch.object(self.live, "run_container", side_effect=run_container)):
+            with patch.object(Path, "rename", fail_install):
+                with self.assertRaisesRegex(OSError, "injected install failure"):
+                    self.live.goose(workspace, "test", lambda: False)
+            self.assertEqual(git(workspace, "status", "--porcelain"), "")
+            self.assertEqual((workspace / ".git").stat().st_ino, metadata.st_ino)
+            self.assertEqual(list(self.root.glob(".handoff-*")), [])
+            self.assertEqual(self.live.goose(workspace, "test", lambda: False), "ok")
+
+        self.assertEqual(git(workspace, "rev-parse", "HEAD"), self.candidate)
+        self.assertEqual((workspace / ".git").stat().st_ino, metadata.st_ino)
+        self.assertFalse((workspace / "main.py").exists())
+        self.assertEqual((workspace / "new.py").read_text(), "candidate\n")
+
     def test_verifier_pids_limit_reaches_the_offline_runner(self):
         for config, expected in (({}, "128"), ({"verifier_pids_limit": 256}, "256")):
             live = FactoryLive({**self.live.config, **config}, self.root / "verifier-mirror")
@@ -213,6 +248,13 @@ class LivePublishTest(TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "verifier_pids_limit"):
                 FactoryLive({**self.live.config, "verifier_pids_limit": value}, self.root / "verifier-mirror")
 
+    def test_rejects_malformed_task_scope_on_a_verifier_check(self):
+        check = {"name": "Native browser acceptance", "command": ["/opt/verifier/check-native-browser"]}
+        for keys in ("orbit-mayhem", [], [1], ["Orbit-Mayhem"]):
+            checks = [{**check, "task_keys": keys}, *self.live.config["checks"]]
+            with self.subTest(task_keys=keys), self.assertRaisesRegex(ValueError, "Check task_keys"):
+                FactoryLive({**self.live.config, "checks": checks}, self.root / "verifier-mirror")
+
     def test_parallel_stages_require_explicit_boolean_opt_in(self):
         for option in ("parallel_verification", "parallel_builds", "parallel_ci_observations"):
             self.assertFalse(getattr(self.live, option))
@@ -221,6 +263,26 @@ class LivePublishTest(TestCase):
             for value in (None, 1, "true"):
                 with self.subTest(option=option, value=value), self.assertRaisesRegex(ValueError, option):
                     FactoryLive({**config, option: value}, self.root / "parallel-mirror")
+
+    def test_managed_parallel_workers_default_to_configured_capacity(self):
+        config = {**self.live.config, "omnigent": {"fixture": True}, "capacity": {
+            "headroom_mib": 4096, "pool_mib": 16384, "model_mib": 4096, "verifier_mib": 2048,
+        }}
+        with patch("factory.omnigent_runner.OmnigentRunner"):
+            live = FactoryLive(config, self.root / "parallel-mirror")
+            self.assertTrue(live.parallel_builds)
+            self.assertTrue(live.parallel_verification)
+            self.assertEqual(live.parallel_workers, 8)
+            serial = FactoryLive({**config, "parallel_builds": False, "parallel_verification": True},
+                                 self.root / "serial-mirror")
+            self.assertFalse(serial.parallel_builds)
+            self.assertTrue(serial.parallel_verification)
+            with self.assertRaisesRegex(ValueError, "parallel_workers requires parallel_builds"):
+                FactoryLive({**config, "parallel_builds": False, "parallel_verification": True,
+                             "parallel_workers": 5}, self.root / "serial-mirror")
+            for limit in (True, 1, 0, "4"):
+                with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "parallel_workers"):
+                    FactoryLive({**config, "parallel_workers": limit}, self.root / "parallel-mirror")
 
     def publish(self, candidate=None, base="main", previous_sha=None, **options):
         return self.live.publish(
@@ -422,6 +484,32 @@ class LivePublishTest(TestCase):
         published = self.publish(newer, prior_intent=intents[-1])
         self.assertEqual(published["commit"], newer)
         self.assertEqual(self.remote.created, 1)
+
+    def test_repair_is_incomplete_until_the_description_matches_the_new_head(self):
+        first = self.publish()
+        self.source.write_text("print(3)\n")
+        newer = self.commit("repaired candidate")
+        intents = []
+        remote_request = self.remote.request
+
+        def interrupt_patch(method, *args):
+            if method == "PATCH":
+                self.assertEqual(self.remote.head, newer)
+                self.remote.entries[0]["head"]["sha"] = newer
+                raise RuntimeError("Connection dropped before updating the description")
+            return remote_request(method, *args)
+
+        with patch.object(self.remote, "request", side_effect=interrupt_patch):
+            with self.assertRaisesRegex(RuntimeError, "before updating the description"):
+                self.publish(newer, previous_sha=first["commit"], on_intent=intents.append)
+        self.assertIsNone(self.live.recover_published_draft(intents[-1], "run-1"))
+        updated = self.publish(newer, previous_sha=first["commit"], prior_intent=intents[-1])
+        self.assertEqual(updated["number"], first["number"])
+        self.assertEqual(updated["commit"], newer)
+        self.assertIn(f"<!-- factory-candidate:{newer} -->", self.remote.entries[0]["body"].splitlines())
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), updated)
+        self.assertEqual(self.remote.created, 1)
+        self.assertEqual(self.remote.patched, 1)
 
     def test_recover_saved_draft_after_the_base_moves_during_post(self):
         intents = []
@@ -714,6 +802,60 @@ class LivePublishTest(TestCase):
         with patch.object(self.live, "goose", return_value=event):
             result = self.live.build(self.repo, {"title": "Test rebuttal"}, "Review finding", lambda: False)
         self.assertEqual(result["rebuttal"], "Measured delta was zero")
+
+    def test_builder_and_repair_pick_assignments_for_the_approved_scope(self):
+        account = SimpleNamespace(route=SimpleNamespace(provider="codex"))
+        with patch.object(self.live, "omnigent") as runner:
+            runner.build.return_value = {"reply": {}}
+            self.live.build(self.repo, {"title": "Fix mode selector", "write_paths": ["web/src"]},
+                            "Task brief", lambda: False, account=account)
+            builder_prompt = runner.build.call_args.args[1]
+            self.assertIn("repository mapping for cross-module changes", builder_prompt)
+            self.assertIn("find the relevant browser fixture", builder_prompt)
+            self.assertIn("Codex explorer", builder_prompt)
+            self.assertIn("Handle small or serial work directly", builder_prompt)
+            self.assertIs(runner.build.call_args.kwargs["account"], account)
+
+            self.live.build(self.repo, {"title": "Repair queue check", "write_paths": None},
+                            "Failed check receipt", lambda: False, account=account, role="repair")
+            repair_prompt = runner.build.call_args.args[1]
+            self.assertIn("reported failure to choose a reproduction", repair_prompt)
+            self.assertNotIn("find the relevant browser fixture", repair_prompt)
+            self.assertEqual(runner.build.call_args.kwargs["role"], "repair")
+
+    def test_read_only_workers_select_task_specific_evidence_on_pi(self):
+        account = SimpleNamespace(route=SimpleNamespace(provider="neon"))
+        task = {"title": "Check mode switch", "write_paths": ["integrations/omnigent/native/chat-ui.patch"]}
+        with patch.object(self.live, "omnigent") as runner:
+            runner.build.return_value = {"reply": {"approach": "reuse"}}
+            self.live.research(self.repo, task, "Research skills", lambda: False, account=account)
+            research_prompt = runner.build.call_args.args[1]
+            self.assertIn("Compare distinct reuse candidates", research_prompt)
+            self.assertIn("factory_delegate", research_prompt)
+            self.assertIn("analyze supplied evidence on the approved model", research_prompt)
+            self.assertTrue(runner.build.call_args.kwargs["read_only"])
+            self.assertFalse(runner.build.call_args.kwargs["public_research"])
+
+            runner.build.return_value = {"reply": {"verdict": "accept", "finding": "Verified behavior"}}
+            self.live.critique(self.repo, task, "Changed areas and check results", lambda: False, account=account)
+            review_prompt = runner.build.call_args.args[1]
+            self.assertIn("test-gap review", review_prompt)
+            self.assertIn("Run repository and browser checks yourself", review_prompt)
+            self.assertIn("Confirm blocking findings yourself", review_prompt)
+            self.assertNotIn("Codex explorer", review_prompt)
+            self.assertTrue(runner.build.call_args.kwargs["read_only"])
+
+    def test_research_preserves_public_approval_without_enabling_search_on_pi(self):
+        account = SimpleNamespace(route=SimpleNamespace(provider="neon"))
+        with patch.object(self.live, "omnigent") as runner:
+            runner.public_research = True
+            runner.uses_split_codex.return_value = False
+            runner.build.return_value = {"reply": {}, "public_search_used": True}
+            result = self.live.research(self.repo, {"title": "Check mode switch"}, "Research skills",
+                                        lambda: False, public=True, account=account)
+        self.assertTrue(result["public_requested"])
+        self.assertFalse(result["public_search_used"])
+        self.assertFalse(runner.build.call_args.kwargs["public_research"])
 
 
 class WorkspaceSnapshotTest(TestCase):

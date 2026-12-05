@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -280,6 +281,52 @@ class RoutingTests(unittest.TestCase):
             pinned={"route": "alternate", "model": "fixture-builder"}, **context)
         self.assertEqual(account.route.id, "alternate")
 
+    def test_reviewer_prefers_an_independent_model_only_with_a_matching_rating(self):
+        self.configure_account_pool()
+        budget = self.engine.accounts.neon_budget
+        included = self.config["send_off_routing"]["builder"].copy()
+        self.config["send_off_routing"]["reviewer"] = included
+        self.config["send_off_model_choices"]["reviewer"] = [
+            included, {"route": "paid", "model": "neon/fixture"},
+        ]
+        context = {"project_id": "plan", "revision": 1, "run_id": "run"}
+        for rating, expected_route in (("routine", "paid"), (None, "codex"), ("complex", "codex")):
+            with self.subTest(rating=rating):
+                tiers = {"fixture-builder": "routine"}
+                if rating is not None:
+                    tiers["neon/fixture"] = rating
+                self.config["send_off_model_tiers"] = tiers
+                self.configure()
+                self.engine.accounts.neon_budget = budget
+                receipt = self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "paid"]})
+                account, workload = self.engine.accounts.bind_smart_role(
+                    receipt, "reviewer", {"title": "Fix a label"},
+                    builder_route="codex", builder_model="fixture-builder", **context,
+                )
+                self.assertEqual((account.route.id, workload), (expected_route, "routine"))
+
+    def test_neon_review_routes_on_one_gateway_do_not_outweigh_price(self):
+        self.configure_account_pool()
+        self.config["routes"].append({**self.config["routes"][1], "id": "paid-alternate", "agent_id": "other-pi"})
+        cheaper = {"route": "paid", "model": "neon/cheaper"}
+        expensive = {"route": "paid-alternate", "model": "neon/expensive"}
+        self.config["send_off_model_choices"]["reviewer"].extend((expensive, cheaper))
+        self.config["send_off_model_tiers"].update({choice["model"]: "complex" for choice in (cheaper, expensive)})
+        gateway = self.engine.accounts.neon_budget.config.model_dump()
+        spec = gateway["models"]["fixture"]
+        gateway["models"].update(cheaper=spec, expensive={**spec, "input_microdollars_per_million": 2_000_000})
+        self.configure()
+        self.engine.accounts.neon_budget = NeonBudget(self.root, gateway)
+        receipt = self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "paid", "paid-alternate"]})
+        task = {"title": "Migrate the orders schema"}
+        context = {"project_id": "plan", "revision": 1, "run_id": "run",
+                   "builder_route": "paid", "builder_model": "neon/fixture"}
+
+        account, _ = self.engine.accounts.bind_smart_role(receipt, "reviewer", task, **context)
+        self.assertEqual((account.route.id, account.model), (cheaper["route"], cheaper["model"]))
+        account, _ = self.engine.accounts.bind_smart_role(receipt, "reviewer", task, pinned=expensive, **context)
+        self.assertEqual((account.route.id, account.model), (expensive["route"], expensive["model"]))
+
     def test_orbit_tool_keeps_the_approved_pool_model_overrides_and_cap(self):
         self.configure_account_pool()
         choice = {"route": "paid", "model": "neon/fixture"}
@@ -308,6 +355,30 @@ class RoutingTests(unittest.TestCase):
             saved, = approved.json()["projects"]
             self.assertEqual({key: saved[key] for key in options}, options)
             self.assertEqual(saved["routing"], draft["routing"])
+
+    def test_orbit_default_pool_includes_profile_override_and_review_routes(self):
+        self.add_alternate_profile()
+        with patch.dict("os.environ", {"FACTORY_PASSWORD": ""}):
+            app = make_app(self.root / "profile-pool", config={}, worker=False)
+        with TestClient(app) as client:
+            service = app.state.service
+            service.live = SimpleNamespace(
+                verify_checks=[], repository="fixture/orders", base_branch="demo-base",
+                verifier_image="fixture", prepare=lambda: git(service.repo, "rev-parse", "HEAD"),
+            )
+            service.accounts = self.engine.accounts
+            service.profiles.require("ponytail-pstack")["builder"] = {"route": "alternate", "model": "fixture-alternate"}
+            route = "/api/factory-chat/conv_profile_pool"
+            response = client.post(f"{route}/orbit-draft", json={
+                "plan": {"title": "Fix totals", "goal": "Preserve valid totals", "tasks": [demo.TASKS[0]]},
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            draft, = client.post(route, json={"action": "state"}).json()["projects"]
+            self.assertCountEqual(draft["send_off_account_pool"], ["codex", "alternate"])
+            self.assertEqual(draft["routing"]["candidates"]["builder"], [
+                {"route": "alternate", "model": "fixture-alternate"},
+            ])
+            self.assertTrue(draft["routing"]["candidates"]["reviewer"])
 
     def test_neon_default_and_maximum_are_saved_with_the_send_off(self):
         self.configure_account_pool(maximum=10_000)
@@ -480,6 +551,40 @@ class RoutingTests(unittest.TestCase):
             self.assertTrue(self.engine.step())
         self.assert_state(run_id, "needs_you")
         self.assertEqual(self.engine.detail(run_id)["run"]["repair_attempt"], 0)
+
+    def test_managed_review_handoff_pins_builder_and_reviewer_after_restart(self):
+        run_id = self.send()
+        with patch.object(Controller, "keeps_worker_context", return_value=True):
+            for _ in range(4):
+                self.assertTrue(self.engine.step())
+            self.assert_state(run_id, "build")
+            self.engine = Controller(self.root)
+            self.configure()
+            for _ in range(3):
+                self.assertTrue(self.engine.step())
+        detail = self.engine.detail(run_id)
+        self.assertEqual([event["data"]["model"] for event in detail["events"] if event["kind"] == "account_route"],
+                         ["fixture-builder", "fixture-reviewer", "fixture-builder", "fixture-reviewer"])
+        self.assertTrue(any("returned the candidate for one approved repair round" in event["message"]
+                            for event in detail["events"]))
+
+    def test_split_context_leaves_approved_pi_builder_repair_route_intact(self):
+        self.configure_account_pool()
+        chat = ChatFactory(self.engine, "conv_neon_continuity")
+        chat.stage({"title": "Migrate the order schema", "goal": "Protect totals", "mode": "pr",
+                    "send_off_account_pool": ["paid", "codex"], "neon_cap_cents": 5,
+                    "tasks": [{"key": "totals", "title": "Migrate the order schema",
+                               "description": "Preserve empty order totals.", "depends": []}]})
+        project, = chat.state()["projects"]
+        chat.action("send", project["id"], 1)
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        with patch.object(Controller, "keeps_worker_context", return_value=True):
+            for _ in range(5):
+                self.assertTrue(self.engine.step())
+        routes = [(event["data"]["role"], event["data"]["route_id"], event["data"]["model"])
+                  for event in self.engine.detail(run_id)["events"] if event["kind"] == "account_route"]
+        self.assertEqual(routes, [("builder", "paid", "neon/fixture"), ("reviewer", "codex", "fixture-reviewer"),
+                                  ("repair", "codex", "fixture-repair")])
 
     def test_chat_receipt_keeps_the_worker_model_after_newer_events(self):
         run_id = self.send()

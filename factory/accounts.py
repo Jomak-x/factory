@@ -2,7 +2,6 @@
 from dataclasses import asdict, dataclass, replace
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
@@ -61,6 +60,7 @@ class AccountPause(RuntimeError):
         self.reason = reason
         self.snapshot = snapshot
         self.workspace_sha = None
+        self.ci_repair_dispatch = None
 
 
 class CodexRpc:
@@ -180,6 +180,8 @@ def reported_usage(usage):
         "input_tokens": ("input_tokens", "inputTokens"),
         "output_tokens": ("output_tokens", "outputTokens"),
         "total_tokens": ("total_tokens", "totalTokens"),
+        "cached_input_tokens": ("cached_input_tokens", "cachedInputTokens", "cached_read_tokens"),
+        "reasoning_output_tokens": ("reasoning_output_tokens", "reasoningOutputTokens", "thought_tokens"),
     }
     result = {}
     for key, aliases in keys.items():
@@ -207,7 +209,6 @@ class AccountRoutes:
         self.broker_probe = broker_probe
         self.credit_preference = credit_preference
         self.broker_locks = {}
-        self.broker_turns = set()
         self.catalog_guard = Lock()
         self.catalog_jobs = {}
         self.catalog_closed = False
@@ -479,8 +480,9 @@ class AccountRoutes:
             raise ValueError("Approve a Neon spend cap within policy and configure the capped gateway")
         return self.neon_budget.signature(roles, self.routes)
 
-    def default_account_pool(self):
-        return list(dict.fromkeys(choice["route"] for role, choice in self.role_routes.items() if role != "planner"))
+    def default_account_pool(self, builder=None):
+        return list(dict.fromkeys(choice["route"] for role, choice in self.roles_for(builder).items()
+                                  if role != "planner"))
 
     def public_account_pool(self):
         candidates = self.smart_candidates(self.role_routes)
@@ -527,9 +529,6 @@ class AccountRoutes:
         approval = [data, bindings, self.low_percent, profile_digest, endpoint, gateway, self.neon_cap_cents]
         return {**data, "sha256": hashlib.sha256(json.dumps(approval, sort_keys=True, default=str).encode()).hexdigest()}
 
-        account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
-        return replace(account, model=choice["model"])
-
     def bind_role(self, role, *, run_id=None, builder=None, model_account=None, model_accounts=None):
         choice = self.roles_for(builder, model_account, model_accounts=model_accounts)[role]
         account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
@@ -551,7 +550,8 @@ class AccountRoutes:
         account = self.bind(route.id, run_id=run_id, require_recovered=True)
         return replace(account, model=choice["model"])
 
-    def bind_smart_role(self, receipt, role, task, *, pinned=None, builder_route=None, repair_exclude=None, **scope):
+    def bind_smart_role(self, receipt, role, task, *, pinned=None, builder_route=None, builder_model=None,
+                        repair_exclude=None, **scope):
         complex_work = bool(COMPLEX_WORK.search(f"{task['title']} {task.get('description', '')}"))
         tier = "complex" if complex_work or role == "repair" else "routine"
         tiers = receipt["model_tiers"]
@@ -567,10 +567,16 @@ class AccountRoutes:
             if paid:
                 model = self.neon_budget.config.models[choice["model"][5:]]
                 price = model.price(model.context_tokens, model.output_tokens)
-            shared_account = builder is not None and (route.id == builder.id or (
-                route.broker_identity is not None and route.broker_identity == builder.broker_identity
-            ))
-            return fit, paid, shared_account, price
+            # Neon route aliases use the same gateway and plan budget.
+            shared_account = builder is not None and route.broker_identity is not None and (
+                route.broker_identity == builder.broker_identity
+            )
+            # Prefer an independent model when the operator rated both models
+            # for this workload. A budget alone is not a capability rating.
+            same_rated_model = builder_model is not None and tiers.get(builder_model) == tier and (
+                choice["model"] == builder_model
+            )
+            return fit, same_rated_model, paid, shared_account, price
 
         if pinned:
             if pinned not in candidates:
@@ -716,8 +722,7 @@ class AccountRoutes:
             return previous[1]
         lock = self.broker_locks.get(route.broker_identity)
         if lock is not None:
-            if (route.broker_identity in self.broker_turns
-                    or not (lock.acquire(blocking=False) if allow_cache else lock.acquire(timeout=45))):
+            if not (lock.acquire(blocking=False) if allow_cache else lock.acquire(timeout=45)):
                 prior = previous[1] if previous else self.unknown_snapshot(route)
                 return {**prior, "status": "busy"}
         try:
@@ -743,8 +748,6 @@ class AccountRoutes:
         route = self.credit_route(route)
         saved = self.snapshots.get(self.snapshot_key(route))
         last = saved[1] if saved else self.unknown_snapshot(route)
-        if route.broker_identity in self.broker_turns:
-            return {**last, "status": "busy"}
         if saved and time.monotonic() - saved[0] <= 15:
             return last
         with self.catalog_guard:
@@ -755,16 +758,6 @@ class AccountRoutes:
                 self.catalog_jobs[route.id] = current
                 current.start()
         return last
-
-    @contextmanager
-    def broker_turn_lock(self, route):
-        identity = route.broker_identity
-        with self.broker_locks[identity]:
-            self.broker_turns.add(identity)
-            try:
-                yield
-            finally:
-                self.broker_turns.discard(identity)
 
     def close(self):
         with self.catalog_guard:
@@ -832,7 +825,3 @@ class BoundAccount:
         """Recheck the same route while its worker is active."""
         _, snapshot = self.policy.select(self.route.id, **self.options)
         return snapshot
-
-    def broker_turn_lock(self):
-        """Serialize this controller's status probe and a job holding the broker store."""
-        return self.policy.broker_turn_lock(self.route)

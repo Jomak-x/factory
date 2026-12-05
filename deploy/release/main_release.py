@@ -257,6 +257,12 @@ def ensure_idle(factory_data):
                 )
             ) LIMIT 1
         """).fetchone()
+        if active is None and any(column[1] == "mayhem_exited" for column in db.execute("PRAGMA table_info(projects)")):
+            active = db.execute("""
+                SELECT 1 FROM projects p JOIN runs r ON r.project_id=p.id
+                WHERE p.mayhem_exited=1 AND r.state IN ('build', 'verify', 'review', 'publish', 'awaiting_ci', 'stopping')
+                LIMIT 1
+            """).fetchone()
     require(active is None, "Factory has active dispatch. Wait for it to settle or pause it before promotion")
 
 

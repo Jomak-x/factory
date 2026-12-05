@@ -73,6 +73,8 @@ class FactoryDockerProviderTests(unittest.TestCase):
         self.assertEqual(args[args.index("--network") + 1], self.config.neon_pi.network)
         self.assertIn(f"type=bind,src={job / 'snapshot'},dst=/workspace,readonly", args)
         self.assertIn(f"type=bind,src={job / 'pi-models.json'},dst=/run/factory-pi-models.json,readonly", args)
+        self.assertIn('/opt/factory-pi/extensions/factory-delegate.mjs', " ".join(args))
+        self.assertIn('$HOME/.pi/agent/extensions/factory-delegate.js', " ".join(args))
         self.assertNotIn(NEON_GRANT["key"], " ".join(args))
         self.assertEqual(options["extra_env"], {"OMNIGENT_HOST_TOKEN": OMNIGENT_TOKEN})
         provider = json.loads((job / "pi-models.json").read_text())["providers"]["neon"]

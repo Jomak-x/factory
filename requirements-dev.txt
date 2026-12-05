@@ -2,3 +2,4 @@
 httpx==0.29.0
 httpx2==2.18.0
 playwright==1.65.3
+ruff==0.17.6

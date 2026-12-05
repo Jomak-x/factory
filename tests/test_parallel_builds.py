@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from time import monotonic
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from unittest.mock import patch
 from evidence_fixture import write_fixture_evidence
 
 from factory import demo
-from factory.accounts import AccountRoutes
+from factory.accounts import AccountPause, AccountRoutes
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import WorkerFenceError, git
@@ -61,13 +62,14 @@ class BuildLive(OfflineLive):
 
 
 class ParallelBuildTests(TestCase):
-    def start(self, *, enabled=True, reservations=False):
+    def start(self, *, enabled=True, reservations=False, workers=None):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         seed = Controller(root)
         seed.telemetry.close()
         self.live = BuildLive(seed.repo, enabled=enabled, reservations=reservations)
+        self.live.parallel_workers = workers
         profiles = Profiles({"profiles": {"primary": {}, "backup": {}, "unbound": {}}})
         self.controller = Controller(root, self.live, profiles=profiles)
         self.controller.prepare_verification_storage()
@@ -126,6 +128,139 @@ class ParallelBuildTests(TestCase):
 
     def row(self, run_id):
         return self.controller.detail(run_id)["run"]
+
+    def advance_until(self, predicate):
+        deadline = monotonic() + 8
+        while not predicate():
+            if monotonic() >= deadline:
+                self.fail(f"Pooled runs did not settle: {self.controller.state()}")
+            if not self.controller.step():
+                self.controller.wakeup.wait(0.05)
+                self.controller.wakeup.clear()
+
+    def test_pool_overlaps_same_login_builders_and_reviews_from_one_orbit(self):
+        self.start(reservations=True, workers=3)
+        chat = ChatFactory(self.controller, "shared-source-chat")
+        scopes = {
+            "orders": "orders/total.txt", "labels": "labels/trim.txt", "cart": "cart/sum.txt",
+            "held": "index/order.txt", "overlap": "orders/total.txt", "capacity": "users/name.txt",
+        }
+        self.live.fixture_edits.update(scopes)
+        self.live.verify_checks = [
+            {"name": f"Check {key}", "task_keys": [key],
+             "command": [sys.executable, "-c", f"assert open({path!r}).read() == 'Fixture edit\\n'"]}
+            for key, path in scopes.items()
+        ]
+
+        def send(key, *, hold=False):
+            chat.stage({"title": f"Update {key}", "goal": "Verify one scoped change", "mode": "pr", "profile": "primary",
+                        "tasks": [{"key": key, "title": f"Update {key}",
+                                   "description": "Exercise the approved checks", "depends": [],
+                                   "write_paths": [scopes[key]]}]})
+            current = next(project for project in chat.state()["projects"] if project["title"] == f"Update {key}")
+            chat.action("queue" if hold else "send", current["id"], current["revision"])
+            return chat.project(current["id"])["id"]
+
+        def run_ids():
+            return {task["key"]: task["run"]["id"] for project in chat.state()["projects"]
+                    for task in project["tasks"] if task["run"]}
+
+        for key in ("orders", "labels", "cart", "capacity", "review"):
+            self.live.gates[key] = BuilderGate()
+        orders, labels, cart = (self.live.gates[key] for key in ("orders", "labels", "cart"))
+        review = self.live.gates["review"]
+        critique = self.live.critique
+
+        def verify_findings(work, task, prompt, interrupted, **options):
+            if task["key"] == "cart":
+                review.started.set()
+                if not review.release.wait(8):
+                    raise RuntimeError("Fixture reviewer release did not arrive")
+            return critique(work, task, prompt, interrupted, **options)
+
+        self.live.critique = verify_findings
+        for key in ("orders", "labels", "cart"):
+            send(key)
+        self.advance_until(lambda: all(gate.started.is_set() for gate in (orders, labels, cart)))
+        self.assertEqual([gate.route for gate in (orders, labels, cart)], ["primary"] * 3)
+        self.assertEqual(len(self.controller.side_stages), 3)
+        held_project = send("held", hold=True)
+        send("overlap")
+        send("capacity")
+        ids = run_ids()
+        self.assertTrue(self.row(ids["overlap"])["repository_wait"])
+        self.assertTrue(self.row(ids["capacity"])["capacity_wait"])
+        self.assertEqual(len(self.controller.state()["repository_writers"]), 3)
+
+        cart.release.set()
+        self.advance_until(review.started.is_set)
+        self.assertEqual(self.controller.side_stages[ids["cart"]].state, "review")
+        self.assertFalse(orders.release.is_set() or labels.release.is_set())
+        review.release.set()
+        self.advance_until(self.live.gates["capacity"].started.is_set)
+        self.assertEqual(chat.project(held_project)["status"], "queued")
+        self.assertEqual(self.row(ids["overlap"])["repository_blocker_run_ids"], [ids["orders"]])
+
+        for gate in self.live.gates.values():
+            gate.release.set()
+        self.advance_until(lambda: all(self.row(run_id)["state"] == "draft" for run_id in ids.values()))
+        for key, run_id in ids.items():
+            record = self.controller.detail(run_id)
+            run = record["run"]
+            self.assertEqual(run["candidate_sha"], run["pr"]["commit"])
+            accepted, = [event["data"] for event in record["events"] if event["kind"] == "review"]
+            self.assertEqual(accepted["candidate_sha"], run["candidate_sha"])
+            self.assertEqual(git(self.controller.repo, "show", f"{run['candidate_sha']}:{scopes[key]}"), "Fixture edit")
+
+    def test_pool_retries_a_busy_account_without_pausing_sendoff(self):
+        self.start(reservations=True, workers=3)
+        run_id = self.approve(0, "primary", paths=["orders.py"])
+        busy = self.live.gates["totals"] = BuilderGate(AccountPause("account_busy", {"id": "primary"}))
+        busy.release.set()
+        self.advance_until(lambda: self.row(run_id)["capacity_wait"])
+        self.assertEqual(self.row(run_id)["state"], "build")
+        self.assertEqual(self.row(run_id)["attempt"], 0)
+        self.assertFalse(any(event["kind"] == "account_pause"
+                             for event in self.controller.detail(run_id)["events"]))
+        self.live.gates.pop("totals")
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET retry_after=0 WHERE id=?", (run_id,))
+        self.advance_until(lambda: self.row(run_id)["state"] == "draft")
+        self.assertEqual(self.row(run_id)["attempt"], 0)
+
+    def test_pool_skips_paused_direct_build_when_other_sendoff_can_run(self):
+        self.start(reservations=True, workers=3)
+        paused = self.approve(0, "primary", paths=["orders.py"])
+        self.assertTrue(self.controller.step())
+        self.controller.project_action(self.row(paused)["project_id"], "pause")
+        healthy = self.approve(1, "primary", paths=["orders.py"])
+        self.advance_until(lambda: self.row(healthy)["state"] == "draft")
+        self.assertEqual(self.live.built, ["names"])
+        self.assertEqual(self.row(paused)["state"], "build")
+        self.assertEqual(self.row(paused)["attempt"], 0)
+
+    def test_pool_discards_a_review_verdict_after_the_operator_pauses(self):
+        self.start(reservations=True, workers=3)
+        run_id = self.approve(0, "primary", paths=["orders.py"])
+        entered, released = Event(), Event()
+        self.addCleanup(released.set)
+
+        def late_verdict(*args, **kwargs):
+            entered.set()
+            self.assertTrue(released.wait(5))
+            return {"verdict": "accept", "finding": "Completed just before cancellation"}
+
+        with patch.object(self.live, "critique", side_effect=late_verdict):
+            self.advance_until(entered.is_set)
+            admitted = self.row(run_id)
+            self.controller.project_action(admitted["project_id"], "pause")
+            released.set()
+            self.controller.side_stages[run_id].future.result(timeout=5)
+        self.assertEqual(self.row(run_id)["state"], "review")
+        self.assertFalse(any(event["kind"] == "review" for event in self.controller.detail(run_id)["events"]))
+        self.controller.project_action(admitted["project_id"], "resume")
+        self.advance_until(lambda: self.row(run_id)["state"] == "draft")
+        self.assertEqual(self.row(run_id)["pr"]["commit"], admitted["candidate_sha"])
 
     def started_side(self, *, error=None, paths=None):
         gate = self.live.gates["totals"] = BuilderGate(error)
@@ -191,18 +326,25 @@ class ParallelBuildTests(TestCase):
     def test_disjoint_paths_build_in_parallel_and_overlapping_paths_wait(self):
         self.start(reservations=True)
         self.live.fixture_edits = {"totals": "web/card.tsx", "names": "api/records.py"}
-        first, web_gate, web = self.started_side(paths=["web/"])
-        overlap = self.approve(2, "backup", "overlapping-chat", ["web/card.tsx"])
+        first, web_gate, web = self.started_side(paths=["web/", "café"])
+        overlap = self.approve(2, "backup", "overlapping-chat",
+                               ["WEB/card.tsx", "cafe\u0301/tab.tsx", "API/records.py", "web-old/file.tsx"])
         second, api_gate, api = self.started_primary(paths=["api"], source="backend-chat")
-        writers = self.controller.state()["repository_writers"]
+        snapshot = self.controller.state()
+        writers = snapshot["repository_writers"]
         self.assertEqual({writer["run_id"]: writer["paths"] for writer in writers},
-                         {first: ["web"], second: ["api"]})
-        self.assertEqual(self.row(overlap)["repository_blocked_paths"], ["web/card.tsx"])
+                         {first: ["web", "café"], second: ["api"]})
+        snapshot_run = next(task["run"] for project in snapshot["projects"] for task in project["tasks"]
+                            if task["run"]["id"] == overlap)
+        self.assertEqual(snapshot_run["repository_blocked_paths"], ["WEB/card.tsx", "cafe\u0301/tab.tsx", "API/records.py"])
+        self.assertEqual(snapshot_run["repository_blocker_run_ids"], [first, second])
+        scoped, = ChatFactory(self.controller, "overlapping-chat").state()["projects"]
+        self.assertNotIn("repository_blocker_run_ids", scoped["tasks"][0]["run"])
         self.assertNotIn("repository_wait", self.row(second))
         api_gate.release.set()
         self.assertTrue(api.result(timeout=3))
         self.assertEqual(self.row(second)["state"], "verify")
-        self.assertTrue(self.row(overlap)["repository_wait"])
+        self.assertEqual(self.row(overlap)["repository_blocker_run_ids"], [first])
         web_gate.release.set()
         web.result(timeout=3)
         self.assertEqual(self.row(first)["state"], "verify")
@@ -322,6 +464,229 @@ class ParallelBuildTests(TestCase):
         self.assertTrue(self.controller.step())
         self.assertTrue((self.controller.takeover_path(run_id) / "unused.txt").is_file())
 
+    def test_repair_narrowing_keeps_files_from_the_previous_candidate(self):
+        self.start(reservations=True)
+        run_id = self.approve(0, "primary", paths=["orders.py", "tests", "web"])
+        self.assertTrue(self.controller.step())
+        run = self.row(run_id)
+        with TemporaryDirectory() as scratch:
+            work = Path(scratch) / "repair"
+            self.controller.worktree(work, run["base_sha"])
+            (work / "orders.py").write_text("# Existing candidate implementation\n")
+            (work / "web").mkdir(exist_ok=True)
+            (work / "web" / "[id].tsx").write_text("// Existing route parameter\n")
+            git(work, "add", "orders.py", "web/[id].tsx")
+            git(work, "commit", "-m", "First candidate")
+            previous = git(work, "rev-parse", "HEAD")
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE runs SET candidate_sha=?,round=1 WHERE id=?", (previous, run_id))
+                db.execute("INSERT INTO repository_reservations VALUES (?,0,'builder',?)",
+                           (run_id, '["orders.py","tests","web"]'))
+                run = self.controller.row(db, "runs", run_id)
+            self.assertTrue(self.controller.narrow_edit_claim(
+                work, run, ["orders.py", "tests", "web"], ["tests"], None,
+            ))
+        self.assertEqual(self.row(run_id)["write_paths"], ["tests", "orders.py", "web"])
+
+    def test_takeover_keeps_checkpoint_when_it_wins_a_claim_change(self):
+        self.start(reservations=True)
+        self.live.omnigent = SimpleNamespace()
+
+        def request(work):
+            (work / "orders.py").write_text("# User needs this saved edit\n")
+            return {"reply": {"keep_write_paths": ["orders.py"]}}
+
+        self.live.scope_replies["totals"] = request
+        save = self.controller.save_checkpoint
+
+        def take_over_after_checkpoint(work, run, name, **options):
+            checkpoint = save(work, run, name, **options)
+            if name == "scope":
+                self.controller.run_action(run["id"], "takeover")
+            return checkpoint
+
+        with patch.object(self.controller, "save_checkpoint", side_effect=take_over_after_checkpoint):
+            run_id, gate, future = self.started_side(paths=["orders.py", "web"])
+            gate.release.set()
+            future.result(timeout=5)
+        events = self.controller.detail(run_id)["events"]
+        saved = next(event for event in events if event["kind"] == "takeover_saved")
+        self.assertNotIn("repository_narrowed", [event["kind"] for event in events])
+        self.assertEqual(git(self.controller.repo, "show", f"{saved['data']['workspace_sha']}:orders.py"),
+                         "# User needs this saved edit")
+        self.assertTrue(self.controller.step())
+        self.assertEqual((self.controller.takeover_path(run_id) / "orders.py").read_text(),
+                         "# User needs this saved edit\n")
+
+    def test_expired_claim_expansion_resumes_the_exact_saved_checkpoint(self):
+        self.start(reservations=True)
+        self.live.scope_replies["totals"] = lambda _: {"reply": {"keep_write_paths": ["orders.py"]}}
+        run_id, gate, first = self.started_side(paths=["orders.py", "web"])
+        gate.release.set()
+        first.result(timeout=5)
+        self.assertEqual(self.row(run_id)["write_paths"], ["orders.py"])
+        self.live.gates.pop("totals")
+        project_id = self.row(run_id)["project_id"]
+        changed = "# Keep this edit when the claim expires\n"
+
+        def request(work):
+            (work / "orders.py").write_text(changed)
+            return {"reply": {"request_write_paths": ["web"]}}
+
+        self.live.scope_replies["totals"] = request
+        save = self.controller.save_checkpoint
+        checkpoint = []
+
+        def expire_after_save(work, run, name, **options):
+            saved = save(work, run, name, **options)
+            if name == "scope":
+                checkpoint.append(saved)
+                with self.controller.connect(True) as db:
+                    db.execute("UPDATE projects SET approved_at=0,max_minutes=5 WHERE id=?", (project_id,))
+            return saved
+
+        with patch.object(self.controller, "save_checkpoint", side_effect=expire_after_save):
+            self.assertTrue(self.controller.step())
+            self.controller.side_stage.future.result(timeout=5)
+        events = self.controller.detail(run_id)["events"]
+        budget, = [event["data"] for event in events if event["kind"] == "budget_checkpoint"]
+        self.assertEqual(budget["workspace_sha"], checkpoint[0])
+        self.assertNotIn("repository_expanded", [event["kind"] for event in events])
+        self.assertEqual(self.row(run_id)["write_paths"], ["orders.py"])
+        self.advance_until(lambda: self.row(run_id)["state"] == "needs_you")
+        self.controller.project_action(project_id, "renew", minutes=20)
+
+        def request_after_renewal(work):
+            self.assertEqual((work / "orders.py").read_text(), changed)
+            return {"reply": {"request_write_paths": ["web"]}}
+
+        self.live.scope_replies["totals"] = request_after_renewal
+        self.advance_until(lambda: self.row(run_id)["write_paths"] == ["orders.py", "web"])
+
+    def test_worker_can_request_a_released_path_within_the_approved_plan(self):
+        self.start(reservations=True)
+        self.live.fixture_edits["names"] = "web/held.tsx"
+        self.live.scope_replies["totals"] = lambda _: {"reply": {"keep_write_paths": ["orders.py"]}}
+        run_id, gate, future = self.started_side(paths=["orders.py", "web"])
+        gate.release.set()
+        future.result(timeout=5)
+        self.assertEqual(self.row(run_id)["write_paths"], ["orders.py"])
+        self.live.scope_replies["totals"] = lambda _: {"reply": {"request_write_paths": ["web"]}}
+        requesting = self.live.gates["totals"] = BuilderGate()
+        self.assertTrue(self.controller.step())
+        self.assertTrue(requesting.started.wait(5))
+        requester = self.controller.side_stage.future
+        holder_id, holding, holder = self.started_primary(paths=["web"], source="other-source-chat")
+        requesting.release.set()
+        requester.result(timeout=5)
+        self.assertEqual(self.row(run_id)["write_paths"], ["orders.py", "web"])
+        self.assertEqual(self.row(run_id)["state"], "build")
+        self.assertEqual(self.row(run_id)["repository_blocked_paths"], ["web"])
+        self.assertEqual(self.controller.state()["repository_writers"], [
+            {"kind": "builder", "run_id": holder_id, "paths": ["web"]},
+        ])
+        holding.release.set()
+        self.assertTrue(holder.result(timeout=5))
+        self.assertNotIn("repository_wait", self.row(run_id))
+
+    def test_expansion_does_not_retain_edits_to_an_unclaimed_path(self):
+        self.start(reservations=True)
+        self.live.scope_replies["totals"] = lambda _: {"reply": {"keep_write_paths": ["orders.py"]}}
+        run_id, gate, future = self.started_side(paths=["orders.py", "web"])
+        gate.release.set()
+        future.result(timeout=5)
+
+        def edit_and_request(work):
+            (work / "web").mkdir()
+            (work / "web" / "unclaimed.tsx").write_text("Edit before asking for the path\n")
+            return {"reply": {"request_write_paths": ["web"]}}
+
+        self.live.gates.pop("totals")
+        self.live.scope_replies["totals"] = edit_and_request
+        self.assertTrue(self.controller.step())
+        self.controller.side_stage.future.result(timeout=5)
+        details = self.controller.detail(run_id)
+        self.assertEqual(details["run"]["state"], "needs_you")
+        self.assertEqual(details["run"]["write_paths"], ["orders.py"])
+        self.assertIn("web/unclaimed.tsx", details["run"]["error"])
+        self.assertNotIn("Approve a revised Send off plan", details["run"]["error"])
+        rejection = next(event for event in reversed(details["events"]) if event["kind"] == "error")
+        self.assertEqual(rejection["data"]["stage"], "build")
+        checkpoint = rejection["data"]["workspace_sha"]
+        self.assertEqual(git(self.controller.repo, "ls-tree", checkpoint, "--", "web/unclaimed.tsx"), "")
+        self.assertNotIn("repository_expanded", [event["kind"] for event in details["events"]])
+
+    def test_repair_edit_rejection_retries_from_the_last_approved_candidate(self):
+        self.start(reservations=True)
+        self.live.fixture_edits["totals"] = "orders.py"
+        run_id, gate, future = self.started_side(paths=["orders.py", "web"])
+        gate.release.set()
+        future.result(timeout=5)
+        run = self.row(run_id)
+        candidate = run["candidate_sha"]
+        self.assertIsNotNone(candidate)
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE runs SET state='build',round=1,repair_round=1,repair_attempt=attempt,
+                edit_paths='["orders.py"]' WHERE id=?""", (run_id,))
+        self.live.gates.pop("totals")
+        self.live.fixture_edits["totals"] = "web/released.tsx"
+        self.assertTrue(self.controller.step())
+        rejected = self.row(run_id)
+        self.assertEqual(rejected["state"], "needs_you")
+        self.assertEqual(rejected["candidate_sha"], candidate)
+        self.assertIn("web/released.tsx", rejected["error"])
+        chat = ChatFactory(self.controller, "shared-source-chat")
+        self.assertTrue(chat.state()["projects"][0]["tasks"][0]["run"]["retry_claim"])
+        chat.action("retry_claim", run["project_id"], run_id=run_id, attempt=run["attempt"], candidate_sha=candidate)
+
+        def repair(work):
+            self.assertEqual(git(work, "rev-parse", "HEAD"), candidate)
+            self.assertFalse((work / "web" / "released.tsx").exists())
+            (work / "orders.py").write_text("Recovered approved workspace\n")
+            return {}
+
+        self.live.scope_replies["totals"] = repair
+        self.assertTrue(self.controller.step())
+        resumed = self.row(run_id)
+        self.assertEqual(resumed["state"], "verify")
+        self.assertEqual(resumed["round"], 1)
+        self.assertNotEqual(resumed["candidate_sha"], candidate)
+        self.assertEqual(git(self.controller.repo, "show", f"{resumed['candidate_sha']}:orders.py"),
+                         "Recovered approved workspace")
+
+    def test_retry_claim_binds_the_saved_candidate_and_attempt(self):
+        self.start(reservations=True)
+        self.live.fixture_edits["totals"] = "orders.py"
+        run_id, gate, future = self.started_side(paths=["orders.py", "tests"])
+        gate.release.set()
+        future.result(timeout=5)
+        run = self.row(run_id)
+        candidate = run["candidate_sha"]
+        self.assertIsNotNone(candidate)
+        error = "Changes outside approved edit paths: 'orders.py'"
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE runs SET state='needs_you',round=1,repair_round=1,repair_attempt=attempt,
+                error=? WHERE id=?""", (error, run_id))
+            self.controller.event(db, run_id, "error", error, stage="build", attempt=run["attempt"], round=1,
+                                  candidate_sha=candidate, base_sha=run["base_sha"], workspace_sha=None)
+        chat = ChatFactory(self.controller, "shared-source-chat")
+        status = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertTrue(status["retry_claim"])
+        for attempt, sha in ((run["attempt"] + 1, candidate), (run["attempt"], run["base_sha"])):
+            with self.subTest(attempt=attempt, candidate=sha), self.assertRaises(Conflict):
+                chat.action("retry_claim", run["project_id"], run_id=run_id, attempt=attempt, candidate_sha=sha)
+        self.assertEqual(self.row(run_id)["state"], "needs_you")
+
+        chat.action("retry_claim", run["project_id"], run_id=run_id, attempt=run["attempt"], candidate_sha=candidate)
+        resumed = self.row(run_id)
+        self.assertEqual(resumed["state"], "build")
+        for key in ("attempt", "base_sha", "candidate_sha", "write_paths"):
+            self.assertEqual(resumed[key], run[key])
+        self.assertEqual((resumed["round"], resumed["repair_round"], resumed["repair_attempt"]), (1, 1, run["attempt"]))
+        self.assertNotIn("retry_claim", chat.state()["projects"][0]["tasks"][0]["run"])
+        with self.assertRaises(Conflict):
+            chat.action("retry_claim", run["project_id"], run_id=run_id, attempt=run["attempt"], candidate_sha=candidate)
+
     def test_resumed_worker_cannot_include_a_released_path(self):
         self.start(reservations=True)
         self.live.scope_replies["totals"] = lambda _: {"reply": {"keep_write_paths": ["orders.py"]}}
@@ -346,9 +711,11 @@ class ParallelBuildTests(TestCase):
         self.assertFalse(self.controller.step())
         self.controller.recover_repository_writer()
         self.assertTrue(self.row(second)["repository_wait"])
+        self.assertEqual(self.row(second)["repository_blocker_run_ids"], [first])
         self.controller.recover_fences(("docker",))
         self.controller.recover_repository_writer()
         self.assertEqual(self.controller.state()["repository_writers"], [])
+        self.assertNotIn("repository_blocker_run_ids", self.row(second))
         self.assertTrue(self.controller.step())
 
     def test_shared_user_workspace_or_credentials_cannot_open_a_second_slot(self):

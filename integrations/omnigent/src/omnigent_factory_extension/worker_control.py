@@ -84,7 +84,7 @@ class WorkerControl:
         return path
 
     def create(self, host_id, expires, *, read_only=False, split_route=None, prompt_sha256=None,
-               split_subscription=None, public_research=False, neon=None):
+               split_subscription=None, public_research=False, neon=None, no_delegation=False, continuity=False):
         job = self.job(host_id)
         state = {"state": "prepared", "expires": expires, "read_only": read_only}
         if split_route is not None:
@@ -102,6 +102,14 @@ class WorkerControl:
             raise ValueError("Public search requires a read-only subscription job")
         if public_research:
             state["public_research"] = True
+        if type(no_delegation) is not bool or (no_delegation and (read_only is not True or split_route is None)):
+            raise ValueError("Disabling native delegation requires a read-only split Codex job")
+        if no_delegation:
+            state["no_delegation"] = True
+        if type(continuity) is not bool or (continuity and (split_route is None or public_research or no_delegation)):
+            raise ValueError("Continuity belongs to a split Codex builder or reviewer")
+        if continuity:
+            state["continuity"] = True
         if neon is not None:
             if split_route is not None or not isinstance(neon, dict) or set(neon) != {
                 "model", "worker_origin", "key", "context_tokens", "output_tokens",

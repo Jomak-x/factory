@@ -6,19 +6,20 @@ name: Factory CI
       - main
       - 'factory/**'
   pull_request:
-    branches:
-      - main
-      - 'factory/**'
+  merge_group:
 
 permissions:
   contents: read
+
+env:
+  UV_VERSION: '0.13.13'
 
 jobs:
   acceptance:
     # Factory reads the push check on the verified draft head SHA.
     name: ${{ github.event_name == 'push' && 'Factory acceptance (head)' || 'Factory acceptance (merge)' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Check out the event commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,12 +33,59 @@ jobs:
         run: python -m pip install -r requirements-dev.txt
       - name: Verify the upstream and skill inventory
         run: python -m deploy.upstream.upkeep check
+      - name: Lint Python
+        run: python -m ruff check
+      - name: Lint GitHub Actions
+        env:
+          ACTIONLINT_VERSION: '1.7.12'
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            --output "$archive"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
       - name: Run Factory tests
         run: python -m unittest discover -s tests -v
       - name: Run native Factory bridge tests
         env:
           PYTHONPATH: integrations/omnigent/native/src
         run: python -m unittest discover -s integrations/omnigent/native/tests -p 'test_*.py' -v
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.20.0
+          package-manager-cache: false
+      - name: Build the pinned Omnigent fixture host
+        run: |
+          python -m pip install "uv==$UV_VERSION"
+          host="$RUNNER_TEMP/omnigent"
+          bash deploy/release/prepare-host.sh "$host"
+          OMNIGENT_SKIP_WEB_UI=true uv sync --project "$host" --python "$(command -v python)" --frozen --no-dev
+          uv pip install --python "$host/.venv/bin/python" \
+            integrations/omnigent/native 'integrations/omnigent[codex-split]'
+      - name: Run Omnigent and Firstmate integration tests
+        run: |
+          host="$RUNNER_TEMP/omnigent"
+          export PYTHONPATH="integrations/omnigent/src:$host"
+          "$host/.venv/bin/python" -m unittest discover -s integrations/omnigent/tests -v
+          "$host/.venv/bin/python" -m unittest discover -s integrations/firstmate -v
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Run Orbit browser workflow
+        id: browser
+        run: |
+          python integrations/omnigent/native/tests/smoke_chat_factory.py "$RUNNER_TEMP/omnigent" \
+            --orbit-only --output "$RUNNER_TEMP/factory-orbit"
+      - name: Upload browser failure evidence
+        if: failure() && steps.browser.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-orbit-failure
+          path: ${{ runner.temp }}/factory-orbit/
+          retention-days: 7
 
   release:
     name: Build verified Factory main release
@@ -63,7 +111,7 @@ jobs:
         env:
           FACTORY_RELEASE_BROWSER: '1'
         run: |
-          python -m pip install uv==0.13.13 -r requirements-dev.txt
+          python -m pip install "uv==$UV_VERSION" -r requirements-dev.txt
           python -m playwright install --with-deps chromium
           bash deploy/release/build.sh "$RUNNER_TEMP/factory-release.tar.gz"
       - name: Upload the immutable release

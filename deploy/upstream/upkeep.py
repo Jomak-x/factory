@@ -99,7 +99,11 @@ def dependency_names(path, file):
 def check_coverage(root, data):
     entries = {entry["id"]: entry for entry in data["components"]}
     registered = {entry["file"]: set(entry["used_by"]) for entry in data["skills"]}
-    tracked = set(run("git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", cwd=root).split("\0"))
+    if (root / ".git").exists():
+        tracked = set(run("git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", cwd=root).split("\0"))
+    else:
+        # Factory's offline verifier receives a clean source snapshot without Git metadata.
+        tracked = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
     actual = {name for name in tracked if name.endswith("/SKILL.md")}
     missing = actual.symmetric_difference(registered)
     if missing:

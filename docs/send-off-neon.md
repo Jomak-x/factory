@@ -6,7 +6,9 @@ Claude subscription quota appears for the source chat's host when that host can 
 
 ## Model and helper policy
 
-Add entries to the controller's `accounts` configuration. Each role's `send_off_model_choices` list includes its existing default. These pairs determine which accounts appear in the picker and which models can run within each account. Assign `routine` or `complex` to models with a known workload fit. Untagged models are general purpose. The classifier uses task wording, including cues such as migrations and concurrency, and treats repair as complex work. Factory prefers included quota among equally suitable models and another account for review when available at that fit. It can try another approved route if quota blocks the first before dispatch. A dispatched stage keeps its choice through the same attempt and round.
+Add entries to the controller's `accounts` configuration. Each role's `send_off_model_choices` list includes its existing default. These pairs determine which accounts appear in the picker and which models can run within each account. Assign `routine` or `complex` to models with a known workload fit. Untagged models are general purpose. The classifier uses task wording, including cues such as migrations and concurrency, and treats repair as complex work.
+
+For review, Factory prefers a different model when both have a matching workload rating. It then prefers Codex and gives preference to a different subscription among Codex choices. Equally ranked Neon choices are ordered by their maximum request cost across the shared gateway. Factory can try another approved route if quota blocks the first before dispatch. A dispatched stage keeps its choice through the same attempt and round.
 
 ```json
 {

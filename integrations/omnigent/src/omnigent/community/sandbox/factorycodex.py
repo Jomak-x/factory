@@ -13,6 +13,7 @@ from omnigent.onboarding.sandboxes.registry import SandboxProviderContribution, 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from omnigent.community.sandbox.factorydocker import FactoryDockerLauncher, ProviderConfig
+from omnigent_factory_extension.codex_continuity import seed_context
 from omnigent_factory_extension.codex_split_broker import prepare_tunnel
 from omnigent_factory_extension.split_executor import prepare_bridge, prepare_claim_directory
 from omnigent_factory_extension.worker_control import SPLIT_PROVIDER as PROVIDER, account_proxy_address
@@ -112,6 +113,7 @@ class FactoryCodexProviderConfig(ProviderConfig):
     account_network: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$")
     accounts: dict[ROUTE_ID, FixtureAccountConfig] = Field(default_factory=dict)
     subscriptions: dict[ROUTE_ID, SubscriptionAccountConfig] = Field(default_factory=dict)
+    tool_output_token_limit: int | None = Field(default=None, strict=True, ge=1, le=2**63 - 1)
     resources: SplitResourceLimits = Field(default_factory=SplitResourceLimits)
 
     @model_validator(mode="after")
@@ -259,6 +261,12 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
             "job_id": job.name, "prompt_sha256": prompt_sha256,
             "timeout_seconds": account.timeout_seconds,
         }
+        if state.get("no_delegation"):
+            binding["no_delegation"] = state["no_delegation"]
+        if state.get("continuity") is True:
+            binding["continuity"] = True
+            if context := seed_context(job, codex):
+                binding["context"] = context
         if credentials is not None:
             binding.update(subscription=expected, egress_proxy=account.egress_proxy)
         if models is not None:
@@ -270,6 +278,9 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
             "omnigent_mcp": False, "inject_system_prompt": False,
         }]}}))
         _write_private(codex / "environments.toml", _environment_config(job.name))
+        output_limit = self.config.tool_output_token_limit
+        if output_limit is not None:
+            codex_config = f"tool_output_token_limit = {output_limit}\n".encode() + codex_config
         _write_private(codex / "config.toml", codex_config)
         return credentials
 

@@ -136,9 +136,22 @@ class FactoryCodexProviderTests(unittest.TestCase):
         self.assertEqual(env["environments"][0]["id"], env["default"])
         self.assertEqual(env["environments"][0]["args"][-2:], ["--job-id", HOST])
         settings = tomllib.loads((home / "config.toml").read_text())
+        self.assertNotIn("tool_output_token_limit", settings)
         self.assertFalse(settings["model_providers"]["local-fixture"]["requires_openai_auth"])
         self.assertEqual((account_dir / "models.json").read_bytes(), CATALOG)
         self.assertEqual(self.launcher.control.state(job)["state"], "running")
+
+    def test_tool_output_limit_reaches_native_codex_config(self):
+        for value in (False, 0, -1, "1024", 1.5, 2**63):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                self.config.model_validate({**self.config.model_dump(), "tool_output_token_limit": value})
+        config = self.config.model_validate({**self.config.model_dump(), "tool_output_token_limit": 1024})
+        self.launcher = type(self.launcher)(config=config)
+        self.launcher.bind_owner(config.owner)
+        job = self.create_job()
+        self.launcher._prepare_job(job, self.launcher.control.state(job))
+        settings = tomllib.loads((job / "account/codex/config.toml").read_text())
+        self.assertEqual(settings["tool_output_token_limit"], 1024)
 
     def test_resource_overrides_are_independent_for_each_role(self):
         config = self.config.model_validate({
@@ -251,6 +264,16 @@ class FactoryCodexProviderTests(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, "No approved Codex subscription"):
                 self.start()
         docker.assert_not_called()
+
+    def test_read_only_helper_disables_native_delegation_in_broker_binding(self):
+        for options in ({}, {"read_only": True}, {"split_route": "test-route", "prompt_sha256": PROMPT_DIGEST}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "read-only split Codex"):
+                self.launcher.control.create(HOST, expires=time.time() + 60, no_delegation=True, **options)
+        job = self.launcher.control.create(HOST, expires=time.time() + 60, read_only=True, split_route="test-route",
+                                           prompt_sha256=PROMPT_DIGEST, no_delegation=True)
+        self.launcher._prepare_job(job, self.launcher.control.state(job))
+        binding = json.loads((job / "account/factory-job.json").read_text())
+        self.assertIs(binding["no_delegation"], True)
 
     def test_public_search_is_bound_to_a_read_only_subscription_job(self):
         self.configure_live()

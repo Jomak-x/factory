@@ -83,13 +83,13 @@ Select **Ponytail + P-Stack** in **Budget and profile** to run a read-only resea
 
 On the split Codex subscription route, the profile preview shows **Repository and public sources**. Approving that plan permits Codex's hosted web search in the read-only researcher. Set `live.omnigent.public_research` to `false` for repository-only research. Repository executors keep their existing per-job network policy. Other routes use the repository. Rebuild the split worker image from this revision to record proof of completed public search. The research summary remains available while the existing worker image is in use. [Managed worker setup](deploy/omnigent/README.md)
 
-In live mode, add an ordered `checks` list to a profile as shown in `live.example.json`. Each entry must match a unique name in the operator's `live.checks` list. Profiles without a `checks` list inherit all live checks. You can configure skills, checks, or both in the same profile. A selected check retains its `task_keys` filter and expected base failure marker. Every task in an execution plan with an explicit selection must have at least one applicable check.
+In live mode, add an ordered `checks` list to a profile as shown in `live.example.json`. Each entry must match a unique name in the operator's `live.checks` list. Profiles without a `checks` list inherit all live checks. You can configure skills, checks, or both in the same profile. A selected check retains its `task_keys` filter and expected base failure marker. Every execution task needs at least one applicable check. An explicit selection must include every applicable mandatory check. This includes checks requiring exact output lines and task-scoped checks that specify an expected base failure.
 
 When adding a skill, run `sha256sum` on its `SKILL.md` on the VPS and copy that digest into the profile entry. Run the deployment preflight against the edited config before starting Factory. It checks the skill digests and verifies that every selected check name resolves. [Deployment preflight](deploy/README.md)
 
-Open **Budget and profile** in the native plan editor to inspect the named skills, their roles, and the checks for the plan's task keys. Newly saved and approved plans show the details from their own revision. Earlier approvals retain their recorded check receipts.
+Open **Budget and profile** in the native plan editor to inspect the named skills, their roles, and the checks for the plan's task keys. Live profiles show the bundled Unslop guidance for matching changes. Factory binds the guidance version in the approval and selects it from the candidate's actual changed paths. Newly saved and approved plans show the details from their own revision. Earlier approvals retain their recorded check receipts. The worker entry lists the instructions selected for its request. Independent check and review receipts gate publication for the exact candidate.
 
-Approval pins the profile's skill digests and roles, plus the verifier image and selected check definitions. Factory uses the selected checks on both the base and candidate commits. If the approved configuration changes, start a fresh plan for approval.
+Approval pins the profile's skill digests and roles, plus the verifier image and selected check definitions. Live verification runs every applicable approved check on the candidate. It prepares a base workspace only when at least one applicable check specifies an expected base failure, and runs those checks on the base. If the approved configuration changes, start a fresh plan for approval.
 
 | Reference | Pattern used |
 | --- | --- |
@@ -102,9 +102,19 @@ Approval pins the profile's skill digests and roles, plus the verifier image and
 
 ```sh
 .venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m ruff check
 .venv/bin/python -m unittest discover -s tests -v
+PYTHONPATH=integrations/omnigent/native/src .venv/bin/python -m unittest discover -s integrations/omnigent/native/tests -v
 ```
 
-Engine tests run against real local Git repos and independent regression checks. Live publisher tests use a local Git remote and a GitHub API test double. Omnigent integration tests and their prerequisites are listed in its guide. Production acceptance still requires a real model route, deployed Omnigent, the private VPS endpoint, and an authorized GitHub repository.
+Factory acceptance runs on pull requests, merge queues, and pushes to `main` and `factory/**`. It runs Ruff and actionlint, tests the controller and authenticated native bridge, and opens the compiled Omnigent fixture in Chromium. It also runs the Omnigent SDK, managed runner, split-worker, and Firstmate contract suites.
 
-Run the [native Omnigent browser checks](integrations/omnigent/native/README.md#verify-the-integration) against a fixture.
+| Workflow | What acceptance verifies |
+| --- | --- |
+| Orbit drafting | Save drafts, reject a stale Send off, edit the brief, approve the current revision, and show the verified commit in Chromium. |
+| Send off | Launch builder and reviewer fixtures through the live worker adapter, reject a regression with the real verifier, and publish only the repaired commit to a local Git remote and fixture draft PR. |
+| Claims | Scope claims to the source chat and actor, renew and expire leases, reject stale writes, and safely resolve contention with Factory staging. |
+
+See the [native browser guide](integrations/omnigent/native/README.md#verify-the-integration) for the local Orbit command. On CI failure, download the `factory-orbit-failure` artifact for service logs, screenshots, and the Playwright trace. The [Omnigent integration guide](integrations/omnigent/README.md#upstream-contract-and-validation) lists the worker-specific checks.
+
+The fixture runs use scripted worker responses and a GitHub API test double. Production acceptance requires a real model route, deployed Omnigent, the private VPS endpoint, and an authorized GitHub repository.

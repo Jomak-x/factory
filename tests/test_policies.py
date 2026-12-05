@@ -124,7 +124,11 @@ class PolicyTest(unittest.TestCase):
         self.assertIn(body["instructions"], details.json()["content"])
         self.save("global", {"skills": [key]})
         project = self.staged()
+        preview = project["chat_snapshot"]["approval_preview"]["skills"]
+        self.assertEqual(preview, [{"name": "release-notes", "roles": ["reviewer"], "digest": skills[key]["digest"]}])
         self.assertEqual(self.send(project).status_code, 200)
+        sent = self.chat("state").json()["projects"][0]
+        self.assertEqual(sent["approved_profile"]["skills"], preview)
         self.assertIn(body["instructions"], self.service.review_instructions(project, "reviewer"))
         self.assertEqual(self.service.review_instructions(project, "builder"), "")
         reopened = Controller(self.service.root)
@@ -146,9 +150,17 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual((record["original_id"], record["version"]), (original, 2))
         self.assertEqual(self.client.post("/api/policies/skills", json=edit).json()["skill_id"], version)
         self.assertEqual(response.json()["global"]["settings"]["skills"], [original])
+        draft = self.staged(profile="evidence-first")
         self.save(SCOPE, {"skills": [version]})
-        updated = self.staged(profile="evidence-first")
+        result = self.chat("stage", plan={**PLAN, "profile": "evidence-first"}, project_id=draft["id"],
+                           revision=draft["revision"])
+        self.assertEqual(result.status_code, 200, result.text)
+        updated = next(project for project in result.json()["projects"] if project["id"] == draft["id"])
         self.assertEqual(updated["policy_snapshot"]["skills"], [version])
+        preview = updated["chat_snapshot"]["approval_preview"]["skills"]
+        selected, = [skill for skill in preview if skill["name"] == "evidence-first"]
+        self.assertEqual(selected, {"name": "evidence-first", "roles": ["reviewer"],
+                                    "digest": record["digest"], "version": 2})
         self.assertIn(edit["instructions"], self.service.review_instructions(updated, "reviewer"))
         self.assertNotIn("Tie each claim", self.service.review_instructions(updated, "reviewer"))
         self.assertEqual(self.service.review_instructions(updated, "builder"), "")
@@ -286,7 +298,7 @@ class PolicyTest(unittest.TestCase):
         self.assertIn("Tie each claim to the approved task", critique.call_args.args[2])
         self.assertIn("name: unslop-ui-review", critique.call_args.args[2])
         with self.service.connect() as db:
-            self.assertTrue(self.service.accepted_exact_candidate(db, run, evidence=evidence))
+            self.assertIsNotNone(self.service.accepted_verification(db, run, evidence=evidence))
         self.assertEqual(self.current_run()["state"], "ready_to_publish")
 
     def test_draft_and_merge_ask_modes_require_the_exact_candidate(self):

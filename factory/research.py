@@ -26,7 +26,8 @@ def research_receipt(workspace, result):
             target = root.joinpath(*path.parts).resolve(strict=True)
         except (OSError, RuntimeError):
             continue
-        if target.is_relative_to(root) and target.is_file() and str(path) not in inspected:
+        if (target.is_relative_to(root) and ".git" not in target.relative_to(root).parts
+                and target.is_file() and str(path) not in inspected):
             inspected.append(str(path))
     public = result.get("public_requested") is True and result.get("public_search_used") is True
     links = []
@@ -40,5 +41,10 @@ def research_receipt(workspace, result):
                     links.append(raw)
             except ValueError:
                 continue
+    if not inspected and (approach != "build" or paths or any(child.name != ".git" for child in root.iterdir())):
+        raise RuntimeError("The Send off researcher must cite an existing repository file. "
+                           "Public links are advisory because the worker records search activity without source URLs.")
     scope = "public" if public else "public-unavailable" if result.get("public_requested") else "repository"
-    return {"approach": approach, "summary": summary.strip()[:500], "paths": inspected, "sources": links, "scope": scope}
+    return {"approach": approach, "summary": summary.strip()[:500], "paths": inspected, "sources": links, "scope": scope,
+            **({"source_provenance": "advisory"} if links else {}),
+            **({"empty_repository": True} if not inspected else {})}

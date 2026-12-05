@@ -23,7 +23,7 @@ class DeploymentPreflightTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.data = self.root / "data"
         self.data.mkdir(mode=0o700)
         self.path = self.root / "live.json"

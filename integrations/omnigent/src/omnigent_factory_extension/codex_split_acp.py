@@ -21,13 +21,14 @@ from acp.schema import (
 )
 from .codex_credentials import (
     CODEX_BINARY, CREDENTIALS_DIRECTORY, FILE_STORE_CONFIG, CodexCredentialsBusy,
-    CodexCredentialsUnavailable, codex_process_env, credential_store_lease, validate_egress_proxy,
+    CodexCredentialsUnavailable, codex_process_env, codex_turn_lease, validate_egress_proxy,
 )
+from .codex_continuity import record_context, validate_context
 from .codex_split_appserver import (
     CodexAccountExpectation, CodexAccountPreflightFailed, CodexCancelled, CodexProtocolError,
     CodexSplitAppServer, CodexTurnFailed,
 )
-from .codex_split_pause import record_account_pause, record_public_search
+from .codex_split_pause import record_account_pause, record_public_search, record_worker_activity
 from .worker_control import validate_split_subscription
 
 
@@ -35,7 +36,17 @@ CONTROL = Path("/run/factory-account")
 WORKSPACE = "/workspace"
 TOOL_LABELS = {"commandExecution": ("Run command in worker", "execute"),
                "fileChange": ("Apply patch in worker", "edit"),
-               "webSearch": ("Search public sources", "other")}
+               "webSearch": ("Search public sources", "other"),
+               "collabAgentToolCall": ("Coordinate a Codex subagent", "other"),
+               "subAgentActivity": ("Codex subagent activity", "other")}
+SUBAGENT_LABELS = {"spawnAgent": "Start Codex subagent", "sendInput": "Send work to Codex subagent",
+                   "resumeAgent": "Resume Codex subagent", "wait": "Wait for Codex subagents",
+                   "closeAgent": "Close Codex subagent", "sendMessage": "Message Codex subagent",
+                   "followupTask": "Assign follow-up to Codex subagent", "interruptAgent": "Interrupt Codex subagent",
+                   "listAgents": "List Codex subagents"}
+SUBAGENT_ACTIVITY_LABELS = {"started": "Started Codex subagent", "interacted": "Messaged Codex subagent",
+                            "interrupted": "Interrupted Codex subagent", "completed": "Completed Codex subagent"}
+COMMAND_LABELS = {"read": "Read repository file", "listFiles": "List repository files", "search": "Search repository"}
 
 
 @dataclass(frozen=True)
@@ -45,6 +56,9 @@ class Binding:
     timeout_seconds: int
     egress_proxy: str | None
     account: CodexAccountExpectation | None = None
+    no_delegation: bool = False
+    continuity: bool = False
+    context: dict | None = None
 
     @classmethod
     def load(cls, directory=CONTROL):
@@ -53,16 +67,22 @@ class Binding:
             raise ValueError("No trusted Codex job binding is available")
         data = json.loads(path.read_text())
         if not isinstance(data, dict) or set(data) - {
-            "job_id", "prompt_sha256", "timeout_seconds", "egress_proxy", "subscription",
+            "job_id", "prompt_sha256", "timeout_seconds", "egress_proxy", "subscription", "no_delegation",
+            "continuity", "context",
         }:
             raise ValueError("Invalid Codex job binding")
         job_id, digest = data.get("job_id"), data.get("prompt_sha256")
         timeout = data.get("timeout_seconds", 180)
         proxy = data.get("egress_proxy")
+        no_delegation = data.get("no_delegation", False)
+        continuity = data.get("continuity", False)
+        context = validate_context(data["context"]) if "context" in data else None
         if (not isinstance(job_id, str) or not re.fullmatch(r"[a-f0-9]{32}", job_id)
                 or (directory / "job-id").read_text() != f"{job_id}\n"
                 or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
-                or type(timeout) is not int or not 10 <= timeout <= 1800):
+                or type(timeout) is not int or not 10 <= timeout <= 1800
+                or type(no_delegation) is not bool or type(continuity) is not bool
+                or (continuity and no_delegation) or (context is not None and not continuity)):
             raise ValueError("Invalid Codex job binding")
         if proxy is not None:
             validate_egress_proxy(proxy)
@@ -73,7 +93,7 @@ class Binding:
             if not proxy:
                 raise ValueError("A Codex subscription job requires approved account routing")
             account = CodexAccountExpectation(**subscription)
-        return cls(job_id, digest, timeout, proxy, account)
+        return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context)
 
     def start_app_server(self, *, credential_lease=None):
         # Codex reads a per-job config from its supported application-home setting.
@@ -81,16 +101,24 @@ class Binding:
         # control runner and must never reach the app-server or its tool messages.
         if (self.account is not None) != (credential_lease is not None):
             raise CodexCredentialsUnavailable()
+        # Keep the selected model's native backend. The pinned CLI maps the
+        # sibling cap to both backends and applies the depth limit only to V1.
         command = [CODEX_BINARY]
+        if self.no_delegation:
+            command.extend(("-c", "agents.enabled=false"))
+        else:
+            command.extend(("-c", "agents.enabled=true", "-c", "agents.max_concurrent_threads_per_session=5",
+                            "-c", "agents.max_depth=1"))
         lease_descriptors = ()
         if credential_lease is not None:
             command.extend(("-c", FILE_STORE_CONFIG))
             lease_descriptors = (credential_lease.descriptor,)
         return subprocess.Popen(
             [*command, "app-server", "--listen", "stdio://"], cwd=WORKSPACE,
-            env=codex_process_env(CONTROL / "codex", egress_proxy=self.egress_proxy),
+            env=codex_process_env(CONTROL / "codex", egress_proxy=self.egress_proxy,
+                                  refreshless=credential_lease is not None and credential_lease.snapshot is not None),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-            pass_fds=lease_descriptors,
+            pass_fds=lease_descriptors, umask=0o077,
         )
 
 
@@ -137,6 +165,15 @@ class FactoryCodexAgent:
 
     async def _tool_update(self, event):
         title, kind = TOOL_LABELS.get(event.kind, ("Worker tool", "other"))
+        if event.kind == "collabAgentToolCall":
+            title = SUBAGENT_LABELS.get(event.action, title)
+        elif event.kind == "subAgentActivity":
+            title = SUBAGENT_ACTIVITY_LABELS.get(event.action, title)
+            title = " · ".join(filter(None, (title, event.agent_name, event.agent_model)))
+        elif event.kind == "commandExecution" and event.action:
+            title = COMMAND_LABELS.get(event.action, title)
+            if event.path:
+                title += f" · {event.path}"
         if event.item_id not in self.started_tools:
             self.started_tools.add(event.item_id)
             await self.connection.session_update(self.session_id, ToolCallStart(
@@ -153,7 +190,8 @@ class FactoryCodexAgent:
     def _run(self, text, on_event):
         if self.cancelled.is_set():
             raise CodexCancelled("The Factory job was canceled")
-        lease_scope = credential_store_lease(CREDENTIALS_DIRECTORY) if self.binding.account else nullcontext()
+        lease_scope = (codex_turn_lease(CREDENTIALS_DIRECTORY, lifetime=2 * self.binding.timeout_seconds)
+                       if self.binding.account else nullcontext())
         try:
             with lease_scope as lease:
                 if lease is None:
@@ -166,8 +204,63 @@ class FactoryCodexAgent:
                         process, f"factory-{self.binding.job_id}", cancelled=self.cancelled.is_set,
                         timeout=self.binding.timeout_seconds, account_expectation=self.binding.account,
                     ) as client:
-                        client.start()
-                        result = client.turn(text, on_event=on_event)
+                        if self.binding.continuity:
+                            client.start(persistent=True, context=self.binding.context)
+                        else:
+                            client.start()
+                        activity = {"tool_calls": 0, "commands": 0, "patches": 0,
+                                    "subagents_started": 0, "subagents_completed": 0}
+                        usage_snapshot = {}
+                        active_tools = {}
+                        started_agents = set()
+                        completed_agents = set()
+                        agent_models = {}
+
+                        def report():
+                            snapshot = {**activity, **usage_snapshot}
+                            if completed_agents and agent_models:
+                                snapshot["subagent_models"] = sorted({
+                                    agent_models[agent] for agent in completed_agents if agent in agent_models
+                                })[:5]
+                            if active_tools:
+                                snapshot["active_tool"] = next(reversed(active_tools.values()))
+                            try:
+                                record_worker_activity(CONTROL, self.binding.job_id, snapshot)
+                            except OSError:
+                                pass
+
+                        def usage_update(usage):
+                            nonlocal usage_snapshot
+                            usage_snapshot = usage
+                            report()
+
+                        def tool_update(event):
+                            if event.event == "started":
+                                active_tools[event.item_id] = event.kind
+                            else:
+                                active_tools.pop(event.item_id, None)
+                                if event.kind != "subAgentActivity":
+                                    activity["tool_calls"] += 1
+                                if event.kind == "commandExecution":
+                                    activity["commands"] += 1
+                                elif event.kind == "fileChange":
+                                    activity["patches"] += 1
+                                started_agents.update(event.started_agents)
+                                activity["subagents_started"] = len(started_agents)
+                                completed_agents.update(agent for agent in event.completed_agents if agent in started_agents)
+                                activity["subagents_completed"] = len(completed_agents)
+                                if event.agent_model:
+                                    agent_models.update({agent: event.agent_model for agent in event.agents
+                                                         if agent in started_agents})
+                            report()
+                            on_event(event)
+
+                        try:
+                            result = client.turn(text, on_event=tool_update, on_usage=usage_update)
+                        except CodexTurnFailed as error:
+                            if lease is not None and lease.snapshot is not None and error.refresh_refused:
+                                raise CodexAccountPreflightFailed("authorization") from None
+                            raise
                 finally:
                     if process.poll() is None:
                         process.kill()
@@ -177,6 +270,8 @@ class FactoryCodexAgent:
                             raise CodexProtocolError("The Codex attachment has not stopped") from None
                 if lease is not None:
                     lease.require_auth()
+                if self.binding.continuity:
+                    record_context(CONTROL, result.thread_id, client.rollout, client.usage_baseline)
                 return result
         except CodexCredentialsUnavailable:
             raise CodexAccountPreflightFailed("authorization") from None
@@ -212,7 +307,7 @@ class FactoryCodexAgent:
                 record_account_pause(CONTROL, self.binding.job_id, reason)
             raise RequestError(-32010, "Factory Codex did not complete the turn",
                                {"reason": error.code or "unknown"}) from None
-        except (CodexCancelled, CodexProtocolError, TimeoutError, OSError):
+        except (CodexCancelled, CodexProtocolError, TimeoutError, OSError, ValueError):
             raise RequestError(-32010, "The approved Factory Codex turn did not finish") from None
         if self.binding.account and any(
             event.kind == "webSearch" and event.event == "completed" and event.status in {None, "completed"}
@@ -229,8 +324,16 @@ class FactoryCodexAgent:
             ]))
         usage = None
         if {"input_tokens", "output_tokens", "total_tokens"} <= result.usage.keys():
-            usage = Usage(input_tokens=result.usage["input_tokens"], output_tokens=result.usage["output_tokens"],
-                          total_tokens=result.usage["total_tokens"])
+            incoming = result.usage["input_tokens"]
+            cached = result.usage.get("cached_input_tokens")
+            if type(cached) is not int or not 0 <= cached <= incoming:
+                cached = None
+            # Omnigent's ACP bridge expects ordinary input and cache reads as
+            # disjoint buckets. Factory's activity receipt keeps the raw count.
+            usage = Usage(input_tokens=incoming - (cached or 0), output_tokens=result.usage["output_tokens"],
+                          total_tokens=result.usage["total_tokens"],
+                          cached_read_tokens=cached,
+                          thought_tokens=result.usage.get("reasoning_output_tokens"))
         return PromptResponse(stop_reason="end_turn", usage=usage)
 
 

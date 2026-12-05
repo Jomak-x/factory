@@ -17,6 +17,8 @@ from subprocess import Popen, TimeoutExpired
 import time
 from typing import Literal
 
+from .codex_credentials import DISABLED_OAUTH_ENDPOINT
+
 WORKSPACE = "/workspace"
 MAX_LINE = 1024 * 1024
 MAX_PROMPT = 128 * 1024
@@ -31,14 +33,16 @@ USAGE_FIELDS = {
     "inputTokens": "input_tokens",
     "outputTokens": "output_tokens",
     "totalTokens": "total_tokens",
+    "cachedInputTokens": "cached_input_tokens",
+    "reasoningOutputTokens": "reasoning_output_tokens",
 }
 TURN_EVENTS = {
     "thread/settings/updated", "thread/environment/disconnected", "thread/tokenUsage/updated",
-    "item/started", "item/completed", "turn/completed",
+    "item/started", "item/completed", "turn/started", "turn/completed",
 }
 TOOL_KINDS = {
     "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",
-    "imageView", "imageGeneration", "collabAgentToolCall",
+    "imageView", "imageGeneration", "collabAgentToolCall", "subAgentActivity",
 }
 TOOL_STATUS = {"inProgress", "completed", "failed", "declined", "interrupted"}
 ROLLING_RATE_LIMIT = "account/rateLimits/updated"
@@ -84,6 +88,10 @@ class CodexTurnFailed(CodexProtocolError):
         self.status = status if isinstance(status, str) and status in {"failed", "interrupted"} else "unknown"
         reported = error.get("codexErrorInfo") if isinstance(error, dict) else None
         self.code = reported if isinstance(reported, str) and reported in ERROR_CODES else None
+        self.refresh_refused = (
+            self.status == "failed" and reported == "other"
+            and error.get("message") == f"error sending request for url ({DISABLED_OAUTH_ENDPOINT}/)"
+        )
         super().__init__(f"Codex turn did not complete ({self.status})")
 
 
@@ -112,6 +120,18 @@ class CodexToolEvent:
     status: str | None = None
     exit_code: int | None = None
     file_count: int | None = None
+    action: str | None = None
+    path: str | None = None
+    agents: tuple[str, ...] = ()
+    completed_agents: tuple[str, ...] = ()
+    agent_name: str | None = None
+    agent_model: str | None = None
+
+    @property
+    def started_agents(self):
+        if self.event == "completed" and self.status == "completed" and self.action in ("spawnAgent", "started"):
+            return self.agents
+        return ()
 
 
 @dataclass(frozen=True)
@@ -140,6 +160,44 @@ def _tool_event(method, item):
         return None
     exit_code = item.get("exitCode")
     changes = item.get("changes")
+    action = path = agent_name = agent_model = None
+    agents = completed_agents = ()
+    if kind == "collabAgentToolCall" and item.get("tool") in (
+        "spawnAgent", "sendInput", "resumeAgent", "wait", "closeAgent", "sendMessage",
+        "followupTask", "interruptAgent", "listAgents",
+    ):
+        action = item["tool"]
+        if isinstance(receivers := item.get("receiverThreadIds"), list):
+            agents = tuple(receiver for receiver in receivers[:5] if _identifier(receiver))
+        if isinstance(states := item.get("agentsStates"), dict):
+            completed_agents = tuple(thread for thread in agents if isinstance(states.get(thread), dict)
+                                     and states[thread].get("status") == "completed")
+    elif kind == "subAgentActivity" and item.get("kind") in ("started", "interacted", "interrupted", "completed"):
+        action = item["kind"]
+        thread = item.get("agentThreadId")
+        if _identifier(thread):
+            agents = (thread,)
+            if action == "completed":
+                completed_agents = agents
+        if method == "item/completed":
+            status = "completed"
+        agent_path = item.get("agentPath")
+        if isinstance(agent_path, str) and re.fullmatch(r"/root(?:/[A-Za-z0-9_]{1,48}){1,5}", agent_path):
+            agent_name = agent_path.rsplit("/", 1)[1].replace("_", " ")
+        model = item.get("model")
+        if _identifier(model):
+            agent_model = model
+    elif kind == "commandExecution":
+        actions = item.get("commandActions")
+        if isinstance(actions, list) and len(actions) == 1 and isinstance(actions[0], dict):
+            parsed = actions[0]
+            if parsed.get("type") in ("read", "listFiles", "search"):
+                action = parsed["type"]
+                raw_path = parsed.get("path")
+                if isinstance(raw_path, str) and raw_path.startswith(WORKSPACE + "/"):
+                    relative = raw_path.removeprefix(WORKSPACE + "/")
+                    if re.fullmatch(r"[a-zA-Z0-9_./-]{1,160}", relative) and ".." not in relative.split("/"):
+                        path = relative
     return CodexToolEvent(
         method.removeprefix("item/"),
         kind,
@@ -147,18 +205,49 @@ def _tool_event(method, item):
         status if isinstance(status, str) and status in TOOL_STATUS else None,
         exit_code if kind == "commandExecution" and type(exit_code) is int and -1 <= exit_code <= 255 else None,
         len(changes) if kind == "fileChange" and isinstance(changes, list) else None,
+        action,
+        path,
+        agents,
+        completed_agents if method == "item/completed" else (),
+        agent_name,
+        agent_model,
     )
 
 
-def _usage_totals(params):
+def _usage_totals(params, bucket="total"):
     envelope = params.get("tokenUsage")
-    total = envelope.get("total") if isinstance(envelope, dict) else None
+    total = envelope.get(bucket) if isinstance(envelope, dict) else None
     if not isinstance(total, dict):
         return {}
-    return {
+    counts = {
         name: total[key] for key, name in USAGE_FIELDS.items()
-        if type(total.get(key)) is int and 0 <= total[key] < 2**63
+        if type(total.get(key)) is int and 0 <= total[key] < 2**53
     }
+    incoming, outgoing, combined = (counts.get(key, 0) for key in ("input_tokens", "output_tokens", "total_tokens"))
+    # Codex can fill the total with the context limit and clear the usage
+    # components when it handles a context-window error.
+    if not {"input_tokens", "output_tokens", "total_tokens"} <= counts.keys() or not 0 < incoming + outgoing <= combined:
+        return {}
+    if counts.get("cached_input_tokens", 0) > incoming:
+        counts.pop("cached_input_tokens")
+    if counts.get("reasoning_output_tokens", 0) > outgoing:
+        counts.pop("reasoning_output_tokens")
+    return counts
+
+
+def _latest_request_usage(params, maximum_tokens):
+    envelope = params.get("tokenUsage")
+    if not isinstance(envelope, dict):
+        return {}
+    last = envelope.get("last")
+    window = envelope.get("modelContextWindow")
+    request = last.get("totalTokens") if isinstance(last, dict) else None
+    detail = {}
+    if type(window) is int and 0 < window < 2**53:
+        detail["context_window"] = window
+    if type(request) is int and 0 < request <= maximum_tokens:
+        detail["last_request_tokens"] = request
+    return detail
 
 
 def _reported_window_usage(bucket):
@@ -607,8 +696,12 @@ class CodexSplitAppServer:
             workspace_id, user_id = identities
             return {"workspace_id": workspace_id, "user_id": user_id}
 
-    def start(self) -> str:
-        """Initialize a fresh ephemeral thread, pinned to the job's environment."""
+    @property
+    def usage_baseline(self):
+        return self._previous_usage
+
+    def start(self, *, persistent=False, context=None) -> str:
+        """Start or resume a thread using this job's pinned execution environment."""
         if self._thread_id is not None:
             raise CodexProtocolError("This Codex attachment already owns a thread")
         with self._operation():
@@ -621,10 +714,14 @@ class CodexSplitAppServer:
             if model:
                 self._verify_model(model, deadline)
                 route = {"model": model, "modelProvider": "openai"}
-            result = self._request("thread/start", {
-                **self._scope(), **route, "sandbox": "read-only", "ephemeral": True,
-                "allowProviderModelFallback": False,
-            }, deadline)
+            params = {**self._scope(), **route, "sandbox": "read-only", "allowProviderModelFallback": False}
+            if context:
+                result = self._request("thread/resume", {
+                    **params, "threadId": context["thread"], "excludeTurns": True,
+                }, deadline)
+                self._previous_usage = context["usage"]
+            else:
+                result = self._request("thread/start", {**params, "ephemeral": not persistent}, deadline)
             if model and (result.get("model") != model or result.get("modelProvider") != "openai"):
                 raise CodexProtocolError("Codex did not confirm the approved model and provider")
             thread = _object(result.get("thread"), "thread")
@@ -633,9 +730,11 @@ class CodexSplitAppServer:
                 or result.get("sandbox") != {"type": "readOnly", "networkAccess": False}
                 or thread.get("cwd") != WORKSPACE or thread.get("environments") != [self._environment()]
                 or not _identifier(thread.get("id"))
+                or (context and thread["id"] != context["thread"])
             ):
                 raise CodexProtocolError("Codex returned an unexpected thread configuration")
             self._thread_id = thread["id"]
+            self.rollout = thread.get("path")
             confirmed_model = result.get("model")
             self._thread_model = confirmed_model if _identifier(confirmed_model) else None
         return self._thread_id
@@ -647,7 +746,10 @@ class CodexSplitAppServer:
         if not isinstance(method, str) or method not in TURN_EVENTS:
             return None, None
         params = _object(raw.get("params"), "event payload")
-        if params.get("threadId") != self._thread_id:
+        thread = params.get("threadId")
+        if thread != self._thread_id:
+            if method in {"turn/started", "thread/tokenUsage/updated"} and _identifier(thread):
+                return method, params
             return None, None
         if method == "thread/environment/disconnected":
             raise CodexProtocolError("The Codex execution environment disconnected")
@@ -659,7 +761,8 @@ class CodexSplitAppServer:
         return method, params
 
     def turn(self, prompt: str, *,
-             on_event: Callable[[CodexToolEvent], None] | None = None) -> CodexTurnResult:
+             on_event: Callable[[CodexToolEvent], None] | None = None,
+             on_usage: Callable[[dict[str, int]], None] | None = None) -> CodexTurnResult:
         if self._thread_id is None:
             raise CodexProtocolError("Start the isolated Codex thread before prompting")
         if (
@@ -679,11 +782,46 @@ class CodexSplitAppServer:
             turn_id = turn.get("id")
             if not _identifier(turn_id):
                 raise CodexProtocolError("Codex returned an invalid turn ID")
-            return self._finish_turn(turn_id, iter(pending), deadline, on_event)
+            return self._finish_turn(turn_id, iter(pending), deadline, on_event, on_usage)
 
-    def _finish_turn(self, turn_id, pending, deadline, on_event):
+    def _finish_turn(self, turn_id, pending, deadline, on_event, on_usage):
         text, final_text, totals = "", None, {}
+        usage_details = {}
+        usage_samples = 0
+        peak_request = 0
         tool_events = []
+        children = set()
+        child_turns = set()
+        child_baselines = {}
+        child_totals = {}
+
+        def turn_usage():
+            return {name: amount - self._previous_usage[name] for name, amount in totals.items()
+                    if name in self._previous_usage}
+
+        def report_usage():
+            if on_usage is None:
+                return
+            usage = {**turn_usage(), **usage_details}
+            if usage_samples:
+                usage["usage_samples"] = usage_samples
+            observed = []
+            for thread in children.intersection(child_totals):
+                baseline = child_baselines[thread]
+                sample = {field: amount - baseline[field] for field, amount in child_totals[thread].items()
+                          if field in baseline}
+                if sample.get("cached_input_tokens", 0) > sample["input_tokens"]:
+                    sample.pop("cached_input_tokens")
+                if sample["total_tokens"]:
+                    observed.append(sample)
+            if observed:
+                for field in ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens"):
+                    if any(field in sample for sample in observed):
+                        usage[f"subagent_{field}"] = sum(sample.get(field, 0) for sample in observed)
+                usage["subagents_usage_reported"] = len(observed)
+                usage["subagents_cache_reported"] = sum("cached_input_tokens" in sample for sample in observed)
+            on_usage(usage)
+
         while True:
             self._remaining(deadline)
             raw = next(pending, None)
@@ -691,6 +829,29 @@ class CodexSplitAppServer:
                 raw = self._read(deadline)
             method, params = self._turn_event(raw)
             if method is None:
+                continue
+            thread = params.get("threadId")
+            if thread != self._thread_id:
+                if method == "turn/started":
+                    child_turn = _object(params.get("turn"), "started turn").get("id")
+                    if _identifier(child_turn) and len(child_turns) < MAX_TURN_EVENTS:
+                        child_turns.add((thread, child_turn))
+                elif _identifier(child_turn := params.get("turnId")) and (thread, child_turn) in child_turns:
+                    # Native totals include the child's history. Only accept usage
+                    # from turns observed starting during this parent turn.
+                    sample = _usage_totals(params)
+                    previous = child_totals.get(thread, {})
+                    if (sample.get("total_tokens", 0) > previous.get("total_tokens", 0)
+                            and all(sample.get(field, amount) >= amount for field, amount in previous.items())):
+                        if not previous:
+                            last = _usage_totals(params, "last")
+                            child_baselines[thread] = {
+                                field: amount - last.get(field, 0) if last.get(field, 0) <= amount else amount
+                                for field, amount in sample.items()
+                            }
+                        child_totals[thread] = sample
+                        if thread in children:
+                            report_usage()
                 continue
             if method == "turn/completed":
                 turn = _object(params.get("turn"), "completed turn")
@@ -700,7 +861,19 @@ class CodexSplitAppServer:
             if params.get("turnId") != turn_id:
                 continue
             if method == "thread/tokenUsage/updated":
-                totals = _usage_totals(params)
+                sample = _usage_totals(params)
+                previous = totals.get("total_tokens", self._previous_usage.get("total_tokens", 0))
+                if sample.get("total_tokens", 0) <= previous or any(
+                    amount < totals.get(name, self._previous_usage.get(name, 0)) for name, amount in sample.items()
+                ):
+                    continue
+                totals = sample
+                usage_samples += 1
+                usage_details = _latest_request_usage(params, sample["total_tokens"] - previous)
+                peak_request = max(peak_request, usage_details.get("last_request_tokens", 0))
+                if peak_request:
+                    usage_details["peak_request_tokens"] = peak_request
+                report_usage()
             elif method in {"item/started", "item/completed"}:
                 item = _object(params.get("item"), "turn item")
                 if method == "item/completed" and item.get("type") == "agentMessage":
@@ -721,16 +894,19 @@ class CodexSplitAppServer:
                         tool_events.append(event)
                         if on_event is not None:
                             on_event(event)
+                        new_children = set(event.started_agents) - children
+                        children.update(new_children)
+                        if new_children.intersection(child_totals):
+                            report_usage()
 
         if turn.get("status") != "completed":
             raise CodexTurnFailed(turn.get("status"), turn.get("error"))
         if not self._turn_policy_confirmed:
             raise CodexProtocolError("Codex did not confirm the turn's execution policy")
         self._remaining(deadline)
-        usage = {
-            name: amount - self._previous_usage[name] for name, amount in totals.items()
-            if name in self._previous_usage and amount >= self._previous_usage[name]
-        }
+        usage = turn_usage()
+        # If no usage was emitted, we cannot safely derive deltas from a later
+        # resumed thread until that app-server exposes a fresh absolute total.
         self._previous_usage = totals
         return CodexTurnResult(
             self._thread_id, turn_id, text if final_text is None else final_text, usage, tuple(tool_events),

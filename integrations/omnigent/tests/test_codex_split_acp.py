@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -14,11 +15,11 @@ except ImportError:
 
 if RequestError:
     from omnigent_factory_extension.codex_credentials import (
-        CODEX_BINARY, FILE_STORE_CONFIG, CodexCredentialsBusy, credential_store_lease,
+        CODEX_BINARY, DISABLED_OAUTH_ENDPOINT, FILE_STORE_CONFIG, CodexCredentialsBusy, credential_store_lease,
     )
     from omnigent_factory_extension.codex_split_acp import Binding, FactoryCodexAgent
     from omnigent_factory_extension.codex_split_appserver import (
-        CodexAccountExpectation, CodexAccountPreflightFailed, CodexTurnResult,
+        CodexAccountExpectation, CodexAccountPreflightFailed, CodexToolEvent, CodexTurnFailed, CodexTurnResult, _tool_event,
     )
     from omnigent_factory_extension.codex_split_pause import read_account_pause, read_public_search
 
@@ -50,21 +51,72 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             await self.agent.prompt(self.session, self.text("Different instructions"))
         self.process.assert_not_called()
 
-        def complete(text, *, on_event):
+        def complete(text, *, on_event, on_usage):
             self.assertEqual(text, self.prompt)
-            on_event(SimpleNamespace(item_id="tool-1", kind="commandExecution",
-                                     event="completed", status="completed"))
+            on_usage({"reasoning_output_tokens": 1, "subagent_cached_input_tokens": 4})
+            on_usage({"input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4,
+                      "total_tokens": 11, "context_window": 20, "last_request_tokens": 8,
+                      "peak_request_tokens": 9, "usage_samples": 2})
+            on_event(CodexToolEvent("completed", "commandExecution", "tool-1", "completed"))
+            on_event(CodexToolEvent("completed", "collabAgentToolCall", "tool-2", "completed",
+                                    action="spawnAgent", agents=("child-1",)))
+            on_event(_tool_event("item/completed", {
+                "id": "tool-3", "type": "subAgentActivity", "kind": "started", "agentThreadId": "child-1",
+                "agentPath": "/root/test_scout", "model": "fixture-model",
+            }))
+            on_event(CodexToolEvent("completed", "subAgentActivity", "tool-4", "completed",
+                                    action="started", agents=("child-2",), agent_model="incomplete-model"))
+            on_event(_tool_event("item/completed", {
+                "id": "tool-5", "type": "collabAgentToolCall", "tool": "wait", "status": "completed",
+                "receiverThreadIds": ["child-1", "child-2"], "agentsStates": {
+                    "child-1": {"status": "completed", "message": "private finding"},
+                    "child-2": {"status": "running"},
+                    "child-unknown": {"status": "completed"},
+                },
+            }))
+            on_event(_tool_event("item/completed", {
+                "id": "tool-6", "type": "subAgentActivity", "kind": "completed", "agentThreadId": "child-1",
+            }))
+            on_event(_tool_event("item/completed", {
+                "id": "tool-7", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed",
+                "receiverThreadIds": [],
+            }))
             return CodexTurnResult("thread", "turn", '{"message":"done"}',
-                                   dict(input_tokens=7, output_tokens=4, total_tokens=11), (),
+                                   dict(input_tokens=7, cached_input_tokens=5, output_tokens=4, total_tokens=11,
+                                        reasoning_output_tokens=2), (),
                                    model="confirmed-model")
 
         self.client.turn.side_effect = complete
-        result = await self.agent.prompt(self.session, self.text(self.prompt))
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "omnigent_factory_extension.codex_split_acp.CONTROL", Path(temporary),
+        ):
+            result = await self.agent.prompt(self.session, self.text(self.prompt))
+            from omnigent_factory_extension.codex_split_pause import read_worker_activity
+
+            usage = read_worker_activity(Path(temporary), "d" * 32)
+            self.assertNotIn("reasoning_output_tokens", usage)
+            self.assertNotIn("subagent_cached_input_tokens", usage)
+            self.assertEqual(usage["input_tokens"], 7)
+            self.assertEqual(usage["cached_input_tokens"], 5)
+            self.assertEqual(usage["last_request_tokens"], 8)
+            self.assertEqual(usage["peak_request_tokens"], 9)
+            self.assertEqual(usage["usage_samples"], 2)
+            self.assertEqual(usage["commands"], 1)
+            self.assertEqual(usage["subagents_started"], 2)
+            self.assertEqual(usage["subagents_completed"], 1)
+            self.assertEqual(usage["subagent_models"], ["fixture-model"])
+            self.assertEqual(usage["tool_calls"], 4)
         self.assertEqual(result.usage.total_tokens, 11)
+        self.assertEqual(result.usage.input_tokens, 2)
+        self.assertEqual(result.usage.cached_read_tokens, 5)
+        self.assertEqual(result.usage.output_tokens, 4)
+        self.assertEqual(result.usage.thought_tokens, 2)
         self.assertEqual(self.client_factory.call_args.args[1], f"factory-{'d' * 32}")
         updates = [entry.args[1] for entry in self.connection.session_update.await_args_list]
         self.assertEqual([update.session_update for update in updates],
-                         ["tool_call", "tool_call_update", "agent_message_chunk", "config_option_update"])
+                         ["tool_call", "tool_call_update"] * 7 + ["agent_message_chunk", "config_option_update"])
+        self.assertEqual(updates[2].title, "Start Codex subagent")
+        self.assertEqual(updates[4].title, "Started Codex subagent · test scout · fixture-model")
         self.assertEqual(updates[-2].content.text, '{"message":"done"}')
         model, = updates[-1].config_options
         self.assertEqual(model.current_value, "confirmed-model")
@@ -105,6 +157,23 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(cwd=cwd, options=options), self.assertRaises(RequestError):
                 await agent.new_session(cwd, **options)
         self.assertIsNone(agent.session_id)
+
+    async def test_exact_job_binding_disables_native_agents_for_a_dedicated_helper(self):
+        job_id = "d" * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "job-id").write_text(f"{job_id}\n")
+            binding = {"job_id": job_id, "prompt_sha256": self.digest, "no_delegation": True}
+            (directory / "factory-job.json").write_text(json.dumps(binding))
+            with patch("omnigent_factory_extension.codex_split_acp.subprocess.Popen") as spawn:
+                Binding.load(directory).start_app_server()
+            self.assertEqual(spawn.call_args.args[0],
+                             [CODEX_BINARY, "-c", "agents.enabled=false", "app-server", "--listen", "stdio://"])
+            self.assertEqual(spawn.call_args.kwargs["umask"], 0o077)
+            binding["no_delegation"] = "true"
+            (directory / "factory-job.json").write_text(json.dumps(binding))
+            with self.assertRaisesRegex(ValueError, "Invalid Codex job binding"):
+                Binding.load(directory)
 
     async def test_broker_subscription_binding_checks_identity_before_dispatch(self):
         job_id = "d" * 32
@@ -213,7 +282,10 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
                 await self.agent.prompt(self.session, self.text(self.prompt))
             self.assertEqual(
                 spawn.call_args.args[0],
-                [CODEX_BINARY, "-c", FILE_STORE_CONFIG, "app-server", "--listen", "stdio://"],
+                [CODEX_BINARY, "-c", "agents.enabled=true",
+                 "-c", "agents.max_concurrent_threads_per_session=5",
+                 "-c", "agents.max_depth=1", "-c", FILE_STORE_CONFIG,
+                 "app-server", "--listen", "stdio://"],
             )
             self.assertEqual(len(spawn.call_args.kwargs["pass_fds"]), 1)
             spawn.return_value.kill.assert_called_once()
@@ -221,3 +293,23 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((directory / "codex/auth.json").readlink(), auth)
             with credential_store_lease(store):
                 self.client.__exit__.assert_called_once()
+
+    async def test_snapshot_refresh_refusal_pauses_without_retaining_error_text(self):
+        self.agent.binding = Binding(
+            "d" * 32, self.digest, 90, "http://127.0.0.1:3128",
+            CodexAccountExpectation("workspace", "user", 90),
+        )
+        failure = CodexTurnFailed("failed", {
+            "codexErrorInfo": "other", "message": f"error sending request for url ({DISABLED_OAUTH_ENDPOINT}/)",
+        })
+        self.client.turn.side_effect = failure
+        for snapshot, expected in ((Path("/fixture-snapshot"), CodexAccountPreflightFailed), (None, CodexTurnFailed)):
+            with (
+                self.subTest(snapshot=snapshot),
+                patch("omnigent_factory_extension.codex_split_acp.codex_turn_lease",
+                      return_value=nullcontext(Mock(snapshot=snapshot))),
+                self.assertRaises(expected) as raised,
+            ):
+                self.agent._run(self.prompt, lambda event: None)
+            self.assertNotIn(DISABLED_OAUTH_ENDPOINT, str(raised.exception))
+            self.assertEqual(raised.exception.code, "authorization" if snapshot else None)

@@ -64,12 +64,145 @@ index 0000000..7b9bf4f
 +    </details>
 +  );
 +}
+diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
+new file mode 100644
+index 0000000..bd60a7a
+--- /dev/null
++++ b/web/src/components/factory/FactoryChatFrame.test.tsx
+@@ -0,0 +1,127 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, expect, it, vi } from "vitest";
++
++import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { FactoryChatFrame } from "./FactoryChatFrame";
++import { factoryChatRequest, type ChatProject } from "./factoryChatApi";
++
++vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn() }));
++vi.mock("./factoryChatApi", async (importOriginal) => ({
++  ...await importOriginal<typeof import("./factoryChatApi")>(),
++  factoryChatRequest: vi.fn(),
++}));
++
++afterEach(() => {
++  cleanup();
++  vi.resetAllMocks();
++});
++
++it.each([false, true])("shows stop and time renewal for an expired Mayhem drain (Orbit=%s)", async (orbit) => {
++  vi.mocked(useIsMobileViewport).mockReturnValue(false);
++  const project: ChatProject = {
++    id: "000000000001",
++    title: "Checkout",
++    goal: "Handle empty orders",
++    mode: "mayhem",
++    stack: false,
++    max_tasks: 1,
++    max_rounds: 2,
++    max_minutes: 30,
++    profile: "default",
++    revision: 3,
++    approved_revision: 3,
++    status: "complete",
++    tasks: [],
++    can_delete_sendoff: false,
++    mayhem_draining: true,
++    time_window_expired: true,
++  };
++  vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <MemoryRouter initialEntries={[`/c/source?project=${project.id}`]}>
++        <FactoryChatFrame chatId="source" orbit={orbit}>{null}</FactoryChatFrame>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++
++  expect(await screen.findByRole("button", { name: "Stop Sendoff" })).toBeVisible();
++  const timeWindow = await screen.findByRole("region", { name: "Project time window" });
++  expect(timeWindow).toHaveTextContent(/publishing requires more time/i);
++  await userEvent.setup().click(within(timeWindow).getByRole("button", { name: "Approve more time" }));
++  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", {
++    action: "renew", project_id: project.id, minutes: 30, only_if_expired: true,
++  }));
++});
++
++it.each([false, true])("confirms and retries deletion in a regular chat (mobile=%s)", async (mobile) => {
++  vi.mocked(useIsMobileViewport).mockReturnValue(mobile);
++  const projectId = "000000000001";
++  let project: ChatProject | undefined = {
++    id: projectId,
++    title: "Checkout",
++    goal: "Handle empty orders",
++    mode: "pr",
++    stack: false,
++    max_tasks: 1,
++    max_rounds: 2,
++    max_minutes: 30,
++    profile: "default",
++    revision: 3,
++    approved_revision: 3,
++    status: "active",
++    tasks: [],
++  };
++  vi.mocked(factoryChatRequest).mockImplementation(async (_chat, request) => {
++    if (request.action === "stop" && project) {
++      project = { ...project, status: "stopped", can_delete_sendoff: true };
++    } else if (request.action === "delete_sendoff" && project) {
++      if (!project.worker_cleanup_started_at) {
++        project = { ...project, worker_cleanup_started_at: "2026-12-05T12:00:00+00:00" };
++        throw new Error("Omnigent did not finish deleting the worker chats. Try deleting this Sendoff again.");
++      }
++      project = undefined;
++    }
++    return { backend: "live", projects: project ? [project] : [] };
++  });
++  const client = new QueryClient();
++  const user = userEvent.setup();
++  render(
++    <QueryClientProvider client={client}>
++      <MemoryRouter initialEntries={[`/c/ordinary?project=${projectId}`]}>
++        <FactoryChatFrame chatId="ordinary">{null}</FactoryChatFrame>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++
++  await user.click(await screen.findByRole("button", { name: "Stop Sendoff" }));
++  const trigger = await screen.findByRole("button", { name: "Delete Sendoff" });
++  await user.click(trigger);
++  const dialog = await screen.findByRole("dialog", { name: "Delete Sendoff?" });
++  expect(dialog).toHaveAccessibleDescription(/run and verification history, and its worker chats\. Pull requests stay on GitHub\./);
++  await user.keyboard("{Escape}");
++  await waitFor(() => expect(trigger).toHaveFocus());
++  expect(factoryChatRequest).not.toHaveBeenCalledWith("ordinary", expect.objectContaining({ action: "delete_sendoff" }));
++
++  await user.click(trigger);
++  const confirmation = await screen.findByRole("dialog", { name: "Delete Sendoff?" });
++  await user.click(within(confirmation).getByRole("button", { name: "Delete Sendoff" }));
++  expect(await within(confirmation).findByRole("alert")).toHaveTextContent("Try deleting this Sendoff again");
++  await user.click(within(confirmation).getByRole("button", { name: "Cancel" }));
++  expect(await screen.findByText(/worker chat cleanup started/i)).toBeVisible();
++  await user.click(await screen.findByRole("button", { name: "Delete Sendoff" }));
++  const retry = await screen.findByRole("dialog", { name: "Delete Sendoff?" });
++  await user.click(within(retry).getByRole("button", { name: "Delete Sendoff" }));
++  await waitFor(() => expect(screen.getByRole("button", { name: "Plan and runs" })).toHaveFocus());
++  const exactDelete = {
++    action: "delete_sendoff",
++    project_id: projectId,
++    revision: 3,
++  };
++  expect(vi.mocked(factoryChatRequest).mock.calls.filter(([, request]) => request.action === "delete_sendoff"))
++    .toEqual([["ordinary", exactDelete], ["ordinary", exactDelete]]);
++  expect(screen.queryByRole("button", { name: "Delete Sendoff" })).toBeNull();
++});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..d4fd5a3
+index 0000000..a6b32e5
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1443 @@
+@@ -0,0 +1,1530 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -159,6 +292,9 @@ index 0000000..d4fd5a3
 +  hasVerifiedDraft,
 +  needsRunDecision,
 +  nativeSessionPath,
++  projectAllowsExpiredRenewal,
++  projectAllowsPublication,
++  projectAllowsStopping,
 +  publicationForCandidate,
 +  verificationForCandidate,
 +  type ChatProject,
@@ -178,9 +314,11 @@ index 0000000..d4fd5a3
 +      <div className="space-y-1">
 +        <h2 className="text-sm font-medium">Time limit reached</h2>
 +        <p className="text-sm text-muted-foreground">
-+          {project.status === "paused"
-+            ? "Saved work is retained. Resume the queue after approving more time."
-+            : "Factory keeps saved work and continues from the last saved stage when you approve more time."}
++          {project.mayhem_draining
++            ? "Publishing requires more time. Approve more time for the work already in progress."
++            : project.status === "paused"
++              ? "Saved work is retained. Resume the queue after approving more time."
++              : "Factory keeps saved work and continues from the last saved stage when you approve more time."}
 +        </p>
 +      </div>
 +      <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
@@ -212,6 +350,8 @@ index 0000000..d4fd5a3
 +  retryState: () => void;
 +  orbitContext: OrbitComposerContext;
 +  switchMode: (mode: OrbitComposerMode) => void;
++  modePending: boolean;
++  modeError?: string;
 +  openSendOffs: () => void;
 +}
 +
@@ -231,7 +371,7 @@ index 0000000..d4fd5a3
 +}
 +
 +function OrbitChatControls({ activity }: { activity: ChatActivity }) {
-+  const { chatId, open, openSendOffs, projects, refreshFailed, orbitContext, switchMode, demo } = activity;
++  const { chatId, open, openSendOffs, projects, refreshFailed, orbitContext, switchMode, modePending, modeError, demo } = activity;
 +  const { mode } = orbitContext;
 +  const returned = refreshFailed ? undefined : projects.flatMap((project) =>
 +    orbitRuns(project)
@@ -241,7 +381,7 @@ index 0000000..d4fd5a3
 +  )[0];
 +  const draftIssue = useFactoryDraftIssue(demo ? undefined : chatId, returned?.run);
 +  return (
-+    <div data-testid="factory-chat-cockpit" className={`mx-auto w-full shrink-0 px-4 pb-1 md:px-7 ${CHAT_COLUMN_WIDTH}`}>
++    <div data-testid="factory-chat-cockpit" className={`pointer-events-auto relative z-10 mx-auto w-full shrink-0 bg-background px-3 pb-1 md:px-7 ${CHAT_COLUMN_WIDTH}`}>
 +      {returned && !draftIssue && (
 +        <div data-testid="factory-orbit-handback"
 +          className="mb-2 flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg border border-border bg-muted/45 px-2.5 py-1">
@@ -263,12 +403,14 @@ index 0000000..d4fd5a3
 +          )}
 +        </div>
 +      )}
-+      <div className="flex min-w-0 items-center justify-between gap-2">
++      {modeError && <p role="alert" className="text-xs text-destructive">{modeError}</p>}
++      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
 +        <div role="group" aria-label="Orbit mode" className="flex gap-0.5 rounded-md bg-muted p-0.5">
-+          {(["plan", "control"] as const).map((item) => (
-+            <button key={item} type="button" aria-pressed={mode === item} onClick={() => switchMode(item)}
-+              className="h-7 rounded-[5px] px-2.5 text-xs capitalize text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs">
-+              {item === "plan" ? "Plan" : "Control"}
++          {(["plan", "mayhem", "control"] as const).map((item) => (
++            <button key={item} id={`factory-mode-${item}-${chatId}`} type="button"
++              aria-pressed={mode === item} aria-disabled={modePending || undefined} onClick={() => switchMode(item)}
++              className={`h-8 shrink-0 rounded-[5px] px-2 text-xs capitalize focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring ${mode === item && item === "mayhem" ? "bg-red-700 font-semibold text-white dark:bg-red-800" : "text-muted-foreground hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs"}`}>
++              {item === "mayhem" ? "Mayhem" : item === "plan" ? "Plan" : "Control"}
 +            </button>
 +          ))}
 +        </div>
@@ -549,14 +691,16 @@ index 0000000..d4fd5a3
 +  };
 +  const [section, setSection] = useState<"plan" | "board">("plan");
 +  const [editing, setEditing] = useState<PlanEdit | null>(null);
-+  const [orbitMode, setOrbitMode] = useState<OrbitComposerMode>("plan");
++  const [orbitView, setOrbitView] = useState<"plan" | "control">("plan");
 +  const [orbitTab, setOrbitTab] = useState<OrbitTab>(explicit ? "flight" : "draft");
 +  const [inspecting, setInspecting] = useState(explicit);
-+  const [deletingDraft, setDeletingDraft] = useState<Pick<ChatProject, "id" | "title" | "revision"> | null>(null);
-+  const deleteDraftButton = useRef<HTMLButtonElement>(null);
++  const [deletingProject, setDeletingProject] = useState<(
++    Pick<ChatProject, "id" | "title" | "revision"> & { action: "delete_draft" | "delete_sendoff" }
++  ) | null>(null);
++  const deleteButton = useRef<HTMLButtonElement>(null);
 +  if (previousRoute !== route) {
 +    setPreviousRoute(route);
-+    setDeletingDraft(null);
++    setDeletingProject(null);
 +    // Explicit selection follows the router. Preserve the existing drawer and
 +    // opener for an intentional selection, including a close during navigation.
 +    setSelected(target);
@@ -567,7 +711,7 @@ index 0000000..d4fd5a3
 +      setSection("plan");
 +      setInspecting(explicit);
 +      setOrbitTab(explicit ? "flight" : "draft");
-+      if (activeRoute.current.chatId !== chatId) setOrbitMode("plan");
++      if (activeRoute.current.chatId !== chatId) setOrbitView("plan");
 +    }
 +  }
 +  // The dialog can receive Escape while React is preparing the next URL. Only a
@@ -602,9 +746,17 @@ index 0000000..d4fd5a3
 +      return factoryChatRequest(chatId, action);
 +    },
 +    onMutate: () => queryKey,
-+    onSuccess: async (_next, _action, affectedKey) => {
-+      // Responses can arrive out of order after the user selects other work.
-+      if (affectedKey) await queryClient.invalidateQueries({ queryKey: affectedKey, exact: true });
++    onSuccess: async (next, action, affectedKey) => {
++      if (!affectedKey) return;
++      const filter = { queryKey: affectedKey, exact: true };
++      if (action.action === "orbit_mode") {
++        // A poll started before the command may still hold the previous mode.
++        await queryClient.cancelQueries(filter);
++        queryClient.setQueryData(affectedKey, next);
++        void queryClient.invalidateQueries(filter);
++      } else {
++        await queryClient.invalidateQueries(filter);
++      }
 +    },
 +  });
 +  const answeringRuns = useMutationState({
@@ -615,6 +767,8 @@ index 0000000..d4fd5a3
 +    },
 +  });
 +  const supported = state.data;
++  const orbitMode: OrbitComposerMode = supported?.mayhem_enabled ? "mayhem" : orbitView;
++  const modePending = command.isPending && command.variables?.action === "orbit_mode";
 +  const projects = supported?.projects ?? [];
 +  const latest =
 +    projects.find((p) => p.tasks.some((t) => t.run && needsRunDecision(t.run))) ??
@@ -638,7 +792,7 @@ index 0000000..d4fd5a3
 +  const drafts = sendOffs.filter((entry) => entry.approved_revision === null);
 +  const orbitDraft = inspecting && project?.approved_revision === null ? project : undefined;
 +  const orbitProjectId = !state.isError && inspecting
-+    ? (orbitMode === "plan" ? orbitDraft : project)?.id
++    ? (orbitMode !== "control" ? orbitDraft : project)?.id
 +    : undefined;
 +  const orbitContext = useMemo(
 +    () => ({ mode: orbitMode, projectId: orbitProjectId }), [orbitMode, orbitProjectId],
@@ -726,8 +880,11 @@ index 0000000..d4fd5a3
 +
 +  const newPlan = useCallback(() => {
 +    interaction.current += 1;
-+    setEditing({ plan: { ...EMPTY_PLAN }, requestId: crypto.randomUUID() });
-+  }, []);
++    const profile = state.data?.backend === "live" && state.data.profiles?.some(({ id }) => id === "ponytail-pstack")
++      ? "ponytail-pstack" : EMPTY_PLAN.profile;
++    setEditing({ plan: { ...EMPTY_PLAN, profile, mode: orbit && orbitMode === "mayhem" ? "mayhem" : EMPTY_PLAN.mode },
++      requestId: crypto.randomUUID() });
++  }, [orbit, orbitMode, state.data?.backend, state.data?.profiles]);
 +
 +  function show(id: string, displayedRunId?: string) {
 +    interaction.current += 1;
@@ -784,7 +941,7 @@ index 0000000..d4fd5a3
 +  }
 +
 +  function inspectDraft(id: string) {
-+    setOrbitMode("plan");
++    setOrbitView("plan");
 +    inspectOrbit(id, undefined, "draft");
 +  }
 +
@@ -811,7 +968,7 @@ index 0000000..d4fd5a3
 +    const currentRun = currentProject?.tasks.find((task) => task.run?.id === displayed.id)?.run;
 +    const currentReview = currentRun && publicationForCandidate(currentRun);
 +    if (activeRoute.current.route !== route || snapshot?.status !== "success" || snapshot.fetchFailureCount ||
-+        currentProject?.status !== "active" || currentProject.time_window_expired ||
++        !projectAllowsPublication(currentProject) ||
 +        !displayedReview || !currentReview || currentReview.login !== displayedReview.login ||
 +        currentReview.base_sha !== displayedReview.base_sha ||
 +        currentReview.candidate_sha !== displayedReview.candidate_sha) {
@@ -882,7 +1039,8 @@ index 0000000..d4fd5a3
 +  function sendPlan(current: ChatProject, action: "send" | "queue" = "send") {
 +    const started = interaction.current;
 +    command.mutate(
-+      { action, project_id: current.id, revision: current.approved_revision ?? current.revision },
++      { action: current.mode === "mayhem" && current.approved_revision === null ? "start_mayhem" : action,
++        project_id: current.id, revision: current.approved_revision ?? current.revision },
 +      {
 +        onSuccess: () => {
 +          if (!sameInteraction(started)) return;
@@ -894,16 +1052,23 @@ index 0000000..d4fd5a3
 +    );
 +  }
 +
-+  function deleteDraft() {
-+    if (!deletingDraft || command.isPending) return;
-+    const { id, revision } = deletingDraft;
++  function deleteProject() {
++    if (!deletingProject || command.isPending) return;
++    const { id, revision, action } = deletingProject;
 +    const started = interaction.current;
-+    command.mutate({ action: "delete_draft", project_id: id, revision }, {
-+      onError: () => void queryClient.invalidateQueries({ queryKey, exact: true }),
++    command.mutate({ action, project_id: id, revision }, {
++      onSettled: (_data, error) => {
++        if (error) void queryClient.invalidateQueries({ queryKey, exact: true });
++        if (action === "delete_sendoff") {
++          for (const key of ["conversations", "project-sessions", "pinned-conversations"]) {
++            void queryClient.invalidateQueries({ queryKey: [key] });
++          }
++        }
++      },
 +      onSuccess: () => {
-+        setDeletingDraft((current) => current?.id === id ? null : current);
++        setDeletingProject((current) => current?.id === id ? null : current);
 +        if (!sameInteraction(started)) return;
-+        chooseOrbitTab("draft");
++        chooseOrbitTab(action === "delete_draft" ? "draft" : "review");
 +        setSelected(undefined);
 +        setRunId(undefined);
 +        if (target === id) {
@@ -915,6 +1080,26 @@ index 0000000..d4fd5a3
 +        }
 +      },
 +    });
++  }
++
++  function sendoffLifecycle(project: ChatProject, size: "sm" | "lg") {
++    const cleanup = project.worker_cleanup_started_at && (
++      <p role="status" className="basis-full text-sm text-muted-foreground">
++        Worker chat cleanup started. Confirm Delete Sendoff again to finish removing it.
++      </p>
++    );
++    if (projectAllowsStopping(project)) {
++      return <>{cleanup}<Button type="button" size={size} variant="ghost" disabled={command.isPending}
++        onClick={() => act({ action: "stop", project_id: project.id })}>Stop Sendoff</Button></>;
++    }
++    if (project.can_delete_sendoff) {
++      return <>{cleanup}<Button ref={deleteButton} type="button" size={size} variant="ghost" disabled={command.isPending}
++        className="hover:text-destructive" onClick={() => {
++          command.reset();
++          setDeletingProject({ ...project, action: "delete_sendoff" });
++        }}>Delete Sendoff</Button></>;
++    }
++    return cleanup;
 +  }
 +
 +  function selectSection(next: "plan" | "board") {
@@ -932,7 +1117,7 @@ index 0000000..d4fd5a3
 +        chatId={chatId}
 +        demo={demo}
 +        busy={command.isPending || answeringRuns.includes(run.id)}
-+        publishDisabled={current.status !== "active" || !!current.time_window_expired}
++        publishDisabled={!projectAllowsPublication(current)}
 +        onPublish={() => publishCandidate(current.id, run)}
 +        onApproveMerge={run.merge_approval ? () => act({
 +          action: "approve_merge", project_id: current.id, run_id: run.id,
@@ -1004,6 +1189,16 @@ index 0000000..d4fd5a3
 +            run_id: run.id,
 +          })
 +        }
++        onRetryClaim={() => {
++          if (!run.candidate_sha) return;
++          act({
++            action: "retry_claim",
++            project_id: current.id,
++            run_id: run.id,
++            attempt: run.attempt ?? 0,
++            candidate_sha: run.candidate_sha,
++          });
++        }}
 +        onReview={() => {
 +          if (mobile && activeRoute.current.route === route) close();
 +        }}
@@ -1017,6 +1212,39 @@ index 0000000..d4fd5a3
 +      />
 +    );
 +  }
++
++  const deleteConfirmation = (
++    <Dialog open={!!deletingProject} onOpenChange={(next) => {
++      if (!next && !command.isPending) {
++        setDeletingProject(null);
++        command.reset();
++      }
++    }}>
++      <DialogContent showCloseButton={false} onCloseAutoFocus={(event) => {
++        event.preventDefault();
++        const fallback = formSurface.current?.querySelector<HTMLButtonElement>('nav button[aria-pressed="true"]');
++        (deleteButton.current ?? fallback)?.focus();
++      }}>
++        <DialogHeader>
++          <DialogTitle>{deletingProject?.action === "delete_sendoff" ? "Delete Sendoff?" : "Delete draft?"}</DialogTitle>
++          <DialogDescription className="wrap-anywhere">
++            {deletingProject?.action === "delete_sendoff"
++              ? `This permanently deletes “${deletingProject.title}”, its Factory run and verification history, and its worker chats. Pull requests stay on GitHub.`
++              : `“${deletingProject?.title}” will be permanently deleted.`}
++          </DialogDescription>
++        </DialogHeader>
++        {command.error && <p role="alert" className="text-sm text-destructive">{command.error.message}</p>}
++        <DialogFooter>
++          <DialogClose asChild>
++            <Button type="button" variant="ghost" disabled={command.isPending}>Cancel</Button>
++          </DialogClose>
++          <Button type="button" variant="destructive" loading={command.isPending} onClick={deleteProject}>
++            {deletingProject?.action === "delete_sendoff" ? "Delete Sendoff" : "Delete draft"}
++          </Button>
++        </DialogFooter>
++      </DialogContent>
++    </Dialog>
++  );
 +
 +  const panelBody = !orbit && supported && chatId && (
 +    <div ref={formSurface} className="flex min-h-0 flex-1 flex-col">
@@ -1182,11 +1410,10 @@ index 0000000..d4fd5a3
 +                    ))}
 +                  </section>
 +                )}
-+                {project.time_window_expired &&
-+                  (project.status === "active" || project.status === "paused") && (
-+                    <FactoryTimeExtension key={project.id} project={project} pending={command.isPending}
-+                      onApprove={(minutes) => act({ action: "renew", project_id: project.id, minutes, only_if_expired: true })} />
-+                  )}
++                {projectAllowsExpiredRenewal(project) && (
++                  <FactoryTimeExtension key={project.id} project={project} pending={command.isPending}
++                    onApprove={(minutes) => act({ action: "renew", project_id: project.id, minutes, only_if_expired: true })} />
++                )}
 +                {runs.length > 0 && (
 +                  <section
 +                    aria-label="Background runs"
@@ -1220,7 +1447,7 @@ index 0000000..d4fd5a3
 +                approvedAccount={orbit ? project?.model_account : undefined} />
 +            )}
 +          </FactoryChatEditorBody>
-+          {error && (
++          {error && !deletingProject && (
 +            <p role="alert" className="border-border border-t px-4 py-2 text-sm text-destructive wrap-anywhere">
 +              {error.message}
 +            </p>
@@ -1256,10 +1483,11 @@ index 0000000..d4fd5a3
 +                    type="button"
 +                    size="lg"
 +                    loading={command.isPending}
++                    disabled={project.mode === "mayhem" && orbitMode !== "mayhem"}
 +                    onClick={() => sendPlan(project)}
 +                  >
 +                    <SendIcon className="size-4" />{" "}
-+                    {project.mode === "plan" ? "Approve plan" : "Send off"}
++                    {project.mode === "mayhem" ? "Start Mayhem" : project.mode === "plan" ? "Approve plan" : "Send off"}
 +                  </Button>
 +                  <Button
 +                    type="button"
@@ -1294,6 +1522,7 @@ index 0000000..d4fd5a3
 +                        {project.status === "active" ? "Pause queue" : "Resume queue"}
 +                      </Button>
 +                    )}
++                    {sendoffLifecycle(project, "lg")}
 +                    <Button
 +                      type="button"
 +                      size="lg"
@@ -1310,6 +1539,7 @@ index 0000000..d4fd5a3
 +          )}
 +        </>
 +      )}
++      {deleteConfirmation}
 +    </div>
 +  );
 +
@@ -1341,7 +1571,7 @@ index 0000000..d4fd5a3
 +                {run ? <ul aria-label="Run details">{renderRun(orbitDetail, run)}</ul> :
 +                  unavailable && <p role="status" className="text-sm text-muted-foreground">{unavailable}</p>}
 +                <FactoryRoutingReceipt project={orbitDetail} catalog={supported?.accounts} />
-+                {orbitDetail.time_window_expired && ["active", "paused"].includes(orbitDetail.status) && (
++                {projectAllowsExpiredRenewal(orbitDetail) && (
 +                  <FactoryTimeExtension key={orbitDetail.id} project={orbitDetail} pending={command.isPending}
 +                    onApprove={(minutes) => act({ action: "renew", project_id: orbitDetail.id, minutes, only_if_expired: true })} />
 +                )}
@@ -1362,8 +1592,8 @@ index 0000000..d4fd5a3
 +                  <FactoryRoutingReceipt project={orbitDraft} catalog={supported?.accounts} />
 +                </>
 +              ) : (
-+                <OrbitDraftList drafts={drafts} onOpen={inspectDraft} onNew={() => {
-+                  setOrbitMode("plan");
++                <OrbitDraftList drafts={drafts} mayhem={orbitMode === "mayhem"} onOpen={inspectDraft} onNew={() => {
++                  setOrbitView("plan");
 +                  newPlan();
 +                }} />
 +              )
@@ -1371,51 +1601,55 @@ index 0000000..d4fd5a3
 +              <OrbitWorkList projects={sendOffs} tab={visibleTab} onOpen={inspectOrbit} chatId={demo ? undefined : chatId} />
 +            )}
 +          </FactoryChatEditorBody>
-+          {error && !deletingDraft && <p role="alert" className="border-t border-border px-4 py-2 text-sm text-destructive wrap-anywhere">{error.message}</p>}
++          {error && !deletingProject && <p role="alert" className="border-t border-border px-4 py-2 text-sm text-destructive wrap-anywhere">{error.message}</p>}
 +          {orbitDetail ? (
-+            (["queued", "queue_blocked", "paused"].includes(orbitDetail.status) ||
-+              (orbitDetail.status === "active" && runs.some(isActiveRun))) && (
++            (["queued", "queue_blocked"].includes(orbitDetail.status) || projectAllowsStopping(orbitDetail) ||
++              orbitDetail.can_delete_sendoff || orbitDetail.worker_cleanup_started_at) && (
 +              <footer className="flex flex-wrap gap-2 border-t border-border p-3">
 +                {["queued", "queue_blocked"].includes(orbitDetail.status) ? (
 +                  <>
-+                    <Button type="button" size="sm" loading={command.isPending} onClick={() => sendPlan(orbitDetail)}>
-+                      <SendIcon className="size-4" strokeWidth={1.6} /> {orbitDetail.status === "queue_blocked" ? "Retry start" : "Run now"}
-+                    </Button>
++                    {orbitDetail.mode !== "mayhem" &&
++                      <Button type="button" size="sm" loading={command.isPending} onClick={() => sendPlan(orbitDetail)}>
++                        <SendIcon className="size-4" strokeWidth={1.6} /> {orbitDetail.status === "queue_blocked" ? "Retry start" : "Run now"}
++                      </Button>}
 +                    <Button type="button" size="sm" variant="ghost" disabled={command.isPending}
 +                      onClick={() => {
 +                        act({ action: "cancel_queue", project_id: orbitDetail.id });
 +                      }}>Cancel queued Send off</Button>
 +                  </>
-+                ) : (
++                ) : (["active", "paused"].includes(orbitDetail.status) && (
 +                  <Button type="button" size="sm" variant="outline" loading={command.isPending}
 +                    onClick={() => act({ action: orbitDetail.status === "paused" ? "resume" : "pause", project_id: orbitDetail.id })}>
 +                    {orbitDetail.status === "paused" ? "Resume" : "Pause"}
 +                  </Button>
-+                )}
++                ))}
++                {sendoffLifecycle(orbitDetail, "sm")}
 +              </footer>
 +            )
 +          ) : visibleTab === "draft" && (editing || orbitDraft) && (
 +            <footer className="flex flex-wrap items-center gap-2 border-t border-border p-3">
 +              {editing ? (
 +                <>
-+                  <Button type="submit" form="factory-chat-plan-form" size="sm" loading={command.isPending}>Save draft</Button>
++                  <Button type="submit" form="factory-chat-plan-form" size="sm" loading={command.isPending}
++                    disabled={editing.plan.mode === "mayhem" && !editing.plan.tasks?.length}>Save draft</Button>
 +                  <Button type="button" size="sm" variant="ghost" disabled={command.isPending}
 +                    onClick={() => { setEditing(null); command.reset(); }}>Cancel</Button>
 +                </>
 +              ) : orbitDraft && (
 +                <>
-+                  <Button type="button" size="sm" loading={command.isPending} onClick={() => sendPlan(orbitDraft)}>
-+                    <SendIcon className="size-4" strokeWidth={1.6} /> {orbitDraft.mode === "plan" ? "Approve plan" : "Send off"}
++                  <Button type="button" size="sm" loading={command.isPending}
++                    disabled={orbitDraft.mode === "mayhem" && orbitMode !== "mayhem"} onClick={() => sendPlan(orbitDraft)}>
++                    <SendIcon className="size-4" strokeWidth={1.6} /> {orbitDraft.mode === "mayhem" ? "Start Mayhem" : orbitDraft.mode === "plan" ? "Approve plan" : "Send off"}
 +                  </Button>
-+                  {orbitDraft.mode !== "plan" && <Button type="button" size="sm" variant="outline" disabled={command.isPending}
++                  {orbitDraft.mode !== "plan" && orbitDraft.mode !== "mayhem" && <Button type="button" size="sm" variant="outline" disabled={command.isPending}
 +                    title="Start after the current Send offs finish" onClick={() => sendPlan(orbitDraft, "queue")}>Queue</Button>}
 +                  <Button type="button" size="sm" variant="ghost" disabled={command.isPending}
 +                    onClick={() => editProject(orbitDraft)}>Edit draft</Button>
-+                  <Button ref={deleteDraftButton} type="button" size="icon" variant="ghost"
++                  <Button ref={deleteButton} type="button" size="icon" variant="ghost"
 +                    className="ml-auto hover:text-destructive" aria-label="Delete draft" title="Delete draft"
 +                    disabled={command.isPending} onClick={() => {
 +                      command.reset();
-+                      setDeletingDraft(orbitDraft);
++                      setDeletingProject({ ...orbitDraft, action: "delete_draft" });
 +                    }}>
 +                    <Trash2Icon className="size-4" strokeWidth={1.6} aria-hidden />
 +                  </Button>
@@ -1425,41 +1659,27 @@ index 0000000..d4fd5a3
 +          )}
 +        </>
 +      )}
-+      <Dialog open={!!deletingDraft} onOpenChange={(next) => {
-+        if (!next && !command.isPending) {
-+          setDeletingDraft(null);
-+          command.reset();
-+        }
-+      }}>
-+        <DialogContent showCloseButton={false} onCloseAutoFocus={(event) => {
-+          event.preventDefault();
-+          const fallback = formSurface.current?.querySelector<HTMLButtonElement>('nav[aria-label="Send offs"] button[aria-pressed="true"]');
-+          (deleteDraftButton.current ?? fallback)?.focus();
-+        }}>
-+          <DialogHeader>
-+            <DialogTitle>Delete draft?</DialogTitle>
-+            <DialogDescription className="wrap-anywhere">
-+              “{deletingDraft?.title}” will be permanently deleted.
-+            </DialogDescription>
-+          </DialogHeader>
-+          {command.error && <p role="alert" className="text-sm text-destructive">{command.error.message}</p>}
-+          <DialogFooter>
-+            <DialogClose asChild>
-+              <Button type="button" variant="ghost" disabled={command.isPending}>Cancel</Button>
-+            </DialogClose>
-+            <Button type="button" variant="destructive" loading={command.isPending} onClick={deleteDraft}>Delete draft</Button>
-+          </DialogFooter>
-+        </DialogContent>
-+      </Dialog>
++      {deleteConfirmation}
 +    </section>
 +  );
 +
 +  const activity: ChatActivity | null = supported && chatId ? {
 +    chatId, orbit, demo, open: panelOpen, show, project, projects: supported.projects, run, unavailable,
 +    orbitContext,
++    modePending,
++    modeError: command.variables?.action === "orbit_mode" ? command.error?.message : undefined,
 +    switchMode: (mode) => {
-+      setOrbitMode(mode);
-+      showOrbit(mode === "plan" ? "draft" : "flight");
++      if (command.isPending) return;
++      const select = () => {
++        if (mode === "mayhem" || activeRoute.current.chatId !== chatId) return;
++        setOrbitView(mode);
++        showOrbit(mode === "plan" ? "draft" : "flight", `factory-mode-${mode}-${chatId}`);
++      };
++      if (mode !== "mayhem" || orbitMode !== "mayhem" || state.isError) {
++        command.mutate({ action: "orbit_mode", mode }, { onSuccess: select });
++      } else {
++        select();
++      }
 +    },
 +    openSendOffs: () => showOrbit(undefined, `factory-open-${chatId}`),
 +    refreshFailed: state.isError, retryState: () => void state.refetch(),
@@ -1515,10 +1735,10 @@ index 0000000..d4fd5a3
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..0f39639
+index 0000000..a4cbcd1
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,652 @@
+@@ -0,0 +1,679 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1599,6 +1819,14 @@ index 0000000..0f39639
 +  if (run.repository_wait) {
 +    const paths = run.repository_blocked_paths?.filter((path) => path !== ".");
 +    return paths?.length ? "Waiting for " + paths.join(", ") : "Waiting for editing access";
++  }
++  if (run.state === "verify") return "Running independent checks";
++  if (run.state === "review") {
++    const latest = run.events?.findLast(({ kind, data }) =>
++      (kind === "verification" || kind === "check_reproduction_started") &&
++      data?.candidate_sha === run.candidate_sha && data?.round === run.round && data?.attempt === run.attempt,
++    );
++    if (latest?.kind === "check_reproduction_started") return "Re-running a failed check";
 +  }
 +  return (run.state === "draft" && issue) || RUN_LABELS[run.state] || run.state.replaceAll("_", " ");
 +}
@@ -1835,6 +2063,7 @@ index 0000000..0f39639
 +  onAccountResume,
 +  onSync,
 +  onReverify,
++  onRetryClaim,
 +  onRelease,
 +  publishDisabled,
 +  onPublish,
@@ -1856,6 +2085,7 @@ index 0000000..0f39639
 +  onAccountResume: (routeId?: string, cap?: number) => void;
 +  onSync: () => void;
 +  onReverify: () => void;
++  onRetryClaim?: () => void;
 +  onRelease?: () => void;
 +  onReview: () => void;
 +  publishDisabled: boolean;
@@ -1882,11 +2112,13 @@ index 0000000..0f39639
 +    ["account_route", "account_resume", "account_pause"].includes(kind),
 +  )?.data?.route_id;
 +  const route = accounts?.accounts.find(({ id }) => id === routeId);
-+  const model = run.events?.findLast(({ kind }) => kind === "account_route")?.data?.model;
-+  const narrowed = run.events?.findLast(({ kind }) => kind === "repository_narrowed");
++  const modelChoice = run.events?.findLast(({ kind }) => kind === "account_route")?.data;
++  const model = modelChoice?.model;
++  const claim = run.events?.findLast(({ kind }) => kind === "repository_narrowed" || kind === "repository_expanded");
 +  const reportedTokens = (
 +    [
 +      ["input", run.model_usage?.input_tokens],
++      ["cached input", run.model_usage?.cached_input_tokens],
 +      ["output", run.model_usage?.output_tokens],
 +      ["total", run.model_usage?.total_tokens],
 +    ] as const
@@ -1979,15 +2211,26 @@ index 0000000..0f39639
 +        <p className="break-words text-sm text-destructive">{attention.message}</p>
 +      )}
 +      {run.error && <p className="break-words text-sm text-destructive">{run.error}</p>}
++      {run.retry_claim && onRetryClaim && (
++        <Button type="button" variant="outline" size="sm" loading={busy} onClick={onRetryClaim}>
++          Retry from saved candidate
++        </Button>
++      )}
 +      {route && <p className="text-sm text-muted-foreground">Model route · {route.label}{model ? ` · ${model}` : ""}</p>}
-+      {reportedTokens.length > 0 && (
-+        <p className="break-words text-sm text-muted-foreground">
-+          Reported tokens · {reportedTokens.join(" · ")}
++      {modelChoice?.workload && (
++        <p className="text-sm text-muted-foreground">
++          {modelChoice.workload === "complex" ? "Complex workload" : "Routine workload"}
++          {modelChoice.model_tier ? ` · Model rated ${modelChoice.model_tier}` : " · Model rating unavailable"}
 +        </p>
 +      )}
-+      {!!narrowed?.data?.kept_paths?.length && (
++      {reportedTokens.length > 0 && (
 +        <p className="break-words text-sm text-muted-foreground">
-+          Released unused edit paths. Kept {narrowed.data.kept_paths.join(", ")}.
++          Cumulative model usage · {reportedTokens.join(" · ")}
++        </p>
++      )}
++      {!!claim?.data?.kept_paths?.length && (
++        <p className="break-words text-sm text-muted-foreground">
++          {claim.kind === "repository_expanded" ? "Requested edit paths" : "Kept edit paths"} · {claim.data.kept_paths.join(", ")}
 +        </p>
 +      )}
 +      {workspace && (
@@ -2022,11 +2265,14 @@ index 0000000..0f39639
 +          {research.scope === "public-unavailable" && <p>Public search returned no verified tool result.</p>}
 +          {research.paths.length > 0 && <p>Repository references · {research.paths.join(", ")}</p>}
 +          {research.sources.length > 0 && (
-+            <ul className="space-y-1">
-+              {research.sources.map((url) => (
-+                <li key={url}><a className="underline" href={url} target="_blank" rel="noreferrer">{url}</a></li>
-+              ))}
-+            </ul>
++            <>
++              <p>Advisory links reported by the researcher</p>
++              <ul className="space-y-1">
++                {research.sources.map((url) => (
++                  <li key={url}><a className="underline" href={url} target="_blank" rel="noreferrer">{url}</a></li>
++                ))}
++              </ul>
++            </>
 +          )}
 +        </details>
 +      )}
@@ -2082,6 +2328,7 @@ index 0000000..0f39639
 +                {keyedAttachments(checks, (check) => check.name).map(({ item: check, key }) => (
 +                  <li key={key}>
 +                    {check.name} · {check.code === 0 ? "Passed" : "Failed"}
++                    {check.duration_ms !== undefined && ` · ${processingDuration(check.duration_ms)}`}
 +                  </li>
 +                ))}
 +              </ul>
@@ -3299,10 +3546,10 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..b7406d7
+index 0000000..ad73027
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,725 @@
+@@ -0,0 +1,728 @@
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -3331,7 +3578,7 @@ index 0000000..b7406d7
 +  ProfilePreview,
 +} from "./factoryChatApi";
 +
-+export type PlanMode = "plan" | "pr" | "stack" | "auto";
++export type PlanMode = "plan" | "pr" | "stack" | "auto" | "mayhem";
 +
 +type EditorTask = PlanTask & { editorId: string };
 +export type EditorPlan = Omit<PlanDraft, "tasks"> & { tasks?: EditorTask[] };
@@ -3384,6 +3631,7 @@ index 0000000..b7406d7
 +  pr: "Single draft PR",
 +  stack: "Stacked draft PRs",
 +  auto: "Bounded Auto",
++  mayhem: "Mayhem",
 +};
 +
 +function taskKey(title: string) {
@@ -3438,7 +3686,7 @@ index 0000000..b7406d7
 +          {preview.skills.length ? (
 +            <ul>
 +              {preview.skills.map((skill) => (
-+                <li key={skill.name}>
++                <li key={`${skill.name}:${skill.digest ?? ""}`}>
 +                  {skill.name} · {skill.roles.join(", ")}
 +                  {skill.paths && " · matching changes"}
 +                </li>
@@ -3613,12 +3861,12 @@ index 0000000..b7406d7
 +      <label htmlFor={`${formId}-mode`} className="font-medium text-ui">
 +        {orbit ? "Output" : "Mode"}
 +      </label>
-+      <Select value={mode} onValueChange={(next: PlanMode) => updateMode(next)} disabled={disabled}>
++      <Select value={mode} onValueChange={(next: PlanMode) => updateMode(next)} disabled={disabled || mode === "mayhem"}>
 +        <SelectTrigger id={`${formId}-mode`} className="w-full max-md:h-10">
 +          <SelectValue />
 +        </SelectTrigger>
 +        <SelectContent position="popper">
-+          {Object.entries(MODE_LABEL).map(([key, label]) => (
++          {Object.entries(MODE_LABEL).filter(([key]) => key !== "mayhem" || mode === key).map(([key, label]) => (
 +            <SelectItem key={key} value={key} disabled={orbit && key === "pr" && tasks.length > 1}>
 +              {orbit && key === "pr"
 +                ? "Draft PR"
@@ -3799,8 +4047,10 @@ index 0000000..b7406d7
 +            </summary>
 +          )}
 +          <div className="mt-3 space-y-3">
-+            {tasks.length === 0 && demo && (
-+              <p className="text-sm text-muted-foreground">Factory will use its fixture tasks.</p>
++            {tasks.length === 0 && (demo || mode === "mayhem") && (
++              <p className="text-sm text-muted-foreground">
++                {mode === "mayhem" ? "Add at least one milestone." : "Factory will use its fixture tasks."}
++              </p>
 +            )}
 +            {tasks.map((task, index) => (
 +              <fieldset
@@ -4263,14 +4513,15 @@ index 0000000..fa81aa8
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..dd88744
+index 0000000..64fcf68
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,908 @@
+@@ -0,0 +1,929 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
 +import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { useExtensions } from "@/extensions/ExtensionProvider";
 +import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
 +  Select,
@@ -4303,6 +4554,7 @@ index 0000000..dd88744
 +  hasVerifiedDraft,
 +  needsRunDecision,
 +  nativeSessionPath,
++  projectAllowsExpiredRenewal,
 +  verificationForCandidate,
 +  type FactoryRun,
 +  type ChatProject,
@@ -4456,6 +4708,11 @@ index 0000000..dd88744
 +  board: boolean;
 +  methods: Readonly<Record<string, Method>>;
 +}) {
++  const extensions = useExtensions();
++  const otherFactoryPage = extensions.some(({ id, pages }) => {
++    const destination = board ? "jomak.factory" : "jomak.factory-board";
++    return id === destination && pages.some(({ route }) => route === "home");
++  });
 +  const [params, setParams] = useSearchParams();
 +  const replaceParams = useReplaceSearchParams();
 +  const filterInput = useRef<HTMLInputElement>(null);
@@ -4674,17 +4931,22 @@ index 0000000..dd88744
 +      claims.push({
 +        id: writer.run_id ?? "board-claim",
 +        project: entry ? claimProject(entry.project) : workspaceClaimProject,
-+        title: entry?.run.title ?? "Board builder",
++        title: entry?.run.title ?? (writer.run_id ? "Sendoff" : "Board builder"),
 +        href: entry ? projectPath(entry.project, entry.run) : undefined,
 +        paths: writer.paths,
 +        status: entry?.run.worker_fence ? "Cleanup pending" : writer.kind === "takeover" ? "Handed back" : "Editing",
 +        narrowed: entry?.run.repository_narrowed,
 +      });
 +    }
++    const holders = new Map(claims.map((claim) => [claim.id, claim]));
 +    for (const { project, run } of runs) {
 +      if (run.repository_wait) claims.push({
 +        id: run.id, project: claimProject(project), title: run.title,
 +        href: projectPath(project, run), paths: run.repository_blocked_paths ?? ["."], status: "Waiting",
++        blockers: run.repository_blocker_run_ids?.flatMap((id) => {
++          const holder = holders.get(id ?? "board-claim");
++          return holder ? [holder] : [];
++        }),
 +      });
 +    }
 +  }
@@ -4696,6 +4958,7 @@ index 0000000..dd88744
 +    }] : [];
 +  }) : [];
 +  const selectedClaimsProject = claimsProjectId ? (
++    (claimsProjectId === workspaceClaimProject.id ? workspaceClaimProject : undefined) ??
 +    omnigentProjects.data?.find(({ id }) => id === claimsProjectId) ??
 +    claims.find(({ project }) => project.id === claimsProjectId)?.project ??
 +    claimReleases.find(({ project }) => project.id === claimsProjectId)?.project
@@ -4736,7 +4999,7 @@ index 0000000..dd88744
 +  function sourceLink(p: Project, run?: FactoryRun) {
 +    const source = p.source_session;
 +    if (!source || !nativeSessionPath(source)) return null;
-+    const label = [p.time_window_expired && ["active", "paused"].includes(p.status) ? "Approve more time in chat" : "Source chat"];
++    const label = [projectAllowsExpiredRenewal(p) ? "Approve more time in chat" : "Source chat"];
 +    if (!board && run) {
 +      const title = sourceTitle(source);
 +      if (title) label.push(title);
@@ -4799,45 +5062,53 @@ index 0000000..dd88744
 +        onClick={() => void snapshot.refetch({ cancelRefetch: false })}>Retry refresh</Button>
 +    </>
 +  );
++  const surfaceId = board ? "factory-board-surface" : "factory-monitor-surface";
++  const surfaceClass = "h-full min-h-0 w-full min-w-0 overflow-y-auto bg-background pt-16 text-foreground [scrollbar-gutter:stable] md:pt-14";
++  const contentClass = `mx-auto px-4 pb-12 [overflow-wrap:anywhere] md:px-8 ${board ? "max-w-6xl" : "max-w-4xl"}`;
 +  if (unavailable || (snapshotFailed && !suspension)) {
 +    return (
-+      <main data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
-+        className="mx-auto h-full min-h-0 w-full min-w-0 max-w-4xl space-y-3 overflow-y-auto px-4 pt-16 [overflow-wrap:anywhere]">
-+        <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
-+        {snapshotFailed ? (
-+          <>
-+            {!denied && selected && <p>{selected.title}</p>}
-+            {!denied && pickedRun && <h2>{pickedRun.title}</h2>}
-+            {retryStatus}
-+          </>
-+        ) : <p role="status">{snapshot.isPending ? "Loading Factory work…" : unavailable}</p>}
-+        <Link className="inline-flex min-h-9 items-center underline" to={
-+          board ? "/extensions/jomak.factory-board/home" : "/extensions/jomak.factory/home"
-+        }>Back to overview</Link>
++      <main data-testid={surfaceId} className={surfaceClass}>
++        <div className={contentClass + " space-y-3"}>
++          <h1 className="flex min-h-9 items-center text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
++          {snapshotFailed ? (
++            <>
++              {!denied && selected && <p>{selected.title}</p>}
++              {!denied && pickedRun && <h2>{pickedRun.title}</h2>}
++              {retryStatus}
++            </>
++          ) : <p role="status">{snapshot.isPending ? "Loading Factory work…" : unavailable}</p>}
++          <Link className="inline-flex min-h-9 items-center underline" to={
++            board ? "/extensions/jomak.factory-board/home" : "/extensions/jomak.factory/home"
++          }>Back to overview</Link>
++        </div>
 +      </main>
 +    );
 +  }
 +  return (
-+    <main
-+      data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
-+      className="h-full min-h-0 w-full min-w-0 overflow-y-auto bg-background pt-16 text-foreground md:pt-14"
-+    >
-+      <div className={`mx-auto space-y-5 px-4 pb-12 [overflow-wrap:anywhere] md:px-8 ${viewClaims ? "max-w-6xl" : "max-w-4xl"}`}>
++    <main data-testid={surfaceId} className={surfaceClass}>
++      <div className={contentClass + " space-y-5"}>
 +        <header className="flex flex-wrap items-center justify-between gap-3">
-+          <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
-+          {board && (
-+            <Link className="inline-flex min-h-9 items-center text-sm underline underline-offset-4"
-+              to="/extensions/jomak.factory-board/policies">Policies</Link>
-+          )}
-+          {!board && (
-+            <Button
-+              onClick={() =>
-+                void methods["navigation.openNewSession"](undefined, new AbortController().signal)
-+              }
-+            >
-+              New planning session
-+            </Button>
-+          )}
++          <h1 className="flex min-h-9 items-center text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
++          <div className="flex flex-wrap items-center gap-x-3">
++            {otherFactoryPage && (
++              <Link className="inline-flex min-h-9 items-center text-sm underline underline-offset-4"
++                to={board ? "/extensions/jomak.factory/home" : "/extensions/jomak.factory-board/home"}>
++                {board ? "Recent sessions" : "Factory board"}
++              </Link>
++            )}
++            {board ? (
++              <Link className="inline-flex min-h-9 items-center text-sm underline underline-offset-4"
++                to="/extensions/jomak.factory-board/policies">Policies</Link>
++            ) : (
++              <Button
++                onClick={() =>
++                  void methods["navigation.openNewSession"](undefined, new AbortController().signal)
++                }
++              >
++                New planning session
++              </Button>
++            )}
++          </div>
 +        </header>
 +        {suspension && retryStatus}
 +        {board && !suspension && (
@@ -5177,10 +5448,10 @@ index 0000000..dd88744
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..5c4bbf2
+index 0000000..78a322c
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,415 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5216,7 +5487,7 @@ index 0000000..5c4bbf2
 +export interface PlanDraft {
 +  title: string;
 +  goal: string;
-+  mode: "plan" | "pr" | "auto";
++  mode: "plan" | "pr" | "auto" | "mayhem";
 +  stack: boolean;
 +  max_tasks: number;
 +  max_rounds: number;
@@ -5228,6 +5499,13 @@ index 0000000..5c4bbf2
 +  send_off_models?: SendOffModels | null;
 +  neon_cap_cents?: number | null;
 +  tasks?: PlanTask[];
++}
++
++interface WorkerUsage {
++  input_tokens?: number;
++  cached_input_tokens?: number;
++  output_tokens?: number;
++  total_tokens?: number;
 +}
 +
 +export interface RunEvent {
@@ -5249,6 +5527,7 @@ index 0000000..5c4bbf2
 +    role?: string;
 +    round?: number;
 +    attempt?: number;
++    context_resumed?: boolean;
 +    workspace_sha?: string | null;
 +    previous_paths?: string[];
 +    kept_paths?: string[];
@@ -5257,6 +5536,31 @@ index 0000000..5c4bbf2
 +    question_id?: string;
 +    checks_passed?: boolean | null;
 +    stage?: string;
++    duration_ms?: number;
++    workload?: "routine" | "complex";
++    model_tier?: "routine" | "complex" | null;
++    provider?: string;
++    skills?: Array<{ name: string; digest: string }>;
++    activity?: WorkerUsage & {
++      context_tokens?: number;
++      context_window?: number;
++      last_request_tokens?: number;
++      usage_samples?: number;
++      peak_request_tokens?: number;
++      commands?: number;
++      patches?: number;
++      tool_calls?: number;
++      subagents_started?: number;
++      subagents_completed?: number;
++      subagent_input_tokens?: number;
++      subagent_cached_input_tokens?: number;
++      subagent_output_tokens?: number;
++      subagents_usage_reported?: number;
++      subagents_cache_reported?: number;
++      model_requests?: number;
++      usage_reports?: number;
++      active_tool?: string;
++    };
 +    reproduction?: { name: string; code: number } | null;
 +    research?: {
 +      approach: "reuse" | "adapt" | "build";
@@ -5265,7 +5569,7 @@ index 0000000..5c4bbf2
 +      sources: string[];
 +      scope: "repository" | "public" | "public-unavailable";
 +    };
-+    candidate?: { name: string; code: number }[];
++    candidate?: { name: string; code: number; duration_ms?: number }[];
 +    base?: { name: string; code: number }[];
 +  };
 +}
@@ -5297,16 +5601,14 @@ index 0000000..5c4bbf2
 +  repository_wait?: boolean;
 +  repository_narrowed?: boolean;
 +  repository_blocked_paths?: string[];
++  repository_blocker_run_ids?: (string | null)[];
 +  repository_reserved?: boolean;
++  retry_claim?: boolean;
 +  session_url?: string | null;
 +  review_session_id?: string | null;
 +  publish_review?: PublishReview | null;
 +  merge_approval?: { candidate_sha: string } | null;
-+  model_usage?: {
-+    input_tokens?: number;
-+    output_tokens?: number;
-+    total_tokens?: number;
-+  };
++  model_usage?: WorkerUsage;
 +  pr?: {
 +    number?: number;
 +    is_draft?: boolean;
@@ -5333,7 +5635,7 @@ index 0000000..5c4bbf2
 +
 +export interface ProfilePreview {
 +  profile: string;
-+  skills: { name: string; roles: string[]; paths?: string[] }[];
++  skills: { name: string; roles: string[]; paths?: string[]; digest?: string }[];
 +  research?: "repository" | "public";
 +  check_source: "fixture" | "inherited" | "selected";
 +  checks: { name: string; task_keys: string[] | null }[];
@@ -5350,8 +5652,12 @@ index 0000000..5c4bbf2
 +  revision: number;
 +  approved_revision: number | null;
 +  approved_profile?: ProfilePreview | null;
++  policy_snapshot?: { publish?: "ask" | "auto"; merge?: "manual" | "ask" | "auto" };
 +  status: string;
++  can_delete_sendoff?: boolean;
++  worker_cleanup_started_at?: string | null;
 +  time_window_expired?: boolean;
++  mayhem_draining?: boolean;
 +  queue_error?: string | null;
 +  neon_remaining_cents?: number;
 +  tasks: (PlanTask & { run?: FactoryRun | null })[];
@@ -5397,6 +5703,7 @@ index 0000000..5c4bbf2
 +export interface FactoryChatState {
 +  backend: "demo" | "live";
 +  projects: ChatProject[];
++  mayhem_enabled?: boolean;
 +  repository?: ChatProject["chat_snapshot"];
 +  profiles?: FactoryProfile[];
 +  accounts?: FactoryAccounts;
@@ -5411,6 +5718,7 @@ index 0000000..5c4bbf2
 +
 +export type FactoryAction =
 +  | { action: "state" }
++  | { action: "orbit_mode"; mode: "plan" | "control" | "mayhem" }
 +  | {
 +      action: "stage";
 +      plan: PlanDraft;
@@ -5418,11 +5726,12 @@ index 0000000..5c4bbf2
 +      revision?: number;
 +      request_id?: string;
 +    }
-+  | { action: "send" | "queue" | "delete_draft"; project_id: string; revision: number }
++  | { action: "send" | "queue" | "delete_draft" | "delete_sendoff" | "start_mayhem"; project_id: string; revision: number }
 +  | { action: "follow_up"; project_id: string; plan: PlanDraft; request_id?: string }
 +  | { action: "intake"; project_id: string; intake: TaskIntake }
-+  | { action: "pause" | "resume" | "cancel_queue"; project_id: string }
++  | { action: "pause" | "resume" | "stop" | "cancel_queue"; project_id: string }
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
++  | { action: "retry_claim"; project_id: string; run_id: string; attempt: number; candidate_sha: string }
 +  | { action: "release"; project_id: string; run_id: string; attempt: number }
 +  | { action: "publish_as_user" | "approve_merge"; project_id: string; run_id: string; candidate_sha: string }
 +  | { action: "renew"; project_id: string; minutes: number; only_if_expired?: boolean }
@@ -5486,6 +5795,18 @@ index 0000000..5c4bbf2
 +
 +export function needsRunDecision(run: FactoryRun) {
 +  return ["needs_you", "quota_paused", "ready_to_publish", "stale"].includes(run.state);
++}
++
++export function projectAllowsPublication(project?: ChatProject) {
++  return (project?.status === "active" || project?.mayhem_draining === true) && !project.time_window_expired;
++}
++
++export function projectAllowsStopping(project: ChatProject) {
++  return project.status === "active" || project.status === "paused" || project.mayhem_draining === true;
++}
++
++export function projectAllowsExpiredRenewal(project: ChatProject) {
++  return project.time_window_expired && projectAllowsStopping(project);
 +}
 +
 +export function publicationForCandidate(run: FactoryRun) {
@@ -6196,16 +6517,18 @@ index 0000000..0af758b
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..c15abfc
+index 0000000..049cfc9
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,352 @@
 +import { useState, type Dispatch, type SetStateAction } from "react";
 +import { useMutation } from "@tanstack/react-query";
 +import { Button } from "@/components/ui/button";
 +import { Input } from "@/components/ui/input";
 +import {
 +  githubDraftUrl,
++  projectAllowsExpiredRenewal,
++  projectAllowsStopping,
 +  type ChatProject,
 +  type FactoryRun,
 +} from "./factoryChatApi";
@@ -6328,8 +6651,10 @@ index 0000000..c15abfc
 +  if (["active", "paused"].includes(project.status)) {
 +    projectActions.push(project.status === "active" ? "pause" : "resume");
 +    if (project.max_minutes) projectActions.push("renew");
-+    projectActions.push("stop");
++  } else if (projectAllowsExpiredRenewal(project)) {
++    projectActions.push("renew");
 +  }
++  if (projectAllowsStopping(project)) projectActions.push("stop");
 +  const actions = run
 +    ? runActions(project, run, demo, workspace ?? undefined)
 +    : projectActions;
@@ -6417,8 +6742,10 @@ index 0000000..c15abfc
 +          Open GitHub pull request
 +        </a>
 +      )}
-+      {!run && expired && ["active", "paused"].includes(project.status) && (
-+        <p className="text-sm">Time limit reached. Approve more time to continue from saved work.</p>
++      {!run && projectAllowsExpiredRenewal(project) && (
++        <p className="text-sm">{project.mayhem_draining
++          ? "Publishing requires more time. Approve more time for the work already in progress."
++          : "Time limit reached. Approve more time to continue from saved work."}</p>
 +      )}
 +      <div className="flex flex-wrap gap-2">
 +        {actions.map((action) => (
@@ -6975,10 +7302,10 @@ index f9f9461..f0ff412 100644
            s.pendingModelChange !== null ? { pendingModelChange: null } : {},
          );
 diff --git a/web/src/shell/AppShell.tsx b/web/src/shell/AppShell.tsx
-index c2c1b69..b5399fd 100644
+index 8b1cd99..d887834 100644
 --- a/web/src/shell/AppShell.tsx
 +++ b/web/src/shell/AppShell.tsx
-@@ -214,6 +214,8 @@ import { AppShellOverlays } from "./AppShellOverlays";
+@@ -219,6 +219,8 @@ import { AppShellOverlays } from "./AppShellOverlays";
  import { MarkAllReadPaletteCommand } from "./markAllReadPaletteCommand";
  import { ResumeSandboxPaletteCommand } from "./resumeSandboxCommand";
  import { AppShellRootProviders } from "./AppShellRootProviders";
@@ -6987,7 +7314,7 @@ index c2c1b69..b5399fd 100644
  import { replaceThemePicker } from "@/store/themePicker";
  import { replaceFeatureFlagsPicker } from "@/store/featureFlagsPicker";
  import { commandViewForPath, useCommandSession } from "./commandContext";
-@@ -567,6 +569,7 @@ function GridSessionMain(props: ComponentProps<"main">) {
+@@ -572,6 +574,7 @@ function GridSessionMain(props: ComponentProps<"main">) {
 
  function AppShellImpl() {
    const shellDrafts = useContext(ShellCommandDraftContext);
@@ -6995,7 +7322,7 @@ index c2c1b69..b5399fd 100644
    // Cmd/Ctrl+Enter accepts the pending harness approval prompt. Bound once
    // here so it works on every chat route, regardless of where focus sits.
    useApproveHotkey();
-@@ -651,6 +654,28 @@ function AppShellImpl() {
+@@ -659,6 +662,28 @@ function AppShellImpl() {
    // A narrow window shows the tabs in a drawer over the chat, as it does each classic panel.
    const [tabsDrawerOpen, setTabsDrawerOpen] = useState(false);
    const [tabsDrawerTarget, setTabsDrawerTarget] = useState<HTMLDivElement | null>(null);
@@ -7024,7 +7351,7 @@ index c2c1b69..b5399fd 100644
    // The classic drawers answer only in a narrow window without the tabs.
    const classicDrawers = () => isMobileViewport() && !tabsModeRef.current;
    const [fileViewerCommentsOpen, setFileViewerCommentsOpen] = useState(false);
-@@ -1351,6 +1376,7 @@ function AppShellImpl() {
+@@ -1359,6 +1384,7 @@ function AppShellImpl() {
      () =>
        ({
          files: showFilesPanel,
@@ -7032,7 +7359,7 @@ index c2c1b69..b5399fd 100644
          "content-search":
            showFilesPanel && isFeatureEnabled(serverInfo, "workspace_content_search"),
          // Changes tab shares the Files gate — same on-disk workspace, just the
-@@ -1376,7 +1402,7 @@ function AppShellImpl() {
+@@ -1384,7 +1410,7 @@ function AppShellImpl() {
          // rail's tab strip (see WorkspacePanel's TerminalTabsStrip / "+"
          // menu). Mobile keeps a shells drawer (see ``showShellsTab`` below).
        }) as const,
@@ -7041,7 +7368,7 @@ index c2c1b69..b5399fd 100644
    );
    // Whether the rail has anything at all to show. When false the workspace
    // card doesn't mount and the header hides its collapse toggle — a
-@@ -1577,6 +1603,7 @@ function AppShellImpl() {
+@@ -1585,6 +1611,7 @@ function AppShellImpl() {
      setTasksPanelOpen(false);
      setContentSearchPanelOpen(false);
      setSideChatsPanelOpen(false);
@@ -7049,7 +7376,7 @@ index c2c1b69..b5399fd 100644
      setFilesPanelShowHidden(true);
      setFileNavigation(undefined);
      if (!conversationId) {
-@@ -1834,6 +1861,9 @@ function AppShellImpl() {
+@@ -1842,6 +1869,9 @@ function AppShellImpl() {
      }
    }, [agentTerminal, agentsPanelRequested, conversationId, searchParams, terminalFirst]);
 
@@ -7059,7 +7386,7 @@ index c2c1b69..b5399fd 100644
    // Validate the latest selection, including a tab queued by session restoration.
    useEffect(() => {
      setRightRailTab((tab) => {
-@@ -1845,10 +1875,19 @@ function AppShellImpl() {
+@@ -1853,10 +1883,19 @@ function AppShellImpl() {
        // A space tab is a dynamic mode too; the rail falls back itself when it goes away.
        if (tab === "sidechat" || tab === "space") return tab;
        if (tab === "content-search" && serverInfo === "loading") return tab;
@@ -7080,7 +7407,7 @@ index c2c1b69..b5399fd 100644
 
    // Closing a file must not reveal an unpinned scope that was never opened.
    useEffect(() => {
-@@ -2549,6 +2588,40 @@ function AppShellImpl() {
+@@ -2569,6 +2608,40 @@ function AppShellImpl() {
      },
      [selectedFilePath, selectedTerminalKey, clearFileViewerUrl, selectRightRailTab],
    );
@@ -7121,7 +7448,7 @@ index c2c1b69..b5399fd 100644
    const closeWorkspacePanel = useCallback(
      (tab: DefaultWorkspaceTab) => {
        // Functional updates, so closing several panels in one pass drops them all.
-@@ -3066,6 +3139,7 @@ function AppShellImpl() {
+@@ -3086,6 +3159,7 @@ function AppShellImpl() {
      setTasksPanelOpen(false); // close mobile tasks drawer
      setSideChatsPanelOpen(false); // close mobile side-chats drawer
      setContentSearchPanelOpen(false); // close mobile content-search drawer
@@ -7129,11 +7456,21 @@ index c2c1b69..b5399fd 100644
      setGithubPanelOpen(true);
    }, [clearFileViewerUrl, setPanelInitialKey]);
 
-@@ -3523,6 +3597,27 @@ function AppShellImpl() {
+@@ -3568,6 +3642,37 @@ function AppShellImpl() {
      focusWorkspaceTabs();
    }, [workspacePanelVisible, focusWorkspaceTabs]);
 
 +  const factoryDrawerOpen = showSendOffs && factoryDrawerSession === conversationId;
++  useEffect(() => {
++    if (!mobileViewport || tabsSidebar || !factoryDrawerOpen) return;
++    const onKeyDown = (event: KeyboardEvent) => {
++      if (event.key !== "Escape" || event.defaultPrevented) return;
++      event.preventDefault();
++      closeFactoryRail();
++    };
++    document.addEventListener("keydown", onKeyDown);
++    return () => document.removeEventListener("keydown", onKeyDown);
++  }, [mobileViewport, tabsSidebar, factoryDrawerOpen, closeFactoryRail]);
 +  const factoryRailMount = tabsSidebar
 +    ? factoryTabsMount
 +    : mobileViewport
@@ -7157,7 +7494,7 @@ index c2c1b69..b5399fd 100644
    return (
      <AppShellRootProviders
        command={{
-@@ -3532,6 +3627,7 @@ function AppShellImpl() {
+@@ -3577,6 +3682,7 @@ function AppShellImpl() {
          filePath: selectedFilePath,
        }}
        fileViewer={fileViewerContextValue}
@@ -7165,7 +7502,7 @@ index c2c1b69..b5399fd 100644
      >
        <AppShellListObservers conversationId={conversationId} />
        {/* Covers the page until the user chooses to stay in the browser. */}
-@@ -3598,6 +3694,7 @@ function AppShellImpl() {
+@@ -3643,6 +3749,7 @@ function AppShellImpl() {
              data-ios-native={isIOSShell() ? "true" : undefined}
              data-android-native={isAndroidShell() ? "true" : undefined}
            >
@@ -7173,7 +7510,7 @@ index c2c1b69..b5399fd 100644
              <TasksTabOnOpen
                conversationId={serverConversationId}
                skip={canvasMode || hasWorkspaceUrlSignal(searchParams)}
-@@ -3817,6 +3914,7 @@ function AppShellImpl() {
+@@ -3864,6 +3971,7 @@ function AppShellImpl() {
                          : openSubagentsPanel,
                        onOpenGithub: tabsSidebar ? () => showTabsPage("github") : openGithubPanel,
                        showTasks: railTabsAvailable.tasks,
@@ -7181,7 +7518,7 @@ index c2c1b69..b5399fd 100644
                        onOpenTasks: tabsSidebar ? () => showTabsPage("tasks") : openTasksPanel,
                        showContentSearch: railTabsAvailable["content-search"],
                        onOpenContentSearch: tabsSidebar
-@@ -3846,7 +3944,9 @@ function AppShellImpl() {
+@@ -3893,7 +4001,9 @@ function AppShellImpl() {
                        <ShellCommandContext.Provider value={shellCommandAction}>
                          {/* A lazy page loading its chunk must not suspend the whole shell. */}
                          <Suspense fallback={<PaneLoading />}>
@@ -7192,7 +7529,7 @@ index c2c1b69..b5399fd 100644
                          </Suspense>
                        </ShellCommandContext.Provider>
                      </RenderErrorBoundary>
-@@ -3918,6 +4018,8 @@ function AppShellImpl() {
+@@ -3965,6 +4075,8 @@ function AppShellImpl() {
                          showFilesPanel={showFilesPanel}
                          showGithubTab={railTabsAvailable.github}
                          showTasksTab={railTabsAvailable.tasks}
@@ -7201,7 +7538,7 @@ index c2c1b69..b5399fd 100644
                          showContentSearch={railTabsAvailable["content-search"]}
                          showBrowserTab={railTabsAvailable.browser}
                          onReveal={revealRightPanel}
-@@ -3970,6 +4072,8 @@ function AppShellImpl() {
+@@ -4017,6 +4129,8 @@ function AppShellImpl() {
                      animateVisibility={rightPanelVisibilityAnimating}
                      handleProps={inlinePanelHandleProps}
                      rightRailTab={rightRailTab}
@@ -7210,7 +7547,7 @@ index c2c1b69..b5399fd 100644
                      tabListRef={workspaceTabListRef}
                      onRightRailTabChange={handleRightRailTabChange}
                      openPanels={openPanels}
-@@ -4048,6 +4152,16 @@ function AppShellImpl() {
+@@ -4095,6 +4209,16 @@ function AppShellImpl() {
                    <div ref={setTabsDrawerTarget} className="contents" />
                  </MobilePanelDrawer>
                )}
@@ -7414,57 +7751,208 @@ index 61d97b4..527c5ec 100644
                      <MobileHeaderControlPortal sessionId={null} popoverSlot="host">
                        <DropdownMenu
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index c754bc3..e29f4ed 100644
+index 061d0dc..a87f1f3 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
-@@ -6063,6 +6063,9 @@ def create_runner_app(
+@@ -881,6 +881,7 @@ class TurnDispatch:
+     spawn_env: dict[str, str] | None = None
+     spec_entry: _SpecEntry | None = None
+     client_side_tool_names: frozenset[str] = frozenset()
++    factory_orbit_planning: bool = False
+
+
+ @dataclasses.dataclass(frozen=True)
+@@ -6078,7 +6079,12 @@ def create_runner_app(
              server_client=server_client,
              session_labels=session_labels,
          )
+-        if relay_spec is not None and relay_spec.mcp_servers:
 +        from omnigent.tools.factory_orbit import orbit_relay_tools
 +
-+        relay_schemas.extend(await orbit_relay_tools(session_id, server_client, session_labels))
-         if relay_spec is not None and relay_spec.mcp_servers:
++        orbit_tools = await orbit_relay_tools(session_id, server_client, session_labels)
++        if orbit_tools:
++            relay_schemas = orbit_tools
++        elif relay_spec is not None and relay_spec.mcp_servers:
              # Native terminals consume the persistent relay, not per-turn schemas.
              mcp = await ProxyMcpManager(session_id, server_client).schemas_for(relay_spec)
-@@ -6740,6 +6743,10 @@ def create_runner_app(
-         from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
+             relay_schemas.extend(mcp.schemas)
+@@ -6564,12 +6570,14 @@ def create_runner_app(
+                             extra={"session_id": conv},
+                         )
+
++        is_orbit = msg_body.get("factory_orbit_planning") is True
+         ctx = TurnDispatch(
+             agent_id=_dispatched_agent_id,
++            factory_orbit_planning=is_orbit,
+             harness=harness_name,
+             spawn_env=spawn_env,
+             spec_entry=cached_spec_entry,
+-            has_mcp_servers=(
++            has_mcp_servers=not is_orbit and (
+                 (cached_spec is not None and bool(cached_spec.mcp_servers))
+                 or msg_body.get("has_mcp_servers") is True
+             ),
+@@ -6702,7 +6710,7 @@ def create_runner_app(
+             _session_tool_schemas[conv] = all_tools + kept_mcp
+             _session_tool_schemas_routing[conv] = routing_now
+
+-        if cached_spec and cached_spec.mcp_servers:
++        if not is_orbit and cached_spec and cached_spec.mcp_servers:
+             from omnigent.runner.mcp_manager import compute_spec_hash
+
+             _mcp_hash = compute_spec_hash(list(cached_spec.mcp_servers))
+@@ -6756,6 +6764,11 @@ def create_runner_app(
 
          _spec_tools = filter_turn_browser_tools(_spec_tools, msg_body)
-+        if msg_body.get("factory_orbit_planning") is True:
+         _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
++        if is_orbit:
 +            from omnigent.tools.factory_orbit import orbit_tool_schema
 +
-+            _spec_tools = [*_spec_tools, {"type": "function", "function": orbit_tool_schema()}]
-         _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
++            _spec_tools = [{"type": "function", "function": orbit_tool_schema()}]
++            _client_tools = []
          merged_tools = _merge_request_client_tools(_spec_tools, _client_tools)
          if merged_tools:
+             harness_body["tools"] = merged_tools
+@@ -7863,6 +7876,10 @@ def create_runner_app(
+                                                     filesystem_registry=filesystem_registry,
+                                                     effective_harness=harness_name,
+                                                     wake_on_async_result=_wake_on_async_result,
++                                                    factory_orbit_planning=bool(
++                                                        dispatch is not None
++                                                        and dispatch.factory_orbit_planning
++                                                    ),
+                                                     caller_user_id=(
+                                                         _caller_user_id
+                                                         if isinstance(_caller_user_id, str)
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index c19d3e8..4b021a2 100644
+index 7737925..888a5f8 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
-@@ -3044,6 +3044,10 @@ async def _auto_create_pi_terminal(
+@@ -835,6 +835,7 @@ class _CodexNativeLaunchConfig:
+     turn_routing: bool = False
+     reasoning_effort: str | None = None
+     bridge_id: str | None = None
++    factory_orbit_planning: bool = False
+     #: The session is a child whose replies its parent receives, so one-time user
+     #: offers are left to top-level sessions.
+     has_parent: bool = False
+@@ -1363,9 +1364,17 @@ def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] |
+         PROJECT_IDENTITY_LABEL_KEY,
+         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+     )
++    from omnigent.tools.factory_orbit import ORBIT_TOOL, orbit_mode
+
+     labels = snapshot.get("labels")
+     launch_args = snapshot.get("terminal_launch_args")
++    if isinstance(labels, dict) and orbit_mode(labels, snapshot.get("parent_session_id")):
++        if harness == "codex-native":
++            return ["--sandbox", "read-only", "--ask-for-approval", "never"]
++        if harness == "pi-native":
++            return ["--no-extensions", "--no-skills", "--no-context-files", "--tools", ORBIT_TOOL]
++        if harness == "claude-native":
++            return ["--tools", "", "--strict-mcp-config", "--setting-sources", ""]
+     if not isinstance(labels, dict) or not (
+         PROJECT_IDENTITY_LABEL_KEY in labels or ROLE_APPROVAL_REQUIRED_LABEL_KEY in labels
+     ):
+@@ -1631,6 +1640,8 @@ async def _codex_native_launch_config(
+
+     fork_source_id: str | None = None
+     fork_source_external_id: str | None = None
++    from omnigent.tools.factory_orbit import orbit_mode
++
+     fork_carry_history = False
+     bridge_id: str | None = None
+     _harness_override = snapshot.get("harness_override")
+@@ -1641,6 +1652,7 @@ async def _codex_native_launch_config(
+     bypass_sandbox = False
+     plan_mode = False
+     labels = snapshot.get("labels")
++    is_orbit = isinstance(labels, dict) and orbit_mode(labels, snapshot.get("parent_session_id"))
+     if isinstance(labels, dict):
+         _fsi = labels.get(FORK_SOURCE_LABEL_KEY)
+         if isinstance(_fsi, str) and _fsi:
+@@ -1671,13 +1683,14 @@ async def _codex_native_launch_config(
+         fork_source_id=fork_source_id,
+         fork_source_external_id=fork_source_external_id,
+         fork_carry_history=fork_carry_history,
+-        bypass_sandbox=bypass_sandbox,
++        bypass_sandbox=bypass_sandbox and not is_orbit,
+         plan_mode=plan_mode,
+-        auto_harness=routing_class.auto_harness,
+-        routing_enabled=routing_class.routing_enabled,
++        auto_harness=routing_class.auto_harness and not is_orbit,
++        routing_enabled=routing_class.routing_enabled and not is_orbit,
+         turn_routing=routing_class.turn_routing,
+         reasoning_effort=reasoning_effort,
+         bridge_id=bridge_id,
++        factory_orbit_planning=is_orbit,
+         has_parent=bool(snapshot.get("parent_session_id")),
+     )
+
+@@ -3044,6 +3057,12 @@ async def _auto_create_pi_terminal(
          pi_tools = await filter_native_relay_browser_tools(
              relay_tools, session_id=session_id, server_client=server_client
          )
 +        from omnigent.tools.factory_orbit import orbit_relay_tools
 +
-+        pi_tools.extend(await orbit_relay_tools(session_id, server_client))
++        orbit_tools = await orbit_relay_tools(session_id, server_client)
++        if orbit_tools:
++            pi_tools = orbit_tools
 +
      except Exception:  # tool registration is additive
          _logger.warning(
              "Failed to build pi-native tool schemas for session %s; "
+@@ -6120,8 +6139,28 @@ async def _auto_create_codex_terminal(
+         _codex_routing_note = smart_routing_spawn_note("codex-native")
+     # Decided before the instructions are composed, since the offer goes into them.
+     _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
+-        agent_spec, server_client, offer=not launch_config.has_parent
+-    )
++        agent_spec, server_client,
++        offer=not launch_config.has_parent and not launch_config.factory_orbit_planning,
++    )
++    orbit_overrides = []
++    if launch_config.factory_orbit_planning:
++        from omnigent.tools.factory_orbit import ORBIT_TOOL
++
++        orbit_overrides = [
++            'default_permissions=":read-only"',
++            'approval_policy="never"',
++            "features.shell_tool=false",
++            "features.unified_exec=false",
++            "features.multi_agent=false",
++            "features.multi_agent_v2=false",
++            "agents.enabled=false",
++            "features.goals=false",
++            "features.apps=false",
++            "features.plugins=false",
++            'web_search="disabled"',
++            f'mcp_servers.omnigent.enabled_tools=["{ORBIT_TOOL}"]',
++            f'mcp_servers.omnigent.tools.{ORBIT_TOOL}.approval_mode="approve"',
++        ]
+     _codex_developer_instructions = await _native_startup_instructions(
+         agent_spec,
+         server_client,
+@@ -6145,6 +6184,7 @@ async def _auto_create_codex_terminal(
+             *_codex_launch.config_overrides,
+             *mcp_overrides,
+             *_codex_memory_overrides,
++            *orbit_overrides,
+         ],
+         bridge_dir=bridge_dir,
+         ap_server_url=launch_config.policy_server_url,
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index 5d1ff4d..db346b2 100644
+index 5d1ff4d..c004e5d 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -123,6 +123,7 @@ from omnigent.tools.builtins.session_projects import (
-     SysSessionUpdateTool,
+@@ -158,6 +158,7 @@ from omnigent.tools.builtins.upload_file import (
+     safe_open,
+     safe_resolve,
  )
- from omnigent.tools.builtins.session_rename import SysSessionRenameTool
-+from omnigent.tools.factory_orbit import ORBIT_TOOL, execute_orbit_plan
- from omnigent.tools.builtins.spawn import (
-     # Shared contract values with the in-process sys_session_* tools. Imported
-     # (not duplicated) so the runner's REST-backed peek clamps to the same
++from omnigent.tools.factory_orbit import ORBIT_TOOL, ORBIT_TOOL_DENIAL, execute_orbit_plan
+ from omnigent.util.reasoning_effort import validate_effort_for_harness
+ from omnigent.util.session_lifecycle import (
+     CLOSED_LABEL_KEY,
 @@ -1088,6 +1089,7 @@ _ALL_LOCAL_TOOLS = (
      | _SESSION_CREATE_TOOLS
      | _SESSION_QUERY_TOOLS
@@ -7473,7 +7961,24 @@ index 5d1ff4d..db346b2 100644
      | _PROJECT_TOOLS
      | _UI_TOOLS
      | _WEB_FETCH_TOOLS
-@@ -8619,8 +8621,9 @@ async def execute_tool(
+@@ -8570,6 +8572,7 @@ async def execute_tool(
+     invocation_id: str | None = None,
+     caller_user_id: str | None = None,
+     session_workspace: Path | UnknownSessionWorkspace | None = None,
++    factory_orbit_planning: bool = False,
+ ) -> str:
+     """
+     Execute a tool and return the output string.
+@@ -8612,6 +8615,8 @@ async def execute_tool(
+         back to the runner's.
+     :returns: Tool output string.
+     """
++    if factory_orbit_planning and tool_name != ORBIT_TOOL:
++        return json.dumps({"error": ORBIT_TOOL_DENIAL})
+     if not arguments.strip():
+         return json.dumps({"error": "malformed JSON arguments"})
+     args, error = parse_json_object_arguments(arguments)
+@@ -8619,8 +8624,9 @@ async def execute_tool(
          return json.dumps({"error": error})
      assert args is not None
      # MCP dispatch resolves the target against the spec inside the MCP
@@ -7485,7 +7990,7 @@ index 5d1ff4d..db346b2 100644
          refusal = _ungranted_tool_reason(tool_name, agent_spec, effective_harness)
          if refusal is not None:
              return json.dumps({"error": refusal})
-@@ -8766,6 +8769,8 @@ async def execute_tool(
+@@ -8766,6 +8772,8 @@ async def execute_tool(
              )
          elif tool_name in _UI_TOOLS:
              output = await _open_file_via_rest(args, conversation_id, server_client)
@@ -7494,8 +7999,30 @@ index 5d1ff4d..db346b2 100644
          elif tool_name in _SESSION_SELF_WRITE_TOOLS:
              output = await _rename_current_session_via_rest(
                  args,
+@@ -9052,6 +9060,7 @@ async def dispatch_tool_locally(
+     wake_on_async_result: AsyncResultWake | None = None,
+     caller_user_id: str | None = None,
+     invocation_id: str | None = None,
++    factory_orbit_planning: bool = False,
+ ) -> str:
+     """Execute a tool once and POST its result to the harness.
+
+@@ -9110,11 +9119,12 @@ async def dispatch_tool_locally(
+         call_id=call_id,
+         invocation_id=invocation_id,
+         caller_user_id=caller_user_id,
++        factory_orbit_planning=factory_orbit_planning,
+     )
+
+     # A file-mutating tool just ran — nudge the web to refetch the
+     # changed-files list (throttled, coalesced client-side).
+-    if tool_name in _CHANGED_FILES_TOOLS:
++    if not factory_orbit_planning and tool_name in _CHANGED_FILES_TOOLS:
+         _maybe_signal_changed_files(
+             conversation_id,
+             publish_event,
 diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
-index 2d7b94e..99bf85b 100644
+index d5181c2..d6eee1c 100644
 --- a/omnigent/server/routes/_sessions/helpers.py
 +++ b/omnigent/server/routes/_sessions/helpers.py
 @@ -9003,6 +9003,7 @@ async def _dispatch_skill_slash_command_to_runner(
@@ -7510,15 +8037,15 @@ index 2d7b94e..99bf85b 100644
          # the turn when no renderer is subscribed to the session stream.
          "browser_renderer_available": session_stream.has_subscribers(session_id),
          **browser_agent_tools_turn_flag(conv.labels),
-+        "factory_orbit_planning": conv.parent_conversation_id is None and orbit_mode(conv.labels),
++        "factory_orbit_planning": orbit_mode(conv.labels, conv.parent_conversation_id),
          # The forwarded message carries ``meta_content`` — i.e. the
          # META item (persisted_items[1]), not the user-visible item.
          # Hand the runner that id so a cold-cache reload drops the
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 7dcfe9f..057c53e 100644
+index 0cef1cd..5dcc512 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
-@@ -1860,6 +1860,7 @@ def _build_session_response(
+@@ -1866,6 +1866,7 @@ def _build_session_response(
          parent_session_id=conv.parent_conversation_id,
          root_conversation_id=conv.root_conversation_id,
          llm_model=llm_model,
@@ -7526,7 +8053,7 @@ index 7dcfe9f..057c53e 100644
          harness=harness,
          permission_mode=session_permission_mode(conv, harness) if harness else None,
          model_override=conv.model_override,
-@@ -7879,10 +7880,22 @@ def _build_native_terminal_message_event(
+@@ -7885,10 +7886,19 @@ def _build_native_terminal_message_event(
              f"{display_name} terminal sessions accept only user message events",
              code=ErrorCode.INVALID_INPUT,
          )
@@ -7534,11 +8061,8 @@ index 7dcfe9f..057c53e 100644
 +    from omnigent.tools.factory_orbit import orbit_message_instruction, orbit_mode
 +
 +    content = data.content
-+    if (
-+        harness in {"claude-native", "codex-native"}
-+        and conv.parent_conversation_id is None
-+        and orbit_mode(conv.labels)
-+    ):
++    is_orbit = orbit_mode(conv.labels, conv.parent_conversation_id)
++    if is_orbit and harness in {"claude-native", "codex-native"}:
 +        instruction = orbit_message_instruction(body.data)
 +        if instruction:
 +            content = [*content, framework_instruction_block(instruction)]
@@ -7550,7 +8074,16 @@ index 7dcfe9f..057c53e 100644
          "model": model,
          "harness": harness,
          # The runner resolves the harness from the agent spec keyed by
-@@ -8638,6 +8651,9 @@ async def _forward_event_to_runner(
+@@ -7900,6 +7910,8 @@ def _build_native_terminal_message_event(
+         # which always includes it.
+         "agent_id": conv.agent_id,
+     }
++    if is_orbit:
++        event["factory_orbit_planning"] = True
+     if agent_revision is not None:
+         event["agent_revision"] = agent_revision
+     # The web's stable id for this message rides along so the runner can name
+@@ -8646,6 +8658,9 @@ async def _forward_event_to_runner(
      # harness don't have access to the server's file store — the
      # LLM endpoint needs the actual content, not an internal ID.
      forwarded_data = dict(body.data)
@@ -7560,13 +8093,13 @@ index 7dcfe9f..057c53e 100644
      if (
          file_store is not None
          and artifact_store is not None
-@@ -8676,6 +8692,15 @@ async def _forward_event_to_runner(
+@@ -8686,6 +8701,15 @@ async def _forward_event_to_runner(
                  )
 
      from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
 +    from omnigent.tools.factory_orbit import orbit_message_instruction, orbit_mode
 +
-+    is_orbit = conv.parent_conversation_id is None and orbit_mode(conv.labels)
++    is_orbit = orbit_mode(conv.labels, conv.parent_conversation_id)
 +    if is_orbit and body.type == "message" and forwarded_data.get("role") == "user":
 +        instruction = orbit_message_instruction(body.data)
 +        content = forwarded_data.get("content")
@@ -7576,7 +8109,7 @@ index 7dcfe9f..057c53e 100644
 
      # Flatten SessionEventInput {type, data} into the runner's
      # discriminated-union shape {type, ...data_fields}. The runner's
-@@ -8705,6 +8730,7 @@ async def _forward_event_to_runner(
+@@ -8715,6 +8739,7 @@ async def _forward_event_to_runner(
          # — no worse than the pre-hint behavior.
          "browser_renderer_available": session_stream.has_subscribers(session_id),
          **browser_agent_tools_turn_flag(conv.labels),
@@ -7584,12 +8117,35 @@ index 7dcfe9f..057c53e 100644
      }
      if agent_revision is not None:
          runner_body["agent_revision"] = agent_revision
+@@ -11976,6 +12001,10 @@ async def _evaluate_tool_call_policy(
+             "function_call event with evaluate_policy requires a non-empty 'name' field in data",
+             code=ErrorCode.INVALID_INPUT,
+         )
++    from omnigent.tools.factory_orbit import ORBIT_TOOL, ORBIT_TOOL_DENIAL, orbit_mode
++
++    if orbit_mode(conv.labels, conv.parent_conversation_id) and tool_name != ORBIT_TOOL:
++        return {"verdict": "deny", "reason": ORBIT_TOOL_DENIAL}
+     arguments_str = body.data.get("arguments", "{}")
+
+     # Resolve agent spec + build engine off the event loop (blocking
+@@ -14931,6 +14960,11 @@ async def _handle_mcp_tools_call(
+             rpc_id, -32000, f"Session not found or has no agent: {session_id!r}"
+         )
+
++    from omnigent.tools.factory_orbit import ORBIT_TOOL, ORBIT_TOOL_DENIAL, orbit_mode
++
++    if orbit_mode(conv.labels, conv.parent_conversation_id) and namespaced_name != ORBIT_TOOL:
++        return _mcp_error_response(rpc_id, -32000, ORBIT_TOOL_DENIAL)
++
+     spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
+     if spec is None:
+         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 diff --git a/omnigent/tools/factory_orbit.py b/omnigent/tools/factory_orbit.py
 new file mode 100644
-index 0000000..35bb3e3
+index 0000000..b1f0117
 --- /dev/null
 +++ b/omnigent/tools/factory_orbit.py
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,197 @@
 +"""Orbit's session-bound plan tool for Omnigent runners."""
 +
 +import json
@@ -7601,13 +8157,28 @@ index 0000000..35bb3e3
 +
 +ORBIT_LABEL = "factory_chat_mode"
 +ORBIT_TOOL = "sys_factory_plan"
++ORBIT_TOOL_DENIAL = (
++    "Orbit can draft plans and report status. Repository work runs in an approved Send off."
++)
 +
 +
-+def orbit_mode(labels: Mapping[str, str] | None) -> bool:
-+    return (labels or {}).get(ORBIT_LABEL) == "orbit"
++def orbit_mode(labels: Mapping[str, str] | None, parent_session_id: str | None = None) -> bool:
++    return parent_session_id is None and (labels or {}).get(ORBIT_LABEL) == "orbit"
 +
 +
 +def orbit_turn_instruction(mode: object, draft_id: object = None) -> str | None:
++    if mode == "mayhem":
++        return (
++            "Orbit Mayhem mode. Let the owner describe their project and ask clarifying questions "
++            "where needed. Agree a bounded goal and meaningful PR milestones, with dependencies "
++            "for work that must land in order. For a new project, consider scaffolding, CI, and "
++            "a first feature. Include verification and repository-relative write paths for each milestone. "
++            "Save the agreed plan with sys_factory_plan and mayhem=true. Summarize its milestones and "
++            "dependencies and ask once for Start Mayhem in Send offs. This owner action approves the "
++            "saved revision. While waiting for approval, report its status without repeating the request. "
++            "For a material scope change, save a revised or separate plan and ask for "
++            "fresh approval. Use the control view for progress. Factory owns implementation and publication."
++        )
 +    if mode == "control":
 +        instruction = (
 +            'Orbit Control mode. Call sys_factory_plan with {"view":"control"} for fresh cockpit status '
@@ -7652,7 +8223,8 @@ index 0000000..35bb3e3
 +                if text.lstrip().startswith(("/", "!")):
 +                    return None
 +                break
-+    mode = "control" if data.get("factory_orbit_mode") == "control" else "plan"
++    selected = data.get("factory_orbit_mode")
++    mode = selected if selected in ("control", "mayhem") else "plan"
 +    project_id = data.get("factory_orbit_project_id", data.get("factory_orbit_draft_id"))
 +    return orbit_turn_instruction(mode, project_id)
 +
@@ -7674,7 +8246,8 @@ index 0000000..35bb3e3
 +            "by ID, then send its ID and current revision with the complete revised plan. "
 +            "If the intended draft is ambiguous, ask which one. If the revision conflicts, "
 +            "read the draft again and preserve the other editor's changes. The user reviews "
-+            "and starts work in the Send offs panel."
++            "and starts work in the Send offs panel. In Mayhem, use mayhem=true to save explicit "
++            "non-stacked milestones after agreeing the scope with the owner."
 +        ),
 +        "parameters": {
 +            "type": "object",
@@ -7690,6 +8263,7 @@ index 0000000..35bb3e3
 +                "after_event": {"type": "integer", "minimum": 0, "description": "Event history continuation cursor."},
 +                "revision": {"type": "integer", "description": "Existing draft revision."},
 +                "stack": {"type": "boolean", "description": "Choose stacked PRs when creating a draft."},
++                "mayhem": {"type": "boolean", "description": "Save dependent, non-stacked Mayhem milestones."},
 +                "request_id": {
 +                    "type": "string",
 +                    "pattern": "^[0-9a-f-]{16,48}$",
@@ -7810,10 +8384,10 @@ index 948ab8a..ab07b9e 100644
          session_id: str,
 diff --git a/web/src/components/factory/FactoryWorkers.test.tsx b/web/src/components/factory/FactoryWorkers.test.tsx
 new file mode 100644
-index 0000000..7fd3c7f
+index 0000000..ae6d777
 --- /dev/null
 +++ b/web/src/components/factory/FactoryWorkers.test.tsx
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,221 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, within } from "@testing-library/react";
 +import type { ComponentPropsWithoutRef } from "react";
@@ -7865,8 +8439,8 @@ index 0000000..7fd3c7f
 +      context_window: builder ? 1024 : 64,
 +      last_total_tokens: builder ? 100 : 20,
 +      usage_by_model: {
-+        "reviewer-model": { total_tokens: total },
-+        "child-model": { total_tokens: 100 },
++        "reviewer-model": { total_tokens: total, input_tokens: 2, cache_read_input_tokens: 1 },
++        "child-model": { total_tokens: 100, input_tokens: 70, cache_read_input_tokens: 26 },
 +      },
 +    });
 +  });
@@ -7892,7 +8466,7 @@ index 0000000..7fd3c7f
 +    state: "review",
 +    round: 0,
 +    attempt: 0,
-+    events: [builder, reviewer].map((worker) => ({
++    events: [...[builder, reviewer].map((worker) => ({
 +      kind: "session",
 +      message: "Worker session opened",
 +      created_at: new Date().toISOString(),
@@ -7903,7 +8477,11 @@ index 0000000..7fd3c7f
 +        round: 0,
 +        attempt: 0,
 +      },
-+    })),
++    })), {
++      kind: "worker_context_resumed",
++      message: "Resumed the original Codex context",
++      data: { url: "/c/review-session", context_resumed: true },
++    }],
 +  };
 +  const client = new QueryClient();
 +  const view = (state: string) => (
@@ -7921,10 +8499,13 @@ index 0000000..7fd3c7f
 +  expect(await builderRow.findByText("100 / 1,024 context")).toBeVisible();
 +  const reviewerRow = within(reviewerLink.closest("li")!);
 +  expect(await reviewerRow.findByText("Running")).toBeVisible();
++  expect(reviewerRow.getByText("Resumed Codex context")).toBeVisible();
++  expect(builderRow.queryByText("Resumed Codex context")).toBeNull();
 +  expect(await reviewerRow.findByText("reviewer-model")).toBeVisible();
 +  expect(reviewerRow.queryByText("reviewer-route · configured")).toBeNull();
 +  expect(reviewerRow.queryByText("child-model")).toBeNull();
 +  expect(await reviewerRow.findByText("105 tokens")).toBeVisible();
++  expect(await reviewerRow.findByText("99 input · 27 cached input")).toBeVisible();
 +  expect(await reviewerRow.findByText("20 / 64 context")).toBeVisible();
 +
 +  total = 12;
@@ -7944,7 +8525,9 @@ index 0000000..7fd3c7f
 +      status: "idle",
 +      context_window: 1024,
 +      ...(id === "empty-context" ? { last_total_tokens: 0 } : {}),
-+      usage_by_model: { model: { total_tokens: 0 } },
++      usage_by_model: { model: id === "empty-context"
++        ? { total_tokens: 0, input_tokens: 0, cache_read_input_tokens: 0 }
++        : { total_tokens: 10, cache_read_input_tokens: 4 } },
 +    });
 +  });
 +  const run: FactoryRun = {
@@ -7977,14 +8560,61 @@ index 0000000..7fd3c7f
 +  const reviewer = within(screen.getByRole("link", { name: "Reviewer" }).closest("li")!);
 +  expect(await reviewer.findByText("1,024 context window")).toBeVisible();
 +  expect(await reviewer.findByText("Model unavailable")).toBeVisible();
++  expect(await reviewer.findByText("4 cached input")).toBeVisible();
++  expect(reviewer.queryByText("4 input")).toBeNull();
++  expect(await screen.findByText("0 input")).toBeVisible();
++  expect(screen.queryByText("0 cached input")).toBeNull();
 +  expect(reviewer.queryByRole("meter")).toBeNull();
++  expect(screen.queryByText(/Reported usage samples|Peak reported request/)).toBeNull();
++});
++
++it("separates cumulative usage from the latest request and shows the actual work reported by the worker", () => {
++  vi.mocked(identity.authenticatedFetch).mockResolvedValue(Response.json({ id: "repair" }));
++  const run: FactoryRun = {
++    id: "run",
++    title: "Check totals",
++    state: "build",
++    round: 1,
++    attempt: 0,
++    events: [{
++      kind: "session",
++      message: "Repair session opened",
++      data: {
++        url: "/c/repair", role: "repair", stage: "build", round: 1, attempt: 0,
++        skills: [{ name: "ponytail-builder", digest: "pinned" }],
++        activity: {
++          input_tokens: 6_340_640, cached_input_tokens: 6_000_000, output_tokens: 34_927,
++          total_tokens: 6_375_567, context_window: 200_000, last_request_tokens: 100_000,
++          usage_samples: 61, peak_request_tokens: 132_000,
++          active_tool: "commandExecution", tool_calls: 58, commands: 58, subagents_started: 1, subagents_completed: 1,
++          subagents_usage_reported: 1, subagents_cache_reported: 1,
++          subagent_input_tokens: 20, subagent_cached_input_tokens: 13, subagent_output_tokens: 3,
++        },
++      },
++    }],
++  };
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <FactoryWorkers run={run} />
++    </QueryClientProvider>,
++  );
++  expect(screen.getByRole("link", { name: "Repair · round 2" })).toBeVisible();
++  expect(screen.getByText("6,340,640 input · 6,000,000 cached input · 34,927 output")).toBeVisible();
++  expect(screen.getByText("Reported usage samples 61 · Peak reported request 132,000 tokens")).toBeVisible();
++  expect(screen.getByRole("meter", { name: "Repair context" })).toHaveAttribute("aria-valuenow", "50");
++  expect(screen.getByText("100,000 / 200,000 context estimate")).toBeVisible();
++  expect(screen.getByText("Running a command")).toBeVisible();
++  expect(screen.getByText("Commands 58 · Patches 0 · Subagents started 1 · Completed 1")).toBeVisible();
++  expect(screen.getByText("Usage covers the primary Codex thread")).toBeVisible();
++  expect(screen.getByText("Observed usage for 1 of 1 subagents · 20 input · 13 cached input · 3 output")).toBeVisible();
++  expect(screen.getByText("Instructions selected · ponytail-builder")).toBeVisible();
 +});
 diff --git a/web/src/components/factory/FactoryWorkers.tsx b/web/src/components/factory/FactoryWorkers.tsx
 new file mode 100644
-index 0000000..b584b15
+index 0000000..815a9a9
 --- /dev/null
 +++ b/web/src/components/factory/FactoryWorkers.tsx
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,287 @@
 +import { keepPreviousData, useQuery } from "@tanstack/react-query";
 +import { ArrowUpRightIcon, CodeXmlIcon, ScanEyeIcon } from "lucide-react";
 +import { useEffect, useState } from "react";
@@ -7992,6 +8622,7 @@ index 0000000..b584b15
 +import { Link } from "@/lib/routing";
 +import { getSessionSlim, getSessionUsage } from "@/lib/sessionsApi";
 +import { cn } from "@/lib/utils";
++import type { ModelUsage } from "@/lib/types";
 +import { nativeSessionPath, type FactoryRun, type RunEvent } from "./factoryChatApi";
 +
 +export function processingDuration(milliseconds?: number | null) {
@@ -8023,6 +8654,22 @@ index 0000000..b584b15
 +  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 +}
 +
++const TOOL_ACTIVITY: Record<string, string> = {
++  commandExecution: "Running a command",
++  fileChange: "Applying a patch",
++  mcpToolCall: "Calling an MCP tool",
++  dynamicToolCall: "Calling a tool",
++  webSearch: "Searching public sources",
++  imageView: "Inspecting an image",
++  imageGeneration: "Generating an image",
++  collabAgentToolCall: "Coordinating subagents",
++};
++
++function sumUsage(models: ModelUsage[], key: keyof ModelUsage) {
++  const counts = models.map((model) => model[key]).filter(isTokenCount);
++  return counts.length ? counts.reduce((sum, count) => sum + count, 0) : null;
++}
++
 +function Worker({ path, event, active }: { path: string; event: RunEvent; active: boolean }) {
 +  const sessionId = path.slice("/c/".length);
 +  const sessionQuery = useQuery({
@@ -8042,21 +8689,55 @@ index 0000000..b584b15
 +    placeholderData: keepPreviousData,
 +  });
 +  const session = sessionQuery.data;
-+  const models = Object.values(usageQuery.data?.usageByModel ?? {});
-+  const totals = models.map(({ totalTokens }) => totalTokens).filter(isTokenCount);
-+  const total = totals.length > 0 ? totals.reduce((sum, count) => sum + count, 0) : null;
-+  const contextWindow = session?.contextWindow;
-+  const contextUsed = session?.lastTotalTokens;
++  const activity = event.data?.activity;
++  const gatewayRequests = activity?.model_requests;
++  const usageReports = activity?.usage_reports ?? 0;
++  const models = gatewayRequests === undefined ? Object.values(usageQuery.data?.usageByModel ?? {}) : [];
++  const total = activity?.total_tokens ?? sumUsage(models, "totalTokens");
++  // Native buckets report ordinary input and cache reads separately.
++  const nativeInput = sumUsage(models, "inputTokens");
++  const nativeCached = sumUsage(models, "cacheReadInputTokens");
++  const inclusiveNativeInput = nativeInput === null ? null : nativeInput + (nativeCached ?? 0);
++  const positiveNativeCached = nativeCached !== null && nativeCached > 0 ? nativeCached : null;
++  const hasTrustedInput = isTokenCount(activity?.input_tokens) || isTokenCount(activity?.cached_input_tokens);
++  const input = hasTrustedInput ? activity?.input_tokens : inclusiveNativeInput;
++  const cached = hasTrustedInput ? activity?.cached_input_tokens : positiveNativeCached;
++  const output = activity?.output_tokens ?? sumUsage(models, "outputTokens");
++  const contextWindow = activity?.context_window ?? session?.contextWindow;
++  const estimatedContext = activity?.context_tokens === undefined && isTokenCount(activity?.last_request_tokens);
++  const contextUsed = activity?.context_tokens ?? activity?.last_request_tokens ?? session?.lastTotalTokens;
++  const usage = [
++    [input, "input"], [cached, "cached input"], [output, "output"],
++  ] as const;
++  const usageText = usage.flatMap(([count, label]) =>
++    isTokenCount(count) ? [`${count.toLocaleString()} ${label}`] : [],
++  ).join(" · ");
++  const observedChildren = activity?.subagents_usage_reported ?? 0;
++  const childUsage = [
++    [activity?.subagent_input_tokens, "input"],
++    [activity?.subagents_cache_reported === observedChildren ? activity?.subagent_cached_input_tokens : null, "cached input"],
++    [activity?.subagent_output_tokens, "output"],
++  ] as const;
++  const childUsageText = childUsage.flatMap(([count, label]) =>
++    isTokenCount(count) ? [`${count.toLocaleString()} ${label}`] : [],
++  ).join(" · ");
++  const usageSamples = activity?.usage_samples;
++  const peakRequest = activity?.peak_request_tokens;
++  const sampleText = [
++    isTokenCount(usageSamples) ? `Reported usage samples ${usageSamples.toLocaleString()}` : null,
++    isTokenCount(peakRequest) ? `Peak reported request ${peakRequest.toLocaleString()} tokens` : null,
++  ].filter(Boolean).join(" · ");
++  const activeTool = active && activity?.active_tool ? TOOL_ACTIVITY[activity.active_tool] : null;
 +  const hasContextWindow = isTokenCount(contextWindow) && contextWindow > 0;
 +  const contextFraction =
 +    hasContextWindow && isTokenCount(contextUsed) ? Math.min(1, contextUsed / contextWindow) : null;
 +  const contextPercent = contextFraction === null ? null : Math.round(contextFraction * 100);
 +  const contextText = hasContextWindow
 +    ? isTokenCount(contextUsed)
-+      ? `${contextUsed.toLocaleString()} / ${contextWindow.toLocaleString()} context`
++      ? `${contextUsed.toLocaleString()} / ${contextWindow.toLocaleString()} context${estimatedContext ? " estimate" : ""}`
 +      : `${contextWindow.toLocaleString()} context window`
 +    : isTokenCount(contextUsed)
-+      ? `${contextUsed.toLocaleString()} context tokens`
++      ? `${contextUsed.toLocaleString()} ${estimatedContext ? "tokens in the latest model request" : "context tokens"}`
 +      : null;
 +  const failed = session?.status === "failed";
 +  const duration = useElapsed(active && !failed ? event.created_at : undefined);
@@ -8069,7 +8750,8 @@ index 0000000..b584b15
 +        ? "Reading model…"
 +        : "Model unavailable");
 +  const reviewer = event.data?.role === "reviewer";
-+  const role = reviewer ? "Reviewer" : event.data?.role === "researcher" ? "Researcher" : "Builder";
++  const role = reviewer ? "Reviewer" : event.data?.role === "researcher" ? "Researcher"
++    : event.data?.role === "repair" ? "Repair" : event.data?.role === "helper" ? "Helper" : "Builder";
 +  const RoleIcon = reviewer ? ScanEyeIcon : CodeXmlIcon;
 +  const status = failed
 +    ? "Failed"
@@ -8132,6 +8814,26 @@ index 0000000..b584b15
 +          <span className="min-w-0 grow break-words">{modelLabel}</span>
 +          {total !== null && <span className="shrink-0">{total.toLocaleString()} tokens</span>}
 +        </div>
++        {usageText && (
++          <p title="Cumulative usage across worker requests. Cached input is part of input.">{usageText}</p>
++        )}
++        {!!activity?.subagents_started && usageText && <p>Usage covers the primary Codex thread</p>}
++        {observedChildren > 0 && childUsageText && (
++          <p>Observed usage for {observedChildren} of {activity?.subagents_started ?? observedChildren} subagents · {childUsageText}</p>
++        )}
++        {sampleText && <p>{sampleText}</p>}
++        {event.data?.context_resumed === true && <p>Resumed Codex context</p>}
++        {gatewayRequests !== undefined && usageReports < gatewayRequests && (
++          <p>Token usage reported for {usageReports} of {gatewayRequests} model requests</p>
++        )}
++        {activeTool && <p>{activeTool}</p>}
++        {activity?.tool_calls !== undefined && (
++          <p>Commands {activity.commands ?? 0} · Patches {activity.patches ?? 0} · Subagents started {activity.subagents_started ?? 0}
++            {isTokenCount(activity.subagents_completed) ? ` · Completed ${activity.subagents_completed}` : ""}</p>
++        )}
++        {!!event.data?.skills?.length && (
++          <p>Instructions selected · {event.data.skills.map(({ name }) => name).join(", ")}</p>
++        )}
 +        {contextText && (
 +          <div className="grid gap-1">
 +            <div className="flex flex-wrap justify-between gap-x-2 gap-y-0.5">
@@ -8167,8 +8869,14 @@ index 0000000..b584b15
 +export function FactoryWorkers({ run }: { run: FactoryRun }) {
 +  const sessions = new Map<string, RunEvent>();
 +  for (const event of run.events ?? []) {
-+    const path = event.kind === "session" ? nativeSessionPath(event.data?.url) : null;
-+    if (path) sessions.set(path, event);
++    const path = nativeSessionPath(event.data?.url);
++    if (!path) continue;
++    if (event.kind === "session" || event.kind === "helper_session") {
++      sessions.set(path, event);
++    } else if (event.kind === "worker_context_resumed" && event.data?.context_resumed === true) {
++      const session = sessions.get(path);
++      if (session) sessions.set(path, { ...session, data: { ...session.data, context_resumed: true } });
++    }
 +  }
 +  if (!sessions.size) return null;
 +  const entries = [...sessions].reverse();
@@ -8195,15 +8903,66 @@ index 0000000..b584b15
 +  );
 +}
 diff --git a/web/src/projectHome/ProjectKanbanBoard.tsx b/web/src/projectHome/ProjectKanbanBoard.tsx
-index 5c9cabb..3ee8b6d 100644
+index 5c9cabb..c775175 100644
 --- a/web/src/projectHome/ProjectKanbanBoard.tsx
 +++ b/web/src/projectHome/ProjectKanbanBoard.tsx
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,5 @@
++import { FactorySendoffNavigation } from "@/components/factory/FactorySendoffNavigation";
 +import { CHAT_MODE_LABEL } from "@/shell/ChatModePicker";
  // A project's sessions as cards in the sidebar's Status columns. Columns follow
  // live status; dragging a card between Unread and Done marks it read or unread.
- 
-@@ -746,6 +747,12 @@ export function KanbanCardBody({
+
+@@ -256,6 +258,7 @@ export function ProjectKanbanBoard({
+       projectName={projectName}
+       column={column}
+       cards={visibleCards.get(column)!}
++      searchQuery={searchQuery}
+       emptyLabel={searchQuery.trim() ? "No matching sessions" : "No sessions"}
+       dropAllowed={dragged !== null && kanbanDropAction(dragged, column) !== null}
+       suppressClick={() => Date.now() - dragEndedAt.current < DRAG_CLICK_SUPPRESS_MS}
+@@ -362,6 +365,7 @@ function KanbanColumn({
+   projectName,
+   column,
+   cards,
++  searchQuery,
+   emptyLabel,
+   dropAllowed,
+   suppressClick,
+@@ -375,6 +379,7 @@ function KanbanColumn({
+   projectName: string;
+   column: StatusBucket;
+   cards: KanbanCard[];
++  searchQuery: string;
+   emptyLabel: string;
+   /** Whether the card being dragged can drop here. */
+   dropAllowed: boolean;
+@@ -437,6 +442,15 @@ function KanbanColumn({
+               selected={card.conversation.id === selectedSessionId}
+               onCloseQuickView={onCloseQuickView}
+             />
++            {!!card.sendoffs?.length && (
++              <div className="mx-2 mt-1 min-w-0">
++                <FactorySendoffNavigation
++                  sendoffs={card.sendoffs}
++                  activeWorkerId={selectedSessionId}
++                  searchQuery={searchQuery}
++                />
++              </div>
++            )}
+           </li>
+         ))}
+         {cards.length === 0 && (
+@@ -674,7 +688,8 @@ export function KanbanCardBody({
+     getSessionState(conversation),
+     showsUnreadFor(conversation, isUnseen(conversation)),
+   );
+-  const nestedCount = members.length - 1;
++  const workerCount = card.sendoffs?.reduce((total, sendoff) => total + sendoff.workers.length, 0) ?? 0;
++  const nestedCount = members.length - workerCount - 1;
+   const responsePreview = useLastResponsePreview(conversation);
+   const show = useOptionalSidebarShow();
+   const hostsById = useContext(HostsByIdContext);
+@@ -746,6 +761,12 @@ export function KanbanCardBody({
          <span className="min-w-0 flex-1 truncate font-medium">
            {conversationDisplayLabel(conversation)}
          </span>
@@ -8217,14 +8976,14 @@ index 5c9cabb..3ee8b6d 100644
            <span
              className={cn(
 diff --git a/web/src/lib/messageQueue.ts b/web/src/lib/messageQueue.ts
-index b7169e8..72e72d5 100644
+index b7169e8..68d0df7 100644
 --- a/web/src/lib/messageQueue.ts
 +++ b/web/src/lib/messageQueue.ts
 @@ -1,10 +1,18 @@
  import type { SessionStatus } from "@/lib/types";
  import type { QueuedMessage } from "@/store/chatStore";
 
-+export type OrbitComposerMode = "plan" | "control";
++export type OrbitComposerMode = "plan" | "control" | "mayhem";
 +
 +export interface OrbitComposerContext {
 +  mode: OrbitComposerMode;
@@ -8862,10 +9621,10 @@ index 30b3c2e..541aee2 100644
 +    assert observed.model_override == "requested-model"
 diff --git a/web/src/components/factory/FactoryChatRuns.test.tsx b/web/src/components/factory/FactoryChatRuns.test.tsx
 new file mode 100644
-index 0000000..2b44a9a
+index 0000000..8ad67ff
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.test.tsx
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,264 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 +import type { ReactNode } from "react";
@@ -8876,6 +9635,7 @@ index 0000000..2b44a9a
 +import { useChatStore } from "@/store/chatStore";
 +
 +import { FactoryChatRun, FactoryReviewLink } from "./FactoryChatRuns";
++import { projectAllowsPublication } from "./factoryChatApi";
 +import type { ChatProject, FactoryChatState, FactoryRun } from "./factoryChatApi";
 +
 +const mocks = vi.hoisted(() => ({
@@ -8907,6 +9667,15 @@ index 0000000..2b44a9a
 +  workspaceRoot: null,
 +  workspaceHome: null,
 +};
++
++it("allows exact publication after Mayhem exit only while admitted work can finish", () => {
++  const complete = snapshot(runFor()).projects[0];
++  expect(projectAllowsPublication({ ...complete, status: "complete" })).toBe(false);
++  expect(projectAllowsPublication({ ...complete, status: "complete", mayhem_draining: true })).toBe(true);
++  expect(projectAllowsPublication({
++    ...complete, status: "complete", mayhem_draining: true, time_window_expired: true,
++  })).toBe(false);
++});
 +
 +function runFor(state: "draft" | "merged" = "draft"): FactoryRun {
 +  return {
@@ -9562,10 +10331,10 @@ index 06f7aa4..5c5c831 100644
 +    if harness == "openai-agents":
 +        assert json.loads(calls[1].content)["output"] == output
 diff --git a/tests/test_sessions_native_messages.py b/tests/test_sessions_native_messages.py
-index 3f23522..2f82e98 100644
+index 3f23522..8a70aab 100644
 --- a/tests/test_sessions_native_messages.py
 +++ b/tests/test_sessions_native_messages.py
-@@ -82,6 +82,39 @@ def test_kiro_native_session_uses_kiro_harness_for_web_messages() -> None:
+@@ -82,6 +82,40 @@ def test_kiro_native_session_uses_kiro_harness_for_web_messages() -> None:
      }
 
 
@@ -9579,6 +10348,7 @@ index 3f23522..2f82e98 100644
 +            "check this",
 +            '"project_id":"bbbbbbbbbbbb"',
 +        ),
++        ({"factory_orbit_mode": "mayhem"}, "Build an order service", "ask once for Start Mayhem"),
 +        ({"factory_orbit_mode": "plan"}, "/model", None),
 +        ({"factory_orbit_mode": "control"}, "!ls", None),
 +    ],
@@ -9808,10 +10578,10 @@ index 396b3a9..ea6a18f 100644
        if (conv?.inferenceConfigured) return "configured";
 diff --git a/web/src/components/factory/OrbitCockpit.tsx b/web/src/components/factory/OrbitCockpit.tsx
 new file mode 100644
-index 0000000..9339395
+index 0000000..a2d0010
 --- /dev/null
 +++ b/web/src/components/factory/OrbitCockpit.tsx
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,511 @@
 +import {
 +  ArrowLeftIcon,
 +  ArrowRightIcon,
@@ -10146,10 +10916,12 @@ index 0000000..9339395
 +
 +export function OrbitDraftList({
 +  drafts,
++  mayhem = false,
 +  onOpen,
 +  onNew,
 +}: {
 +  drafts: ChatProject[];
++  mayhem?: boolean;
 +  onOpen: (id: string) => void;
 +  onNew: () => void;
 +}) {
@@ -10199,7 +10971,7 @@ index 0000000..9339395
 +        <div className="rounded-lg border border-border bg-muted/35 p-4">
 +          <h3 className="text-sm font-medium">No drafts yet</h3>
 +          <p className="mt-1 text-sm text-muted-foreground">
-+            Ask your agent to draft a Send off in Plan mode.
++            {mayhem ? "Describe your project to agree on Mayhem milestones." : "Ask your agent to draft a Send off in Plan mode."}
 +          </p>
 +        </div>
 +      )}
@@ -10279,6 +11051,14 @@ index 0000000..9339395
 +      <header className="space-y-2">
 +        <h3 className="break-words text-xl font-medium leading-tight">{project.title}</h3>
 +        {output && <p className="text-xs text-muted-foreground">{output}</p>}
++        {project.mode === "mayhem" && project.chat_snapshot && (
++          <div className="space-y-1 break-words text-sm text-muted-foreground">
++            <p>{project.chat_snapshot.label} · Base {project.chat_snapshot.base_branch}</p>
++            <p>Revision {project.revision} · Non-stacked PRs</p>
++            <p>{project.policy_snapshot?.merge === "auto" ? "Merge automatically after required checks" :
++              project.policy_snapshot?.merge === "ask" ? "Ask before merging" : "Merge manually in GitHub"}</p>
++          </div>
++        )}
 +        <ProseMarkdown key={`${project.id}:${project.revision}`} className="min-w-0 break-words text-sm leading-6 text-foreground">
 +          {project.goal}
 +        </ProseMarkdown>
@@ -10315,10 +11095,10 @@ index 0000000..9339395
 +}
 diff --git a/web/src/components/factory/FactoryClaims.tsx b/web/src/components/factory/FactoryClaims.tsx
 new file mode 100644
-index 0000000..1df5169
+index 0000000..e698154
 --- /dev/null
 +++ b/web/src/components/factory/FactoryClaims.tsx
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,208 @@
 +import { ArrowUpRightIcon, FolderIcon } from "lucide-react";
 +import {
 +  Select,
@@ -10331,14 +11111,14 @@ index 0000000..1df5169
 +
 +export type ClaimProject = { id: string; title: string };
 +
-+export type PathClaim = {
-+  id: string;
++type ClaimOwner = { id: string; title: string; href?: string };
++
++export type PathClaim = ClaimOwner & {
 +  project: ClaimProject;
-+  title: string;
-+  href?: string;
 +  paths: string[];
 +  status: "Editing" | "Handed back" | "Waiting" | "Cleanup pending";
 +  narrowed?: boolean;
++  blockers?: ClaimOwner[];
 +};
 +
 +export type ClaimRelease = {
@@ -10356,27 +11136,37 @@ index 0000000..1df5169
 +  return "/extensions/jomak.factory-board/home?" + params;
 +}
 +
-+const rowGrid = "grid gap-x-4 gap-y-2 px-4 @min-[36rem]:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)_8rem]";
++const rowGrid = "grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2 px-4 @min-[38rem]:grid-cols-[minmax(0,1fr)_minmax(0,1.65fr)_8.5rem]";
 +const statusTone: Record<PathClaim["status"], string> = {
-+  Editing: "bg-emerald-600 dark:bg-emerald-400",
-+  "Handed back": "bg-amber-600 dark:bg-amber-400",
-+  Waiting: "border border-current text-muted-foreground",
-+  "Cleanup pending": "bg-amber-600 dark:bg-amber-400",
++  Editing: "text-emerald-700 dark:text-emerald-400",
++  "Handed back": "text-foreground",
++  Waiting: "text-amber-800 dark:text-amber-400",
++  "Cleanup pending": "text-amber-800 dark:text-amber-400",
 +};
 +
-+function ClaimPaths({ paths }: { paths: string[] }) {
++function ClaimPaths({ paths, label }: { paths: string[]; label: string }) {
 +  return (
-+    <ul aria-label="Paths" className="flex min-w-0 flex-wrap gap-x-2 gap-y-1">
-+      {paths.map((path) => (
-+        <li key={path} className="min-w-0">
-+          <code className="block max-w-full rounded bg-muted/65 px-1.5 py-0.5 text-xs leading-4 [overflow-wrap:anywhere]">
-+            {path === "." ? "Whole repository" : path}
-+          </code>
-+        </li>
-+      ))}
++    <ul aria-label={label} className="min-w-0 space-y-1">
++      {paths.map((path) => {
++        const filename = path.lastIndexOf("/") + 1;
++        return (
++          <li key={path}>
++            {path === "." ? (
++              <span className="text-sm text-foreground">Whole repository</span>
++            ) : (
++              <code className="text-xs leading-5 [overflow-wrap:anywhere]">
++                <span className="text-muted-foreground">{path.slice(0, filename)}</span>
++                {path.slice(filename)}
++              </code>
++            )}
++          </li>
++        );
++      })}
 +    </ul>
 +  );
 +}
++
++const claimLink = "rounded-sm [overflow-wrap:anywhere] hover:underline focus-visible:outline-2 focus-visible:outline-ring";
 +
 +export function FactoryClaims({ claims, releases, project, onProjectChange }: {
 +  claims: PathClaim[];
@@ -10398,23 +11188,18 @@ index 0000000..1df5169
 +    .filter((group) => !project || group.project.id === project.id)
 +    .sort((a, b) => a.project.title.localeCompare(b.project.title));
 +  const activity = releases.filter((release) => !project || release.project.id === project.id);
-+  const waiting = visible.flatMap((group) => group.claims).filter((claim) => claim.status === "Waiting").length;
-+  const held = visible.reduce((count, group) => count + group.claims.length, 0) - waiting;
++  const visibleClaims = visible.flatMap((group) => group.claims);
++  const waiting = visibleClaims.filter((claim) => claim.status === "Waiting").length;
++  const held = visibleClaims.length - waiting;
 +
 +  return (
-+    <section aria-label="Edit claims" className="@container space-y-6">
-+      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
-+        <div className="space-y-1">
-+          <h2 className="text-2xl font-medium">Edit claims</h2>
-+          <p className="text-sm leading-5 text-muted-foreground">See which paths runs hold and what is waiting for access</p>
-+        </div>
-+        <p className="inline-flex items-center gap-2 text-xs text-muted-foreground">
-+          <span className="size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" aria-hidden="true" />
-+          Updates every 5s
-+        </p>
++    <section aria-label="Edit claims" className="@container space-y-5">
++      <header>
++        <h2 className="text-lg font-semibold">Edit claims</h2>
++        <p className="mt-1 text-sm text-muted-foreground">Path reservations for builders and manual takeovers.</p>
 +      </header>
 +
-+      <div className="flex min-h-9 flex-wrap items-center justify-between gap-3">
++      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
 +        <Select value={project?.id ?? "all"} onValueChange={(value) => onProjectChange(value === "all" ? undefined : value)}>
 +          <SelectTrigger aria-label="Filter claims by project" className="h-9 w-[min(100%,14rem)]">
 +            <SelectValue />
@@ -10426,39 +11211,56 @@ index 0000000..1df5169
 +            ))}
 +          </SelectContent>
 +        </Select>
-+        <p className="text-sm tabular-nums text-muted-foreground" role="status">
-+          <span className="font-medium text-foreground">{held}</span> held
-+          {" · "}
-+          <span className="font-medium text-foreground">{waiting}</span> waiting
++        <p className="flex gap-2 text-sm tabular-nums text-muted-foreground" role="status">
++          <span><strong className="font-semibold text-foreground">{held}</strong> held</span>
++          <span aria-hidden="true">{" · "}</span>
++          <span className={waiting ? statusTone.Waiting : undefined}>
++            <strong className="font-semibold">{waiting}</strong> waiting
++          </span>
 +        </p>
 +      </div>
 +
 +      <div className="space-y-4">
 +        {visible.map((group) => (
-+          <section key={group.project.id} aria-label={group.project.title} className="rounded-xl border border-border bg-card/30">
-+            <h3 className="flex items-center gap-2 border-b border-border bg-muted/25 px-4 py-3 text-sm font-medium">
++          <section key={group.project.id} aria-label={group.project.title} className="overflow-hidden rounded-lg border border-border">
++            <h3 className="flex items-center gap-2 border-b border-border bg-muted/40 px-4 py-3 text-sm font-semibold">
 +              <FolderIcon size={16} strokeWidth={1.5} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-+              {group.project.title}
++              <span className="min-w-0 [overflow-wrap:anywhere]">{group.project.title}</span>
 +            </h3>
-+            <div aria-hidden="true" className={rowGrid + " hidden border-b border-border py-2 text-xs text-muted-foreground @min-[36rem]:grid"}>
++            <div aria-hidden="true" className={rowGrid + " hidden border-b border-border py-2 text-xs text-muted-foreground @min-[38rem]:grid"}>
 +              <span>Task</span><span>Paths</span><span>Status</span>
 +            </div>
 +            <ul className="divide-y divide-border">
 +              {group.claims.map((claim) => (
 +                <li key={claim.id} className={rowGrid + " items-start py-3 text-sm"}>
-+                  {claim.href ? (
-+                    <Link to={claim.href} className="group inline-flex min-w-0 items-baseline gap-1.5 rounded-sm font-medium hover:underline focus-visible:outline-2 focus-visible:outline-ring">
-+                      <span className="min-w-0 [overflow-wrap:anywhere]">{claim.title}</span>
-+                      <ArrowUpRightIcon size={14} strokeWidth={1.5} className="shrink-0 self-center text-muted-foreground" aria-hidden="true" />
-+                    </Link>
-+                  ) : <span className="font-medium">{claim.title}</span>}
-+                  <ClaimPaths paths={claim.paths} />
-+                  <div className="space-y-0.5">
-+                    <span className="inline-flex items-center gap-2">
-+                      <span className={"size-2 shrink-0 rounded-full " + statusTone[claim.status]} aria-hidden="true" />
++                  <div className="min-w-0 font-medium [overflow-wrap:anywhere]">
++                    {claim.href ? (
++                      <Link to={claim.href} className={claimLink}>
++                        {claim.title}
++                        <ArrowUpRightIcon size={13} strokeWidth={1.5} className="ml-1 inline-block align-text-bottom text-muted-foreground" aria-hidden="true" />
++                      </Link>
++                    ) : claim.title}
++                  </div>
++                  <div className="text-right @min-[38rem]:col-start-3 @min-[38rem]:row-start-1 @min-[38rem]:text-left">
++                    <span className={"inline-flex items-center gap-1.5 text-xs font-medium " + statusTone[claim.status]}>
++                      <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
 +                      {claim.status}
 +                    </span>
-+                    {claim.narrowed && <p className="pl-4 text-xs text-muted-foreground">Scope narrowed</p>}
++                    {claim.narrowed && <p className="mt-1 text-xs text-muted-foreground">Scope narrowed</p>}
++                  </div>
++                  <div className="col-span-2 min-w-0 space-y-1.5 @min-[38rem]:col-span-1 @min-[38rem]:col-start-2 @min-[38rem]:row-start-1">
++                    {!!claim.blockers?.length && (
++                      <p className="text-xs leading-5 text-muted-foreground">
++                        Blocked by{" "}
++                        {claim.blockers.map((blocker, index) => (
++                          <span className="text-foreground [overflow-wrap:anywhere]" key={blocker.id}>
++                            {index > 0 && ", "}
++                            {blocker.href ? <Link to={blocker.href} className={claimLink + " underline decoration-border underline-offset-2"}>{blocker.title}</Link> : blocker.title}
++                          </span>
++                        ))}
++                      </p>
++                    )}
++                    <ClaimPaths paths={claim.paths} label={claim.status === "Waiting" ? "Requested paths" : "Held paths"} />
 +                  </div>
 +                </li>
 +              ))}
@@ -10466,30 +11268,37 @@ index 0000000..1df5169
 +          </section>
 +        ))}
 +        {visible.length === 0 && (
-+          <p className="rounded-xl border border-border px-4 py-8 text-sm text-muted-foreground">
-+            {project ? "No paths held or waiting in this project" : "No paths held or waiting"}
-+          </p>
++          <div className="rounded-lg border border-border px-4 py-6">
++            <p className="text-sm font-medium">{project ? "No paths held or waiting in this project" : "No paths held or waiting"}</p>
++            <p className="mt-1 text-sm text-muted-foreground">Reservations appear here when a builder requests paths.</p>
++          </div>
 +        )}
 +      </div>
 +
 +      {activity.length > 0 && (
-+        <details className="border-t border-border pt-4">
-+          <summary className="w-fit cursor-pointer rounded-sm text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring">
++        <details className="border-t border-border pt-3">
++          <summary className="w-fit cursor-pointer rounded-sm py-1 text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring">
 +            Recent releases <span className="ml-1 tabular-nums text-muted-foreground">{activity.length}</span>
 +          </summary>
 +          <ol className="mt-2 divide-y divide-border">
 +            {activity.map((release) => (
-+              <li key={release.id} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-3 text-sm">
++              <li key={release.id} className="grid gap-2 py-3 text-sm @min-[38rem]:grid-cols-[minmax(0,1fr)_auto]">
 +                <div className="min-w-0">
-+                  <Link to={release.href} className="font-medium hover:underline">{release.title}</Link>
-+                  <p className="text-xs text-muted-foreground">{release.project.title}</p>
++                  <Link to={release.href} className={claimLink + " font-medium"}>{release.title}</Link>
++                  <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{release.project.title}</p>
 +                </div>
 +                <time className="text-xs tabular-nums text-muted-foreground" dateTime={release.at}>
-+                  {new Date(release.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
++                  {new Date(release.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
 +                </time>
-+                <p className="w-full text-sm text-muted-foreground">
-+                  {release.kept.length ? "Released unused paths · Kept " + release.kept.join(", ") : "Released editing access"}
++                <p className="text-sm text-muted-foreground @min-[38rem]:col-span-2">
++                  {release.kept.length ? "Released unused paths" : "Released editing access"}
 +                </p>
++                {release.kept.length > 0 && (
++                  <div className="@min-[38rem]:col-span-2">
++                    <p className="text-xs text-muted-foreground">Kept paths</p>
++                    <ClaimPaths paths={release.kept} label="Kept paths" />
++                  </div>
++                )}
 +              </li>
 +            ))}
 +          </ol>
@@ -11718,10 +12527,10 @@ index 825a291..02e3c72 100644
              if result.get("status") == "busy":
                  busy_id = result.get("login_id")
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 2542946..105dfbc 100644
+index eed97d9..4bee1fe 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -1656,6 +1656,7 @@ def register_core_routes(
+@@ -1664,6 +1664,7 @@ def register_core_routes(
                  ),
                  # The session had no runner bound, so nothing is superseded.
                  superseded_runner_ids=(),
@@ -11729,6 +12538,19 @@ index 2542946..105dfbc 100644
              )
          )
          launch_timeout_s = resolve_launch_timeout_s()
+@@ -4370,6 +4371,12 @@ def register_core_routes(
+                     code=ErrorCode.FORBIDDEN,
+                 )
+         if body.labels:
++            from omnigent.tools.factory_orbit import ORBIT_LABEL
++
++            if ORBIT_LABEL in body.labels:
++                raise OmnigentError(
++                    "Choose the chat mode when starting a new chat.", code=ErrorCode.INVALID_INPUT
++                )
+             _reject_server_reserved_label_seed(body.labels)
+             # Advisor-owned cost_control.* labels are written only by the
+             # session's bound runner; gate them on runner proof BEFORE any
 diff --git a/tests/server/integration/test_hosts_install_harness.py b/tests/server/integration/test_hosts_install_harness.py
 index 5be9dc1..5f5ccbd 100644
 --- a/tests/server/integration/test_hosts_install_harness.py
@@ -14214,3 +15036,759 @@ index 38e0dd5..7933413 100644
    "getPolicySkill", "registerPolicySkill", "intake", "getRun", "runAction", "getDraft", "replay", "proposal",
  ]);
  const HTTPS_PR = /^https:\/\/github\.com\/[a-z\d_.-]+\/[a-z\d_.-]+\/pull\/[1-9]\d*$/i;
+diff --git a/web/src/components/factory/FactorySendoffNavigation.tsx b/web/src/components/factory/FactorySendoffNavigation.tsx
+new file mode 100644
+index 0000000..1fe506b
+--- /dev/null
++++ b/web/src/components/factory/FactorySendoffNavigation.tsx
+@@ -0,0 +1,115 @@
++import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
++import { useEffect, useId, useState, type MouseEvent, type ReactNode } from "react";
++
++import { Link } from "@/lib/routing";
++import { cn } from "@/lib/utils";
++import { conversationDisplayLabel } from "@/shell/sidebarNav";
++import { nativeSessionPath } from "./factoryChatApi";
++import type { FactorySendoffChats } from "./factorySendoffChats";
++
++function Disclosure({
++  title,
++  reveal,
++  children,
++}: {
++  title: string;
++  reveal: boolean;
++  children: ReactNode;
++}) {
++  const id = useId();
++  const [open, setOpen] = useState(reveal);
++  useEffect(() => {
++    if (reveal) setOpen(true);
++  }, [reveal]);
++  const Icon = open ? ChevronDownIcon : ChevronRightIcon;
++  return (
++    <>
++      <button
++        type="button"
++        aria-expanded={open}
++        aria-controls={id}
++        onClick={() => setOpen((previous) => !previous)}
++        className="mobile-touch-target flex min-h-8 w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left text-ui text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
++      >
++        <Icon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
++        <span className="truncate" title={title}>
++          {title}
++        </span>
++      </button>
++      <div id={id} hidden={!open} className="ml-3 min-w-0 border-l border-border pl-1">
++        {open && children}
++      </div>
++    </>
++  );
++}
++
++export function FactorySendoffNavigation({
++  sendoffs,
++  activeWorkerId,
++  searchQuery = "",
++  onLinkClick,
++}: {
++  sendoffs: readonly FactorySendoffChats[];
++  activeWorkerId: string | null;
++  searchQuery?: string;
++  onLinkClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
++}) {
++  const matches = (sendoff: FactorySendoffChats) =>
++    sendoff.workers.some((worker) => worker.id === activeWorkerId) || !!searchQuery.trim();
++  return (
++    <Disclosure title="Sendoffs" reveal={sendoffs.some(matches)}>
++      <ul aria-label="Sendoffs" className="min-w-0">
++        {sendoffs.map((sendoff) => {
++          const sourcePath = nativeSessionPath(sendoff.sourceId);
++          return (
++            <li key={`${sendoff.sourceId}:${sendoff.id ?? "legacy"}`}>
++              <Disclosure title={sendoff.title} reveal={matches(sendoff)}>
++                {sourcePath && sendoff.id && (
++                  <Link
++                    to={`${sourcePath}?project=${sendoff.id}`}
++                    onClick={onLinkClick}
++                    className="mobile-touch-target flex min-h-8 items-center rounded-md px-2 text-ui text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
++                    aria-label={`Open Sendoff ${sendoff.title}`}
++                  >
++                    Open Sendoff
++                  </Link>
++                )}
++                <ul aria-label={`${sendoff.title} worker chats`}>
++                  {sendoff.workers.map((worker) => {
++                    const to = nativeSessionPath(worker.id);
++                    const active = worker.id === activeWorkerId;
++                    const label = conversationDisplayLabel(worker);
++                    return (
++                      to && (
++                        <li key={worker.id}>
++                          <Link
++                            to={to}
++                            onClick={onLinkClick}
++                            aria-current={active ? "page" : undefined}
++                            title={label}
++                            className={cn(
++                              "mobile-touch-target flex min-h-8 min-w-0 items-center gap-1.5 rounded-md px-2 text-ui text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
++                              active && "bg-muted font-medium",
++                            )}
++                          >
++                            <span className="min-w-0 flex-1 truncate">{label}</span>
++                            {worker.status === "running" && (
++                              <span className="text-xs text-muted-foreground">Working</span>
++                            )}
++                            {worker.status === "failed" && (
++                              <span className="text-xs text-destructive">Failed</span>
++                            )}
++                          </Link>
++                        </li>
++                      )
++                    );
++                  })}
++                </ul>
++              </Disclosure>
++            </li>
++          );
++        })}
++      </ul>
++    </Disclosure>
++  );
++}
+diff --git a/web/src/components/factory/factorySendoffChats.ts b/web/src/components/factory/factorySendoffChats.ts
+new file mode 100644
+index 0000000..e64c00d
+--- /dev/null
++++ b/web/src/components/factory/factorySendoffChats.ts
+@@ -0,0 +1,65 @@
++import type { Conversation } from "@/hooks/useConversations";
++import { isOwnerLevel } from "@/lib/permissionsApi";
++
++const WORKER_ROLES = new Set(["builder", "reviewer", "researcher", "repair", "helper"]);
++const SENDOFF_ID = /^[0-9a-f]{12}$/;
++
++export interface FactorySendoffChats {
++  sourceId: string;
++  id: string | null;
++  title: string;
++  workers: Conversation[];
++}
++
++export function factoryWorkerSource(row: Conversation): string | undefined {
++  const { factory_source_chat: source, factory_worker_role: role } = row.labels ?? {};
++  if (!source || !role || !WORKER_ROLES.has(role) || source === row.id) return undefined;
++  return /^(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})$/.test(source) ? source : undefined;
++}
++
++export function groupFactorySendoffChats(rows: readonly Conversation[]) {
++  if (!rows.some(factoryWorkerSource)) {
++    return { topLevel: rows, bySource: new Map<string, FactorySendoffChats[]>() };
++  }
++  const rowsById = new Map(rows.map((row) => [row.id, row]));
++  const bySource = new Map<string, Map<string | null, FactorySendoffChats>>();
++  const grouped = new Set<string>();
++
++  for (const worker of rows) {
++    if (grouped.has(worker.id)) continue;
++    const sourceId = factoryWorkerSource(worker);
++    const source = sourceId && rowsById.get(sourceId);
++    if (
++      !source ||
++      source.provisional ||
++      factoryWorkerSource(source) ||
++      !!source.archived !== !!worker.archived
++    ) {
++      continue;
++    }
++    const sameOwner =
++      source.owner && worker.owner
++        ? source.owner === worker.owner
++        : isOwnerLevel(source.permission_level) && isOwnerLevel(worker.permission_level);
++    if (!sameOwner) continue;
++
++    const candidate = worker.labels.factory_sendoff_id;
++    const id = SENDOFF_ID.test(candidate ?? "") ? candidate : null;
++    const sendoffs = bySource.get(source.id) ?? new Map<string | null, FactorySendoffChats>();
++    const sendoff = sendoffs.get(id) ?? {
++      sourceId: source.id,
++      id,
++      title: id ? worker.labels.factory_sendoff_title?.trim() || "Sendoff" : "Earlier Sendoffs",
++      workers: [],
++    };
++    sendoff.workers.push(worker);
++    sendoffs.set(id, sendoff);
++    bySource.set(source.id, sendoffs);
++    grouped.add(worker.id);
++  }
++
++  return {
++    topLevel: rows.filter((row) => !grouped.has(row.id)),
++    bySource: new Map([...bySource].map(([id, sendoffs]) => [id, [...sendoffs.values()]])),
++  };
++}
+diff --git a/web/src/projectHome/projectKanban.test.ts b/web/src/projectHome/projectKanban.test.ts
+index 864ca3c..5ed3103 100644
+--- a/web/src/projectHome/projectKanban.test.ts
++++ b/web/src/projectHome/projectKanban.test.ts
+@@ -47,6 +47,48 @@ describe("project kanban", () => {
+     expect(ids("Done")).toEqual([["done_a"], ["done_b"]]);
+   });
+
++  it("keeps distinct Sendoffs under the same source with their worker activity and search", () => {
++    const source = { ...row("conv_control", 1), owner: "owner" };
++    const worker = (id: string, sendoffId?: string, fields?: Partial<Conversation>) => ({
++      ...row(id, 2),
++      title: id,
++      owner: "owner",
++      labels: {
++        factory_source_chat: source.id,
++        factory_worker_role: "builder",
++        ...(sendoffId && {
++          factory_sendoff_id: sendoffId,
++          factory_sendoff_title: "Acceptance pass",
++        }),
++      },
++      ...fields,
++    });
++    const first = worker("Build one", "a".repeat(12), { status: "running" });
++    const review = worker("Review one", "a".repeat(12));
++    const second = worker("Build two", "b".repeat(12));
++    const legacy = worker("Earlier review");
++    const foreign = worker("Other owner's worker", "a".repeat(12), { owner: "other" });
++    const columns = kanbanColumns([first, review, legacy, second, source, foreign], (entry) =>
++      entry.status === "running" ? "Working" : "Done",
++    );
++    const [card] = columns.get("Working")!;
++    expect(card.conversation).toBe(source);
++    expect(card.sendoffs).toEqual([
++      {
++        sourceId: source.id,
++        id: "a".repeat(12),
++        title: "Acceptance pass",
++        workers: [first, review],
++      },
++      { sourceId: source.id, id: null, title: "Earlier Sendoffs", workers: [legacy] },
++      { sourceId: source.id, id: "b".repeat(12), title: "Acceptance pass", workers: [second] },
++    ]);
++    expect(columns.get("Done")!.map((entry) => entry.conversation)).toEqual([foreign]);
++    expect(filterKanbanCards([card], "acceptance")).toEqual([card]);
++    expect(filterKanbanCards([card], "review one")).toEqual([card]);
++    expect(filterKanbanCards([card], foreign.title!)).toEqual([]);
++  });
++
+   it("drops a nested failure older than the family's latest activity", () => {
+     const member = (id: string, fields: Partial<Conversation>) =>
+       ({
+diff --git a/web/src/projectHome/projectKanban.ts b/web/src/projectHome/projectKanban.ts
+index 26c9523..2f64704 100644
+--- a/web/src/projectHome/projectKanban.ts
++++ b/web/src/projectHome/projectKanban.ts
+@@ -1,3 +1,7 @@
++import {
++  groupFactorySendoffChats,
++  type FactorySendoffChats,
++} from "@/components/factory/factorySendoffChats";
+ import type { Conversation } from "@/hooks/useConversations";
+ import { canFlagUnread } from "@/lib/sessionMute";
+ import { sessionFamilyGroups } from "@/lib/sessionFamilies";
+@@ -18,6 +22,7 @@ export interface KanbanCard {
+   column: StatusBucket;
+   /** Nested members that put the card in Needs attention when its head doesn't need it. */
+   attentionMembers: Conversation[];
++  sendoffs?: FactorySendoffChats[];
+ }
+
+ /**
+@@ -70,17 +75,21 @@ export function kanbanColumns(
+   columnOf: (row: Conversation) => StatusBucket,
+ ): Map<StatusBucket, KanbanCard[]> {
+   const columns = new Map<StatusBucket, KanbanCard[]>(KANBAN_COLUMNS.map((column) => [column, []]));
+-  const families = sessionFamilyGroups(rows);
++  const { topLevel, bySource } = groupFactorySendoffChats(rows);
++  const families = sessionFamilyGroups(topLevel);
+   const placed = new Set<string>();
+-  for (const row of rows) {
++  for (const row of topLevel) {
+     if (placed.has(row.id)) continue;
+     const members = row.family ? families.get(row.family.id)! : [row];
+     for (const member of members) placed.add(member.id);
+     const [head, ...nested] = members;
++    const sendoffs = members.flatMap((member) => bySource.get(member.id) ?? []);
++    const workers = sendoffs.flatMap((sendoff) => sendoff.workers);
++    const cardMembers = [...members, ...workers];
+     const headColumn = columnOf(head);
+-    const counted = nested.flatMap((member) => {
++    const counted = [...nested, ...workers].flatMap((member) => {
+       const bucket = columnOf(member);
+-      return bucket === "Needs attention" && isStaleNestedFailure(member, members)
++      return bucket === "Needs attention" && isStaleNestedFailure(member, cardMembers)
+         ? []
+         : [{ member, bucket }];
+     });
+@@ -95,7 +104,13 @@ export function kanbanColumns(
+       headColumn === "Needs attention"
+         ? []
+         : counted.filter(({ bucket }) => bucket === "Needs attention").map(({ member }) => member);
+-    columns.get(column)!.push({ conversation: head, members, column, attentionMembers });
++    columns.get(column)!.push({
++      conversation: head,
++      members: cardMembers,
++      column,
++      attentionMembers,
++      ...(sendoffs.length ? { sendoffs } : {}),
++    });
+   }
+   return columns;
+ }
+@@ -112,7 +127,12 @@ export function nestedAttentionLabel(card: KanbanCard): string | null {
+
+ /** Cards with any session matching the search, by the sidebar search's title-or-id rule. */
+ export function filterKanbanCards(cards: readonly KanbanCard[], searchQuery: string): KanbanCard[] {
+-  return cards.filter((card) => filterConversations(card.members, searchQuery).length > 0);
++  const query = searchQuery.trim().toLowerCase();
++  return cards.filter(
++    (card) =>
++      filterConversations(card.members, searchQuery).length > 0 ||
++      card.sendoffs?.some((sendoff) => sendoff.title.toLowerCase().includes(query)),
++  );
+ }
+
+ /** How recently a session must have been created to count as a new arrival. */
+diff --git a/web/src/shell/Sidebar.tsx b/web/src/shell/Sidebar.tsx
+index 022e695..2544eb8 100644
+--- a/web/src/shell/Sidebar.tsx
++++ b/web/src/shell/Sidebar.tsx
+@@ -1,3 +1,8 @@
++import { FactorySendoffNavigation } from "@/components/factory/FactorySendoffNavigation";
++import {
++  factoryWorkerSource,
++  groupFactorySendoffChats,
++} from "@/components/factory/factorySendoffChats";
+ import {
+   useNestedSessionDrafts,
+   withNestedSessionDrafts,
+@@ -2125,13 +2130,19 @@ function ProjectFolder({
+   // Each expansion, archive switch or re-sort restarts the page count and auto-load
+   // budget; when paginated, the open session is never left hidden.
+   const listScope = JSON.stringify([expanded, archived, sortBy]);
++  const activeRow = conversations.find((row) => row.id === activeConversationId);
++  const activeFactorySource = activeRow && factoryWorkerSource(activeRow);
+   const display = useSidebarDisplayPagination(
+     conversations,
+     listScope,
+     pageSize,
+     query.hasNextPage,
+     query.fetchNextPage,
+-    expanded ? conversations.findIndex((c) => c.id === activeConversationId) : -1,
++    expanded
++      ? conversations.findLastIndex(
++          (row) => row.id === activeConversationId || row.id === activeFactorySource,
++        )
++      : -1,
+   );
+   const visibleCount = display.rows.length;
+   // The project-scoped composer lists a ghost row at the top of the folder, as a
+@@ -2178,7 +2189,7 @@ function ProjectFolder({
+   // summarizes only the rows it hides.
+   const heldRows = expanded
+     ? []
+-    : heldFolderRows(conversations, activeConversationId, collapsedFamilies);
++    : heldSidebarProjectRows(conversations, activeConversationId, collapsedFamilies);
+   const heldIds = new Set(orderSessionFamilies(heldRows, collapsedFamilies).map((row) => row.id));
+   const isHidden = (_row: unknown, index: number) => !heldIds.has(conversations[index].id);
+   const marker = projectMarkerState(
+@@ -2711,6 +2722,18 @@ function ConversationList({
+     !pagedConversations.some((c) => c.id === activeRootSessionId) &&
+     !pinnedConversations.some((c) => c.id === activeRootSessionId);
+   const openSessionRow = useOpenSessionRow(openSessionMissing ? activeRootSessionId : null);
++  const openWorker =
++    openSessionRow ??
++    pagedConversations.find((row) => row.id === resolvedActiveId) ??
++    pinnedConversations.find((row) => row.id === resolvedActiveId);
++  const openFactorySourceId = openWorker ? factoryWorkerSource(openWorker) : undefined;
++  const openFactorySource = useOpenSessionRow(
++    openFactorySourceId &&
++      !pagedConversations.some((row) => row.id === openFactorySourceId) &&
++      !pinnedConversations.some((row) => row.id === openFactorySourceId)
++      ? openFactorySourceId
++      : null,
++  );
+   const missingDraftRows = [
+     ...new Set(
+       nestedDrafts.flatMap((draft) => [
+@@ -2750,6 +2773,7 @@ function ConversationList({
+       ...pagedConversations,
+       ...pinnedConversations,
+       ...(openSessionRow ? [openSessionRow] : []),
++      ...(openFactorySource ? [openFactorySource] : []),
+     ]);
+     return dedupeConversationsById([
+       ...listRows.map((row) =>
+@@ -2759,7 +2783,7 @@ function ConversationList({
+       ),
+       ...draftRows,
+     ]);
+-  }, [pagedConversations, pinnedConversations, openSessionRow, draftRows]);
++  }, [pagedConversations, pinnedConversations, openSessionRow, openFactorySource, draftRows]);
+   const unavailableDraftRows = useMemo(
+     () =>
+       new Set([
+@@ -3707,7 +3731,7 @@ function ConversationList({
+     (group: { name: string; conversations: Conversation[] }) => {
+       if (expandedProjects.includes(group.name)) return folderVisibleRows(group);
+       const rows = folderConversations.get(group.name)?.conversations ?? group.conversations;
+-      return heldFolderRows(rows, displayedActiveId, collapsedFamilies);
++      return heldSidebarProjectRows(rows, displayedActiveId, collapsedFamilies);
+     },
+     [
+       expandedProjects,
+@@ -3724,12 +3748,17 @@ function ConversationList({
+     const visible = (title: string, list: readonly Conversation[]) =>
+       effectiveCollapsedSections.includes(title)
+         ? []
+-        : orderSessionFamilies(list, collapsedFamilies);
++        : orderSessionFamilies(groupFactorySendoffChats(list).topLevel, collapsedFamilies);
+     // A project's chats are navigable only while the "Projects" group is expanded,
+     // down to the folder's "Show more" (or its held row while collapsed).
+     const projectsCollapsed = effectiveCollapsedSections.includes("Projects");
+     const projectVisible = (group: (typeof sections.projectGroups)[number]) =>
+-      projectsCollapsed ? [] : orderSessionFamilies(folderListedRows(group), collapsedFamilies);
++      projectsCollapsed
++        ? []
++        : orderSessionFamilies(
++            groupFactorySendoffChats(folderListedRows(group)).topLevel,
++            collapsedFamilies,
++          );
+     // `sections` is already scoped to the active tab, so the same Pinned /
+     // Projects / Sessions walk covers every tab (Projects is empty on Shared).
+     return [
+@@ -4613,6 +4642,23 @@ function UngroupDropZone({ nest }: { nest: boolean }) {
+   );
+ }
+
++function heldSidebarProjectRows(
++  rows: Conversation[],
++  activeId: string | null | undefined,
++  collapsedFamilies: ReadonlySet<string>,
++): Conversation[] {
++  const active = rows.find((row) => row.id === activeId);
++  const sourceId = active && factoryWorkerSource(active);
++  if (sourceId) {
++    const sendoffs = groupFactorySendoffChats(rows).bySource.get(sourceId);
++    if (sendoffs?.some((sendoff) => sendoff.workers.some((worker) => worker.id === activeId))) {
++      const source = rows.find((row) => row.id === sourceId)!;
++      return [source, ...sendoffs.flatMap((sendoff) => sendoff.workers)];
++    }
++  }
++  return heldFolderRows(rows, activeId, collapsedFamilies);
++}
++
+ /** Surface the most actionable state across a collapsed project's loaded rows. */
+ function projectMarkerState(
+   conversations: Conversation[],
+@@ -5418,7 +5464,12 @@ function ConversationSection({
+       : null;
+   // An untitled section is always open — there's no header to collapse it.
+   const isCollapsed = title != null && collapsed;
+-  const rows = isCollapsed ? (heldConversations ?? []) : conversations;
++  const sectionRows = isCollapsed ? (heldConversations ?? []) : conversations;
++  const { topLevel, bySource } = useMemo(
++    () => groupFactorySendoffChats(sectionRows),
++    [sectionRows],
++  );
++  const rows = selectionMode ? sectionRows : topLevel;
+   const families = sessionFamilyGroups(rows);
+   const familyRepresentative = (row: Conversation) =>
+     row.family ? families.get(row.family.id)?.[0] : undefined;
+@@ -5567,36 +5618,46 @@ function ConversationSection({
+             // Indent project chats a step under the project-folder name above.
+             <ul ref={listRef} className={cn("flex flex-col gap-px", indentRows && "pl-6")}>
+               {visibleFamilyRows.map((conv) => (
+-                <ConversationRow
+-                  key={nestedSessionSidebarKey(conv.id)}
+-                  conversation={conv}
+-                  familyIndented={isNestedFamilyRow(conv)}
+-                  familyNestedCount={familyNestedCount(conv)}
+-                  familyParentTitle={familyParentTitle(conv)}
+-                  familyParentId={familyParentId(conv)}
+-                  familyExpanded={familyExpandedState(conv)}
+-                  onToggleFamily={() => onToggleFamily(conv.family!.id)}
+-                  isActive={
+-                    conv.id === activeConversationId ||
+-                    conv.nested_draft_source_id === activeDraftSourceId ||
+-                    conv.project_draft_name !== undefined
+-                  }
+-                  inActiveGrid={gridMembers.has(conv.id)}
+-                  gridSelected={conv.id === grids?.selectedSessionId}
+-                  gridsEnabled={grids?.enabled ?? false}
+-                  isPinned={isSessionPinned(conv, new Set(pinnedConversationIds))}
+-                  shortcutSlot={sessionShortcutSlots?.get(conv.id)}
+-                  onClick={onRowClick}
+-                  onTogglePinned={onTogglePinned}
+-                  selectionMode={selectionMode}
+-                  isSelected={selectedIds.has(conv.id)}
+-                  onToggleSelected={onToggleSelected}
+-                  onProjectAssigned={onProjectAssigned}
+-                  reorderGroup={isNestedFamilyRow(conv) ? undefined : reorderGroup}
+-                  previousId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) - 1])}
+-                  nextId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) + 1])}
+-                  reorderIndex={reorderGroup ? reorderRows.indexOf(conv) : undefined}
+-                />
++                <Fragment key={nestedSessionSidebarKey(conv.id)}>
++                  <ConversationRow
++                    conversation={conv}
++                    familyIndented={isNestedFamilyRow(conv)}
++                    familyNestedCount={familyNestedCount(conv)}
++                    familyParentTitle={familyParentTitle(conv)}
++                    familyParentId={familyParentId(conv)}
++                    familyExpanded={familyExpandedState(conv)}
++                    onToggleFamily={() => onToggleFamily(conv.family!.id)}
++                    isActive={
++                      conv.id === activeConversationId ||
++                      conv.nested_draft_source_id === activeDraftSourceId ||
++                      conv.project_draft_name !== undefined
++                    }
++                    inActiveGrid={gridMembers.has(conv.id)}
++                    gridSelected={conv.id === grids?.selectedSessionId}
++                    gridsEnabled={grids?.enabled ?? false}
++                    isPinned={isSessionPinned(conv, new Set(pinnedConversationIds))}
++                    shortcutSlot={sessionShortcutSlots?.get(conv.id)}
++                    onClick={onRowClick}
++                    onTogglePinned={onTogglePinned}
++                    selectionMode={selectionMode}
++                    isSelected={selectedIds.has(conv.id)}
++                    onToggleSelected={onToggleSelected}
++                    onProjectAssigned={onProjectAssigned}
++                    reorderGroup={isNestedFamilyRow(conv) ? undefined : reorderGroup}
++                    previousId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) - 1])}
++                    nextId={reorderNeighbour(reorderRows[reorderRows.indexOf(conv) + 1])}
++                    reorderIndex={reorderGroup ? reorderRows.indexOf(conv) : undefined}
++                  />
++                  {!selectionMode && bySource.has(conv.id) && (
++                    <li className={cn("ml-6 min-w-0", isNestedFamilyRow(conv) && "ml-12")}>
++                      <FactorySendoffNavigation
++                        sendoffs={bySource.get(conv.id)!}
++                        activeWorkerId={activeConversationId}
++                        onLinkClick={onRowClick}
++                      />
++                    </li>
++                  )}
++                </Fragment>
+               ))}
+             </ul>
+           )}
+diff --git a/omnigent/server/routes/sessions/routes_events.py b/omnigent/server/routes/sessions/routes_events.py
+index 299b93e..5e78c74 100644
+--- a/omnigent/server/routes/sessions/routes_events.py
++++ b/omnigent/server/routes/sessions/routes_events.py
+@@ -1684,16 +1684,17 @@ def register_events_routes(
+                 forwarding_source_id = source.id
+             body = orchestration_message(source.id, body.data.get("message"), context=context)
+         native_shell_authorized = False
+-        if (
+-            body.type == "message"
+-            and shell_command_from_input(body.data.get("content")) is not None
+-            and native_harness == "codex-native"
+-        ):
+-            # Direct native shell bypasses tool policies, like the environment shell route.
+-            await _require_access_and_level(
+-                user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+-            )
+-            native_shell_authorized = True
++        if body.type == "message" and shell_command_from_input(body.data.get("content")) is not None:
++            from omnigent.tools.factory_orbit import ORBIT_TOOL_DENIAL, orbit_mode
++
++            if orbit_mode(conv.labels, conv.parent_conversation_id):
++                raise OmnigentError(ORBIT_TOOL_DENIAL, code=ErrorCode.FORBIDDEN)
++            if native_harness == "codex-native":
++                # Direct native shell bypasses tool policies, like the environment shell route.
++                await _require_access_and_level(
++                    user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
++                )
++                native_shell_authorized = True
+         if body.type == "message" and _is_native_terminal_session(conv):
+             _logger.info(
+                 "Native input received before runner initialization",
+diff --git a/omnigent/server/routes/sessions/routes_hooks.py b/omnigent/server/routes/sessions/routes_hooks.py
+index 673dde8..b164a42 100644
+--- a/omnigent/server/routes/sessions/routes_hooks.py
++++ b/omnigent/server/routes/sessions/routes_hooks.py
+@@ -960,6 +960,15 @@ def register_hooks_routes(
+                 f"Session {session_id!r} not found.",
+                 code=ErrorCode.NOT_FOUND,
+             )
++        from omnigent.tools.factory_orbit import ORBIT_TOOL_DENIAL, orbit_mode
++
++        is_orbit = orbit_mode(conv.labels, conv.parent_conversation_id)
++        if is_orbit and phase == Phase.TOOL_CALL:
++            # The Factory tool runs through MCP, which checks the Orbit allowlist separately.
++            return Response(
++                content=json.dumps({"result": "POLICY_ACTION_DENY", "reason": ORBIT_TOOL_DENIAL}),
++                media_type="application/json",
++            )
+         # Dedup the native request-phase gate. A native session's
+         # ``UserPromptSubmit`` hook posts ``PHASE_REQUEST`` here for *every*
+         # prompt, but a web-UI prompt was already gated server-side by
+@@ -1021,7 +1030,7 @@ def register_hooks_routes(
+         ):
+             return Response(
+                 content=json.dumps(
+-                    _no_policy_allow_body(
++                    {"result": "POLICY_ACTION_ALLOW"} if is_orbit else _no_policy_allow_body(
+                         _caps, session_id, policy_store, conv.root_conversation_id
+                     )
+                 ),
+diff --git a/tests/server/integration/test_factory_orbit_boundary.py b/tests/server/integration/test_factory_orbit_boundary.py
+new file mode 100644
+index 0000000..ec3e3df
+--- /dev/null
++++ b/tests/server/integration/test_factory_orbit_boundary.py
+@@ -0,0 +1,117 @@
++"""Orbit drafts stay available while native and relayed worker tools are denied."""
++
++import json
++from unittest.mock import AsyncMock
++
++import httpx
++import pytest
++
++from omnigent.runner.tool_dispatch import execute_tool
++from omnigent.server.routes import sessions
++from omnigent.tools.factory_orbit import ORBIT_LABEL, ORBIT_TOOL, ORBIT_TOOL_DENIAL
++from tests.server.helpers import create_test_agent
++
++pytestmark = pytest.mark.asyncio
++
++
++async def test_orbit_tool_boundary(auth_client, monkeypatch):
++    owner = "orbit-owner@example.com"
++    headers = {"X-Forwarded-Email": owner}
++    agent = await create_test_agent(auth_client, user=owner)
++
++    async def create_chat(labels):
++        response = await auth_client.post(
++            "/v1/sessions", headers=headers, json={"agent_id": agent["id"], "labels": labels}
++        )
++        assert response.status_code == 201, response.text
++        return f"/v1/sessions/{response.json()['id']}"
++
++    orbit = await create_chat({ORBIT_LABEL: "orbit"})
++    worker = await create_chat({"factory_worker_role": "builder"})
++    ready = "run ready for review"
++
++    def runner_call(request):
++        assert request.url.path == f"{orbit}/mcp/execute"
++        params = json.loads(request.content)["params"]
++        assert params["name"] == ORBIT_TOOL and params["arguments"] == {"view": "control"}
++        return httpx.Response(200, json={"result": {"output": ready}})
++
++    def tool_call(name):
++        return {
++            "jsonrpc": "2.0",
++            "id": 1,
++            "method": "tools/call",
++            "params": {"name": name, "arguments": {"view": "control"}},
++        }
++
++    for tool_name in ("Bash", "spawn_agent", "write"):
++        call = {"event": {"type": "PHASE_TOOL_CALL", "data": {"name": tool_name, "arguments": {}}}}
++        denied = await auth_client.post(f"{orbit}/policies/evaluate", headers=headers, json=call)
++        assert denied.json() == {"result": "POLICY_ACTION_DENY", "reason": ORBIT_TOOL_DENIAL}
++        allowed = await auth_client.post(f"{worker}/policies/evaluate", headers=headers, json=call)
++        assert allowed.json()["result"] == "POLICY_ACTION_ALLOW", allowed.text
++
++    refused_change = await auth_client.patch(
++        orbit, headers=headers, json={"labels": {ORBIT_LABEL: "chat"}}
++    )
++    assert refused_change.status_code == 400, refused_change.text
++    denied_shell = await auth_client.post(
++        f"{orbit}/events",
++        headers=headers,
++        json={
++            "type": "message",
++            "data": {
++                "role": "user",
++                "content": [
++                    {"type": "input_text", "text": "!echo should-not-run"},
++                ],
++            },
++        },
++    )
++    assert denied_shell.status_code == 403, denied_shell.text
++
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(runner_call), base_url="http://runner.test"
++    ) as runner:
++        monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner))
++        for tool_name in ("sys_os_write", "sys_session_create", "files__delete"):
++            response = await auth_client.post(
++                f"{orbit}/mcp", headers=headers, json=tool_call(tool_name)
++            )
++            assert response.json()["error"]["message"] == ORBIT_TOOL_DENIAL, response.text
++        response = await auth_client.post(
++            f"{orbit}/mcp", headers=headers, json=tool_call(ORBIT_TOOL)
++        )
++        assert response.json()["result"]["content"][0]["text"] == ready, response.text
++
++
++async def test_orbit_request_runner_does_not_dispatch_unadvertised_tool():
++    transport = httpx.MockTransport(
++        lambda request: pytest.fail(f"Unexpected request to {request.url}")
++    )
++    async with httpx.AsyncClient(transport=transport, base_url="http://runner.test") as runner:
++        result = await execute_tool(
++            tool_name="sys_os_write",
++            arguments='{"path":"fixture.txt","content":"changed"}',
++            server_client=runner,
++            factory_orbit_planning=True,
++        )
++    assert json.loads(result) == {"error": ORBIT_TOOL_DENIAL}
++
++
++async def test_orbit_codex_launch_drops_writable_session_options(monkeypatch):
++    from omnigent.runner.native.orchestration import _codex_native_launch_config
++    from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
++
++    monkeypatch.setenv("RUNNER_SERVER_URL", "http://runner.test")
++    snapshot = {
++        "labels": {ORBIT_LABEL: "orbit", CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"},
++        "terminal_launch_args": ["--dangerously-bypass-approvals-and-sandbox"],
++        "workspace": "/tmp/factory-orbit",
++    }
++    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=snapshot))
++    async with httpx.AsyncClient(transport=transport, base_url="http://runner.test") as runner:
++        config = await _codex_native_launch_config(session_id="conv_orbit", server_client=runner)
++    assert config.factory_orbit_planning
++    assert not config.bypass_sandbox
++    assert config.terminal_launch_args == ["--sandbox", "read-only", "--ask-for-approval", "never"]
+diff --git a/web/src/extensions/ExtensionPrimaryNavigation.tsx b/web/src/extensions/ExtensionPrimaryNavigation.tsx
+index 3125a0c..7016430 100644
+--- a/web/src/extensions/ExtensionPrimaryNavigation.tsx
++++ b/web/src/extensions/ExtensionPrimaryNavigation.tsx
+@@ -35,7 +35,14 @@ export function ExtensionPrimaryNavigation({
+         left.navigation.id.localeCompare(right.navigation.id),
+     );
+
++  const board = entries.find(({ extension, navigation }) =>
++    extension.id === "jomak.factory-board" && extension.distribution === "omnigent-factory-board" &&
++    navigation.id === "jomak.factory-board.primary-nav" &&
++    extension.pages.some(({ id }) => id === navigation.page),
++  );
++
+   return entries.map(({ extension, navigation }) => {
++    if (board && navigation.id === "jomak.factory.primary-nav") return null;
+     const page = extension.pages.find((item) => item.id === navigation.page);
+     if (!page) return null;
+     return (
+@@ -44,7 +51,8 @@ export function ExtensionPrimaryNavigation({
+         to={`/extensions/${extension.id}/${page.route}`}
+         label={navigation.label}
+         icon={ICONS[navigation.icon ?? ""] ?? PuzzleIcon}
+-        active={activePageId === page.id}
++        active={activePageId === page.id ||
++          (board?.navigation === navigation && activePageId === "jomak.factory.home")}
+         onClick={onNavigate}
+         componentId={`sidebar.extension.${navigation.id}`}
+         testId={`extension-nav-${navigation.id}`}

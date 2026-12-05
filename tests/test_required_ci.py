@@ -5,6 +5,7 @@ import threading
 import time
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -159,7 +160,12 @@ class RequiredCILifecycleTests(TestCase):
         live = FactoryLive.__new__(FactoryLive)
         live.repository, live.base_branch, live.remote = self.forge.repository, "main", str(bare)
         live.github, live.omnigent, live.protected, live.config = self.forge, None, [".github"], {}
-        live.required_ci_checks, live.verify_checks, live.verifier_image = [RULE], [{"name": "local", "command": ["test"]}], "fixture"
+        live.required_ci_checks, live.verifier_image = [RULE], "fixture"
+        live.verify_checks = [{
+            "name": "local",
+            "command": [sys.executable, "-I", "-c", "import runpy; assert runpy.run_path('orders.py')['total'](None) == 0"],
+            "base_failure_contains": "TypeError",
+        }]
         live.prepare = lambda: self.base
         self.build_prompts = []
 
@@ -175,11 +181,13 @@ class RequiredCILifecycleTests(TestCase):
             write_fixture_evidence(work, prompt)
             return {}
 
-        def verify(work, task, cancel):
-            command = [sys.executable, "-I", "-c", "import runpy; assert runpy.run_path('orders.py')['total'](None) == 0"]
-            code, output = execute(command, cwd=work, interrupted=cancel)
-            return [{"name": "local", "command": command, "code": code, "output": output,
-                     "expected_base_failure": "TypeError"}]
+        def verify(work, task, cancel, *, check_names=None):
+            receipts = []
+            for check in live.verifier_checks_for(task, check_names):
+                code, output = execute(check["command"], cwd=work, interrupted=cancel)
+                receipts.append({"name": check["name"], "command": check["command"], "code": code, "output": output,
+                                 "expected_base_failure": check.get("base_failure_contains")})
+            return receipts
 
         live.build = build
         live.verify = verify
@@ -219,6 +227,499 @@ class RequiredCILifecycleTests(TestCase):
 
     def fail_ci(self):
         self.forge.report = lambda commit: [check_run(commit, conclusion="failure")]
+
+    def use_demo_checks(self):
+        self.live.verify_checks = [
+            {"name": name, "command": [sys.executable, "-c", command], "task_keys": [key]}
+            for key, checks in demo.CHECKS.items() for name, command in checks
+        ]
+
+    def test_mayhem_exit_during_live_review_fences_repairs_and_merges(self):
+        password = "mayhem-fixture-password"
+        with patch.dict("os.environ", {"FACTORY_PASSWORD": password, "FACTORY_USER": "factory"}):
+            app = make_app(config={}, worker=False)
+        app.state.service = self.controller
+        client = TestClient(app)
+        client.auth = ("factory", password)
+        self.addCleanup(client.close)
+        self.controller.save_policy("global", 0, {"publish": "auto", "merge": "auto"})
+        for verdict in ("challenge", "accept"):
+            with self.subTest(verdict=verdict):
+                source = f"conv_mayhem_{verdict}"
+                chat = ChatFactory(self.controller, source)
+                path = f"/api/factory-chat/{source}"
+                self.assertEqual(client.post(path, json={"action": "orbit_mode", "mode": "mayhem"}).status_code, 200)
+                staged = chat.stage({"title": "Order milestones", "goal": "Verify orders and then tags",
+                                     "mode": "mayhem", "tasks": [demo.TASKS[0], demo.TASKS[2]]})
+                pid = staged["id"]
+
+                def runs():
+                    return [task["run"] for task in chat.state()["projects"][0]["tasks"]]
+
+                self.assertEqual(runs(), [None, None])
+                self.assertFalse(self.controller.step())
+                with self.assertRaises(Conflict):
+                    chat.action("send", pid, staged["revision"])
+                start = {"action": "start_mayhem", "project_id": pid, "revision": staged["revision"]}
+                with patch.object(self.live, "base_branch", "other"):
+                    self.assertEqual(client.post(path, json=start).status_code, 409)
+                self.assertEqual(client.post(path, json=start).status_code, 200)
+                for _ in range(3):
+                    self.assertTrue(self.controller.step())
+                root, child = runs()
+                self.assertEqual((root["state"], child["state"]), ("review", "queued"))
+                entered, released = threading.Event(), threading.Event()
+
+                def review(work, task, prompt, cancel, **kwargs):
+                    entered.set()
+                    if not released.wait(10):
+                        raise AssertionError("Mayhem exit did not return during review")
+                    self.assertFalse(cancel())
+                    return {"verdict": verdict, "finding": "Reviewer fixture"}
+
+                builds = len(self.build_prompts)
+                with patch.object(self.live, "critique", side_effect=review), ThreadPoolExecutor(1) as pool:
+                    active = pool.submit(self.controller.step)
+                    try:
+                        self.assertTrue(entered.wait(10))
+                        response = client.post(path, json={"action": "orbit_mode", "mode": "control"})
+                        self.assertEqual(response.status_code, 200)
+                        self.assertFalse(response.json()["mayhem_enabled"])
+                        self.assertEqual(runs()[1]["state"], "cancelled")
+                        self.controller.set_mayhem(source, True)
+                        with self.assertRaises(Conflict):
+                            chat.action("start_mayhem", pid, staged["revision"])
+                    finally:
+                        released.set()
+                    self.assertTrue(active.result(timeout=10))
+
+                if verdict == "accept":
+                    self.assertTrue(self.controller.step())
+                    root, child = runs()
+                    self.assertEqual(root["state"], "awaiting_ci")
+                    self.controller.merge_or_sync(root["id"], "sync", active_only=True)
+                    root, child = runs()
+                    self.assertEqual((root["state"], root["pr"]["ci"]), ("draft", "passed"))
+                    self.assertEqual(root["pr"]["commit"], root["candidate_sha"])
+                    with self.controller.connect() as db:
+                        row = self.controller.row(db, "runs", root["id"])
+                        self.assertEqual(self.controller.accepted_verification(db, row)["candidate_sha"],
+                                         root["candidate_sha"])
+                    with self.assertRaises(Conflict):
+                        self.controller.merge_with_policy(root["id"], automatic=True)
+                else:
+                    self.assertEqual(runs()[0]["state"], "needs_you")
+                    self.assertEqual(runs()[0]["round"], root["round"])
+                self.assertEqual(runs()[1]["state"], "cancelled")
+                self.assertFalse(self.controller.step())
+                self.assertEqual(len(self.build_prompts), builds)
+
+    def test_admitted_mayhem_builder_can_finish_after_exit(self):
+        source = "conv_mayhem_builder"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order totals", "goal": "Verify empty orders",
+                             "mode": "mayhem", "tasks": demo.TASKS[:1]})
+        chat.action("start_mayhem", staged["id"], staged["revision"])
+        self.assertTrue(self.controller.step())
+        entered, released = threading.Event(), threading.Event()
+        build = self.live.build
+
+        def held_build(work, task, prompt, cancel, **kwargs):
+            entered.set()
+            if not released.wait(10):
+                raise AssertionError("Mayhem exit blocked the active builder")
+            self.assertFalse(cancel())
+            return build(work, task, prompt, cancel, **kwargs)
+
+        with patch.object(self.live, "build", side_effect=held_build), ThreadPoolExecutor(1) as pool:
+            active = pool.submit(self.controller.step)
+            try:
+                self.assertTrue(entered.wait(10))
+                self.controller.set_mayhem(source, False)
+            finally:
+                released.set()
+            self.assertTrue(active.result(timeout=10))
+        for _ in range(3):
+            self.assertTrue(self.controller.step())
+        run = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(run["state"], "awaiting_ci")
+        self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        run = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual((run["state"], run["pr"]["ci"], run["pr"]["commit"]),
+                         ("draft", "passed", run["candidate_sha"]))
+        self.assertFalse(self.controller.step())
+
+    def test_pooled_mayhem_exit_drains_only_the_admitted_milestone(self):
+        self.live.parallel_builds = self.live.parallel_verification = True
+        self.live.parallel_workers = 2
+        controller = Controller(self.controller.root, live=self.live)
+        self.addCleanup(controller.telemetry.close)
+        self.addCleanup(controller.close_verification)
+        controller.chat_fixture_model = True
+        controller.prepare_verification_storage()
+        source = "conv_pooled_mayhem"
+        controller.set_mayhem(source, True)
+        chat = ChatFactory(controller, source)
+        staged = chat.stage({"title": "Order milestones", "goal": "Verify orders and then tags",
+                             "mode": "mayhem", "tasks": [demo.TASKS[0], demo.TASKS[2]]})
+        chat.action("start_mayhem", staged["id"], staged["revision"])
+        self.assertIs(chat.state()["projects"][0]["mayhem_draining"], False)
+        self.assertTrue(controller.step())
+        entered, released = threading.Event(), threading.Event()
+        build = self.live.build
+
+        def held_build(work, task, prompt, cancel, **kwargs):
+            entered.set()
+            self.assertTrue(released.wait(5))
+            self.assertFalse(cancel())
+            return build(work, task, prompt, cancel, **kwargs)
+
+        def runs():
+            project = next(project for project in chat.state()["projects"] if project["id"] == staged["id"])
+            return [task["run"] for task in project["tasks"]]
+
+        with patch.object(self.live, "build", side_effect=held_build):
+            self.assertTrue(controller.step())
+            try:
+                self.assertTrue(entered.wait(5))
+                controller.set_mayhem(source, False)
+                self.assertEqual([run["state"] for run in runs()], ["build", "cancelled"])
+                follow_up = chat.stage({"title": "Other orders", "goal": "Verify more orders",
+                                        "mode": "pr", "tasks": demo.TASKS[:1]})
+                chat.action("queue", follow_up["id"], follow_up["revision"])
+                self.assertFalse(controller.promote_queued(None))
+                self.assertEqual(chat.project(follow_up["id"])["status"], "queued")
+            finally:
+                released.set()
+            timeout = time.monotonic() + 8
+            while time.monotonic() < timeout:
+                controller.step()
+                parent, child = runs()
+                if parent["state"] == "awaiting_ci":
+                    break
+                time.sleep(0.02)
+        self.assertEqual((parent["state"], child["state"]), ("awaiting_ci", "cancelled"))
+        self.assertTrue(controller.promote_queued(None))
+        self.assertEqual(chat.project(follow_up["id"])["status"], "active")
+        self.assertEqual(parent["pr"]["commit"], parent["candidate_sha"])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_mayhem_exit_revokes_an_automatic_merge_in_github_preflight(self):
+        self.controller.save_policy("global", 0, {"publish": "auto", "merge": "auto"})
+        source = "conv_mayhem_merge"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order totals", "goal": "Verify empty orders",
+                             "mode": "mayhem", "tasks": demo.TASKS[:1]})
+        chat.action("start_mayhem", staged["id"], staged["revision"])
+        for _ in range(5):
+            self.assertTrue(self.controller.step())
+        run = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(run["state"], "awaiting_ci")
+        with self.assertRaisesRegex(Conflict, "passing GitHub checks|verified draft"):
+            self.controller.merge_with_policy(run["id"], automatic=True)
+        chat.action("sync", staged["id"], run_id=run["id"])
+        self.assertEqual(chat.state()["projects"][0]["tasks"][0]["run"]["pr"]["ci"], "passed")
+
+        forge_request = self.forge.request
+
+        def request(method, url, token, data=None):
+            if url == self.forge.repo_api + "/branches/main/protection":
+                return {"enforce_admins": {"enabled": True}, "required_status_checks": {
+                    "strict": True, "checks": [{"context": RULE["name"], "app_id": RULE["app_id"]}],
+                }}
+            if url == self.forge.repo_api:
+                return {"allow_squash_merge": True}
+            if method == "GET" and url == self.forge.repo_api + "/pulls/1":
+                return {**forge_request(method, url, token, data), "node_id": "fixture-pr"}
+            self.assertEqual(method, "GET", "Mayhem must exit before the next merge write")
+            return forge_request(method, url, token, data)
+
+        self.forge.after_read = lambda: self.controller.set_mayhem(source, False)
+        with patch.object(self.forge, "request", side_effect=request):
+            with self.assertRaisesRegex(Conflict, "no longer active"):
+                self.controller.merge_with_policy(run["id"], automatic=True)
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertTrue(self.forge.pull["draft"])
+        self.assertEqual(chat.state()["projects"][0]["tasks"][0]["run"]["state"], "draft")
+
+    def test_mayhem_mode_change_waits_only_for_its_own_merge(self):
+        self.controller.set_mayhem("first", True)
+        with ThreadPoolExecutor(2) as pool:
+            with self.controller.mayhem_merge_lock("first"):
+                started = threading.Event()
+
+                def exit_first():
+                    started.set()
+                    self.controller.set_mayhem("first", False)
+
+                same = pool.submit(exit_first)
+                self.assertTrue(started.wait(3))
+                other = pool.submit(self.controller.set_mayhem, "second", False)
+                self.assertIsNone(other.result(timeout=3))
+                self.assertFalse(same.done())
+            self.assertIsNone(same.result(timeout=3))
+
+    def test_mayhem_exit_allows_exact_publication_or_project_stop(self):
+        self.controller.save_policy("global", 0, {"publish": "ask", "merge": "manual"})
+        for action in ("publish_as_user", "stop"):
+            with self.subTest(action=action):
+                source = f"conv_mayhem_{action}"
+                self.controller.set_mayhem(source, True)
+                chat = ChatFactory(self.controller, source)
+                staged = chat.stage({"title": "Order totals", "goal": "Verify empty orders",
+                                     "mode": "mayhem", "tasks": demo.TASKS[:1]})
+                chat.action("start_mayhem", staged["id"], staged["revision"])
+                for _ in range(4):
+                    self.assertTrue(self.controller.step())
+                self.controller.set_mayhem(source, False)
+                project, = chat.state()["projects"]
+                run = project["tasks"][0]["run"]
+                self.assertEqual(project["status"], "complete")
+                self.assertTrue(project["mayhem_draining"])
+                self.assertEqual(run["state"], "ready_to_publish")
+                self.assertEqual(run["publish_review"]["candidate_sha"], run["candidate_sha"])
+                self.assertFalse(project["can_delete_sendoff"])
+                with self.assertRaisesRegex(Conflict, "Stop the Sendoff"):
+                    chat.action("delete_sendoff", staged["id"], staged["revision"])
+                with self.assertRaises(Conflict):
+                    chat.action("publish_as_user", staged["id"], run_id=run["id"], candidate_sha="a" * 40)
+                with self.assertRaises(KeyError):
+                    ChatFactory(self.controller, "unrelated").action(
+                        "publish_as_user", staged["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
+                if action == "publish_as_user":
+                    chat.action(action, staged["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
+                    self.assertTrue(self.controller.step())
+                    published = chat.state()["projects"][0]["tasks"][0]["run"]
+                    self.assertEqual(published["pr"]["commit"], run["candidate_sha"])
+                else:
+                    chat.action(action, staged["id"])
+                    stopped, = chat.state()["projects"]
+                    self.assertFalse(stopped["mayhem_draining"])
+                    self.assertEqual(stopped["tasks"][0]["run"]["state"], "cancelled")
+                    self.assertTrue(stopped["can_delete_sendoff"])
+                    with self.assertRaises(Conflict):
+                        chat.action("publish_as_user", staged["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
+
+    def test_sendoff_delete_rechecks_a_takeover_requested_during_worker_chat_cleanup(self):
+        source = "conv_mayhem_delete"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order totals", "goal": "Verify empty orders",
+                             "mode": "mayhem", "tasks": demo.TASKS[:1]})
+        chat.action("start_mayhem", staged["id"], staged["revision"])
+        for _ in range(3):
+            self.assertTrue(self.controller.step())
+        self.controller.set_mayhem(source, False)
+        self.live.critique.return_value = {"verdict": "challenge", "finding": "The candidate needs a repair"}
+        self.assertTrue(self.controller.step())
+        project, = chat.state()["projects"]
+        run = project["tasks"][0]["run"]
+        self.assertEqual(run["state"], "needs_you")
+        self.assertTrue(project["can_delete_sendoff"])
+
+        url = "https://native.example/c/conv_builder"
+        self.controller.record_worker_session(run, "session", "Opened worker chat", url=url)
+        cleanup = Mock(side_effect=lambda *_: chat.action("takeover", staged["id"], run_id=run["id"]))
+        self.live.omnigent = SimpleNamespace(delete_sendoff_sessions=cleanup)
+
+        with self.assertRaisesRegex(Conflict, "Stop the Sendoff"):
+            chat.action("delete_sendoff", staged["id"], staged["revision"])
+        cleanup.assert_called_once_with(source, staged["id"], {}, {url})
+        retained, = chat.state()["projects"]
+        self.assertEqual(retained["tasks"][0]["run"]["state"], "stopping")
+
+    def test_expired_mayhem_drain_requires_explicit_renewal_to_finish(self):
+        self.controller.save_policy("global", 0, {"publish": "ask", "merge": "manual"})
+        source = "conv_mayhem_renew"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order milestones", "goal": "Verify orders and then tags",
+                             "mode": "mayhem", "tasks": [demo.TASKS[0], demo.TASKS[2]]})
+        project_id = staged["id"]
+        chat.action("start_mayhem", project_id, staged["revision"])
+        for _ in range(2):
+            self.assertTrue(self.controller.step())
+        self.controller.set_mayhem(source, False)
+
+        def expire():
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET budget_renewed_at=? WHERE id=?", (time.time() - 86401, project_id))
+
+        expire()
+        self.assertTrue(self.controller.step())
+        project, = chat.state()["projects"]
+        parent, child = (task["run"] for task in project["tasks"])
+        self.assertEqual((project["status"], parent["state"], parent["budget_stage"], child["state"]),
+                         ("complete", "needs_you", "verify", "cancelled"))
+        chat.action("renew", project_id, minutes=5, only_if_expired=True)
+        self.assertTrue(project["mayhem_draining"])
+        self.assertTrue(project["time_window_expired"])
+        self.assertEqual(chat.project(project_id)["status"], "complete")
+        for _ in range(2):
+            self.assertTrue(self.controller.step())
+
+        expire()
+        project, = chat.state()["projects"]
+        parent, child = (task["run"] for task in project["tasks"])
+        self.assertEqual((parent["state"], child["state"]), ("ready_to_publish", "cancelled"))
+        approval = {"run_id": parent["id"], "candidate_sha": parent["candidate_sha"]}
+        with self.assertRaisesRegex(Conflict, "Renew the project time window"):
+            chat.action("publish_as_user", project_id, **approval)
+        with self.assertRaises(KeyError):
+            ChatFactory(self.controller, "unrelated").action("renew", project_id, minutes=5)
+        chat.action("renew", project_id, minutes=5, only_if_expired=True)
+        with self.assertRaises(Conflict):
+            chat.action("renew", project_id, minutes=5)
+        chat.action("publish_as_user", project_id, **approval)
+        self.assertTrue(self.controller.step())
+        project, = chat.state()["projects"]
+        parent, child = (task["run"] for task in project["tasks"])
+        self.assertEqual((project["status"], parent["state"], child["state"]),
+                         ("complete", "awaiting_ci", "cancelled"))
+        self.assertEqual(parent["pr"]["commit"], approval["candidate_sha"])
+        expire()
+        with self.assertRaises(Conflict):
+            chat.action("renew", project_id, minutes=5)
+
+    def test_mayhem_account_checkpoint_resumes_only_the_admitted_review_after_exit(self):
+        self.configure_independent_subscriptions(pin_roles=True)
+        source = "conv_mayhem_account"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order milestones", "goal": "Verify orders and then tags",
+                             "mode": "mayhem", "tasks": [demo.TASKS[0], demo.TASKS[2]]})
+        project_id = staged["id"]
+        chat.action("start_mayhem", project_id, staged["revision"])
+        self.advance("review")
+        receipt = self.run_row()
+        self.controller.set_mayhem(source, False)
+        reviewer_bindings = []
+
+        def review(work, task, prompt, cancel, *, account, **options):
+            reviewer_bindings.append((account.route.id, account.model))
+            if len(reviewer_bindings) <= 2:
+                raise AccountPause("quota", account.snapshot)
+            return {"verdict": "accept", "finding": "Checked"}
+
+        def resume(*, route_id=None, cap=None):
+            return chat.action("account_resume", project_id, run_id=receipt["id"],
+                               route_id=route_id, approved_cap_cents=cap)
+
+        with patch.object(self.live, "critique", side_effect=review):
+            self.advance("needs_you")
+            paused = self.run_row()
+            self.assertEqual(paused["candidate_sha"], receipt["candidate_sha"])
+            with self.assertRaises(KeyError):
+                ChatFactory(self.controller, "unrelated").action(
+                    "account_resume", project_id, run_id=receipt["id"], route_id=None, approved_cap_cents=None)
+            with self.assertRaisesRegex(Conflict, "pins its model route and budget"):
+                resume(route_id="codex-backup")
+            with self.assertRaisesRegex(Conflict, "pins its model route and budget"):
+                resume(cap=100)
+            resume()
+            self.assertEqual((chat.project(project_id)["status"], self.run_row()["state"]), ("complete", "review"))
+            self.advance("needs_you")
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET budget_renewed_at=? WHERE id=?", (time.time() - 86401, project_id))
+
+            project, = chat.state()["projects"]
+            parent, child = (task["run"] for task in project["tasks"])
+            self.assertEqual(parent["account_pause"]["action"], "renew_time_window")
+            self.assertTrue(project["mayhem_draining"])
+            self.assertFalse(project["can_delete_sendoff"])
+            with self.assertRaisesRegex(Conflict, "Renew the project time window"):
+                resume()
+            chat.action("renew", project_id, minutes=5, only_if_expired=True)
+            self.assertEqual(self.run_row()["state"], "needs_you")
+            resume()
+            self.advance("awaiting_ci")
+
+        project, = chat.state()["projects"]
+        parent, child = (task["run"] for task in project["tasks"])
+        self.assertEqual(reviewer_bindings, [("codex-primary", "test-reviewer")] * 3)
+        self.assertEqual((project["status"], child["state"], len(self.build_prompts)), ("complete", "cancelled", 1))
+        for key in ("id", "attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(parent[key], receipt[key])
+        self.assertEqual(parent["pr"]["commit"], receipt["candidate_sha"])
+        self.assertTrue(self.forge.pull["draft"])
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_mayhem_exit_cannot_resume_a_build_account_checkpoint(self):
+        self.configure_independent_subscriptions(pin_roles=True)
+        source = "conv_mayhem_build_account"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order totals", "goal": "Verify empty orders",
+                             "mode": "mayhem", "tasks": demo.TASKS[:1]})
+        project_id = staged["id"]
+        chat.action("start_mayhem", project_id, staged["revision"])
+        self.advance("build")
+
+        def build(work, task, prompt, cancel, *, account, **options):
+            raise AccountPause("quota", account.snapshot)
+
+        with patch.object(self.live, "build", side_effect=build):
+            self.advance("needs_you")
+        self.controller.set_mayhem(source, False)
+        project, = chat.state()["projects"]
+        run = project["tasks"][0]["run"]
+        self.assertFalse(project["mayhem_draining"])
+        self.assertEqual((run["account_pause"]["stage"], run["account_pause"]["action"]), ("build", "approve_new_plan"))
+        with self.assertRaisesRegex(Conflict, "no resumable account checkpoint"):
+            chat.action("account_resume", project_id, run_id=run["id"], route_id=None, approved_cap_cents=None)
+        self.assertFalse(self.controller.step())
+
+    def test_github_worker_recovers_an_outstanding_mayhem_merge_after_exit(self):
+        self.controller.save_policy("global", 0, {"publish": "auto", "merge": "auto"})
+        source = "conv_mayhem_lost_receipt"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order totals", "goal": "Verify empty orders",
+                             "mode": "mayhem", "tasks": demo.TASKS[:1]})
+        chat.action("start_mayhem", staged["id"], staged["revision"])
+        for _ in range(5):
+            self.assertTrue(self.controller.step())
+        run = chat.state()["projects"][0]["tasks"][0]["run"]
+        chat.action("sync", staged["id"], run_id=run["id"])
+        self.forge.pull["draft"] = False
+        forge_request = self.forge.request
+        attempts = []
+
+        def request(method, url, token, data=None):
+            if url == self.forge.repo_api + "/branches/main/protection":
+                return {"enforce_admins": {"enabled": True}, "required_status_checks": {
+                    "strict": True, "checks": [{"context": RULE["name"], "app_id": RULE["app_id"]}],
+                }}
+            if url == self.forge.repo_api:
+                return {"allow_squash_merge": True}
+            if method == "PUT":
+                attempts.append(data["sha"])
+                self.forge.pull.update(state="closed", merged=True, merge_commit_sha=data["sha"])
+                raise RuntimeError("Lost merge response after remote success")
+            return forge_request(method, url, token, data)
+
+        with patch.object(self.forge, "request", side_effect=request):
+            with self.assertRaisesRegex(Conflict, "Lost merge response"):
+                self.controller.merge_with_policy(run["id"], automatic=True)
+            self.controller.set_mayhem(source, False)
+            self.assertEqual(chat.state()["projects"][0]["tasks"][0]["run"]["state"], "draft")
+            with ThreadPoolExecutor(1) as pool:
+                worker = pool.submit(self.controller.github_loop)
+                try:
+                    timeout = time.monotonic() + 5
+                    while time.monotonic() < timeout:
+                        observed = chat.state()["projects"][0]["tasks"][0]["run"]
+                        if observed["state"] == "merged":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(observed["state"], "merged")
+                    self.assertEqual(attempts, [run["candidate_sha"]])
+                finally:
+                    self.controller.halt.set()
+                    self.controller.github_wakeup.set()
+                worker.result(timeout=3)
 
     def test_first_draft_proof_refreshes_during_another_projects_build(self):
         self.approve()
@@ -388,6 +889,21 @@ class RequiredCILifecycleTests(TestCase):
     def test_stop_discards_an_inflight_manual_observation(self):
         self.assert_stop_discards_observation(active_only=False)
 
+    def test_refreshing_a_closed_pr_keeps_a_stopped_sendoff_deletable(self):
+        self.approve()
+        chat = ChatFactory(self.controller, "scope")
+        chat.action("stop", self.project_id)
+        self.forge.pull["state"] = "closed"
+        self.sync()
+        project, = chat.state()["projects"]
+        self.assertEqual(project["status"], "complete")
+        self.assertTrue(project["can_delete_sendoff"])
+        self.assertEqual(self.run_row()["state"], "awaiting_ci")
+        self.assertEqual(self.run_row()["pr"]["ci"], "stale")
+        chat.action("delete_sendoff", self.project_id, project["revision"])
+        self.assertEqual(chat.state()["projects"], [])
+        self.assertEqual(self.forge.writes, ["POST"])
+
     def test_stop_preempts_the_launch_boundary_repair_read(self):
         self.approve()
         self.fail_ci()
@@ -515,7 +1031,7 @@ class RequiredCILifecycleTests(TestCase):
         self.configure_independent_subscriptions(pin_roles=True)
         self.controller.accounts.validate_profile_routing(profiles)
         self.addCleanup(self.controller.close_verification)
-        self.live.verify = self.controller.demo_checks
+        self.use_demo_checks()
         self.forge.report = lambda commit: [check_run(commit, status="queued", conclusion=None)]
         entered = {key: threading.Event() for key in choices}
         release_builds = threading.Event()
@@ -619,7 +1135,7 @@ class RequiredCILifecycleTests(TestCase):
         git(self.controller.repo, "checkout", "--detach", self.base)
         self.live.repo_path = self.controller.repo
         self.live.prepare = FactoryLive.prepare.__get__(self.live)
-        self.live.verify = self.controller.demo_checks
+        self.use_demo_checks()
 
         def build(work, task, prompt, *args, **kwargs):
             demo.apply_patch(work, task["key"], 99)
@@ -999,7 +1515,7 @@ class RequiredCILifecycleTests(TestCase):
         events = self.controller.detail(original["id"])["events"]
         self.assertEqual([e["data"]["model"] for e in events if e["kind"] == "account_route"],
                          ["test-builder", "test-reviewer", "test-builder", "test-reviewer"])
-        self.assertEqual(json.loads(self.build_prompts[1])["feedback"], [])
+        self.assertEqual(json.loads(self.build_prompts[1].rsplit("\n\n", 1)[-1])["feedback"], [])
         self.assertNotIn("stale-feedback", self.live.critique.call_args.args[2])
 
     def test_missing_pending_infra_and_neutral_withhold_handback(self):
@@ -1252,6 +1768,68 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual([event["data"]["model"] for event in events if event["kind"] == "account_route"],
                          ["test-builder", "test-reviewer", "test-builder", "test-reviewer"])
         self.assertEqual(sum(event["kind"] == "ci_model_repair" for event in events), 1)
+
+    def test_pooled_busy_ci_repair_uses_checkpoint_only_after_dispatch(self):
+        self.configure_independent_subscriptions(pin_roles=True)
+        chat = ChatFactory(self.controller, "conv_pool_ci_busy")
+        project = chat.stage({"title": "Fix orders", "goal": "Preserve totals", "mode": "pr", "max_rounds": 1,
+                              "tasks": demo.TASKS[:1]})
+        chat.action("send", project["id"], project["revision"])
+        self.advance("awaiting_ci")
+        self.fail_ci()
+        self.sync()
+        original = self.run_row()
+        self.assertEqual(original["state"], "build")
+
+        accounts = self.controller.accounts
+        self.live.parallel_builds = self.live.parallel_verification = True
+        self.live.parallel_workers = 3
+        self.controller.telemetry.close()
+        self.controller = Controller(self.controller.root, self.live)
+        self.addCleanup(self.controller.telemetry.close)
+        self.addCleanup(self.controller.close_verification)
+        self.controller.prepare_verification_storage()
+        self.controller.accounts = accounts
+
+        def run_stage():
+            self.assertTrue(self.controller.step())
+            for stage in self.controller.side_stages.copy().values():
+                stage.future.result(timeout=5)
+
+        busy = AccountPause("account_busy", {"id": "codex-backup"})
+        with patch.object(self.controller, "account_binding", side_effect=busy):
+            run_stage()
+        self.assertEqual(self.run_row()["state"], "build")
+        self.assertTrue(self.run_row()["capacity_wait"])
+        self.assertFalse(any(event["kind"] == "ci_repair_dispatched"
+                             for event in self.controller.detail(original["id"])["events"]))
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET retry_after=0 WHERE id=?", (original["id"],))
+
+        busy = AccountPause("account_busy", {"id": "codex-backup"})
+        with patch.object(self.live, "build", side_effect=busy):
+            run_stage()
+        paused = self.run_row()
+        self.assertEqual((paused["state"], paused["attempt"], paused["round"]),
+                         ("needs_you", original["attempt"], original["round"]))
+        events = self.controller.detail(original["id"])["events"]
+        checkpoint, = [event["data"] for event in events if event["kind"] == "account_pause"]
+        self.assertEqual(checkpoint["workspace_sha"], original["candidate_sha"])
+
+        self.controller.resume_account(original["id"])
+        for _ in range(8):
+            if self.run_row()["state"] == "awaiting_ci":
+                break
+            run_stage()
+        repaired = self.run_row()
+        self.assertEqual((repaired["state"], repaired["attempt"], repaired["round"]),
+                         ("awaiting_ci", original["attempt"], original["round"]))
+        self.assertEqual(repaired["pr"]["number"], original["pr"]["number"])
+        self.assertNotEqual(repaired["candidate_sha"], original["candidate_sha"])
+        events = self.controller.detail(original["id"])["events"]
+        dispatches = [event["data"] for event in events if event["kind"] == "ci_repair_dispatched"]
+        self.assertEqual(len(dispatches), 2)
+        self.assertEqual(len({event["reservation_id"] for event in dispatches}), 1)
 
     def test_explicit_quota_resume_and_answer_continue_the_same_dispatched_round(self):
         self.configure_independent_subscriptions(pin_roles=True)

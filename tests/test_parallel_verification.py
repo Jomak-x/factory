@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from time import time
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -15,6 +16,7 @@ from factory.capacity import Capacity
 from factory.chat import ChatFactory
 from factory.engine import BUDGET_ERROR, Conflict, Controller
 from factory.gitops import WorkerFenceError, execute, git
+from factory.live import FactoryLive
 
 
 class CheckGate:
@@ -92,6 +94,42 @@ class OfflineLive:
         return receipt
 
 
+class ReviewCapacityLive(OfflineLive):
+    remote_verifier = None
+    verification_slot = FactoryLive.verification_slot
+    verifier_checks_for = FactoryLive.verifier_checks_for
+    reproduce_check = FactoryLive.reproduce_check
+    local_slot = FactoryLive.local_slot
+    verify = FactoryLive.verify
+
+    def __init__(self, repo):
+        super().__init__(repo, parallel=False)
+        self.available = 2000
+        self.capacity = Capacity({"headroom_mib": 400, "pool_mib": 1000,
+                                  "model_mib": 700, "verifier_mib": 500}, lambda: self.available)
+        self.reviews = []
+        self.delay_reproduction = False
+
+    def build(self, work, task, prompt, interrupted, **options):
+        self.built.append(task["key"])
+        (work / "orders.py").write_text("def total(items):\n    return "
+                                        + ("1" if len(self.built) == 1 else "sum(items or [])") + "\n")
+        write_fixture_evidence(work, prompt)
+        return {}
+
+    def critique(self, work, *args, **options):
+        self.reviews.append(git(work, "rev-parse", "HEAD"))
+        if len(self.built) == 1:
+            if self.delay_reproduction:
+                self.available = 700
+            return {"verdict": "challenge", "check": 1, "finding": "Two items must total five"}
+        return {"verdict": "accept", "finding": "Both cases pass"}
+
+    def run_verifier_check(self, work, check, interrupted, *, worker="local"):
+        code, output = execute(check["command"], cwd=work, interrupted=interrupted)
+        return {"name": check["name"], "command": check["command"], "code": code, "output": output}
+
+
 class ParallelVerificationTests(TestCase):
     def start(self, *, parallel=True):
         temp = TemporaryDirectory()
@@ -161,6 +199,19 @@ class ParallelVerificationTests(TestCase):
         self.controller.wakeup.clear()
         gate.release.set()
         self.assertTrue(self.controller.wakeup.wait(5), "Verifier did not retire")
+
+    def test_candidate_only_verification_keeps_the_entire_candidate_check_set(self):
+        self.start(parallel=False)
+        self.live.baseline_check_names = lambda task, names: []
+        run_id, = self.send(demo.TASKS[0])
+        pinned = self.advance(run_id, "verify")
+        self.advance(run_id, "review")
+        self.assertEqual(self.live.checked, [("totals", pinned["candidate_sha"])])
+        proof, = self.proofs(run_id)
+        approved = [check["name"] for check in self.live.verify_checks if "totals" in check["task_keys"]]
+        self.assertEqual([check["name"] for check in proof["candidate"]], approved)
+        self.assertEqual(proof["base"], [])
+        self.assertTrue(proof["base_controls_deferred"])
 
     def test_one_verifier_overlaps_another_chat_build_and_reserves_replay(self):
         self.start()
@@ -240,6 +291,91 @@ class ParallelVerificationTests(TestCase):
         self.assertEqual(self.live.built, ["totals"])
         self.assertEqual(self.row(run_id)["state"], "verify")
         self.assertFalse(self.row(run_id)["capacity_wait"])
+
+    def test_challenge_reproduction_fits_a_single_worker_pool(self):
+        self.start(parallel=False)
+        self.controller.live = self.live = ReviewCapacityLive(self.controller.repo)
+        run_id, = self.send(demo.TASKS[0])
+        before = self.advance(run_id, "review")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.row(run_id)["state"], "build")
+        self.assertEqual(self.live.reviews, [before["candidate_sha"]])
+        self.assertEqual(self.live.capacity.reserved, 0)
+
+    def test_challenge_survives_verifier_wait_and_restart(self):
+        self.start(parallel=False)
+        self.controller.live = self.live = ReviewCapacityLive(self.controller.repo)
+        self.live.delay_reproduction = True
+        run_id, = self.send(demo.TASKS[0])
+        before = self.advance(run_id, "review")
+        with patch.object(self.controller, "worktree", wraps=self.controller.worktree) as checkout:
+            self.assertTrue(self.controller.step())
+            waiting = self.row(run_id)
+            self.assertTrue(waiting["capacity_wait"])
+            with patch("factory.engine.time.time", return_value=waiting["retry_after"] + 1):
+                self.assertTrue(self.controller.step())
+            self.assertEqual([call.args[0].name for call in checkout.call_args_list], ["reviewer"])
+        waiting = self.row(run_id)
+        self.assertEqual(self.live.reviews, [before["candidate_sha"]])
+        self.assertEqual(self.live.published, [])
+
+        self.controller.telemetry.close()
+        self.controller = Controller(self.root, self.live)
+        self.controller.chat_fixture_model = True
+        self.live.available = 2000
+        with patch("factory.engine.time.time", return_value=waiting["retry_after"] + 1), patch.object(
+            self.controller, "worktree", wraps=self.controller.worktree,
+        ) as checkout:
+            self.assertTrue(self.controller.step())
+            checkout.assert_called_once()
+            self.assertEqual(checkout.call_args.args[0].name, "challenge")
+            self.assertEqual(checkout.call_args.args[1], before["candidate_sha"])
+        self.assertEqual(self.live.reviews, [before["candidate_sha"]])
+        self.assertEqual(self.row(run_id)["state"], "build")
+        challenge, = [event["data"] for event in self.controller.run_record(run_id)["events"]
+                      if event["kind"] == "challenge"]
+        self.assertEqual(challenge["reproduction"]["code"], 1)
+        self.assertEqual(challenge["candidate_sha"], before["candidate_sha"])
+        final = self.advance(run_id, "draft")
+        self.assertNotEqual(final["candidate_sha"], before["candidate_sha"])
+        self.assertEqual(self.live.reviews, [before["candidate_sha"], final["candidate_sha"]])
+        self.assertEqual(final["pr"]["commit"], final["candidate_sha"])
+
+    def test_fresh_verification_supersedes_pending_finding_for_same_operator_candidate(self):
+        self.start(parallel=False)
+        self.controller.live = self.live = ReviewCapacityLive(self.controller.repo)
+        run_id, = self.send(demo.TASKS[0])
+        original = self.advance(run_id, "verify")
+        project = original["project_id"]
+        with patch("factory.engine.time.time", return_value=time() + 86400):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.row(run_id)["budget_stage"], "verify")
+        self.controller.run_action(run_id, "takeover")
+        self.advance(run_id, "taken_over")
+        work = self.controller.takeover_path(run_id)
+        (work / "orders.py").write_text("def total(items):\n    return sum(items or [])\n")
+        self.controller.project_action(project, "renew", minutes=5)
+        self.controller.run_action(run_id, "reverify")
+
+        def unavailable(work, check, interrupted, **options):
+            return {"name": check["name"], "command": check["command"], "code": 1, "output": "Unavailable service"}
+
+        with patch.object(self.live, "run_verifier_check", side_effect=unavailable):
+            candidate = self.advance(run_id, "review")
+        with patch.object(self.live, "reproduce_check", side_effect=RuntimeError("Verifier offline")):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.row(run_id)["error"], "Verifier offline")
+
+        self.controller.project_action(project, "renew", minutes=5)
+        self.assertEqual(self.row(run_id)["state"], "verify")
+        fresh = self.advance(run_id, "review")
+        for key in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(fresh[key], candidate[key])
+        self.assertEqual([proof["passed"] for proof in self.proofs(run_id)], [False, True])
+        with patch.object(self.live, "critique", return_value={"verdict": "accept", "finding": "Checks passed"}) as review:
+            self.assertTrue(self.controller.step())
+        review.assert_called_once()
+        self.assertEqual(self.advance(run_id, "draft")["pr"]["commit"], candidate["candidate_sha"])
 
     def test_parallel_startup_switches_old_sqlite_from_wal_without_losing_queued_work(self):
         self.start()

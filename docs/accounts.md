@@ -55,6 +55,8 @@ sandbox:
         overage_disabled: true
 ```
 
+To bound tool output in the model's history, set `sandbox.factorycodex.tool_output_token_limit: 1024` in the service account's `~/.config/factory-omnigent/omnigent.yaml`. The split provider writes that value to `account/codex/config.toml` in each new job's spool directory. Omit it to use the model's native default. Record the selected value alongside benchmark runs. A truncated result can hide warnings even on a successful command. Use a focused command for the affected case and check the independent verifier receipt for its exit code and required output lines. [Service configuration](../deploy/omnigent/units/factory-omnigent.service) · [Verifier evidence](sendoff-evidence.md)
+
 The optional `sandbox.factorycodex.resources` mapping sets limits for each split container. Omitted fields inherit `worker_cpus`, `worker_memory_mb`, and a PID cap of 128. The following settings are a starting point for the native Factory UI workload. A VPS sample of one active build peaked at 2,363 MiB for the repository executor, 113 MiB for the broker, and 308 MiB for the chat transport. Validate the example on your workload before adopting it.
 
 ```yaml
@@ -92,7 +94,7 @@ flowchart LR
     E -->|Fenced handback| F["Factory and independent verifier"]
 ```
 
-The subscription broker alone mounts the persistent credential directory. Each job has a disposable Codex home with a link to the persistent credential file. Official Codex refresh can replace that file atomically. Device sign-in, status queries, and live turns share an exclusive lock on the account directory. [Omnigent session resources](https://github.com/omnigent-ai/omnigent/blob/b4d8705dd968b128a50344d66ca866643fd9ef5b/omnigent/server/routes/sessions/routes_resources.py#L3595) · [Codex account identity fields](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L584)
+The subscription broker alone mounts the persistent credential directory. When the saved managed access token is fresh enough for the worker’s time limit, Codex turns and quota probes can share the login under reader locks. Each gets a private temporary copy of the access credentials with refresh and revocation disabled. Device sign-in and workers that need the official Codex refresh path take an exclusive writer lock. All turns still check the approved identity and provider quota. [Omnigent session resources](https://github.com/omnigent-ai/omnigent/blob/b4d8705dd968b128a50344d66ca866643fd9ef5b/omnigent/server/routes/sessions/routes_resources.py#L3595) · [Codex account identity fields](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L584)
 
 The optional Squid egress policy permits TLS tunnels to the exact approved account and inference hosts. The offline test blocked unapproved hosts, ports, IP literals, and direct connections from the isolated account network. The real Codex AppServer completed identity, quota, and streamed HTTPS inference requests through the proxy against a local fixture. The authorized provider route still needs live acceptance. [Egress setup and tests](../deploy/omnigent/CODEX-EGRESS.md)
 
@@ -100,7 +102,7 @@ The pinned real CLI passed the account gate against loopback fixtures. The exact
 
 ## When quota is low
 
-Factory checks the chosen route before model work. During a split subscription turn, the running AppServer handles quota updates while the account panel can show its last observation as busy. A quota or authorization pause fences the writer first. Factory retains the partial workspace as a private Git commit, records the current stage, existing candidate, trusted check outcome and next action in SQLite, and pauses the project queue. Resume from the same chat once the provider confirms included usage or after deliberately switching to a connected backup route. A provider's reported reset time is an estimate. The selected route, attempt, base, and candidate evidence survive controller restart.
+Factory checks the chosen route before model work. During a split subscription turn, the running AppServer handles quota updates. The account panel can show the last observation as busy while a writer holds the credential store. A quota or authorization pause fences the writer first. Factory retains the partial workspace as a private Git commit, records the current stage, existing candidate, trusted check outcome and next action in SQLite, and pauses the project queue. Resume from the same chat once the provider confirms included usage or after deliberately switching to a connected backup route. A provider's reported reset time is an estimate. The selected route, attempt, base, and candidate evidence survive controller restart.
 
 In the original chat, open **Run details** and expand **Checkpoint details** to see the run ID and full workspace commit. If the time window expired during the wait, choose **Renew time window** to approve another window of the same duration. The quota checkpoint stays paused. Choose **Resume checkpoint** after the same account has recovered or after selecting a different approved account. Factory uses a fresh quota check before admitting the resumed run.
 

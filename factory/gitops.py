@@ -27,6 +27,36 @@ class WorkerFenceError(RuntimeError):
     fence_scope = "docker"
 
 
+class RequiredOutputLines:
+    """Match complete lines without retaining noisy verifier output."""
+
+    def __init__(self, lines):
+        if (not isinstance(lines, list) or not 1 <= len(lines) <= 8
+                or any(not isinstance(line, str) or not 1 <= len(line) <= 160
+                       or not line.isprintable() or line != line.strip() for line in lines)
+                or len(set(lines)) != len(lines)):
+            raise ValueError("Verifier required_output_lines must contain one to eight unique, printable lines")
+        self.lines = {line.encode(): line for line in lines}
+        self.limit = max(map(len, self.lines)) + 1  # Leave room for CRLF.
+        self.pending = b""
+        self.observed = None
+
+    def feed(self, chunk):
+        if self.observed is None:
+            self.observed = set()
+        if not chunk:
+            chunk = b"\n"
+        *complete, tail = chunk.split(b"\n")
+        for part in complete:
+            if self.pending is not None:
+                raw = (self.pending + part).removesuffix(b"\r")
+                if raw in self.lines:
+                    self.observed.add(self.lines[raw])
+            self.pending = b""
+        if self.pending is not None:
+            self.pending = self.pending + tail if len(self.pending) + len(tail) <= self.limit else None
+
+
 def execute(args, *, cwd=None, env=None, timeout=60, interrupted=lambda: False):
     env = env if env is not None else {
         "PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent",

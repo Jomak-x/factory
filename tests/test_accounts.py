@@ -142,13 +142,9 @@ class AccountPolicyTests(unittest.TestCase):
         routes = AccountRoutes(config, broker_probe=probe, now=lambda: now)
         account = routes.bind()
         self.assertNotIn("email", account.snapshot)
-        with account.broker_turn_lock():
-            with self.assertRaises(AccountPause) as busy:
-                routes.select()
-            self.assertEqual(busy.exception.reason, "account_busy")
-            self.assertEqual(busy.exception.snapshot["observed_at"], now)
         self.assertEqual(calls, [("codex", 98)])
-        for changes, reason in (({"ordinary_usage_allowed": None}, "quota_unknown"),
+        for changes, reason in (({"status": "busy"}, "account_busy"),
+                                ({"ordinary_usage_allowed": None}, "quota_unknown"),
                                 ({"observed_at": now - 120}, "quota_unknown"),
                                 ({"limits": []}, "quota_unknown"),
                                 ({"limit_status": "low"}, "quota")):
@@ -334,29 +330,6 @@ class AccountPolicyTests(unittest.TestCase):
         backup["codex_broker"]["credential_directory"] = "/private/primary/child"
         with self.assertRaisesRegex(ValueError, "separate credential directories"):
             AccountRoutes(config, broker_probe=lambda *_: {})
-
-    def test_broker_aliases_share_the_account_turn_lease(self):
-        config = self.broker_configuration("/private/primary")
-        alias = self.broker_configuration("/private/alias")["routes"][0]
-        alias.update(id="alias")
-        alternate = self.broker_configuration("/private/alternate")["routes"][0]
-        alternate.update(id="alternate", workspace_id="other_workspace", user_id="other_user")
-        config["routes"].extend([alias, alternate])
-        probe = Mock(return_value={"status": "connected", "ordinary_usage_allowed": True,
-                                   "observed_at": int(time.time()), "limit_status": "reported",
-                                   "limits": [{"name": "primary", "used_percent": 30}]})
-        routes = AccountRoutes(config, broker_probe=probe)
-        self.addCleanup(routes.close)
-        account = routes.bind()
-        with account.broker_turn_lock():
-            self.assertEqual(routes.broker_catalog_snapshot(routes.routes["alias"])["status"], "busy")
-            with self.assertRaises(AccountPause) as blocked:
-                routes.bind("alias")
-            self.assertEqual(blocked.exception.reason, "account_busy")
-            self.assertEqual(probe.call_count, 1)
-            self.assertEqual(routes.bind("alternate").route.id, "alternate")
-        self.assertEqual(routes.bind("alias").route.id, "alias")
-        self.assertEqual(probe.call_count, 3)
 
 
 class CheckpointTests(unittest.TestCase):

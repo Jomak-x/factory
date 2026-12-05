@@ -110,6 +110,8 @@ class SplitExecutorTests(unittest.TestCase):
         self.assertEqual(decoy.read_text(), "untrusted")
 
     def test_fixture_probe_uses_the_official_wire_and_worker_shuts_down(self):
+        # The worker CLI applies this before bind creates the socket inode.
+        self.addCleanup(os.umask, os.umask(0o077))
         bridge = prepare_bridge(self.job, fixture=True)
         claims = self.job / "account"
         program = self.root / "fixture-codex"

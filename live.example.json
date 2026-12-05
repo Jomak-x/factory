@@ -24,7 +24,14 @@
     "runner_cpus": 1,
     "verifier_pids_limit": 128,
     "repository_write_reservations": true,
-    "parallel_verification": false
+    "parallel_builds": true,
+    "parallel_verification": true,
+    "capacity": {
+      "headroom_mib": 4096,
+      "pool_mib": 12288,
+      "model_mib": 6144,
+      "verifier_mib": 2048
+    }
   },
   "profiles": {
     "repository-acceptance": {

@@ -11,7 +11,7 @@ python -m pip install ./integrations/omnigent
 omni extensions doctor jomak.factory
 ```
 
-Restart the Omnigent server after installation. Use **Factory** in the sidebar to open `/extensions/jomak.factory/home`. The page can open the Omnigent composer and recent sessions permitted by the host. Use the separate private Factory address for approval, run state, and evidence.
+Restart the Omnigent server after installation. When running the standalone integration, use **Factory** in the sidebar to open `/extensions/jomak.factory/home`. When the native Factory Board is installed, open **Recent sessions** from its header to reach the same monitor. The page can open the Omnigent composer and recent sessions permitted by the host.
 
 ## Stage a chat plan
 

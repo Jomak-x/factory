@@ -193,6 +193,48 @@ class ReleaseLifecycleTests(unittest.TestCase):
             release.activate(self.config, services, self.directory, self.github)
         services.stop.assert_not_called()
 
+    def test_exited_mayhem_active_work_keeps_release_waiting(self):
+        with sqlite3.connect(self.factory / "factory.sqlite3") as db:
+            db.executescript("""
+                CREATE TABLE projects (id TEXT, status TEXT, issue_intake INTEGER, mayhem_exited INTEGER);
+                CREATE TABLE runs (project_id TEXT, state TEXT);
+                INSERT INTO projects VALUES ('mayhem', 'complete', 0, 1);
+                INSERT INTO runs VALUES ('mayhem', 'review');
+            """)
+        for state in ("review", "awaiting_ci"):
+            with self.subTest(state=state):
+                with sqlite3.connect(self.factory / "factory.sqlite3") as db:
+                    db.execute("UPDATE runs SET state=?", (state,))
+                services = Mock()
+                with self.assertRaisesRegex(ValueError, "active dispatch"):
+                    release.activate(self.config, services, self.directory, self.github)
+                services.stop.assert_not_called()
+        with sqlite3.connect(self.factory / "factory.sqlite3") as db:
+            db.execute("UPDATE runs SET state='ready_to_publish'")
+        release.ensure_idle(self.factory)
+
+    def test_exited_mayhem_awaiting_ci_during_stop_blocks_promotion(self):
+        database = self.factory / "factory.sqlite3"
+        with sqlite3.connect(database) as db:
+            db.executescript("""
+                CREATE TABLE projects (id TEXT, status TEXT, issue_intake INTEGER, mayhem_exited INTEGER);
+                CREATE TABLE runs (project_id TEXT, state TEXT);
+                INSERT INTO projects VALUES ('mayhem', 'complete', 0, 1);
+                INSERT INTO runs VALUES ('mayhem', 'ready_to_publish');
+            """)
+
+        def begin_awaiting_ci():
+            with sqlite3.connect(database) as db:
+                db.execute("UPDATE runs SET state='awaiting_ci'")
+
+        services = Mock()
+        services.stop.side_effect = begin_awaiting_ci
+        with self.assertRaisesRegex(ValueError, "active dispatch"):
+            release.activate(self.config, services, self.directory, self.github)
+        self.assertEqual([call[0] for call in services.mock_calls], ["stop", "start"])
+        self.assertEqual(self.pin.resolve(), self.previous)
+        self.assertEqual(list((self.root / "backups").iterdir()), [])
+
     def test_enrollment_fetches_real_zip_and_only_switches_on_promotion(self):
         from hashlib import sha256
         from zipfile import ZipFile

@@ -18,6 +18,13 @@ MAX_PATHS = 16
 ALL_PATHS = ["."]
 
 
+class EditScopeError(ValueError):
+    def __init__(self, paths):
+        self.paths = paths
+        excerpt = ", ".join(ascii(name) for name in paths[:4])
+        super().__init__(f"Changes outside approved edit paths: {excerpt}")
+
+
 def path_key(path):
     return unicodedata.normalize("NFC", path).casefold()
 
@@ -63,10 +70,19 @@ def current_writers(db, *, now=None):
     return writers
 
 
-def blocked_paths(paths, writers, run_id):
-    held = [path_key(path) for writer in writers if writer["run_id"] != run_id for path in writer["paths"]]
-    return [path for path in (paths or ALL_PATHS)
-            if any(contains(other, path_key(path)) or contains(path_key(path), other) for other in held)]
+def conflicting_claims(paths, writers, run_id):
+    requested = {path: path_key(path) for path in (paths or ALL_PATHS)}
+    blocked, blockers = set(), []
+    for writer in writers:
+        if writer["run_id"] == run_id:
+            continue
+        held = [path_key(path) for path in writer["paths"]]
+        overlaps = [path for path, key in requested.items()
+                    if any(contains(other, key) or contains(key, other) for other in held)]
+        if overlaps:
+            blocked.update(overlaps)
+            blockers.append(writer["run_id"])
+    return [path for path in requested if path in blocked], blockers
 
 
 def reserve(db, run, kind, paths):
@@ -76,7 +92,8 @@ def reserve(db, run, kind, paths):
     if existing:
         return (existing["attempt"] == run["attempt"] and existing["kind"] == kind
                 and existing["paths"] == (paths or ALL_PATHS))
-    if blocked_paths(paths, writers, run["id"]):
+    blocked, _ = conflicting_claims(paths, writers, run["id"])
+    if blocked:
         return False
     db.execute("INSERT INTO repository_reservations(run_id,attempt,kind,paths) VALUES(?,?,?,?)",
                (run["id"], run["attempt"], kind, json.dumps(paths or ALL_PATHS)))
@@ -101,7 +118,20 @@ def smaller_scope(current, requested):
     return kept
 
 
-def run_status(run, paths, writers):
+def claim_entry(path, held_paths):
+    """Use an approved ancestor if the actual Git name is ineligible as a claim."""
+    try:
+        if approved_paths([path]) == [path]:
+            return path
+    except ValueError:
+        pass
+    for held in held_paths or ALL_PATHS:
+        if contains(path_key(held), path_key(path)):
+            return held
+    raise EditScopeError([path])
+
+
+def run_status(run, paths, writers, *, include_blockers=False):
     result = {}
     if paths:
         result["write_paths"] = paths
@@ -111,22 +141,32 @@ def run_status(run, paths, writers):
         result["repository_reserved"] = True
     if (run["state"] in {"queued", "build"} or
             (run["state"] == "stopping" and run["stop_action"] == "takeover")):
-        if blocked := blocked_paths(paths, writers, run["id"]):
+        blocked, blockers = conflicting_claims(paths, writers, run["id"])
+        if blocked:
             result.update(repository_wait=True, repository_blocked_paths=blocked)
+            if include_blockers:
+                result["repository_blocker_run_ids"] = blockers
     return result
 
 
 def check_changes(work, base, paths, candidate=None, *, evidence_paths=()):
     if not paths or paths == ALL_PATHS:
         return
+    outside = outside_paths(changed_paths(work, base, candidate), paths, evidence_paths)
+    if outside:
+        raise EditScopeError(outside)
+
+
+def changed_paths(work, base, candidate=None):
     revisions = [base, candidate] if candidate else ["--cached", base]
     names, truncated = git_prefix(work, "diff", "--name-only", "--no-renames", "-z",
                                   *revisions, "--", byte_limit=1_000_000)
     if truncated or (names and not names.endswith(b"\x00")):
         raise ValueError("Factory could not check every changed path against the approved edit scope")
-    allowed = [path_key(path) for path in paths]
-    outside = [name for name in names.decode(errors="surrogateescape").split("\x00")[:-1]
+    return names.decode(errors="surrogateescape").split("\x00")[:-1]
+
+
+def outside_paths(names, paths, evidence_paths=()):
+    allowed = [path_key(path) for path in (paths or ALL_PATHS)]
+    return [name for name in names
                if name not in evidence_paths and not any(contains(parent, path_key(name)) for parent in allowed)]
-    if outside:
-        excerpt = ", ".join(ascii(name) for name in outside[:4])
-        raise ValueError(f"Changes outside approved edit paths: {excerpt}")

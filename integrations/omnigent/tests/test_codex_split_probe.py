@@ -183,13 +183,13 @@ class EntrypointTests(unittest.TestCase):
 
     def test_probe_holds_the_lease_only_for_the_pinned_process(self):
         events = []
-        lease = Mock(descriptor=37)
+        lease = Mock(descriptor=37, snapshot=None)
         lease.link_into.side_effect = lambda path: events.append(("linked", path))
         app_server = Mock()
         app_server.probe_account.return_value = account_probe_status("connected", plan="pro")
 
         @contextmanager
-        def lease_context():
+        def lease_context(**_):
             events.append(("lease", None))
             try:
                 yield lease
@@ -213,7 +213,7 @@ class EntrypointTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"OPENAI_API_KEY": "private ambient key", "ALL_PROXY": "ambient proxy"}),
-            patch.object(probe, "credential_store_lease", side_effect=lease_context),
+            patch.object(probe, "codex_turn_lease", side_effect=lease_context),
             patch.object(probe.subprocess, "Popen", side_effect=start_process),
             patch.object(probe, "CodexSplitAppServer", return_value=nullcontext(app_server)),
         ):
@@ -228,7 +228,7 @@ class EntrypointTests(unittest.TestCase):
             (CodexCredentialsUnavailable(), "unknown"),
         ):
             with self.subTest(status=status):
-                with patch.object(probe, "credential_store_lease", side_effect=error):
+                with patch.object(probe, "codex_turn_lease", side_effect=error):
                     with patch.object(probe.subprocess, "Popen") as start:
                         result = probe.probe_status(EXPECTATION, PROXY)
                         self.assertEqual(result["status"], status)
@@ -236,6 +236,17 @@ class EntrypointTests(unittest.TestCase):
                         self.assertNotIn("private", json.dumps(result))
                         self.assertEqual(probe.identify_status(PROXY), {"status": "unknown"})
                         start.assert_not_called()
+
+    def test_failed_isolated_probe_rechecks_the_same_login_with_refresh_enabled(self):
+        denied = Mock()
+        denied.probe_account.return_value = account_probe_status("connected")
+        recovered = Mock()
+        recovered.probe_account.return_value = account_probe_status("connected", limit_status="reported")
+        with patch.object(probe, "_leased_app_server", side_effect=[
+            nullcontext((denied, True)), nullcontext((recovered, False)),
+        ]) as start:
+            self.assertEqual(probe.probe_status(EXPECTATION, PROXY), recovered.probe_account.return_value)
+        self.assertEqual(start.call_args.kwargs, {"expectation": EXPECTATION, "snapshot": False})
 
     def test_identify_is_explicit_and_excludes_normal_probe_arguments(self):
         redacted = StringIO()

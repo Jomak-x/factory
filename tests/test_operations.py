@@ -1,17 +1,20 @@
 import hashlib
+import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from sqlite3 import OperationalError
 from time import time
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from deploy.manage import backup, restore
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, TransientFailure, WorkerFenceError, git
 from factory.live import GitHubRateLimited
-from factory.omnigent_runner import FencedBuildFailure
+from factory.omnigent_runner import FencedBuildFailure, OmnigentRunner
 from factory.profiles import Profiles
 
 
@@ -19,7 +22,7 @@ class OperationsTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.controller = Controller(self.root / "runtime")
 
     def start(self, mode="pr", **extra):
@@ -35,6 +38,24 @@ class OperationsTest(unittest.TestCase):
         self.assertTrue(self.controller.step())
         self.assertTrue(self.controller.step())
         self.assertEqual(self.current()["state"], "verify")
+
+    def test_busy_activity_ledger_does_not_wait_for_the_writer(self):
+        self.start()
+        run_id = self.current()["id"]
+        url = "https://native.example/c/conv_builder"
+        activity = {"input_tokens": 65}
+        with self.controller.connect(True) as db:
+            self.controller.event(db, run_id, "session", "Opened worker", url=url)
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            with self.controller.connect(True):
+                sample = workers.submit(self.controller.record_worker_activity, run_id, url, activity)
+                with self.assertRaises(OperationalError):
+                    sample.result(timeout=1)
+
+        self.controller.record_worker_activity(run_id, url, activity)
+        session = next(event for event in self.controller.detail(run_id)["events"] if event["kind"] == "session")
+        self.assertEqual(session["data"]["activity"], activity)
 
     def test_chat_question_retains_partial_edits_and_requires_the_current_question(self):
         project = self.controller.create({
@@ -158,6 +179,28 @@ class OperationsTest(unittest.TestCase):
         verification = self.controller.detail(failed["id"])["events"][-1]["data"]
         self.assertEqual(verification["base"][0]["output"], base)
         self.assertEqual(verification["candidate"][0]["output"], failure["workspace_sha"])
+
+    def test_takeover_claim_can_be_released_as_soon_as_handback_is_visible(self):
+        self.start()
+        run = self.current()
+        self.assertTrue(self.controller.step())
+        self.controller.run_action(run["id"], "takeover")
+        update = self.controller.update
+        handback = []
+
+        def release_on_handback(run, kind, message, **options):
+            changed = update(run, kind, message, **options)
+            if changed and kind == "taken_over":
+                handback.append(self.current())
+                self.controller.run_action(run["id"], "release", attempt=run["attempt"])
+            return changed
+
+        with patch.object(self.controller, "update", side_effect=release_on_handback):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "taken_over")
+        self.assertEqual(self.controller.state()["repository_writers"], [])
+        visible, = handback
+        self.assertTrue(visible["repository_reserved"])
 
     def test_takeover_preserves_late_edits_in_a_separate_workspace_per_attempt(self):
         self.start()
@@ -311,6 +354,159 @@ class OperationsTest(unittest.TestCase):
         self.assertEqual(self.current()["state"], "cancelled")
         with self.assertRaises(Conflict):
             self.controller.run_action(self.current()["id"], "retry")
+
+    def test_stopping_and_deleting_a_sendoff_require_explicit_operator_claim_release(self):
+        chat_id = "conv_control"
+        chat = ChatFactory(self.controller, chat_id)
+        project = self.controller.create({"title": "Retain operator handback", "goal": "Preserve totals",
+                                          "mode": "pr"}, chat_id)
+        project_id = project["id"]
+        self.controller.project_action(project_id, "approve", project["revision"])
+        self.assertTrue(self.controller.step())
+        run_id = self.current()["id"]
+        self.controller.run_action(run_id, "takeover")
+        self.controller.project_action(project_id, "stop")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "taken_over")
+        self.controller.project_action(project_id, "stop")
+        self.assertTrue(self.current()["repository_reserved"])
+        self.assertFalse(chat.state()["projects"][0]["can_delete_sendoff"])
+        with self.assertRaisesRegex(Conflict, "Release editing access"):
+            self.controller.delete_chat_sendoff(chat_id, project_id, 1)
+        self.assertTrue(self.controller.takeover_path(run_id).exists())
+        self.controller.run_action(run_id, "release", attempt=0)
+        self.assertTrue(chat.state()["projects"][0]["can_delete_sendoff"])
+        self.controller.delete_chat_sendoff(chat_id, project_id, 1)
+        self.assertEqual(chat.state()["projects"], [])
+        self.assertTrue(self.controller.takeover_path(run_id).exists())
+
+    def test_simultaneous_sendoff_delete_does_not_break_chat_state_poll(self):
+        chat_id = "conv_control"
+        chat = ChatFactory(self.controller, chat_id)
+        project = self.controller.create({"title": "Delete the completed draft", "goal": "Preserve totals",
+                                          "mode": "pr"}, chat_id)
+        project_id = project["id"]
+        self.controller.project_action(project_id, "approve", project["revision"])
+        for _ in range(22):
+            if not self.controller.step():
+                break
+        run = self.current()
+        self.assertEqual(run["state"], "draft")
+        self.controller.project_action(project_id, "stop")
+        other = self.controller.create({"title": "Keep this draft", "goal": "Extend totals", "mode": "pr"}, chat_id)
+        original_catalog = self.controller.account_catalog
+
+        def delete_after_read(run_id):
+            self.assertEqual(run_id, run["id"])
+            self.controller.delete_chat_sendoff(chat_id, project_id, 1)
+            return original_catalog(run_id)
+
+        with patch.object(self.controller, "account_catalog", side_effect=delete_after_read):
+            self.assertEqual(chat.state()["accounts"], original_catalog())
+        self.assertEqual([item["id"] for item in chat.state()["projects"]], [other["id"]])
+
+    def test_sendoff_delete_retries_native_cleanup_and_keeps_unrelated_chats(self):
+        chat_id, review_id = "conv_control", "conv_pr_observer"
+        project = self.controller.create({"title": "Disposable Sendoff", "goal": "Preserve order totals", "mode": "pr"},
+                                         chat_id)
+        project_id = project["id"]
+        self.controller.project_action(project_id, "approve", project["revision"])
+        self.assertTrue(self.controller.step())
+        run = self.current()
+        base = git(self.controller.repo, "rev-parse", "HEAD")
+
+        class NativeError(Exception):
+            def __init__(self, status):
+                self.status_code = status
+
+        native = OmnigentRunner.__new__(OmnigentRunner)
+        native.ui_url = native.url = "https://native.example"
+        native.review_session_id = review_id
+        native.api_token = lambda _minimum: ""
+        labels = {"factory_source_chat": chat_id, "factory_sendoff_id": project_id, "factory_run_id": run["id"]}
+        host_id = "b" * 32
+        worker_ids = {"conv_builder", "conv_lost_response"}
+        present = worker_ids | {chat_id, review_id, "conv_other_run", "conv_copied_metadata"}
+
+        async def list_chats(**options):
+            self.assertEqual(options["visibility"], "mine")
+            self.assertTrue(options["include_archived"])
+            return [SimpleNamespace(id="conv_lost_response", host_id=host_id, labels=labels),
+                    SimpleNamespace(id=chat_id, host_id=host_id, labels=labels),
+                    SimpleNamespace(id=review_id, host_id=host_id, labels=labels),
+                    SimpleNamespace(id="conv_copied_metadata", host_id="c" * 32, labels=labels),
+                    SimpleNamespace(id="conv_other_run", host_id=host_id,
+                                    labels={**labels, "factory_run_id": "0" * 12})]
+
+        failures = [503]
+
+        async def delete_chat(session_id):
+            with self.controller.connect() as db:
+                self.assertTrue(self.controller.row(db, "projects", project_id)["worker_cleanup_started_at"])
+            if session_id == "conv_lost_response" and failures:
+                raise NativeError(failures.pop())
+            if session_id not in present:
+                raise NativeError(404)
+            present.remove(session_id)
+
+        transport = AsyncMock()
+        transport.__aenter__.return_value = SimpleNamespace(
+            sessions=SimpleNamespace(list=list_chats, delete=delete_chat),
+        )
+        native.client_factory = Mock(return_value=transport)
+
+        def build(work, task, prompt, interrupted, *, on_session, **options):
+            self.controller.record_sendoff_launch(project_id, run["id"], host_id)
+            on_session(f"{native.ui_url}/c/conv_builder")
+            self.controller.project_action(project_id, "stop")
+            self.assertTrue(interrupted())
+            raise Interrupted()
+
+        self.controller.live = SimpleNamespace(base_branch="main", config={}, prepare=lambda: base,
+                                               build=build, omnigent=native)
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "stopping")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "cancelled")
+        self.controller.live.verify_checks = []
+        self.controller.live.repository = "Fixture"
+        self.controller.live.verifier_image = "fixture"
+        chat = ChatFactory(self.controller, chat_id)
+        builder_url = f"{native.ui_url}/c/conv_builder"
+        pr_url = "https://github.com/example/orders/pull/42"
+        with self.controller.connect(True) as db:
+            self.controller.event(db, run["id"], "verification", "Passed the approved orders checks", passed=True)
+            self.controller.event(db, run["id"], "draft", "Recorded a draft PR", url=pr_url)
+        self.assertEqual(chat.state()["projects"][0]["tasks"][0]["run"]["session_url"], builder_url)
+        with patch.dict(sys.modules, {"omnigent_client": SimpleNamespace(OmnigentError=NativeError)}):
+            with self.assertRaisesRegex(Conflict, "Try deleting this Sendoff again"):
+                self.controller.delete_chat_sendoff(chat_id, project_id, 1)
+            self.assertNotIn("conv_builder", present)
+            self.assertIn("conv_lost_response", present)
+            self.assertEqual(self.current()["id"], run["id"])
+            restored = Controller(self.root / "runtime")
+            restored.live = self.controller.live
+            restored_chat = ChatFactory(restored, chat_id)
+            pending = restored_chat.state()["projects"][0]
+            self.assertTrue(pending["worker_cleanup_started_at"])
+            self.assertTrue(pending["can_delete_sendoff"])
+            self.assertEqual(pending["revision"], 1)
+            receipt = pending["tasks"][0]["run"]
+            control = restored_chat.control_run(project_id, run["id"], 0)
+            detail = restored.detail(run["id"])
+            for public_run, events in [(receipt, receipt["events"]), (control["run"], control["events"]),
+                                       (detail["run"], detail["events"])]:
+                self.assertIsNone(public_run["session_url"])
+                evidence = {event["kind"]: event["data"] for event in events}
+                self.assertNotIn("url", evidence["session"])
+                self.assertTrue(evidence["verification"]["passed"])
+                self.assertEqual(evidence["draft"]["url"], pr_url)
+            self.assertIsNone(restored.state()["projects"][0]["tasks"][0]["run"]["session_url"])
+            self.assertEqual(restored.run_record(run["id"])["run"]["session_url"], builder_url)
+            self.assertIn("conv_lost_response", present)
+            restored.delete_chat_sendoff(chat_id, project_id, 1)
+        self.assertEqual(present, {chat_id, review_id, "conv_other_run", "conv_copied_metadata"})
+        self.assertEqual(self.controller.state()["projects"], [])
 
     def test_worker_fence_failure_blocks_retries_until_verified_recovery(self):
         self.start()

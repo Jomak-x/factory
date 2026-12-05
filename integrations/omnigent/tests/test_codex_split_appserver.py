@@ -135,10 +135,10 @@ if scenario.startswith("account_model_"):
     result(listing, {"data": [{"model": "fixture-repair", "hidden": scenario == "account_model_hidden"}],
                      "nextCursor": None})
     pin = {"model": "fixture-repair", "modelProvider": "openai"}
-start = read("thread/start")
-assert start["params"] == {
-    **scope, **pin, "sandbox": "read-only", "ephemeral": True, "allowProviderModelFallback": False,
-}
+resuming = scenario.startswith("resume")
+start = read("thread/resume" if resuming else "thread/start")
+resume = {"threadId": thread_id, "excludeTurns": True} if resuming else {"ephemeral": True}
+assert start["params"] == {**scope, **pin, **resume, "sandbox": "read-only", "allowProviderModelFallback": False}
 thread_scope = [environment, {"environmentId": "local", "cwd": "/workspace"}] if scenario == "fallback" else [environment]
 if scenario == "account_model_mismatch":
     pin["model"] = "other"
@@ -147,7 +147,8 @@ if scenario == "account_model_provider":
 result(start, {
     **pin, "cwd": "/workspace", "approvalPolicy": "never",
     "sandbox": {"type": "readOnly", "networkAccess": False},
-    "thread": {"id": thread_id, "cwd": "/workspace", "environments": thread_scope},
+    "thread": {"id": "other-thread" if scenario == "resume_mismatch" else thread_id,
+               "cwd": "/workspace", "environments": thread_scope},
 })
 turns = 0
 while True:
@@ -209,13 +210,70 @@ while True:
     event("item/completed", turnId=turn_id, item={
         "type": "agentMessage", "id": f"comment-{turns}", "text": "not final", "phase": "commentary",
     })
-    if scenario != "no_usage":
+    if scenario == "usage_samples":
+        def usage(total, incoming, outgoing, last, window, **details):
+            event("thread/tokenUsage/updated", turnId=turn_id, tokenUsage={
+                "total": {"totalTokens": total, "inputTokens": incoming, "outputTokens": outgoing, **details},
+                "last": {"totalTokens": last},
+                "modelContextWindow": window,
+            })
+
+        usage(False, 0, 0, 500, 1000)
+        usage(0, 0, 0, 0, 1000)
+        usage(40, 30, 10, 40, 64, cachedInputTokens=20, reasoningOutputTokens=4)
+        usage(40, 30, 10, 900, 1000)
+        usage(25, 20, 5, 25, 1000)
+        usage(50, 29, 21, 10, 1000)
+        usage(75, 50, 25, 35, 128, cachedInputTokens=35, reasoningOutputTokens=8)
+        usage(100, -1, 40, 25, 1000)
+        usage(111, 78, 33, True, 2**53, cachedInputTokens=100, reasoningOutputTokens=34)
+        usage(150, 0, 0, 150, 150)
+        usage(2**53, 100, 50, 10, 1000)
+        usage(130, 95, 35, 100, 128, cachedInputTokens=60, reasoningOutputTokens=9)
+    elif scenario != "no_usage":
+        if resuming:
+            event("thread/tokenUsage/updated", turnId=turn_id, tokenUsage={"total": {
+                "inputTokens": 30, "outputTokens": 10, "totalTokens": 40,
+            }})
+        observed_turns = turns + int(resuming)
         event("thread/tokenUsage/updated", turnId=turn_id, tokenUsage={"total": {
-            "inputTokens": turns * 30,
-            "outputTokens": turns * 10,
-            "totalTokens": turns * 40,
+            "inputTokens": observed_turns * 30,
+            "outputTokens": observed_turns * 10,
+            "totalTokens": observed_turns * 40,
             "hidden": "fixture-private-marker",
         }})
+    if scenario == "child_usage":
+        def usage(incoming, outgoing, **extra):
+            return {"inputTokens": incoming, "outputTokens": outgoing,
+                    "totalTokens": incoming + outgoing, **extra}
+
+        def child_started(thread):
+            write({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": "active"}}})
+
+        def child_usage(thread, total, *, last=None, turn="active"):
+            write({"method": "thread/tokenUsage/updated", "params": {
+                "threadId": thread, "turnId": turn, "tokenUsage": {"total": total, "last": last},
+            }})
+
+        child_started("unrelated")
+        child_usage("unrelated", usage(900, 100), last=usage(900, 100))
+        child_usage("known-before-spawn", usage(900, 100), last=usage(900, 100), turn="old")
+        child_started("known-before-spawn")
+        child_usage("known-before-spawn", usage(906, 102, cachedInputTokens=704),
+                    last=usage(6, 2, cachedInputTokens=4))
+        event("item/completed", turnId=turn_id, item={
+            "type": "subAgentActivity", "id": "native-start", "kind": "started",
+            "agentThreadId": "known-before-spawn",
+        })
+        event("item/completed", turnId=turn_id, item={
+            "type": "collabAgentToolCall", "id": "native-spawn", "tool": "spawnAgent", "status": "completed",
+            "receiverThreadIds": ["known-later", "known-with-no-usage"],
+        })
+        child_usage("known-before-spawn", usage(905, 101))
+        child_usage("known-before-spawn", usage(909, 103, cachedInputTokens=705))
+        child_started("known-later")
+        child_usage("known-later", usage(10, 6), last=usage(10, 6))
+        child_usage("known-with-no-usage", usage(900, 100), last=usage(10, 6))
     event("turn/completed", turn={"id": turn_id, "status": "completed", "error": None})
 """
 
@@ -243,19 +301,34 @@ class CodexSplitAppServerTests(unittest.TestCase):
         self.assertTrue(process.stdin.closed)
         self.assertTrue(process.stdout.closed)
 
+    def test_resumed_thread_rechecks_scope_and_only_reports_new_tokens(self):
+        context = {"thread": "factory-thread", "usage": {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40}}
+        process = self.start_process("resume")
+        with CodexSplitAppServer(process, "fixture-worker", timeout=5) as client:
+            self.assertEqual(client.start(persistent=True, context=context), "factory-thread")
+            usage = client.turn("prompt 1").usage
+            self.assertEqual(usage, context["usage"])
+            self.assertEqual(client.usage_baseline["total_tokens"], 80)
+        process = self.start_process("resume_mismatch")
+        with CodexSplitAppServer(process, "fixture-worker", timeout=5) as client:
+            with self.assertRaisesRegex(CodexProtocolError, "unexpected thread configuration"):
+                client.start(persistent=True, context=context)
+
     def test_pins_environment_and_returns_final_text_sanitized_events_and_current_usage(self):
         process = self.start_process("ok")
         observed = []
         with CodexSplitAppServer(process, "fixture-worker", timeout=3) as app_server:
             self.assertEqual(app_server.start(), "factory-thread")
             first = app_server.turn("prompt 1", on_event=observed.append)
-            second = app_server.turn("prompt 2")
+            samples = []
+            second = app_server.turn("prompt 2", on_usage=samples.append)
         self.assert_attachment_closed(process)
 
         self.assertEqual((first.thread_id, first.turn_id, first.text), ("factory-thread", "turn-1", "Result 1"))
         self.assertEqual((second.turn_id, second.text), ("turn-2", "Result 2"))
         self.assertEqual(first.usage, {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40})
         self.assertEqual(second.usage, first.usage)
+        self.assertEqual(samples, [{**second.usage, "usage_samples": 1}])
         self.assertEqual(tuple(observed), first.tool_events)
         self.assertEqual(first.tool_events, (
             CodexToolEvent("started", "commandExecution", "command-1", "inProgress"),
@@ -269,6 +342,39 @@ class CodexSplitAppServerTests(unittest.TestCase):
         with CodexSplitAppServer(process, "fixture-worker", timeout=3) as app_server:
             app_server.start()
             self.assertEqual(app_server.turn("prompt 1").usage, {})
+
+    def test_reports_observed_child_usage_separately_and_only_for_confirmed_ids(self):
+        process = self.start_process("child_usage")
+        samples = []
+        with CodexSplitAppServer(process, "fixture-worker", timeout=3) as app_server:
+            app_server.start()
+            result = app_server.turn("prompt 1", on_usage=samples.append)
+        self.assertEqual(result.usage, {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40})
+        self.assertEqual(samples[-1], {
+            **result.usage, "usage_samples": 1,
+            "subagent_input_tokens": 19, "subagent_cached_input_tokens": 5, "subagent_output_tokens": 9,
+            "subagent_total_tokens": 28, "subagents_usage_reported": 2, "subagents_cache_reported": 1,
+        })
+        self.assertEqual(samples[1]["subagents_usage_reported"], 1)
+
+    def test_reports_distinct_increasing_usage_samples_and_valid_request_peaks(self):
+        process = self.start_process("usage_samples")
+        samples = []
+        with CodexSplitAppServer(process, "fixture-worker", timeout=3) as app_server:
+            app_server.start()
+            result = app_server.turn("prompt 1", on_usage=samples.append)
+
+        self.assertEqual([item["usage_samples"] for item in samples], [1, 2, 3, 4])
+        self.assertEqual([item["total_tokens"] for item in samples], [40, 75, 111, 130])
+        self.assertEqual([item.get("last_request_tokens") for item in samples], [40, 35, None, None])
+        self.assertEqual([item["peak_request_tokens"] for item in samples], [40, 40, 40, 40])
+        self.assertEqual([item.get("context_window") for item in samples], [64, 128, None, 128])
+        self.assertNotIn("cached_input_tokens", samples[2])
+        self.assertNotIn("reasoning_output_tokens", samples[2])
+        self.assertEqual(result.usage, {
+            "input_tokens": 95, "cached_input_tokens": 60, "output_tokens": 35,
+            "reasoning_output_tokens": 9, "total_tokens": 130,
+        })
 
     def test_subscription_preflight_confirms_exact_account_and_reported_usage_before_thread(self):
         for scenario in ("account_ok", "account_legacy"):

@@ -95,6 +95,10 @@ For an offline build, set `FACTORY_ACP_WHEEL` to a prefetched PyPI wheel. The sc
 
 The `factorycodex` fixture provider launches three separate instances of the image. The native Omnigent chat host sees its own configuration and a read-only bind of the one-job ACP socket directory. The account broker runs the ACP adapter and official Codex AppServer on a dedicated internal mock-model network. The Codex tool executor alone receives the repository and has no network. Factory stops all three before returning the sealed workspace.
 
+The split broker enables Codex's native subagents and allows five concurrent children per session. Codex V1 also limits nesting to one level. Builders delegate independent discovery while keeping edits in the primary worker. Reviewers can delegate focused regression analysis and confirm each blocking finding themselves. Factory disables native delegation in controller-dispatched read-only helper jobs so an approved helper cannot start additional model work. Worker chats show typed collaboration events and count distinct children reported as started and completed. The primary thread's totals stay separate from any observed child usage, with coverage recorded for the children that supplied a usage sample. [Pinned Codex agent settings](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/config.schema.json)
+
+Split Codex builders and reviewers retain their own native conversation across rounds of the same attempt. Each round launches a new disposable host and pins its new executor before sending feedback. The private worker spool retains the matching completed rollout and its token totals after fencing, scoped to the run, attempt, pinned base, role, account, and model. Ordinary review returns to the approved split Codex builder. A separately approved required-CI model escalation uses its own conversation. Pi retains its approved repair routing. The board records when a new worker chat continued an existing native conversation. Deleting a Send off removes its retained context.
+
 Run the isolated fixture from the Factory checkout with the digest-pinned `models.json` in `evidence/codex-exec-fixture` of the review bundle. Install the same pinned Omnigent CLI and preload the Python relay image referenced in `deploy/smoke.py`.
 
 ```sh
@@ -125,6 +129,16 @@ docker run --rm --network none --read-only --cap-drop ALL \
 Use the same bind owner verified for your daemon. The dedicated rootless VPS pilot uses `0:0`.
 
 [Omnigent custom ACP agents](https://github.com/omnigent-ai/omnigent/blob/b4d8705dd968b128a50344d66ca866643fd9ef5b/docs/AGENT_YAML_SPEC.md#custom-acp-agents) · [Agent Client Protocol 1.1.0 on PyPI](https://pypi.org/project/agent-client-protocol/1.1.0/)
+
+## Delegation in the managed Pi image
+
+The managed Pi image registers `factory_delegate`. A builder or reviewer can send up to three distinct focused questions per worker session with bounded repository excerpts to fresh model contexts. Each delegate returns a text finding and reported usage. All requests share the parent worker's exact model, Neon lease, and approved spending cap. The worker continues with available evidence when a delegated request is denied or interrupted. Rebuild and pin the managed Pi image to make the tool available.
+
+Run the delegation fixture from the Factory checkout with Node 22.
+
+```sh
+node --test deploy/omnigent/pi-neon/factory-delegate.test.mjs
+```
 
 ## Repeat the Cloud worker smoke
 

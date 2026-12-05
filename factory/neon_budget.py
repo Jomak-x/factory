@@ -71,7 +71,13 @@ class NeonBudget:
             db.execute("CREATE TABLE IF NOT EXISTS budget(scope TEXT PRIMARY KEY, cap INTEGER, reserved INTEGER DEFAULT 0)")
             db.execute("""CREATE TABLE IF NOT EXISTS leases(
                 token TEXT PRIMARY KEY, scope TEXT, model TEXT, expires REAL, config_digest TEXT,
-                requests INTEGER DEFAULT 0)""")
+                requests INTEGER DEFAULT 0, usage_reports INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_reports INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0)""")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(leases)")}
+            for column in ("usage_reports", "input_tokens", "output_tokens", "cached_reports", "cached_tokens"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE leases ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def write(self):
@@ -158,12 +164,26 @@ class NeonBudget:
         return scope, charge, maximum
 
     def used(self, lease):
+        return bool(self.lease_usage(lease).get("model_requests"))
+
+    def lease_usage(self, lease):
+        """Read confirmed usage across all requests on one worker's exact lease."""
         digest = sha256(lease.key.encode()).hexdigest()
         with closing(sqlite3.connect(self.path, timeout=10)) as db:
-            row = db.execute("SELECT requests FROM leases WHERE token=?", (digest,)).fetchone()
-        return bool(row and row[0])
+            row = db.execute("""SELECT requests,usage_reports,input_tokens,output_tokens,cached_reports,cached_tokens
+                FROM leases WHERE token=? AND model=? AND config_digest=?""",
+                (digest, lease.model, self.config_digest)).fetchone()
+        if not row:
+            return {}
+        requests, reports, input_tokens, output_tokens, cached_reports, cached_tokens = row
+        usage = {"model_requests": requests, "usage_reports": reports}
+        if reports:
+            usage.update(input_tokens=input_tokens, output_tokens=output_tokens, total_tokens=input_tokens + output_tokens)
+        if cached_reports and cached_reports == reports:
+            usage["cached_input_tokens"] = cached_tokens
+        return usage
 
-    def settle(self, scope, charge, model, maximum, usage):
+    def settle(self, scope, charge, model, maximum, usage, *, lease_key):
         if not isinstance(usage, dict):
             return
         input_tokens, output_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
@@ -171,9 +191,18 @@ class NeonBudget:
         if (type(input_tokens) is int and 0 <= input_tokens <= spec.context_tokens
                 and type(output_tokens) is int and 0 <= output_tokens <= maximum and input_tokens + output_tokens > 0):
             refund = charge - spec.price(input_tokens, output_tokens)
-            if refund:
-                with self.write() as db:
+            details = usage.get("prompt_tokens_details")
+            cached = details.get("cached_tokens") if isinstance(details, dict) else None
+            cached_reported = type(cached) is int and 0 <= cached <= input_tokens
+            digest = sha256(lease_key.encode()).hexdigest()
+            with self.write() as db:
+                if refund:
                     db.execute("UPDATE budget SET reserved=reserved-? WHERE scope=?", (refund, scope))
+                db.execute("""UPDATE leases SET usage_reports=usage_reports+1,input_tokens=input_tokens+?,
+                    output_tokens=output_tokens+?,cached_reports=cached_reports+?,cached_tokens=cached_tokens+?
+                    WHERE token=? AND scope=? AND model=? AND config_digest=?""",
+                    (input_tokens, output_tokens, int(cached_reported), cached if cached_reported else 0,
+                     digest, scope, model, self.config_digest))
 
     def remaining(self, scope, cents):
         with closing(sqlite3.connect(self.path, timeout=10)) as db:

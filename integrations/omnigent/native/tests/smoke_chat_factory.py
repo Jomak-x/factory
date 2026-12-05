@@ -15,6 +15,12 @@ from playwright.sync_api import expect, sync_playwright
 from smoke_real_omnigent import FACTORY_ROOT, free_port, readiness, service
 
 
+# The fixture has no model providers. Disable the pinned host's discovery before CLI or tool startup.
+FIXTURE_PROVIDERS = """from unittest.mock import patch
+patch("omnigent.onboarding.ambient._detect_providers_now", return_value=[]).start()
+"""
+
+
 def chat(request, origin, title, **session_fields):
     agents = request.get("/v1/agents")
     assert agents.ok and agents.json()["data"]
@@ -26,14 +32,18 @@ def chat(request, origin, title, **session_fields):
     return created.json()["id"]
 
 
-def receipt(request, origin, session):
+def chat_state(request, origin, session):
     result = request.post(
         f"/v1/extensions/factory-chat/{session}",
         headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"},
         data={"action": "state"},
     )
     assert result.ok, (result.status, result.text())
-    return result.json()["projects"][0]
+    return result.json()
+
+
+def receipt(request, origin, session):
+    return chat_state(request, origin, session)["projects"][0]
 
 
 def draft_plan(page, panel, title, mode):
@@ -796,7 +806,7 @@ def check_quiet_orbit_handback(context, origin, output):
 
 
 def call_orbit_tool(context, origin, checkout, session, payload):
-    script = """
+    script = FIXTURE_PROVIDERS + """
 import asyncio
 import json
 import sys
@@ -828,6 +838,243 @@ asyncio.run(main())
     return json.loads(result.stdout)
 
 
+def approve_mayhem(page, start, origin, source, draft):
+    endpoint = f"{origin}/v1/extensions/factory-chat/{source}"
+    action = {"action": "start_mayhem", "project_id": draft["id"], "revision": draft["revision"]}
+    with page.expect_response(lambda reply: reply.url == endpoint and reply.request.method == "POST"
+                              and reply.request.post_data_json == action) as approved:
+        start.tap()
+    response = approved.value
+    assert response.ok, response.text()
+    project = next(project for project in response.json()["projects"] if project["id"] == draft["id"])
+    assert project["approved_revision"] == draft["revision"], project
+    expect(start).to_be_hidden()
+
+
+def check_stale_mayhem_exit(browser, mobile, origin, checkout, width, mode, plan_data):
+    source = chat(mobile.request, origin, "Mayhem exit from another browser", labels={"factory_chat_mode": "orbit"})
+    path = f"/v1/extensions/factory-chat/{source}"
+    url = f"/c/{source}"
+    with browser.new_context(base_url=origin, storage_state=mobile.storage_state(),
+                             viewport={"width": width, "height": 844}, is_mobile=True, has_touch=True) as other:
+        chooser = other.new_page()
+        stale = None
+
+        def hold_state(route):
+            nonlocal stale
+            if route.request.post_data_json == {"action": "state"}:
+                if stale is None:
+                    first = route.fetch()
+                    assert first.ok, first.status
+                    stale = first.json()
+                route.fulfill(json=stale)
+            else:
+                route.continue_()
+
+        chooser.route(f"**{path}", hold_state)
+        chooser.goto(url)
+        selector = chooser.get_by_role("group", name="Orbit mode")
+        expect(selector.get_by_role("button", name="Plan", exact=True)).to_have_attribute("aria-pressed", "true")
+
+        assert stale is not None and stale["mayhem_enabled"] is False
+
+        owner = mobile.new_page()
+        owner.goto(url)
+        mayhem = owner.get_by_role("group", name="Orbit mode").get_by_role("button", name="Mayhem")
+        mayhem.tap()
+        expect(mayhem).to_have_attribute("aria-pressed", "true")
+        staged = call_orbit_tool(mobile, origin, checkout, source, {"mayhem": True, "plan": plan_data})["result"]
+        assert staged["state"] == "planning", staged
+        owner.get_by_role("button", name="Send offs", exact=True).tap()
+        panel = owner.get_by_test_id("factory-orbit-cockpit")
+        panel.get_by_role("button", name=plan_data["title"], exact=True).tap()
+        start = panel.get_by_role("button", name="Start Mayhem", exact=True)
+        approve_mayhem(owner, start, origin, source, staged)
+        before = chat_state(mobile.request, origin, source)
+        assert before["mayhem_enabled"] is True
+        dependent = before["projects"][0]["tasks"][1]["run"]
+        assert dependent["state"] == "queued"
+
+        button = selector.get_by_role("button", name=mode.title(), exact=True)
+        expect(selector.get_by_role("button", name="Mayhem")).to_have_attribute("aria-pressed", "false")
+        with chooser.expect_response(lambda response: response.url == origin + path and
+                                     response.request.post_data_json == {"action": "orbit_mode", "mode": mode}) as exit_post:
+            button.tap()
+        assert exit_post.value.ok, exit_post.value.status
+        chooser.unroute(f"**{path}", hold_state)
+        expect(chooser.get_by_test_id("factory-orbit-cockpit")).to_be_visible()
+        expect(button).to_have_attribute("aria-pressed", "true")
+        after = chat_state(other.request, origin, source)
+        assert after["mayhem_enabled"] is False
+        cancelled = after["projects"][0]["tasks"][1]["run"]
+        assert cancelled["id"] == dependent["id"] and cancelled["state"] == "cancelled"
+        owner.close()
+
+
+def check_mayhem(browser, context, origin, checkout, output):
+    for width in (390, 320):
+        with browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                 viewport={"width": width, "height": 844}, is_mobile=True, has_touch=True) as mobile:
+            page = mobile.new_page()
+            source = chat(mobile.request, origin, "Mayhem order milestones", labels={"factory_chat_mode": "orbit"})
+            briefing = "First fix order totals. Then update tags once the totals change has merged."
+            seeded = mobile.request.post(
+                f"/v1/sessions/{source}/events", headers={"Origin": origin},
+                data={"type": "external_assistant_message", "data": {"agent": "fixture", "text": briefing}},
+            )
+            assert seeded.ok, seeded.text()
+            page.goto(f"/c/{source}")
+            expect(page.get_by_text(briefing, exact=True)).to_be_visible()
+            cockpit = page.get_by_test_id("factory-chat-cockpit")
+            selector = cockpit.get_by_role("group", name="Orbit mode")
+            panel = page.get_by_test_id("factory-orbit-cockpit")
+            plan, mayhem, control = (selector.get_by_role("button", name=name, exact=True)
+                                     for name in ("Plan", "Mayhem", "Control"))
+            send_offs = cockpit.get_by_role("button", name="Send offs", exact=True)
+
+            def dismiss():
+                expect(panel).to_be_visible()
+                page.keyboard.press("Escape")
+                expect(panel).to_be_hidden()
+
+            def check_layout():
+                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+                for button in (plan, mayhem, control, send_offs):
+                    expect(button).to_be_visible()
+                    assert button.evaluate("""node => {
+                        const r = node.getBoundingClientRect();
+                        return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
+                            node.scrollWidth <= node.clientWidth &&
+                            node.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+                    }"""), (width, button.inner_text())
+
+            def check_red():
+                expect(mayhem).to_have_attribute("aria-pressed", "true")
+                assert mayhem.evaluate("""node => {
+                    const ctx = document.createElement("canvas").getContext("2d");
+                    ctx.fillStyle = getComputedStyle(node).backgroundColor;
+                    ctx.fillRect(0, 0, 1, 1);
+                    const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+                    return a === 255 && r > 80 && r > 2 * g && r > 2 * b;
+                }""")
+
+            def focused(button):
+                expect(button).to_be_focused()
+                assert button.evaluate("""node => {
+                    const style = getComputedStyle(node);
+                    return node.matches(":focus-visible") && parseFloat(style.outlineWidth) >= 2 &&
+                        style.outlineStyle !== "none";
+                }""")
+
+            send_offs.tap()
+            dismiss()
+            check_layout()
+            expect(plan).to_have_attribute("aria-pressed", "true")
+            screenshot(page, output / ("before.png" if width == 390 else "mayhem-before-320.png"))
+            mayhem.tap()
+            check_red()
+            page.reload()
+            check_red()
+            check_layout()
+            heading = "Order totals and tags"
+            plan_data = {
+                "title": heading, "goal": briefing, "tasks": [
+                    {"key": "totals", "title": "Fix totals", "description": "Handle empty orders."},
+                    {"key": "tags", "title": "Update tags", "description": "Preserve existing tags.",
+                     "depends": ["totals"]},
+                ],
+            }
+            draft = call_orbit_tool(mobile, origin, checkout, source, {"mayhem": True, "plan": plan_data})["result"]
+            assert draft["state"] == "planning", draft
+            send_offs.tap()
+            panel.get_by_role("button", name=heading, exact=True).tap()
+            start = panel.get_by_role("button", name="Start Mayhem", exact=True)
+            expect(start).to_be_visible()
+            snapshot = receipt(mobile.request, origin, source)
+            assert snapshot["approved_revision"] is None
+            assert all(task["run"] is None for task in snapshot["tasks"])
+            approve_mayhem(page, start, origin, source, draft)
+            snapshot = receipt(mobile.request, origin, source)
+            assert snapshot["approved_revision"] == draft["revision"]
+            assert snapshot["tasks"][1]["run"]["state"] == "queued"
+            assert snapshot["tasks"][1]["run"]["base_sha"] is None
+            dismiss()
+            mode, choice = ("control", control) if width == 390 else ("plan", plan)
+            path = f"/v1/extensions/factory-chat/{source}"
+            exit_action = {"action": "orbit_mode", "mode": mode}
+            reject_exit = True
+            exit_succeeded = False
+            dependent_id = snapshot["tasks"][1]["run"]["id"]
+
+            def intercept_exit(route):
+                nonlocal exit_succeeded
+                action = route.request.post_data_json
+                if action == exit_action:
+                    if reject_exit:
+                        route.fulfill(status=503, json={"detail": "Exit unavailable. Try again."})
+                    else:
+                        response = route.fetch()
+                        exit_succeeded = response.ok
+                        route.fulfill(response=response)
+                elif exit_succeeded and action == {"action": "state"}:
+                    route.fulfill(status=503, json={"detail": "Status refresh unavailable."})
+                else:
+                    route.continue_()
+
+            page.route(f"**{path}", intercept_exit)
+            check_red()
+            choice.tap()
+            expect(cockpit.get_by_role("alert")).to_have_text("Exit unavailable. Try again.")
+            check_red()
+            before_retry = chat_state(mobile.request, origin, source)
+            assert before_retry["mayhem_enabled"] is True
+            queued = before_retry["projects"][0]["tasks"][1]["run"]
+            assert queued["id"] == dependent_id and queued["state"] == "queued"
+
+            reject_exit = False
+            with page.expect_response(lambda r: r.url == origin + path and
+                                      r.request.post_data_json == exit_action) as exit_post:
+                choice.tap()
+            assert exit_post.value.ok and exit_post.value.json()["mayhem_enabled"] is False
+            expect(panel.get_by_role("alert")).to_contain_text("Status refresh unavailable.")
+            expect(panel.get_by_role("button", name="Retry refresh")).to_be_visible()
+            after_exit = chat_state(mobile.request, origin, source)
+            assert after_exit["mayhem_enabled"] is False
+            cancelled = after_exit["projects"][0]["tasks"][1]["run"]
+            assert cancelled["id"] == dependent_id and cancelled["state"] == "cancelled"
+            expect(choice).to_have_attribute("aria-pressed", "true")
+            expect(mayhem).to_have_attribute("aria-pressed", "false")
+            dismiss()
+            focused(choice)
+            page.unroute(f"**{path}", intercept_exit)
+            plan.tap()
+            expect(plan).to_have_attribute("aria-pressed", "true")
+            dismiss()
+
+            plan.focus()
+            page.keyboard.press("Tab")
+            focused(mayhem)
+            page.keyboard.press("Space")
+            check_red()
+            check_layout()
+            screenshot(page, output / ("after.png" if width == 390 else "mayhem-after-320.png"))
+            page.keyboard.press("Tab")
+            focused(control)
+            page.keyboard.press("Enter")
+            expect(control).to_have_attribute("aria-pressed", "true")
+            dismiss()
+            control.focus()
+            page.keyboard.press("Shift+Tab")
+            page.keyboard.press("Shift+Tab")
+            focused(plan)
+            page.keyboard.press("Enter")
+            expect(plan).to_have_attribute("aria-pressed", "true")
+            dismiss()
+            check_stale_mayhem_exit(browser, mobile, origin, checkout, width,
+                                    "control" if width == 390 else "plan", plan_data)
+    print("Mayhem owner approval, dependency queue, exit, and tap and keyboard selector passed at 390 and 320 px.")
+
+
 def check_orbit(browser, context, origin, checkout, output):
     page = context.new_page()
     page.goto("/")
@@ -854,6 +1101,14 @@ def check_orbit(browser, context, origin, checkout, output):
 
     def tool(session, payload):
         return call_orbit_tool(context, origin, checkout, session, payload)
+
+    def current_projects():
+        response = context.request.post(
+            f"/v1/extensions/factory-chat/{source}",
+            headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"}, data={"action": "state"},
+        )
+        assert response.ok, response.text()
+        return {project["id"]: project for project in response.json()["projects"]}
 
     regular = tool(normal, {})
     assert regular["schemas"] == [] and "error" in regular["result"]
@@ -887,32 +1142,58 @@ def check_orbit(browser, context, origin, checkout, output):
     expect(panel.get_by_role("heading", name=plan["title"])).to_be_visible()
     latest = tool(source, {"project_id": draft["id"]})["result"]["drafts"]
     assert len(latest) == 1 and latest[0]["id"] == draft["id"] and latest[0]["revision"] == 1
-    updated = tool(source, {"project_id": draft["id"], "revision": 1,
-                            "plan": {**plan, "goal": "Cover empty orders and preserve valid totals."}})
-    assert updated["result"]["revision"] == 2, updated
+    path = f"**/v1/extensions/factory-chat/{source}"
+    revised_goal = "Cover empty orders and preserve valid totals."
 
-    expect(panel.get_by_text("Cover empty orders and preserve valid totals.")).to_be_visible(timeout=15_000)
+    def revise_before_send(route):
+        if route.request.post_data_json.get("action") == "send":
+            updated = tool(source, {"project_id": draft["id"], "revision": 1,
+                                    "plan": {**plan, "goal": revised_goal}})
+            assert updated["result"]["revision"] == 2, updated
+        route.continue_()
+
+    page.route(path, revise_before_send)
+    with page.expect_response(lambda response: response.url.endswith(f"/factory-chat/{source}")
+                              and response.request.post_data_json.get("action") == "send") as stale:
+        panel.get_by_role("button", name="Send off", exact=True).click()
+    page.unroute(path, revise_before_send)
+    assert stale.value.status == 409, stale.value.text()
+    expect(panel.get_by_role("alert")).to_contain_text("current plan revision")
+    expect(panel.get_by_text(revised_goal)).to_be_visible(timeout=15_000)
+    screenshot(page, output / "orbit-stale-send-off.png")
+    control = tool(source, {"view": "control"})["result"]
+    assert control["counts"] == {"drafts": 2, "in_flight": 0, "review": 0}, control
+
+    panel.get_by_role("button", name="Edit draft", exact=True).click()
+    final_goal = revised_goal + " Verify the saved order total."
+    brief = panel.get_by_role("textbox", name="Brief", exact=True)
+    expect(brief).to_have_value(revised_goal)
+    brief.fill(final_goal)
+    panel.get_by_role("button", name="Save draft", exact=True).click()
+    expect(panel.get_by_text(final_goal, exact=True)).to_be_visible()
     untouched = tool(source, {"project_id": follow_up["id"]})["result"]["drafts"][0]
     assert untouched["goal"] == follow_up_plan["goal"] and untouched["revision"] == 1
     screenshot(page, output / "orbit-review-plan.png")
 
-    phone_context = browser.new_context(base_url=origin, storage_state=context.storage_state(),
-                                         viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
-    phone = phone_context.new_page()
-    phone.goto(f"/c/{source}")
-    phone.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
-    drawer = phone.get_by_test_id("factory-orbit-cockpit")
-    drawer.get_by_role("button", name="Fix order totals", exact=True).click()
-    expect(drawer.get_by_role("button", name="Send off", exact=True)).to_be_visible()
-    delete_button = drawer.get_by_role("button", name="Delete draft", exact=True)
-    delete_button.click()
-    confirmation = phone.get_by_role("dialog", name="Delete draft?")
-    expect(confirmation).to_contain_text(plan["title"])
-    confirmation.get_by_role("button", name="Cancel", exact=True).click()
-    expect(confirmation).to_be_hidden()
-    expect(delete_button).to_be_focused()
-    screenshot(phone, output / "orbit-mobile-plan.png")
-    phone_context.close()
+    mobile_widths = (320, 390)
+    for width in mobile_widths:
+        phone_context = browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                             viewport={"width": width, "height": 844}, is_mobile=True, has_touch=True)
+        phone = phone_context.new_page()
+        phone.goto(f"/c/{source}")
+        phone.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").tap()
+        drawer = phone.get_by_test_id("factory-orbit-cockpit")
+        drawer.get_by_role("button", name="Fix order totals", exact=True).tap()
+        expect(drawer.get_by_role("button", name="Send off", exact=True)).to_be_visible()
+        delete_button = drawer.get_by_role("button", name="Delete draft", exact=True)
+        delete_button.tap()
+        confirmation = phone.get_by_role("dialog", name="Delete draft?")
+        expect(confirmation).to_contain_text(plan["title"])
+        confirmation.get_by_role("button", name="Cancel", exact=True).press("Enter")
+        expect(confirmation).to_be_hidden()
+        expect(delete_button).to_be_focused()
+        screenshot(phone, output / f"orbit-mobile-plan-{width}.png")
+        phone_context.close()
 
     panel.get_by_role("button", name="Send off").click()
     expect(page.get_by_test_id("factory-chat-phase")).to_have_text("Ready to review", timeout=45_000)
@@ -922,7 +1203,6 @@ def check_orbit(browser, context, origin, checkout, output):
     panel.get_by_role("button", name=re.compile(r"^Review")).click()
     panel.get_by_role("button", name=re.compile(r"^Fix order totals")).click()
     expect(panel.get_by_role("heading", name="Fix order totals")).to_be_visible()
-    screenshot(page, output / "orbit-review-run.png")
     cockpit = tool(source, {"view": "control"})["result"]
     assert cockpit["counts"] == {"drafts": 1, "in_flight": 0, "review": 1}, cockpit
     assert cockpit["drafts"][0]["id"] == follow_up["id"]
@@ -931,15 +1211,15 @@ def check_orbit(browser, context, origin, checkout, output):
     assert returned[0]["runs"][0]["state"] == "draft"
     assert returned[0]["runs"][0]["verification"]["passed"]
     assert returned[0]["runs"][0]["review"]["verdict"] == "accept"
-    response = context.request.post(
-        f"/v1/extensions/factory-chat/{source}",
-        headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"}, data={"action": "state"},
-    )
-    assert response.ok, response.text()
-    state = next(project for project in response.json()["projects"] if project["id"] == draft["id"])
-    assert state["approved_revision"] == 2
+    state = current_projects()[draft["id"]]
+    assert state["approved_revision"] == 3 and state["goal"] == final_goal
     run = state["tasks"][0]["run"]
     assert run["pr"]["commit"] == run["candidate_sha"]
+    expect(panel.get_by_text("Fixture draft", exact=True)).to_be_visible()
+    expect(panel.get_by_role("paragraph").filter(has_text="Reviewer accepted the candidate")).to_be_visible()
+    panel.get_by_text("Checks and commit", exact=True).click()
+    expect(panel.get_by_text(run["candidate_sha"], exact=True)).to_be_visible()
+    screenshot(page, output / "orbit-review-run.png")
 
     composer.get_by_role("button", name="Plan", exact=True).click()
     panel.get_by_role("button", name="New draft", exact=True).click()
@@ -967,14 +1247,14 @@ def check_orbit(browser, context, origin, checkout, output):
     confirmation.get_by_role("button", name="Delete draft", exact=True).click()
     expect(confirmation).to_be_hidden()
     expect(panel.get_by_role("button", name="Manual shipping draft", exact=True)).to_have_count(0)
-    assert {item["id"] for item in tool(source, {})["result"]["drafts"]} == {follow_up["id"]}
+    assert {key for key, item in current_projects().items() if item["status"] == "planning"} == {follow_up["id"]}
     panel.get_by_role("button", name="Check order formatting", exact=True).click()
     expect(panel.get_by_role("heading", name="Check order formatting")).to_be_visible()
     panel.get_by_role("button", name="Queue", exact=True).click()
+
     def check_returned():
-        return any(entry["id"] == follow_up["id"] and entry["runs"] and
-                   entry["runs"][0]["state"] == "draft"
-                   for entry in tool(source, {"view": "control"})["result"]["send_offs"])
+        queued_run = current_projects()[follow_up["id"]]["tasks"][0]["run"]
+        return queued_run and queued_run["state"] == "draft" and queued_run["pr"]["commit"] == queued_run["candidate_sha"]
 
     for _ in range(12):
         if check_returned():
@@ -988,11 +1268,100 @@ def check_orbit(browser, context, origin, checkout, output):
     expect(board.get_by_role("heading", name="Orbit sample", exact=True)).to_be_visible()
     expect(board.get_by_role("link", name=plan["title"], exact=True)).to_be_visible()
     screenshot(page, output / "orbit-factory-board.png")
-    print("Orbit selector, isolated drafts, draft deletion, mobile cancel, Control, and automatic queue passed.")
+    for width in mobile_widths:
+        print(f"Orbit {width}px: touch navigation and keyboard cancellation passed")
+    print("Orbit desktop: draft approval to verified candidate and Factory Board passed")
+
+
+def check_worker_chat_navigation(browser, context, origin, output):
+    request = context.request
+    source = chat(request, origin, "Order control")
+    title = "Check order recovery"
+    headers = {"Origin": origin}
+    page = context.new_page()
+    try:
+        page.goto(f"/c/{source}")
+        panel = page.get_by_test_id("factory-chat-side-panel")
+        draft_plan(page, panel, title, "Single draft PR")
+        panel.get_by_role("button", name="Send off").click()
+        expect(page.get_by_test_id("factory-chat-phase")).to_contain_text("Draft ready", timeout=40_000)
+        sendoff = receipt(request, origin, source)
+        run = sendoff["tasks"][0]["run"]
+        assert run["candidate_sha"] == run["pr"]["commit"]
+
+        # The scripted demo omits managed workers. Persist their real native session metadata through the API.
+        workers = {}
+        for role, group in (("builder", sendoff), ("reviewer", sendoff), ("repair", None)):
+            labels = {"factory_source_chat": source, "factory_worker_role": role}
+            if group:
+                labels.update(factory_sendoff_id=group["id"], factory_sendoff_title=group["title"],
+                              factory_run_id=run["id"])
+            workers[role] = chat(request, origin, f"{role.title()} orders", labels=labels)
+
+        page.goto(f"/c/{source}")
+        sidebar = page.get_by_test_id("sidebar-conversation-list")
+        tree = sidebar.get_by_role("button", name="Sendoffs", exact=True)
+        expect(tree).to_have_attribute("aria-expanded", "false")
+        builder = sidebar.get_by_role("link", name="Builder orders", exact=True)
+        reviewer = sidebar.get_by_role("link", name="Reviewer orders", exact=True)
+        expect(builder).to_have_count(0)
+        tree.press("Enter")
+        sidebar.get_by_role("button", name=title, exact=True).press("Enter")
+        expect(builder).to_have_attribute("href", f"/c/{workers['builder']}")
+        expect(reviewer).to_have_count(1)
+        sidebar.get_by_role("button", name="Earlier Sendoffs", exact=True).press("Enter")
+        expect(sidebar.get_by_role("link", name="Repair orders", exact=True)).to_have_count(1)
+        sidebar.get_by_role("link", name=f"Open Sendoff {title}", exact=True).press("Enter")
+        expect(page).to_have_url(f"{origin}/c/{source}?project={sendoff['id']}")
+        expect(panel.get_by_text("Independent checks passed", exact=False)).to_be_visible()
+        reviewer.press("Enter")
+        expect(page).to_have_url(f"{origin}/c/{workers['reviewer']}")
+        page.reload()
+        expect(reviewer).to_have_attribute("aria-current", "page")
+
+        with browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                 viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True) as phone:
+            mobile = phone.new_page()
+            mobile.goto(f"/c/{source}")
+            mobile.get_by_role("button", name="Open sidebar", exact=True).click()
+            nav = mobile.get_by_test_id("sidebar-conversation-list")
+            nav.get_by_role("button", name="Sendoffs", exact=True).tap()
+            nav.get_by_role("button", name=title, exact=True).tap()
+            assert mobile.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+            nav.get_by_role("link", name="Builder orders", exact=True).tap()
+            expect(mobile).to_have_url(f"{origin}/c/{workers['builder']}")
+
+        project_name = "Order-checks"
+        project = request.post("/v1/projects", headers=headers, data={"name": project_name})
+        assert project.ok, project.status
+        for session in [source, *workers.values()]:
+            placed = request.patch(f"/v1/sessions/{session}?include_usage=false", headers=headers,
+                                   data={"project_id": project.json()["id"]})
+            assert placed.ok, placed.status
+        page.goto(f"/projects/{project_name}")
+        board = page.locator("main")
+        card = board.get_by_test_id("kanban-card")
+        expect(card).to_have_count(1)
+        expect(card).to_contain_text("Order control")
+        board.get_by_role("button", name="Sendoffs", exact=True).press("Enter")
+        board.get_by_role("button", name=title, exact=True).press("Enter")
+        expect(board.get_by_role("link", name="Reviewer orders", exact=True)).to_have_attribute(
+            "href", f"/c/{workers['reviewer']}",
+        )
+        screenshot(page, output / "sendoff-project-chats.png")
+        page.goto(f"/c/{workers['reviewer']}")
+        project_sidebar = page.get_by_test_id("sidebar-conversation-list")
+        expect(project_sidebar.get_by_role("link", name="Order control", exact=True)).to_be_visible()
+        expect(project_sidebar.get_by_role("link", name="Reviewer orders", exact=True)).to_have_attribute(
+            "aria-current", "page",
+        )
+    finally:
+        page.close()
+    print("Verified authenticated Sendoff chat hierarchy, draft and worker deep links, mobile and project cards.")
 
 
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,
-          owner_publish_only=False, orbit_only=False, orbit_routing_only=False):
+          owner_publish_only=False, orbit_only=False, orbit_routing_only=False, worker_tree_only=False, mayhem_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -1033,8 +1402,9 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
             cwd=FACTORY_ROOT, env=factory_env, log=output / "factory-chat.log",
         ))
         readiness(f"{factory_url}/healthz", factory)
+        server_code = FIXTURE_PROVIDERS + "import runpy\nrunpy.run_module('omnigent.cli', run_name='__main__')"
         host = stack.enter_context(service(
-            [str(checkout / ".venv/bin/python"), "-m", "omnigent.cli", "server", "--host", "127.0.0.1",
+            [str(checkout / ".venv/bin/python"), "-c", server_code, "server", "--host", "127.0.0.1",
              "--port", str(omni_port), "--database-uri", f"sqlite:///{data / 'chat.db'}",
              "--artifact-location", str(data / "artifacts"), "--no-open"],
             cwd=checkout, env=omni_env, log=output / "omnigent-chat.log",
@@ -1049,9 +1419,24 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
             request = context.request
             auth = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert auth.ok, auth.status
+            if worker_tree_only:
+                check_worker_chat_navigation(browser, context, base, output)
+                browser.close()
+                return
+            if orbit_only or mayhem_only:
+                check_mayhem(browser, context, base, checkout, output)
+            if mayhem_only:
+                browser.close()
+                return
             if orbit_only:
-                check_quiet_orbit_handback(context, base, output)
-                check_orbit(browser, context, base, checkout, output)
+                context.tracing.start(screenshots=True, snapshots=True)
+                try:
+                    check_quiet_orbit_handback(context, base, output)
+                    check_orbit(browser, context, base, checkout, output)
+                except Exception:
+                    context.tracing.stop(path=output / "orbit-trace.zip")
+                    raise
+                context.tracing.stop()
                 browser.close()
                 return
             if orbit_routing_only:
@@ -1195,6 +1580,7 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
                 if mode == "Stacked draft PRs":
                     check_source_keyboard_navigation(context, base, source_id, project)
 
+            check_worker_chat_navigation(browser, context, base, output)
             manual_auto_intake(request, base, page, side)
 
             collaboration = chat(request, base, "Investigate order changes")
@@ -1227,8 +1613,11 @@ if __name__ == "__main__":
     filters.add_argument("--profile-routing-only", action="store_true")
     filters.add_argument("--owner-publish-only", action="store_true")
     filters.add_argument("--orbit-only", action="store_true")
+    filters.add_argument("--mayhem-only", action="store_true")
     filters.add_argument("--orbit-routing-only", action="store_true")
+    filters.add_argument("--worker-tree-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only,
           work_list_only=args.work_list_only, profile_routing_only=args.profile_routing_only,
-          owner_publish_only=args.owner_publish_only, orbit_only=args.orbit_only, orbit_routing_only=args.orbit_routing_only)
+          owner_publish_only=args.owner_publish_only, orbit_only=args.orbit_only, orbit_routing_only=args.orbit_routing_only,
+          worker_tree_only=args.worker_tree_only, mayhem_only=args.mayhem_only)

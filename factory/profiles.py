@@ -13,6 +13,10 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 MAX_SKILL_BYTES = 24_000
 BUNDLED_SKILLS = Path(__file__).resolve().parent.parent / "skills"
 FRONT_MATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*\r?\n", re.S)
+# Earlier approvals implicitly used this exact mandatory UI reviewer. Preserve
+# their signatures while making a change to that previously implicit pin visible.
+LEGACY_UI_REVIEW_DIGEST = "170bf09c5b4267b5d2bd8ae0f65a4bc3666fb511aaf8d3c53261b0daf58010de"
+LEGACY_DEFAULT_SIGNATURE = hashlib.sha256(b"[]").hexdigest()
 
 
 def skill_identity(skill):
@@ -39,6 +43,12 @@ def select_checks(definitions, names):
 def check_applies(check, task_key):
     keys = check.get("task_keys")
     return keys is None or task_key in keys
+
+
+def check_identity(check):
+    return (check["name"], json.dumps(check["command"], separators=(",", ":")),
+            tuple(check.get("required_output_lines", [])),
+            check.get("base_failure_contains", check.get("expected_base_failure")))
 
 
 class Profiles:
@@ -150,9 +160,11 @@ class Profiles:
                 select_checks(live.verify_checks, item["checks"])
 
     def signature(self, profile):
-        record = self.require(profile)
+        skills = self.require(profile)["skills"]
         identity = [[skill["name"], skill["digest"], skill["roles"],
-                     *([skill["paths"]] if "paths" in skill else [])] for skill in record["skills"]]
+                     *([skill["paths"]] if "paths" in skill else [])] for skill in skills]
+        if self.ui_review_skill["digest"] != LEGACY_UI_REVIEW_DIGEST and self.ui_review_skill not in skills:
+            identity.append(["candidate-ui-review", self.ui_review_skill["digest"]])
         payload = json.dumps(identity, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -176,17 +188,24 @@ class Profiles:
             raise ValueError("A selected skill is unavailable. Update the Send off policy.")
         return [catalog[key] for key in ids]
 
-    def instructions(self, profile, role, skills=(), *, registered=(), changed_paths=(),
-                     paths_incomplete=False, ui_changed=None):
+    def selected_skills(self, profile, skills=(), *, registered=()):
         selected = {skill_identity(skill): skill for skill in self.require(profile)["skills"]}
         for skill in self.policy_skills(skills, registered):
             selected[skill.get("original_id") or skill_identity(skill)] = skill
-        documents = [skill["content"] for skill in selected.values() if role in skill["roles"]
-                     and not (skill["name"] == "unslop-ui-review" and ui_changed is not None) and (
+        return list(selected.values())
+
+    def instruction_skills(self, profile, role, skills=(), *, registered=(), changed_paths=(),
+                           paths_incomplete=False, ui_changed=None):
+        documents = [skill for skill in self.selected_skills(profile, skills, registered=registered) if role in skill["roles"]
+                     and not (skill is self.ui_review_skill and ui_changed is not None) and (
             "paths" not in skill or paths_incomplete or any(
                 fnmatchcase(path, pattern) for path in changed_paths for pattern in skill["paths"]
             )
         )]
         if role == "reviewer" and ui_changed:
-            documents.append(self.ui_review_skill["content"])
-        return "\n\n".join(dict.fromkeys(documents))
+            documents.append(self.ui_review_skill)
+        return documents
+
+    def instructions(self, profile, role, skills=(), **context):
+        selected = self.instruction_skills(profile, role, skills, **context)
+        return "\n\n".join(dict.fromkeys(skill["content"] for skill in selected))

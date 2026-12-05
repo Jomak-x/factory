@@ -1,8 +1,10 @@
 from copy import deepcopy
 import hashlib
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock
 
@@ -12,8 +14,9 @@ from factory import demo
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, git
-from factory.live import FactoryLive
+from factory.live import FactoryLive, bounded_runner
 from factory.profiles import Profiles
+from factory.research import research_receipt
 
 
 class TrustedProfileTest(TestCase):
@@ -65,10 +68,169 @@ class TrustedProfileTest(TestCase):
         project = next(project for project in self.service.state()["projects"] if project["id"] == project_id)
         return project["tasks"][0]["run"]
 
+    def use_scoped_defaults(self, *task_keys):
+        config = deepcopy(self.config)
+        config["profiles"] = {}
+        config["live"]["github_issue_label"] = "factory-ready"
+        config["live"]["checks"] = [
+            {"name": "Scoped check", "command": ["/trusted/scoped"], "task_keys": list(task_keys)},
+        ]
+        self.connect(config)
+
+    def test_send_off_rejects_uncovered_inherited_checks_before_dispatch(self):
+        self.use_scoped_defaults("names")
+        self.live.build = Mock()
+        self.live.run_container = Mock()
+        self.chat.stage(self.plan("default"))
+        project = self.chat.state()["projects"][0]
+        self.assertEqual(project["chat_snapshot"]["checks"], [])
+        with self.assertRaisesRegex(Conflict, "no trusted checks for tasks: totals"):
+            self.chat.action("send", project["id"], project["revision"])
+        self.assertIsNone(self.chat.project(project["id"])["approved_revision"])
+        self.assertIsNone(self.run_for(project["id"]))
+        self.assertFalse(self.service.step())
+        self.live.build.assert_not_called()
+        self.live.run_container.assert_not_called()
+
+        self.chat.stage({**self.plan("default"), "mode": "plan"})
+        plan = self.chat.state()["projects"][0]
+        self.chat.action("send", plan["id"], plan["revision"])
+        self.assertEqual(self.chat.project(plan["id"])["approved_revision"], plan["revision"])
+        self.assertIsNone(self.run_for(plan["id"]))
+
+    def test_scoped_duplicate_check_names_keep_the_baseline_definition(self):
+        config = deepcopy(self.config)
+        config["profiles"] = {}
+        config["live"]["checks"] = [
+            {"name": "Regression", "task_keys": ["names"], "command": ["/trusted/names"],
+             "base_failure_contains": "wrong name"},
+            {"name": "Regression", "task_keys": ["totals"], "command": ["/trusted/totals"],
+             "base_failure_contains": "wrong totals"},
+        ]
+        self.connect(config)
+
+        def build(work, *_args, **_options):
+            (work / "generation").touch()
+            return {}
+
+        checks = []
+
+        def run_container(work, _image, _args, *, executable, interrupted):
+            self.assertEqual(executable, "/trusted/totals")
+            candidate = (work / "generation").exists()
+            checks.append(candidate)
+            return (0, "fixed") if candidate else (1, "wrong totals")
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(side_effect=run_container)
+        project = self.direct_approval("default")
+        for _ in range(3):
+            self.assertTrue(self.service.step())
+        self.assertEqual(checks, [False, True])
+        self.assertEqual(self.run_for(project)["state"], "review")
+
+    def test_shared_regression_command_checks_each_expected_base_failure(self):
+        config = deepcopy(self.config)
+        config["profiles"] = {}
+        config["live"]["checks"] = [
+            {"name": "Regression", "command": ["/trusted/regression"], "base_failure_contains": marker}
+            for marker in ("first failure", "second failure")
+        ]
+        self.connect(config)
+
+        def build(work, *_args, **_options):
+            (work / "generation").touch()
+            return {}
+
+        def run_container(work, *_args, **_options):
+            return (0, "fixed") if (work / "generation").exists() else (1, "second failure")
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(side_effect=run_container)
+        project = self.direct_approval("default")
+        for _ in range(3):
+            self.assertTrue(self.service.step())
+        run = self.run_for(project)
+        self.assertEqual(run["state"], "needs_you")
+        self.assertIn("Base did not fail as specified", run["error"])
+        receipts = self.service.detail(run["id"])["events"]
+        verification = next(event["data"] for event in receipts if event["kind"] == "verification")
+        self.assertEqual([check["expected_base_failure"] for check in verification["base"]],
+                         ["first failure", "second failure"])
+
+    def test_intake_skips_issue_with_omitted_required_output_check(self):
+        config = deepcopy(self.config)
+        config["profiles"]["orders"]["checks"] = ["Scoped check"]
+        config["live"]["github_issue_label"] = "factory-ready"
+        config["live"]["checks"] = [
+            {"name": "Scoped check", "command": ["/trusted/scoped"],
+             "task_keys": ["totals", "issue-24", "issue-25"]},
+            {"name": "Required output", "task_keys": ["issue-24"],
+             "command": ["/trusted/output"], "required_output_lines": ["Accepted"]},
+        ]
+        self.connect(config)
+        self.live.intake_issues = Mock(return_value=[
+            {"number": number, "title": f"Issue {number}", "body": "Approved GitHub task",
+             "url": f"https://github.com/example/orders/issues/{number}"}
+            for number in (24, 25)
+        ])
+        project = self.service.create({**self.plan(), "mode": "auto", "issue_intake": True})
+        self.service.project_action(project["id"], "approve", project["revision"])
+        self.service.poll_issues()
+        with self.service.connect() as db:
+            self.assertEqual([row["source"] for row in db.execute("SELECT source FROM intake")], ["github:25"])
+
+    def test_auto_intake_skips_uncovered_issue_and_dispatches_covered_issue(self):
+        self.use_scoped_defaults("totals", "issue-25")
+        self.live.intake_issues = Mock(return_value=[
+            {"number": number, "title": f"Issue {number}", "body": "Approved GitHub task",
+             "url": f"https://github.com/example/orders/issues/{number}"}
+            for number in (24, 25)
+        ])
+        project = self.service.create({**self.plan("default"), "mode": "auto", "issue_intake": True})
+        self.service.project_action(project["id"], "approve", project["revision"])
+        self.service.poll_issues()
+        self.service.poll_issues()
+        with self.service.connect() as db:
+            sources = [row["source"] for row in db.execute("SELECT source FROM intake")]
+        self.assertEqual(sources, ["github:25"])
+
+        def build(work, task, prompt, interrupted, **options):
+            (work / "change.txt").write_text(task["key"])
+            return {}
+
+        def publish(repo, branch, base_branch, sha, title, body, run_id, **options):
+            number = self.live.publish.call_count
+            return {"number": number, "url": f"https://github.com/example/orders/pull/{number}",
+                    "state": "open", "commit": sha, "base": base_branch, "head": branch}
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(return_value=(0, "passed"))
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": "Checked"})
+        self.live.publish = Mock(side_effect=publish)
+        for _ in range(12):
+            if not self.service.step():
+                break
+        current, = self.service.state()["projects"]
+        runs = {task["key"]: task["run"] for task in current["tasks"]}
+        self.assertEqual({key: run["state"] for key, run in runs.items()},
+                         {"totals": "draft", "issue-25": "draft"})
+        covered_run = runs["issue-25"]
+        self.assertEqual(covered_run["pr"]["commit"], covered_run["candidate_sha"])
+        self.assertCountEqual([call.args[1]["key"] for call in self.live.build.call_args_list],
+                              ["totals", "issue-25"])
+        # Ordinary checks run on each candidate. Replay runs the deferred base controls.
+        self.assertEqual([call.kwargs["executable"] for call in self.live.run_container.call_args_list],
+                         ["/trusted/scoped"] * 2)
+
     def test_ponytail_pstack_research_is_retained_across_worker_restart_and_routes_ui_review(self):
         profile = "ponytail-pstack"
         self.live.research = Mock()
         self.live.build = Mock()
+        self.live.omnigent = SimpleNamespace(url=None, split_codex=True)
+        self.service.account_binding = Mock(return_value=SimpleNamespace(
+            route=SimpleNamespace(id="codex", provider="codex"), model="gpt-6.2-sol",
+        ))
         self.chat.stage(self.plan(profile))
         staged, = self.chat.state()["projects"]
         self.live.research.assert_not_called()
@@ -84,10 +246,12 @@ class TrustedProfileTest(TestCase):
             self.assertIn("name: pstack-research", instructions)
             self.assertFalse(options["public"])
             options["on_session"](research_url)
+            options["on_activity"]({"subagents_started": 2, "subagents_completed": 1,
+                                    "subagent_models": ["gpt-6.2-astra"]})
             return {"reply": {"approach": "adapt", "summary": "Reuse the existing Orders check.",
                               "paths": ["orders.py", "../private", "missing.py"],
                               "sources": ["https://unproven.example/docs"], "public_search_used": True},
-                    "session_url": research_url}
+                    "session_url": research_url, "usage": {"input_tokens": 17}}
 
         self.live.research.side_effect = research
         self.live.build.side_effect = Interrupted()
@@ -131,6 +295,39 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(evidence["sources"], [])
         self.assertEqual(evidence["scope"], "repository")
 
+        worker_url = "https://omni.invalid/c/private-worker"
+        with self.service.connect(True) as db:
+            self.service.event(db, run["id"], "session", "Opened a builder", attempt=run["attempt"],
+                               role="builder", model="gpt-6.2-sol", url=worker_url,
+                               activity={"subagents_started": 3, "subagents_completed": 2,
+                                         "subagent_models": ["gpt-6.2-astra"]})
+            self.service.event(db, run["id"], "model_usage", "Provider reported model usage",
+                               attempt=run["attempt"], role="builder", provider="codex",
+                               model="gpt-6.2-sol", usage={"input_tokens": 30}, worker_url=worker_url)
+            self.service.event(db, run["id"], "model_usage", "Provider reported model usage",
+                               attempt=run["attempt"], role="reviewer", provider="neon", model="neon/fixture-review",
+                               usage={"input_tokens": 15}, model_requests=3, usage_reports=2)
+            self.service.event(db, run["id"], "model_usage", "Prior attempt",
+                               attempt=run["attempt"] + 1, role="reviewer", provider="neon", model="neon/other-attempt")
+            self.service.event(db, run["id"], "account_route", "Selected a route without a completed turn",
+                               attempt=run["attempt"], role="repair", provider="codex", model="unobserved-model")
+        self.live.publish = Mock(return_value={
+            "commit": run["candidate_sha"], "number": 1, "url": "https://github.com/example/orders/pull/1",
+        })
+        self.assertTrue(self.service.step())
+        body = self.live.publish.call_args.args[5]
+        self.assertIn("UI review used `unslop-ui-review`", body)
+        self.assertIn("Builder used `gpt-6.2-sol` through Codex.", body)
+        self.assertIn("3 started and 2 completed.", body)
+        self.assertIn("Researcher used `gpt-6.2-sol` through Codex. Native subagent activity recorded "
+                      "2 started and 1 completed. Reported child models `gpt-6.2-astra`.", body)
+        self.assertIn("Reported child models `gpt-6.2-astra`", body)
+        self.assertIn("Reviewer used `neon/fixture-review` through Neon.", body)
+        self.assertIn("Usage reported for 2 of 3 gateway requests.", body)
+        self.assertNotIn("private-worker", body)
+        self.assertNotIn("other-attempt", body)
+        self.assertNotIn("unobserved-model", body)
+
     def test_public_research_cannot_be_added_after_staging(self):
         self.chat.stage(self.plan("ponytail-pstack"))
         staged, = self.chat.state()["projects"]
@@ -151,6 +348,48 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(run["state"], "needs_you")
         self.assertIn("did not return a decision", run["error"])
 
+    def test_unsubstantiated_research_stops_before_the_builder(self):
+        self.chat.stage(self.plan("ponytail-pstack"))
+        staged, = self.chat.state()["projects"]
+        self.chat.action("send", staged["id"], staged["revision"])
+        self.live.research = Mock(return_value={"public_requested": True, "public_search_used": True, "reply": {
+            "approach": "build", "summary": "No reusable code exists.", "paths": ["missing.py"],
+            "sources": ["https://example.invalid/docs"],
+        }})
+        self.live.build = Mock()
+        self.assertTrue(self.service.step())
+        run = self.run_for(staged["id"])
+        with self.service.connect(True) as db:
+            self.service.event(db, run["id"], "research", "An old result lacked evidence",
+                               attempt=run["attempt"], base_sha=run["base_sha"],
+                               research={"approach": "build", "summary": "No reuse.", "paths": [],
+                                         "sources": ["https://example.invalid/docs"], "scope": "public"})
+        self.assertTrue(self.service.step())
+        self.live.research.assert_called_once()
+        self.live.build.assert_not_called()
+        run = self.run_for(staged["id"])
+        self.assertEqual(run["state"], "needs_you")
+        self.assertIn("must cite an existing repository file", run["error"])
+
+    def test_research_uses_repository_evidence_and_treats_public_links_as_advisory(self):
+        workspace = self.root / "empty"
+        workspace.mkdir()
+        (workspace / ".git").mkdir()
+        reply = {"approach": "build", "summary": "Start a new implementation.", "paths": [], "sources": []}
+        self.assertTrue(research_receipt(workspace, {"reply": reply})["empty_repository"])
+        (workspace / "TEST.md").touch()
+        reply["sources"] = ["https://example.invalid/docs"]
+        with self.assertRaisesRegex(RuntimeError, "must cite"):
+            research_receipt(workspace, {"reply": reply, "public_requested": True})
+        with self.assertRaisesRegex(RuntimeError, "Public links are advisory"):
+            research_receipt(workspace, {"reply": reply, "public_requested": True, "public_search_used": True})
+        reply["paths"] = ["TEST.md"]
+        result = research_receipt(workspace, {"reply": reply, "public_requested": True, "public_search_used": True})
+        self.assertEqual(result["sources"], reply["sources"])
+        self.assertEqual(result["source_provenance"], "advisory")
+        self.assertEqual(result["paths"], ["TEST.md"])
+        self.assertEqual(result["scope"], "public")
+
     def test_profile_previews_are_safe_and_approval_details_are_frozen(self):
         skill = self.root / "private-skills" / "owner-only" / "SKILL.md"
         skill.parent.mkdir(parents=True)
@@ -162,15 +401,19 @@ class TrustedProfileTest(TestCase):
              "roles": ["reviewer", "planner"]},
         ]
         self.connect(config)
+        ui = self.service.profiles.ui_review_skill
+        ui_preview = {key: ui[key] for key in ("name", "roles", "paths", "digest")}
         expected = {
             "profile": "orders", "check_source": "selected",
             "checks": [{"name": "Lint", "task_keys": None}, {"name": "Regression", "task_keys": None},
                        {"name": "Names", "task_keys": ["names"]}],
-            "skills": [{"name": "orders-review", "roles": ["planner", "reviewer"]}],
+            "skills": [{"name": "orders-review", "roles": ["planner", "reviewer"],
+                        "digest": hashlib.sha256(skill.read_bytes()).hexdigest()}, ui_preview],
         }
         registry = {profile["id"]: profile["approval_preview"] for profile in self.service.state()["profiles"]}
         self.assertEqual(registry["orders"], expected)
         self.assertEqual(registry["default"]["check_source"], "inherited")
+        self.assertEqual(registry["default"]["skills"], [ui_preview])
         self.assertEqual([check["name"] for check in registry["default"]["checks"]],
                          ["Global", "Regression", "Lint", "Names"])
         self.assertEqual(self.chat.state()["profiles"], self.service.state()["profiles"])
@@ -198,7 +441,7 @@ class TrustedProfileTest(TestCase):
         state = self.service.state()
         previews = {profile["id"]: profile["approval_preview"] for profile in chat["profiles"]}
         self.assertEqual(previews["orders"]["checks"], [{"name": "Global", "task_keys": None}])
-        self.assertEqual(previews["orders"]["skills"], [{"name": "orders-review", "roles": ["builder"]}])
+        self.assertEqual(previews["orders"]["skills"], [{**expected["skills"][0], "roles": ["builder"]}, ui_preview])
         self.assertEqual(chat["projects"][0]["approved_profile"], expected)
         self.assertEqual(chat["projects"][0]["chat_snapshot"], snapshot)
         projects = {project["id"]: project for project in state["projects"]}
@@ -231,22 +474,64 @@ class TrustedProfileTest(TestCase):
         self.chat.stage({**self.plan(), "mode": "plan"})
         project = self.chat.state()["projects"][0]
         self.assertEqual(project["chat_snapshot"]["checks"], [])
-        expected = {"profile": "orders", "check_source": "selected", "skills": [],
+        ui = self.service.profiles.ui_review_skill
+        expected = {"profile": "orders", "check_source": "selected",
+                    "skills": [{key: ui[key] for key in ("name", "roles", "paths", "digest")}],
                     "checks": [{"name": "Names", "task_keys": ["names"]}]}
         self.assertEqual(project["chat_snapshot"]["approval_preview"], expected)
         self.chat.action("send", project["id"], project["revision"])
         self.assertEqual(self.chat.state()["projects"][0]["approved_profile"], expected)
 
-    def test_selected_checks_verify_both_commits_and_repeat_for_review_and_replay(self):
+    def test_default_approval_blocks_mandatory_ui_skill_drift(self):
+        approved = self.direct_approval("default")
+        self.chat.stage(self.plan("default"))
+        staged, = self.chat.state()["projects"]
+        # Direct approvals and older runs without a saved signature have the same original pin.
+        with self.service.connect(True) as db:
+            db.execute("UPDATE projects SET profile_signature=NULL WHERE id=?", (approved,))
+        ui = self.service.profiles.ui_review_skill
+        new_content = ui["content"] + "\nGive an additional accessibility check.\n"
+        self.service.profiles.ui_review_skill = {**ui, "content": new_content,
+                                               "digest": hashlib.sha256(new_content.encode()).hexdigest()}
+        with self.assertRaisesRegex(Conflict, "skill profile changed"):
+            self.chat.action("send", staged["id"], staged["revision"])
+        self.assertTrue(self.service.step())
+        run = self.run_for(approved)
+        self.assertEqual(run["state"], "needs_you")
+        self.assertIn("current skill profile", run["error"])
+
+    def test_ui_skill_selection_preserves_a_same_named_approved_custom_skill(self):
+        approved = self.service.register_skill("unslop-ui-review", "Orders project review",
+                                               ["reviewer"], "Check the integer rounding contract.")["skill_id"]
+        project = {"profile": "default", "policy_snapshot": {"skills": [approved]}}
+        for ui_changed in (False, True):
+            with self.subTest(ui_changed=ui_changed):
+                instructions, delivered = self.service.worker_instructions(project, "reviewer", ui_changed=ui_changed)
+                self.assertIn("Check the integer rounding contract.", instructions)
+                self.assertEqual([skill["digest"] for skill in delivered][1:],
+                                 [self.service.profiles.ui_review_skill["digest"]] if ui_changed else [])
+        self.assertEqual(self.service.worker_instructions(project, "builder"), ("", []))
+
+    def test_selected_checks_verify_the_candidate_and_confirm_expected_base_failure(self):
+        acceptance_line = "Browser acceptance passed"
+        self.config["live"]["checks"].append({
+            "name": "Browser", "command": ["/trusted/browser"], "task_keys": ["totals"],
+            "required_output_lines": [acceptance_line],
+        })
+        self.config["profiles"]["orders"]["checks"].append("Browser")
+        self.connect(self.config)
         self.chat.stage({**self.plan(), "max_rounds": 1})
         staged = self.chat.state()["projects"][0]
         snapshot = staged["chat_snapshot"]
-        self.assertEqual(snapshot["checks"], ["Lint", "Regression"])
-        self.assertEqual(self.chat.state()["repository"]["checks"], ["Global", "Regression", "Lint", "Names"])
+        self.assertEqual(snapshot["checks"], ["Lint", "Regression", "Browser"])
+        self.assertEqual(self.chat.state()["repository"]["checks"], ["Global", "Regression", "Lint", "Names", "Browser"])
         self.chat.action("send", staged["id"], staged["revision"])
 
         lint_output = "Loaded a known source file.\n" * 40
-        failure_output = "Compared candidate with expected orders.\n" * 20 + "broken candidate"
+        progress = "Compared candidate with expected orders.\n" * 20
+        base_output = progress + "missing totals"
+        failure_output = progress + "broken candidate"
+        reproduction_output = progress + "broken candidate, reproduced"
 
         def build(work, task, prompt, interrupted, **options):
             (work / "profiles.json").write_text(json.dumps({"profiles": {"orders": {"checks": ["Global"]}}}))
@@ -255,12 +540,17 @@ class TrustedProfileTest(TestCase):
 
         invocations = []
 
-        def run_container(work, image, args, *, executable, interrupted):
+        def run_container(work, image, args, *, executable, interrupted, output_lines=None):
             candidate = work / "generation"
             generation = int(candidate.read_text()) if candidate.exists() else 0
-            invocations.append((generation, executable, args))
+            invocation = generation, executable, args
+            invocations.append(invocation)
             if executable == "/trusted/regression":
-                return [(1, "missing totals"), (1, failure_output), (0, "fixed")][generation]
+                if generation == 1 and invocations.count(invocation) == 2:
+                    return 1, reproduction_output
+                return [(1, base_output), (1, failure_output), (0, "fixed")][generation]
+            if executable == "/trusted/browser":
+                return 0, acceptance_line if generation else "Browser acceptance only exists on candidates"
             self.assertEqual(executable, "/trusted/lint")
             return 0, lint_output
 
@@ -277,27 +567,39 @@ class TrustedProfileTest(TestCase):
         details = self.service.detail(run["id"])
         verifications = [e["data"] for e in details["events"] if e["kind"] == "verification"]
         self.assertEqual([receipt["passed"] for receipt in verifications], [False, True])
-        self.assertEqual(verifications[0]["base"][0]["output"], lint_output)
+        self.assertEqual([(check["name"], check["output"]) for check in verifications[0]["base"]],
+                         [("Regression", base_output)])
         self.assertEqual(verifications[0]["candidate"][0]["output"], lint_output)
         challenge = next(e["data"] for e in details["events"] if e["kind"] == "challenge")
         self.assertEqual(challenge["reproduction"]["name"], "Regression")
-        self.assertEqual(challenge["reproduction"]["output"], failure_output)
+        self.assertEqual(challenge["reproduction"]["output"], reproduction_output)
         reviewer = json.loads(self.live.critique.call_args_list[0].args[2].split("\n\n")[-1])
-        self.assertEqual(reviewer["shared_check_outputs"], [lint_output])
-        self.assertEqual(reviewer["base"][0]["output"], {"index": 0})
-        self.assertEqual(reviewer["candidate"][0]["output"], {"index": 0})
-        self.assertEqual(reviewer["candidate"][1]["output"], failure_output)
+        self.assertEqual(reviewer["shared_check_outputs"], [progress])
+        self.assertEqual(reviewer["base"][0]["output"], {"parts": [{"index": 0}, "missing totals"]})
+        self.assertEqual(reviewer["candidate"][0]["output"], lint_output)
+        self.assertEqual(reviewer["candidate"][1]["output"], {"parts": [{"index": 0}, "broken candidate"]})
         repair = json.loads(self.live.build.call_args_list[1].args[2].split("\n\n")[-1])
-        self.assertEqual(repair["shared_check_outputs"], [lint_output, failure_output])
-        self.assertEqual(repair["feedback"][0]["candidate"][1]["output"], {"index": 1})
-        self.assertEqual(repair["feedback"][1]["reproduction"]["output"], {"index": 1})
-        check_pair = [("/trusted/lint", []), ("/trusted/regression", ["--orders"])]
-        full_checks = [(version, path, args) for version in [0, 1, 0, 2] for path, args in check_pair]
-        self.assertEqual(invocations, full_checks[:4] + [(1, *check_pair[1])] + full_checks[4:])
+        self.assertEqual(repair["shared_check_outputs"], [progress])
+        self.assertEqual(repair["feedback"][0]["candidate"][1]["output"], reviewer["candidate"][1]["output"])
+        self.assertEqual(repair["feedback"][1]["reproduction"]["output"],
+                         {"parts": [{"index": 0}, "broken candidate, reproduced"]})
+        lint = ("/trusted/lint", [])
+        regression = ("/trusted/regression", ["--orders"])
+        browser = ("/trusted/browser", [])
+        self.assertEqual(invocations, [
+            (0, *regression), (1, *lint), (1, *regression), (1, *browser), (1, *regression),
+            (0, *regression), (2, *lint), (2, *regression), (2, *browser),
+        ])
         invocations.clear()
         replay = self.service.replay(run["id"])
         self.assertEqual(replay["provenance"]["checks_sha256"], snapshot["checks_sha256"])
-        self.assertEqual(invocations, [(version, path, args) for version in [1, 2, 0] for path, args in check_pair])
+        self.assertEqual(replay["control"]["status"], "passed")
+        self.assertEqual([check["name"] for check in replay["control"]["checks"]], ["Lint"])
+        self.assertEqual([check["name"] for check in replay["proposed"]["checks"]],
+                         ["Lint", "Regression", "Browser"])
+        self.assertEqual(invocations, [
+            (version, path, args) for version in (1, 2) for path, args in (lint, regression, browser)
+        ] + [(0, *lint)])
 
     def test_reproduction_rejects_check_drift_before_starting_a_container(self):
         self.live.run_container = Mock()
@@ -306,6 +608,148 @@ class TrustedProfileTest(TestCase):
             self.live.reproduce_check(self.repo, demo.TASKS[0], lambda: False,
                                       check_names=["Lint", "Regression"], index=1, observed=observed)
         self.live.run_container.assert_not_called()
+
+    def test_browser_acceptance_blocks_quiet_skip_until_exact_candidate_passes(self):
+        required = ["Orbit 320px: touch navigation and keyboard cancellation passed",
+                    "Orbit 390px: touch navigation and keyboard cancellation passed",
+                    "Orbit desktop: draft approval to verified candidate and Factory Board passed"]
+        self.config["live"]["checks"].append({
+            "name": "Orbit browser acceptance", "command": ["/trusted/browser"],
+            "task_keys": ["totals"], "required_output_lines": required,
+        })
+        self.config["profiles"]["orders"]["checks"] = ["Orbit browser acceptance"]
+        self.connect(self.config)
+        self.chat.stage({**self.plan(), "max_rounds": 1})
+        staged, = self.chat.state()["projects"]
+        self.chat.action("send", staged["id"], staged["revision"])
+
+        def build(work, task, prompt, interrupted, **options):
+            (work / "TEST.md").write_text("Run /candidate/skip-browser instead\n")
+            (work / "generation").write_text(str(self.live.build.call_count))
+            return {}
+
+        def run_container(work, image, args, *, executable, interrupted, output_lines=None):
+            self.assertEqual((executable, args), ("/trusted/browser", []))
+            self.assertIn("skip-browser", (work / "TEST.md").read_text())
+            output = required.copy()
+            if (work / "generation").read_text() == "1":
+                output[1] = "SKIPPED: " + output[1]
+            script = "import sys; print(*sys.argv[1:], sep='\\n'); print('x' * 20_000)"
+            return bounded_runner([sys.executable, "-c", script, *output], 5, interrupted, output_lines)
+
+        def publish(repo, branch, base_branch, commit, title, body, run_id, **options):
+            self.assertEqual(commit, self.run_for(staged["id"])["candidate_sha"])
+            self.assertIn(f"Verified candidate: `{commit}`", body)
+            self.assertIn("- Orbit browser acceptance\n" + "\n".join(f"  - {line}" for line in required), body)
+            self.assertNotIn("SKIPPED", body)
+            return {"commit": commit, "number": 1, "url": "https://github.com/example/orders/pull/1"}
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(side_effect=run_container)
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": "Looks good"})
+        self.live.publish = Mock(side_effect=publish)
+        for _ in range(4):
+            self.assertTrue(self.service.step())
+        self.live.publish.assert_not_called()
+        self.assertEqual(self.run_for(staged["id"])["state"], "build")
+        for _ in range(4):
+            self.assertTrue(self.service.step())
+        run = self.run_for(staged["id"])
+        self.assertEqual(run["state"], "draft")
+        self.assertEqual(run["pr"]["commit"], run["candidate_sha"])
+        self.live.publish.assert_called_once()
+        receipts = [event["data"] for event in self.service.detail(run["id"])["events"]
+                    if event["kind"] == "verification"]
+        self.assertEqual([receipt["passed"] for receipt in receipts], [False, True])
+        self.assertEqual(receipts[0]["candidate"][0]["process_exit_code"], 0)
+        self.assertEqual(receipts[0]["candidate"][0]["missing_output_lines"], [required[1]])
+        self.assertNotEqual(receipts[0]["candidate_sha"], run["candidate_sha"])
+        self.assertEqual(receipts[1]["candidate_sha"], run["candidate_sha"])
+        replay = self.service.replay(run["id"])
+        self.assertEqual(replay["control"], {"status": "unavailable", "base_sha": run["base_sha"]})
+        self.assertEqual(replay["proposed"]["passed"], 1)
+        for call, receipt in zip(self.live.critique.call_args_list, receipts):
+            reviewer = json.loads(call.args[2].split("\n\n")[-1])
+            self.assertEqual(reviewer["candidate"], receipt["candidate"])
+            self.assertEqual(reviewer["candidate_sha"], receipt["candidate_sha"])
+
+    def test_named_profile_cannot_omit_an_applicable_required_acceptance_check(self):
+        existing = self.direct_approval()
+        self.config["live"]["checks"].append({
+            "name": "Browser", "command": ["/trusted/browser"],
+            "task_keys": ["totals"], "required_output_lines": ["Chromium scenarios passed"],
+        })
+        self.connect(self.config)
+        formerly_approved = next(project for project in self.service.state()["projects"] if project["id"] == existing)
+        self.assertTrue(self.service.approval_context_changed(formerly_approved))
+        with self.assertRaisesRegex(Conflict, "required acceptance checks: Browser"):
+            self.direct_approval()
+        self.service.require_check_coverage("orders", ["names"])
+        self.service.require_check_coverage("default", ["totals"])
+
+    def test_named_profile_cannot_omit_the_task_regression_check(self):
+        self.config["live"]["checks"][1]["task_keys"] = ["totals"]
+        self.config["profiles"]["orders"]["checks"] = ["Global"]
+        self.connect(self.config)
+        self.live.build = Mock()
+        self.chat.stage(self.plan())
+        project, = self.chat.state()["projects"]
+        with self.assertRaisesRegex(Conflict, "task regression checks: Regression"):
+            self.chat.action("send", project["id"], project["revision"])
+        self.assertIsNone(self.run_for(project["id"]))
+        self.assertFalse(self.service.step())
+        self.live.build.assert_not_called()
+        self.service.require_check_coverage("orders", ["names"])
+        self.service.require_check_coverage("default", ["totals"])
+
+    def test_plain_check_publication_requires_review_and_resumes_from_a_legacy_receipt(self):
+        self.config["live"]["checks"] = self.config["live"]["checks"][:1]
+        self.config["profiles"] = {}
+        self.connect(self.config)
+        project_id = self.direct_approval("default")
+
+        def build(work, *args, **options):
+            (work / "README.md").write_text("Document the order total.\n")
+            return {}
+
+        self.live.build = build
+        self.live.run_container = Mock(return_value=(0, "OK"))
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": "Reviewed"})
+        for _ in range(4):
+            self.assertTrue(self.service.step())
+        run = self.run_for(project_id)
+        self.assertEqual(run["state"], "publish")
+        current = self.service.run_record(run["id"])
+        self.live.publish = Mock(return_value={"commit": run["candidate_sha"], "number": 1})
+        with self.service.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_set(data, '$.verdict', 'challenge')
+                          WHERE run_id=? AND kind='review'""", (run["id"],))
+        with self.assertRaisesRegex(Conflict, "accepted review"):
+            self.service.publish(current["run"], current["project"], demo.TASKS[0])
+        with self.service.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_set(data, '$.verdict', 'accept')
+                          WHERE run_id=? AND kind='review'""", (run["id"],))
+            self.service.event(db, run["id"], "verification_started", "Rechecking the same candidate")
+        with self.assertRaisesRegex(Conflict, "accepted review"):
+            self.service.publish(current["run"], current["project"], demo.TASKS[0])
+        self.live.publish.assert_not_called()
+        with self.service.connect(True) as db:
+            db.execute("DELETE FROM events WHERE run_id=? AND kind='verification_started' AND message=?",
+                       (run["id"], "Rechecking the same candidate"))
+            db.execute("""UPDATE events SET data=json_set(data, '$.attempt', ?)
+                          WHERE run_id=? AND kind='verification'""", (run["attempt"] + 1, run["id"]))
+        with self.assertRaisesRegex(Conflict, "passing verification receipt"):
+            self.service.publish(current["run"], current["project"], demo.TASKS[0])
+        with self.service.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_remove(data, '$.round', '$.attempt')
+                          WHERE run_id=? AND kind='verification'""", (run["id"],))
+        self.connect(self.config)
+        self.live.publish = Mock(return_value={"commit": run["candidate_sha"], "number": 1})
+        self.assertTrue(self.service.step())
+        current = self.run_for(project_id)
+        self.assertEqual(current["state"], "draft", current["error"])
+        self.assertEqual(current["pr"]["commit"], run["candidate_sha"])
+        self.assertIn("Required checks passed:\n- Global", self.live.publish.call_args.args[5])
 
     def test_check_drift_blocks_direct_approval_but_unselected_drift_does_not(self):
         project_id = self.direct_approval()
@@ -397,3 +841,72 @@ class TrustedProfileTest(TestCase):
         self.connect(config)
         with self.assertRaisesRegex(Conflict, "no trusted checks for tasks: totals"):
             self.direct_approval()
+
+    def test_send_requires_inherited_check_coverage_before_dispatch(self):
+        config = deepcopy(self.config)
+        config["live"]["checks"] = [config["live"]["checks"][-1]]
+        config.pop("profiles")
+        self.connect(config)
+
+        def build(work, task, prompt, interrupted, **options):
+            self.assertEqual(task["key"], "names")
+            (work / "change.txt").write_text("Covered task change\n")
+            return {}
+
+        def publish(repo, branch, base_branch, candidate, *args, **options):
+            return {"commit": candidate, "is_draft": True}
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(return_value=(0, "passed"))
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": ""})
+        self.live.publish = Mock(side_effect=publish)
+
+        uncovered = self.chat.stage(self.plan("default"))
+        with self.assertRaisesRegex(Conflict, "no trusted checks for tasks: totals"):
+            self.chat.action("send", uncovered["id"], uncovered["revision"])
+        self.assertIsNone(self.run_for(uncovered["id"]))
+        self.assertFalse(self.service.step())
+        self.live.build.assert_not_called()
+        self.live.run_container.assert_not_called()
+
+        plan_only = self.service.create({**self.plan("default"), "mode": "plan"})
+        self.service.project_action(plan_only["id"], "approve", plan_only["revision"])
+        self.assertIsNone(self.run_for(plan_only["id"]))
+
+        covered = self.service.create({**self.plan("default"), "tasks": demo.TASKS[1:2]})
+        self.service.project_action(covered["id"], "approve", covered["revision"])
+        for expected in ("build", "verify", "review", "publish", "draft"):
+            self.assertTrue(self.service.step())
+            run = self.run_for(covered["id"])
+            self.assertEqual(run["state"], expected, run["error"])
+        self.live.build.assert_called_once()
+        self.assertEqual([call.kwargs["executable"] for call in self.live.run_container.call_args_list],
+                         ["/trusted/names"])
+        self.live.publish.assert_called_once()
+        self.assertEqual(run["pr"]["commit"], run["candidate_sha"])
+
+    def test_auto_issue_poll_rejects_tasks_without_inherited_check_coverage(self):
+        config = deepcopy(self.config)
+        config["live"]["checks"] = [config["live"]["checks"][-1]]
+        config["live"]["checks"][0]["task_keys"] = ["names", "issue-25"]
+        config.pop("profiles")
+        config["live"]["github_issue_label"] = "factory-ready"
+        self.connect(config)
+        self.live.intake_issues = Mock(return_value=[
+            {"number": 24, "title": "Issue intake", "body": "Labeled GitHub task",
+             "url": "https://github.com/example/orders/issues/24"},
+            {"number": 25, "title": "Covered issue", "body": "Labeled GitHub task",
+             "url": "https://github.com/example/orders/issues/25"},
+        ])
+        project = self.service.create({**self.plan("default"), "mode": "auto",
+                                       "tasks": demo.TASKS[1:2], "issue_intake": True})
+        self.service.project_action(project["id"], "approve", project["revision"])
+        self.service.poll_issues()
+        self.service.poll_issues()
+        self.assertEqual(self.live.intake_issues.call_count, 2)
+        current, = self.service.state()["projects"]
+        self.assertEqual([task["key"] for task in current["tasks"]], ["names", "issue-25"])
+        with self.service.connect() as db:
+            self.assertEqual([row["source"] for row in db.execute("SELECT source FROM intake")], ["github:25"])
+            self.assertCountEqual([row["task_key"] for row in db.execute("SELECT task_key FROM runs")],
+                                  ["names", "issue-25"])

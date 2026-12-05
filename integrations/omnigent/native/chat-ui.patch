@@ -64,12 +64,94 @@ index 0000000..7b9bf4f
 +    </details>
 +  );
 +}
+diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
+new file mode 100644
+index 0000000..0514f8f
+--- /dev/null
++++ b/web/src/components/factory/FactoryChatFrame.test.tsx
+@@ -0,0 +1,76 @@
++import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
++import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
++import userEvent from "@testing-library/user-event";
++import { MemoryRouter } from "react-router-dom";
++import { afterEach, expect, it, vi } from "vitest";
++
++import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { FactoryChatFrame } from "./FactoryChatFrame";
++import { factoryChatRequest, type ChatProject } from "./factoryChatApi";
++
++vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn() }));
++vi.mock("./factoryChatApi", async (importOriginal) => ({
++  ...await importOriginal<typeof import("./factoryChatApi")>(),
++  factoryChatRequest: vi.fn(),
++}));
++
++afterEach(() => {
++  cleanup();
++  vi.resetAllMocks();
++});
++
++it.each([false, true])("confirms deletion in a regular chat (mobile=%s)", async (mobile) => {
++  vi.mocked(useIsMobileViewport).mockReturnValue(mobile);
++  const projectId = "000000000001";
++  let project: ChatProject | undefined = {
++    id: projectId,
++    title: "Checkout",
++    goal: "Handle empty orders",
++    mode: "pr",
++    stack: false,
++    max_tasks: 1,
++    max_rounds: 2,
++    max_minutes: 30,
++    profile: "default",
++    revision: 3,
++    approved_revision: 3,
++    status: "active",
++    tasks: [],
++  };
++  vi.mocked(factoryChatRequest).mockImplementation(async (_chat, request) => {
++    if (request.action === "stop" && project) {
++      project = { ...project, status: "stopped", can_delete_sendoff: true };
++    } else if (request.action === "delete_sendoff") {
++      project = undefined;
++    }
++    return { backend: "live", projects: project ? [project] : [] };
++  });
++  const client = new QueryClient();
++  const user = userEvent.setup();
++  render(
++    <QueryClientProvider client={client}>
++      <MemoryRouter initialEntries={[`/c/ordinary?project=${projectId}`]}>
++        <FactoryChatFrame chatId="ordinary">{null}</FactoryChatFrame>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++
++  await user.click(await screen.findByRole("button", { name: "Stop Sendoff" }));
++  const trigger = await screen.findByRole("button", { name: "Delete Sendoff" });
++  await user.click(trigger);
++  await screen.findByRole("dialog", { name: "Delete Sendoff?" });
++  await user.keyboard("{Escape}");
++  await waitFor(() => expect(trigger).toHaveFocus());
++  expect(factoryChatRequest).not.toHaveBeenCalledWith("ordinary", expect.objectContaining({ action: "delete_sendoff" }));
++
++  await user.click(trigger);
++  const confirmation = await screen.findByRole("dialog", { name: "Delete Sendoff?" });
++  await user.click(within(confirmation).getByRole("button", { name: "Delete Sendoff" }));
++  await waitFor(() => expect(screen.getByRole("button", { name: "Plan and runs" })).toHaveFocus());
++  expect(factoryChatRequest).toHaveBeenCalledWith("ordinary", {
++    action: "delete_sendoff",
++    project_id: projectId,
++    revision: 3,
++  });
++  expect(screen.queryByRole("button", { name: "Delete Sendoff" })).toBeNull();
++});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..e944935
+index 0000000..29d88d0
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1485 @@
+@@ -0,0 +1,1490 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -555,7 +637,7 @@ index 0000000..e944935
 +  const [deletingProject, setDeletingProject] = useState<(
 +    Pick<ChatProject, "id" | "title" | "revision"> & { action: "delete_draft" | "delete_sendoff" }
 +  ) | null>(null);
-+  const deleteDraftButton = useRef<HTMLButtonElement>(null);
++  const deleteButton = useRef<HTMLButtonElement>(null);
 +  if (previousRoute !== route) {
 +    setPreviousRoute(route);
 +    setDeletingProject(null);
@@ -934,7 +1016,7 @@ index 0000000..e944935
 +        onClick={() => act({ action: "stop", project_id: project.id })}>Stop Sendoff</Button>;
 +    }
 +    if (project.can_delete_sendoff) {
-+      return <Button ref={deleteDraftButton} type="button" size={size} variant="ghost" disabled={command.isPending}
++      return <Button ref={deleteButton} type="button" size={size} variant="ghost" disabled={command.isPending}
 +        className="hover:text-destructive" onClick={() => {
 +          command.reset();
 +          setDeletingProject({ ...project, action: "delete_sendoff" });
@@ -1053,6 +1135,39 @@ index 0000000..e944935
 +      />
 +    );
 +  }
++
++  const deleteConfirmation = (
++    <Dialog open={!!deletingProject} onOpenChange={(next) => {
++      if (!next && !command.isPending) {
++        setDeletingProject(null);
++        command.reset();
++      }
++    }}>
++      <DialogContent showCloseButton={false} onCloseAutoFocus={(event) => {
++        event.preventDefault();
++        const fallback = formSurface.current?.querySelector<HTMLButtonElement>('nav button[aria-pressed="true"]');
++        (deleteButton.current ?? fallback)?.focus();
++      }}>
++        <DialogHeader>
++          <DialogTitle>{deletingProject?.action === "delete_sendoff" ? "Delete Sendoff?" : "Delete draft?"}</DialogTitle>
++          <DialogDescription className="wrap-anywhere">
++            {deletingProject?.action === "delete_sendoff"
++              ? `“${deletingProject.title}” and its worker chats will be permanently deleted. Open pull requests stay on GitHub.`
++              : `“${deletingProject?.title}” will be permanently deleted.`}
++          </DialogDescription>
++        </DialogHeader>
++        {command.error && <p role="alert" className="text-sm text-destructive">{command.error.message}</p>}
++        <DialogFooter>
++          <DialogClose asChild>
++            <Button type="button" variant="ghost" disabled={command.isPending}>Cancel</Button>
++          </DialogClose>
++          <Button type="button" variant="destructive" loading={command.isPending} onClick={deleteProject}>
++            {deletingProject?.action === "delete_sendoff" ? "Delete Sendoff" : "Delete draft"}
++          </Button>
++        </DialogFooter>
++      </DialogContent>
++    </Dialog>
++  );
 +
 +  const panelBody = !orbit && supported && chatId && (
 +    <div ref={formSurface} className="flex min-h-0 flex-1 flex-col">
@@ -1256,7 +1371,7 @@ index 0000000..e944935
 +                approvedAccount={orbit ? project?.model_account : undefined} />
 +            )}
 +          </FactoryChatEditorBody>
-+          {error && (
++          {error && !deletingProject && (
 +            <p role="alert" className="border-border border-t px-4 py-2 text-sm text-destructive wrap-anywhere">
 +              {error.message}
 +            </p>
@@ -1347,6 +1462,7 @@ index 0000000..e944935
 +          )}
 +        </>
 +      )}
++      {deleteConfirmation}
 +    </div>
 +  );
 +
@@ -1449,7 +1565,7 @@ index 0000000..e944935
 +                    title="Start after the current Send offs finish" onClick={() => sendPlan(orbitDraft, "queue")}>Queue</Button>}
 +                  <Button type="button" size="sm" variant="ghost" disabled={command.isPending}
 +                    onClick={() => editProject(orbitDraft)}>Edit draft</Button>
-+                  <Button ref={deleteDraftButton} type="button" size="icon" variant="ghost"
++                  <Button ref={deleteButton} type="button" size="icon" variant="ghost"
 +                    className="ml-auto hover:text-destructive" aria-label="Delete draft" title="Delete draft"
 +                    disabled={command.isPending} onClick={() => {
 +                      command.reset();
@@ -1463,36 +1579,7 @@ index 0000000..e944935
 +          )}
 +        </>
 +      )}
-+      <Dialog open={!!deletingProject} onOpenChange={(next) => {
-+        if (!next && !command.isPending) {
-+          setDeletingProject(null);
-+          command.reset();
-+        }
-+      }}>
-+        <DialogContent showCloseButton={false} onCloseAutoFocus={(event) => {
-+          event.preventDefault();
-+          const fallback = formSurface.current?.querySelector<HTMLButtonElement>('nav[aria-label="Send offs"] button[aria-pressed="true"]');
-+          (deleteDraftButton.current ?? fallback)?.focus();
-+        }}>
-+          <DialogHeader>
-+            <DialogTitle>{deletingProject?.action === "delete_sendoff" ? "Delete Sendoff?" : "Delete draft?"}</DialogTitle>
-+            <DialogDescription className="wrap-anywhere">
-+              {deletingProject?.action === "delete_sendoff"
-+                ? `“${deletingProject.title}” and its worker chats will be permanently deleted. Open pull requests stay on GitHub.`
-+                : `“${deletingProject?.title}” will be permanently deleted.`}
-+            </DialogDescription>
-+          </DialogHeader>
-+          {command.error && <p role="alert" className="text-sm text-destructive">{command.error.message}</p>}
-+          <DialogFooter>
-+            <DialogClose asChild>
-+              <Button type="button" variant="ghost" disabled={command.isPending}>Cancel</Button>
-+            </DialogClose>
-+            <Button type="button" variant="destructive" loading={command.isPending} onClick={deleteProject}>
-+              {deletingProject?.action === "delete_sendoff" ? "Delete Sendoff" : "Delete draft"}
-+            </Button>
-+          </DialogFooter>
-+        </DialogContent>
-+      </Dialog>
++      {deleteConfirmation}
 +    </section>
 +  );
 +

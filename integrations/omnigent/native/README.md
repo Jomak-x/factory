@@ -38,10 +38,10 @@ Use Python 3.12, Node 22, and the uv version listed in [Factory CI](../../../.gi
 OMNI_CHECKOUT="$(mktemp -d)/omnigent"
 bash deploy/release/prepare-host.sh "$OMNI_CHECKOUT"
 OMNIGENT_SKIP_WEB_UI=true uv sync --project "$OMNI_CHECKOUT" --python 3.12 --frozen --no-dev
-uv pip install --python "$OMNI_CHECKOUT/.venv/bin/python" integrations/omnigent/native
+uv pip install --python "$OMNI_CHECKOUT/.venv/bin/python" integrations/omnigent integrations/omnigent/native
 ```
 
-The build fetches the [pinned Omnigent revision](../../../deploy/release/omnigent.ref), applies both Factory overlays, and uses the upstream pnpm lockfile. The web assets live at `$OMNI_CHECKOUT/omnigent/server/static/web-ui`. Use that path as `OMNIGENT_WEB_UI_DIST` when starting the service. For chat staging, managed runners and the **Recent sessions** monitor, install [the Factory integration package](../README.md) too. Open **Factory board** for projects, claims and run evidence.
+The build fetches the [pinned Omnigent revision](../../../deploy/release/omnigent.ref), applies both Factory overlays, and uses the upstream pnpm lockfile. The web assets live at `$OMNI_CHECKOUT/omnigent/server/static/web-ui`. Use that path as `OMNIGENT_WEB_UI_DIST` when starting the service. The native board wheel registers `jomak.factory-board` for projects, claims and run evidence. Its **Recent sessions** link opens the `jomak.factory` monitor registered by [the Factory integration package](../README.md), which also supports chat staging and managed runners.
 
 Factory board and Policies render from the native Omnigent overlay. The board wheel packages the authenticated API bridge and the extension registration.
 

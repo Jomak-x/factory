@@ -49,6 +49,7 @@ LOGGER = logging.getLogger(__name__)
 STAGE_IDENTITY = ("state", "attempt", "round", "base_branch", "base_sha", "candidate_sha")
 STAGE_APPROVAL = ("approved_revision", "profile", "profile_signature", "approved_checks_sha256",
                   "routing", "chat_snapshot", "required_ci", "policy_snapshot")
+MAYHEM_DRAIN_STAGES = {"verify", "review", "publish"}
 _UNCHECKED_RUNTIME = object()
 
 
@@ -922,8 +923,18 @@ class Controller:
 
     def mayhem_work_may_finish(self, project, run):
         return project["mayhem_exited"] and (
-            run["state"] in {"verify", "review", "publish", "ready_to_publish"}
+            run["state"] in MAYHEM_DRAIN_STAGES or run["state"] == "ready_to_publish"
             or (run["state"] == "build" and run["id"] in self.mayhem_builds)
+        )
+
+    @staticmethod
+    def mayhem_waiting_for_time(project, run):
+        return (project["mayhem_exited"] and not run["worker_fence"] and run["state"] == "needs_you"
+                and run["budget_stage"] in MAYHEM_DRAIN_STAGES)
+
+    def mayhem_has_drain(self, project, runs):
+        return project["mayhem_exited"] and any(
+            self.mayhem_work_may_finish(project, run) or self.mayhem_waiting_for_time(project, run) for run in runs
         )
 
     def project_action(self, project_id, action, revision=None, minutes=None, *, repeat=False, hold=False,
@@ -982,19 +993,29 @@ class Controller:
                         if capacity_wait:
                             self.show_queued_capacity(db, project_id)
             elif action == "renew":
-                if project["status"] not in {"active", "paused"} or type(minutes) is not int or not 1 <= minutes <= 1440:
-                    raise Conflict("Choose a 1–1440 minute window for an active or paused project")
+                if type(minutes) is not int or not 1 <= minutes <= 1440:
+                    raise Conflict("Choose a 1–1440 minute time window")
                 now = time.time()
-                expired = now >= deadline(project)
+                expires = deadline(project)
+                expired = expires is not None and now >= expires
+                draining = project["status"] == "complete" and project["mayhem_exited"]
                 if only_if_expired and not expired:
                     raise Conflict("This time window is already active. Refresh to see the current run.")
+                if project["status"] not in {"active", "paused"} and not (
+                    draining and expired and self.mayhem_has_drain(project, db.execute(
+                        "SELECT id,state,budget_stage,worker_fence FROM runs WHERE project_id=?", (project_id,)
+                    ))
+                ):
+                    raise Conflict("Only active or paused projects and expired Mayhem drains can renew")
                 self.check_issue_consumer(db, project)
                 cap = self.policy_choice(project, "max_minutes", minutes)
                 if not project["max_minutes"] or (not expired and (cap is None or minutes > cap)):
                     raise Conflict("The saved time limit does not allow this renewal")
                 db.execute("UPDATE projects SET budget_renewed_at=?,max_minutes=? WHERE id=?", (now, minutes, project_id))
-                for run in db.execute("""SELECT id,budget_stage FROM runs WHERE project_id=?
+                for run in db.execute("""SELECT id,state,budget_stage,worker_fence FROM runs WHERE project_id=?
                     AND state='needs_you' AND budget_stage IS NOT NULL""", (project_id,)):
+                    if draining and not self.mayhem_waiting_for_time(project, run):
+                        continue
                     db.execute("UPDATE runs SET state=?,error=NULL,budget_stage=NULL WHERE id=?",
                                (run["budget_stage"], run["id"]))
                     self.event(db, run["id"], "renewed", "Operator renewed the project time window", minutes=minutes)
@@ -1156,7 +1177,7 @@ class Controller:
                                                                      include_blockers=True)}
                     for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],))
                 }
-                project["mayhem_draining"] = any(self.mayhem_work_may_finish(project, run) for run in runs.values())
+                project["mayhem_draining"] = self.mayhem_has_drain(project, runs.values())
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
             replays = [decode(row, "baseline", "proposed", "control", "provenance") for row in db.execute(
@@ -1899,14 +1920,20 @@ class Controller:
 
     def chat_has_pending_work(self, db, chat_id):
         # Human review, unresolved questions, and manually paused work do not hold the queue.
-        for row in db.execute("""SELECT runs.* FROM runs JOIN projects ON runs.project_id=projects.id
+        for row in db.execute("""SELECT runs.*,projects.status AS project_status
+            FROM runs JOIN projects ON runs.project_id=projects.id
             WHERE projects.source_session=? AND (runs.state='stopping' OR
-                (projects.status='active' AND runs.state IN ('queued','build','verify','review','publish')))""",
+                ((projects.status='active' OR projects.mayhem_exited=1)
+                 AND runs.state IN ('queued','build','verify','review','publish')))""",
             (chat_id,)):
             run = decode(row, "pr")
-            if run["state"] != "queued":
+            if run["state"] == "stopping" or (run["project_status"] == "active" and run["state"] != "queued"):
                 return True
             project = self.row(db, "projects", run["project_id"])
+            if project["status"] != "active":
+                if self.mayhem_work_may_finish(project, run):
+                    return True
+                continue
             task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
             if self.dependencies(db, project, task):
                 return True

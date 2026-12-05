@@ -375,7 +375,8 @@ class RequiredCILifecycleTests(TestCase):
             return build(work, task, prompt, cancel, **kwargs)
 
         def runs():
-            return [task["run"] for task in chat.state()["projects"][0]["tasks"]]
+            project = next(project for project in chat.state()["projects"] if project["id"] == staged["id"])
+            return [task["run"] for task in project["tasks"]]
 
         with patch.object(self.live, "build", side_effect=held_build):
             self.assertTrue(controller.step())
@@ -383,6 +384,11 @@ class RequiredCILifecycleTests(TestCase):
                 self.assertTrue(entered.wait(5))
                 controller.set_mayhem(source, False)
                 self.assertEqual([run["state"] for run in runs()], ["build", "cancelled"])
+                follow_up = chat.stage({"title": "Other orders", "goal": "Verify more orders",
+                                        "mode": "pr", "tasks": demo.TASKS[:1]})
+                chat.action("queue", follow_up["id"], follow_up["revision"])
+                self.assertFalse(controller.promote_queued(None))
+                self.assertEqual(chat.project(follow_up["id"])["status"], "queued")
             finally:
                 released.set()
             timeout = time.monotonic() + 8
@@ -393,6 +399,8 @@ class RequiredCILifecycleTests(TestCase):
                     break
                 time.sleep(0.02)
         self.assertEqual((parent["state"], child["state"]), ("awaiting_ci", "cancelled"))
+        self.assertTrue(controller.promote_queued(None))
+        self.assertEqual(chat.project(follow_up["id"])["status"], "active")
         self.assertEqual(parent["pr"]["commit"], parent["candidate_sha"])
         self.assertEqual(len(self.build_prompts), 1)
 
@@ -520,6 +528,59 @@ class RequiredCILifecycleTests(TestCase):
         cleanup.assert_called_once_with(source, staged["id"], {}, {url})
         retained, = chat.state()["projects"]
         self.assertEqual(retained["tasks"][0]["run"]["state"], "stopping")
+
+    def test_expired_mayhem_drain_requires_explicit_renewal_to_finish(self):
+        self.controller.save_policy("global", 0, {"publish": "ask", "merge": "manual"})
+        source = "conv_mayhem_renew"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order milestones", "goal": "Verify orders and then tags",
+                             "mode": "mayhem", "tasks": [demo.TASKS[0], demo.TASKS[2]]})
+        project_id = staged["id"]
+        chat.action("start_mayhem", project_id, staged["revision"])
+        for _ in range(2):
+            self.assertTrue(self.controller.step())
+        self.controller.set_mayhem(source, False)
+
+        def expire():
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET budget_renewed_at=? WHERE id=?", (time.time() - 86401, project_id))
+
+        expire()
+        self.assertTrue(self.controller.step())
+        project, = chat.state()["projects"]
+        parent, child = (task["run"] for task in project["tasks"])
+        self.assertEqual((project["status"], parent["state"], parent["budget_stage"], child["state"]),
+                         ("complete", "needs_you", "verify", "cancelled"))
+        chat.action("renew", project_id, minutes=5, only_if_expired=True)
+        self.assertTrue(project["mayhem_draining"])
+        self.assertTrue(project["time_window_expired"])
+        self.assertEqual(chat.project(project_id)["status"], "complete")
+        for _ in range(2):
+            self.assertTrue(self.controller.step())
+
+        expire()
+        project, = chat.state()["projects"]
+        parent, child = (task["run"] for task in project["tasks"])
+        self.assertEqual((parent["state"], child["state"]), ("ready_to_publish", "cancelled"))
+        approval = {"run_id": parent["id"], "candidate_sha": parent["candidate_sha"]}
+        with self.assertRaisesRegex(Conflict, "Renew the project time window"):
+            chat.action("publish_as_user", project_id, **approval)
+        with self.assertRaises(KeyError):
+            ChatFactory(self.controller, "unrelated").action("renew", project_id, minutes=5)
+        chat.action("renew", project_id, minutes=5, only_if_expired=True)
+        with self.assertRaises(Conflict):
+            chat.action("renew", project_id, minutes=5)
+        chat.action("publish_as_user", project_id, **approval)
+        self.assertTrue(self.controller.step())
+        project, = chat.state()["projects"]
+        parent, child = (task["run"] for task in project["tasks"])
+        self.assertEqual((project["status"], parent["state"], child["state"]),
+                         ("complete", "awaiting_ci", "cancelled"))
+        self.assertEqual(parent["pr"]["commit"], approval["candidate_sha"])
+        expire()
+        with self.assertRaises(Conflict):
+            chat.action("renew", project_id, minutes=5)
 
     def test_github_worker_recovers_an_outstanding_mayhem_merge_after_exit(self):
         self.controller.save_policy("global", 0, {"publish": "auto", "merge": "auto"})

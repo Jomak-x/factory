@@ -66,10 +66,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..86ac792
+index 0000000..b85aae5
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,115 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -89,6 +89,44 @@ index 0000000..86ac792
 +afterEach(() => {
 +  cleanup();
 +  vi.resetAllMocks();
++});
++
++it.each([false, true])("shows stop and time renewal for an expired Mayhem drain (Orbit=%s)", async (orbit) => {
++  vi.mocked(useIsMobileViewport).mockReturnValue(false);
++  const project: ChatProject = {
++    id: "000000000001",
++    title: "Checkout",
++    goal: "Handle empty orders",
++    mode: "mayhem",
++    stack: false,
++    max_tasks: 1,
++    max_rounds: 2,
++    max_minutes: 30,
++    profile: "default",
++    revision: 3,
++    approved_revision: 3,
++    status: "complete",
++    tasks: [],
++    can_delete_sendoff: false,
++    mayhem_draining: true,
++    time_window_expired: true,
++  };
++  vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <MemoryRouter initialEntries={[`/c/source?project=${project.id}`]}>
++        <FactoryChatFrame chatId="source" orbit={orbit}>{null}</FactoryChatFrame>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++
++  expect(await screen.findByRole("button", { name: "Stop Sendoff" })).toBeVisible();
++  const timeWindow = await screen.findByRole("region", { name: "Project time window" });
++  expect(timeWindow).toHaveTextContent(/publishing requires more time/i);
++  await userEvent.setup().click(within(timeWindow).getByRole("button", { name: "Approve more time" }));
++  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", {
++    action: "renew", project_id: project.id, minutes: 30, only_if_expired: true,
++  }));
 +});
 +
 +it.each([false, true])("confirms deletion in a regular chat (mobile=%s)", async (mobile) => {
@@ -149,10 +187,10 @@ index 0000000..86ac792
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..e7b0099
+index 0000000..b564dd2
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1522 @@
+@@ -0,0 +1,1525 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -242,7 +280,9 @@ index 0000000..e7b0099
 +  hasVerifiedDraft,
 +  needsRunDecision,
 +  nativeSessionPath,
++  projectAllowsExpiredRenewal,
 +  projectAllowsPublication,
++  projectAllowsStopping,
 +  publicationForCandidate,
 +  verificationForCandidate,
 +  type ChatProject,
@@ -262,9 +302,11 @@ index 0000000..e7b0099
 +      <div className="space-y-1">
 +        <h2 className="text-sm font-medium">Time limit reached</h2>
 +        <p className="text-sm text-muted-foreground">
-+          {project.status === "paused"
-+            ? "Saved work is retained. Resume the queue after approving more time."
-+            : "Factory keeps saved work and continues from the last saved stage when you approve more time."}
++          {project.mayhem_draining
++            ? "Publishing requires more time. Approve more time for the work already in progress."
++            : project.status === "paused"
++              ? "Saved work is retained. Resume the queue after approving more time."
++              : "Factory keeps saved work and continues from the last saved stage when you approve more time."}
 +        </p>
 +      </div>
 +      <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
@@ -1029,7 +1071,7 @@ index 0000000..e7b0099
 +  }
 +
 +  function sendoffLifecycle(project: ChatProject, size: "sm" | "lg") {
-+    if (project.status === "active" || project.status === "paused" || project.mayhem_draining) {
++    if (projectAllowsStopping(project)) {
 +      return <Button type="button" size={size} variant="ghost" disabled={command.isPending}
 +        onClick={() => act({ action: "stop", project_id: project.id })}>Stop Sendoff</Button>;
 +    }
@@ -1351,11 +1393,10 @@ index 0000000..e7b0099
 +                    ))}
 +                  </section>
 +                )}
-+                {project.time_window_expired &&
-+                  (project.status === "active" || project.status === "paused") && (
-+                    <FactoryTimeExtension key={project.id} project={project} pending={command.isPending}
-+                      onApprove={(minutes) => act({ action: "renew", project_id: project.id, minutes, only_if_expired: true })} />
-+                  )}
++                {projectAllowsExpiredRenewal(project) && (
++                  <FactoryTimeExtension key={project.id} project={project} pending={command.isPending}
++                    onApprove={(minutes) => act({ action: "renew", project_id: project.id, minutes, only_if_expired: true })} />
++                )}
 +                {runs.length > 0 && (
 +                  <section
 +                    aria-label="Background runs"
@@ -1513,7 +1554,7 @@ index 0000000..e7b0099
 +                {run ? <ul aria-label="Run details">{renderRun(orbitDetail, run)}</ul> :
 +                  unavailable && <p role="status" className="text-sm text-muted-foreground">{unavailable}</p>}
 +                <FactoryRoutingReceipt project={orbitDetail} catalog={supported?.accounts} />
-+                {orbitDetail.time_window_expired && ["active", "paused"].includes(orbitDetail.status) && (
++                {projectAllowsExpiredRenewal(orbitDetail) && (
 +                  <FactoryTimeExtension key={orbitDetail.id} project={orbitDetail} pending={command.isPending}
 +                    onApprove={(minutes) => act({ action: "renew", project_id: orbitDetail.id, minutes, only_if_expired: true })} />
 +                )}
@@ -1545,7 +1586,7 @@ index 0000000..e7b0099
 +          </FactoryChatEditorBody>
 +          {error && !deletingProject && <p role="alert" className="border-t border-border px-4 py-2 text-sm text-destructive wrap-anywhere">{error.message}</p>}
 +          {orbitDetail ? (
-+            (["queued", "queue_blocked", "paused", "active"].includes(orbitDetail.status) ||
++            (["queued", "queue_blocked"].includes(orbitDetail.status) || projectAllowsStopping(orbitDetail) ||
 +              orbitDetail.can_delete_sendoff) && (
 +              <footer className="flex flex-wrap gap-2 border-t border-border p-3">
 +                {["queued", "queue_blocked"].includes(orbitDetail.status) ? (
@@ -1677,10 +1718,10 @@ index 0000000..e7b0099
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..06f2637
+index 0000000..a4cbcd1
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,676 @@
+@@ -0,0 +1,679 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -2207,11 +2248,14 @@ index 0000000..06f2637
 +          {research.scope === "public-unavailable" && <p>Public search returned no verified tool result.</p>}
 +          {research.paths.length > 0 && <p>Repository references · {research.paths.join(", ")}</p>}
 +          {research.sources.length > 0 && (
-+            <ul className="space-y-1">
-+              {research.sources.map((url) => (
-+                <li key={url}><a className="underline" href={url} target="_blank" rel="noreferrer">{url}</a></li>
-+              ))}
-+            </ul>
++            <>
++              <p>Advisory links reported by the researcher</p>
++              <ul className="space-y-1">
++                {research.sources.map((url) => (
++                  <li key={url}><a className="underline" href={url} target="_blank" rel="noreferrer">{url}</a></li>
++                ))}
++              </ul>
++            </>
 +          )}
 +        </details>
 +      )}
@@ -4452,10 +4496,10 @@ index 0000000..fa81aa8
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..5015fb3
+index 0000000..64fcf68
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,928 @@
+@@ -0,0 +1,929 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -4493,6 +4537,7 @@ index 0000000..5015fb3
 +  hasVerifiedDraft,
 +  needsRunDecision,
 +  nativeSessionPath,
++  projectAllowsExpiredRenewal,
 +  verificationForCandidate,
 +  type FactoryRun,
 +  type ChatProject,
@@ -4937,7 +4982,7 @@ index 0000000..5015fb3
 +  function sourceLink(p: Project, run?: FactoryRun) {
 +    const source = p.source_session;
 +    if (!source || !nativeSessionPath(source)) return null;
-+    const label = [p.time_window_expired && ["active", "paused"].includes(p.status) ? "Approve more time in chat" : "Source chat"];
++    const label = [projectAllowsExpiredRenewal(p) ? "Approve more time in chat" : "Source chat"];
 +    if (!board && run) {
 +      const title = sourceTitle(source);
 +      if (title) label.push(title);
@@ -5386,10 +5431,10 @@ index 0000000..5015fb3
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..7e1a584
+index 0000000..fbf21c4
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,414 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5736,6 +5781,14 @@ index 0000000..7e1a584
 +
 +export function projectAllowsPublication(project?: ChatProject) {
 +  return (project?.status === "active" || project?.mayhem_draining === true) && !project.time_window_expired;
++}
++
++export function projectAllowsStopping(project: ChatProject) {
++  return project.status === "active" || project.status === "paused" || project.mayhem_draining === true;
++}
++
++export function projectAllowsExpiredRenewal(project: ChatProject) {
++  return project.time_window_expired && projectAllowsStopping(project);
 +}
 +
 +export function publicationForCandidate(run: FactoryRun) {
@@ -6446,16 +6499,18 @@ index 0000000..0af758b
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..6b97453
+index 0000000..049cfc9
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,352 @@
 +import { useState, type Dispatch, type SetStateAction } from "react";
 +import { useMutation } from "@tanstack/react-query";
 +import { Button } from "@/components/ui/button";
 +import { Input } from "@/components/ui/input";
 +import {
 +  githubDraftUrl,
++  projectAllowsExpiredRenewal,
++  projectAllowsStopping,
 +  type ChatProject,
 +  type FactoryRun,
 +} from "./factoryChatApi";
@@ -6578,8 +6633,10 @@ index 0000000..6b97453
 +  if (["active", "paused"].includes(project.status)) {
 +    projectActions.push(project.status === "active" ? "pause" : "resume");
 +    if (project.max_minutes) projectActions.push("renew");
++  } else if (projectAllowsExpiredRenewal(project)) {
++    projectActions.push("renew");
 +  }
-+  if (["active", "paused"].includes(project.status) || project.mayhem_draining) projectActions.push("stop");
++  if (projectAllowsStopping(project)) projectActions.push("stop");
 +  const actions = run
 +    ? runActions(project, run, demo, workspace ?? undefined)
 +    : projectActions;
@@ -6667,8 +6724,10 @@ index 0000000..6b97453
 +          Open GitHub pull request
 +        </a>
 +      )}
-+      {!run && expired && ["active", "paused"].includes(project.status) && (
-+        <p className="text-sm">Time limit reached. Approve more time to continue from saved work.</p>
++      {!run && projectAllowsExpiredRenewal(project) && (
++        <p className="text-sm">{project.mayhem_draining
++          ? "Publishing requires more time. Approve more time for the work already in progress."
++          : "Time limit reached. Approve more time to continue from saved work."}</p>
 +      )}
 +      <div className="flex flex-wrap gap-2">
 +        {actions.map((action) => (

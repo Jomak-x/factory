@@ -405,7 +405,7 @@ class ChatFactory:
                     "approved_profile": approved_profile_receipt(project),
                     "time_window_expired": expires is not None and expires <= now,
                     "can_delete_sendoff": sendoff_can_delete(project["status"], runs.values()),
-                    "mayhem_draining": any(self.svc.mayhem_work_may_finish(project, run) for run in runs.values()),
+                    "mayhem_draining": self.svc.mayhem_has_drain(project, runs.values()),
                 }
                 snapshot = project["chat_snapshot"] or {}
                 project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})

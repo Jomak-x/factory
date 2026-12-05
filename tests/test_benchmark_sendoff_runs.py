@@ -68,6 +68,15 @@ class SendoffRunBenchmarkTests(TestCase):
                 self.assertEqual(complete_usage(worker), coverage.get("usage_reports") == 3)
                 self.assertEqual(worker["usage"], final)
 
+    def test_legacy_gateway_activity_cannot_prove_final_coverage(self):
+        usage = {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30}
+        worker, = workers_for([
+            event("session", 1, role="builder", activity={**usage, "model_requests": 1, "usage_reports": 1}),
+            event("model_usage", 2, usage=usage),
+        ])
+        self.assertEqual(worker["usage"], usage)
+        self.assertFalse(complete_usage(worker))
+
     def test_gateway_terminal_ledger_receipt_survives_missing_activity(self):
         with TemporaryDirectory() as scratch:
             controller = Controller(scratch)

@@ -5,6 +5,7 @@ import threading
 import time
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -470,6 +471,9 @@ class RequiredCILifecycleTests(TestCase):
                 self.assertTrue(project["mayhem_draining"])
                 self.assertEqual(run["state"], "ready_to_publish")
                 self.assertEqual(run["publish_review"]["candidate_sha"], run["candidate_sha"])
+                self.assertFalse(project["can_delete_sendoff"])
+                with self.assertRaisesRegex(Conflict, "Stop the Sendoff"):
+                    chat.action("delete_sendoff", staged["id"], staged["revision"])
                 with self.assertRaises(Conflict):
                     chat.action("publish_as_user", staged["id"], run_id=run["id"], candidate_sha="a" * 40)
                 with self.assertRaises(KeyError):
@@ -485,8 +489,37 @@ class RequiredCILifecycleTests(TestCase):
                     stopped, = chat.state()["projects"]
                     self.assertFalse(stopped["mayhem_draining"])
                     self.assertEqual(stopped["tasks"][0]["run"]["state"], "cancelled")
+                    self.assertTrue(stopped["can_delete_sendoff"])
                     with self.assertRaises(Conflict):
                         chat.action("publish_as_user", staged["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
+
+    def test_sendoff_delete_rechecks_a_takeover_requested_during_worker_chat_cleanup(self):
+        source = "conv_mayhem_delete"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order totals", "goal": "Verify empty orders",
+                             "mode": "mayhem", "tasks": demo.TASKS[:1]})
+        chat.action("start_mayhem", staged["id"], staged["revision"])
+        for _ in range(3):
+            self.assertTrue(self.controller.step())
+        self.controller.set_mayhem(source, False)
+        self.live.critique.return_value = {"verdict": "challenge", "finding": "The candidate needs a repair"}
+        self.assertTrue(self.controller.step())
+        project, = chat.state()["projects"]
+        run = project["tasks"][0]["run"]
+        self.assertEqual(run["state"], "needs_you")
+        self.assertTrue(project["can_delete_sendoff"])
+
+        url = "https://native.example/c/conv_builder"
+        self.controller.record_worker_session(run, "session", "Opened worker chat", url=url)
+        cleanup = Mock(side_effect=lambda *_: chat.action("takeover", staged["id"], run_id=run["id"]))
+        self.live.omnigent = SimpleNamespace(delete_sendoff_sessions=cleanup)
+
+        with self.assertRaisesRegex(Conflict, "Stop the Sendoff"):
+            chat.action("delete_sendoff", staged["id"], staged["revision"])
+        cleanup.assert_called_once_with(source, staged["id"], {}, {url})
+        retained, = chat.state()["projects"]
+        self.assertEqual(retained["tasks"][0]["run"]["state"], "stopping")
 
     def test_github_worker_recovers_an_outstanding_mayhem_merge_after_exit(self):
         self.controller.save_policy("global", 0, {"publish": "auto", "merge": "auto"})

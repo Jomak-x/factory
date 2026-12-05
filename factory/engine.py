@@ -54,7 +54,8 @@ _UNCHECKED_RUNTIME = object()
 
 def sendoff_can_delete(status, runs):
     return status == "complete" and not any(
-        run["worker_fence"] or run["state"] in WORKING or run.get("repository_reserved") for run in runs
+        run["worker_fence"] or run["state"] in WORKING or run["state"] == "ready_to_publish"
+        or run.get("repository_reserved") for run in runs
     )
 
 
@@ -1039,6 +1040,20 @@ class Controller:
         finally:
             self.sendoff_deletion_guard.release()
 
+    def _deletable_sendoff(self, db, chat_id, project_id, revision):
+        project = self.row(db, "projects", project_id)
+        if project["source_session"] != chat_id:
+            raise KeyError("Plan is not in this chat")
+        if project["revision"] != revision:
+            raise Conflict("The Sendoff changed. Refresh it before deleting.")
+        runs = [dict(row) for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project_id,))]
+        if not sendoff_can_delete(project["status"], runs):
+            raise Conflict("Stop the Sendoff and wait for its workers to finish before deleting it.")
+        if db.execute("""SELECT 1 FROM repository_reservations claim JOIN runs ON runs.id=claim.run_id
+            WHERE runs.project_id=? AND claim.kind='takeover' LIMIT 1""", (project_id,)).fetchone():
+            raise Conflict("Release editing access for the handed-back workspace before deleting this Sendoff.")
+        return project, runs
+
     def _delete_chat_sendoff(self, chat_id, project_id, revision):
         if not self.execution_guard.acquire(blocking=False):
             raise Conflict("Factory is finishing a worker stage. Try deleting again shortly.")
@@ -1047,20 +1062,9 @@ class Controller:
                 deleted = db.execute("SELECT source_session FROM deleted_sendoffs WHERE id=?", (project_id,)).fetchone()
                 if deleted and deleted["source_session"] == chat_id:
                     return {"id": project_id}
-                project = self.row(db, "projects", project_id)
-                if project["source_session"] != chat_id:
-                    raise KeyError("Plan is not in this chat")
-                if project["revision"] != revision:
-                    raise Conflict("The Sendoff changed. Refresh it before deleting.")
-                stages = self.active_side_stages()
-                runs = [dict(row) for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project_id,))]
-                if not sendoff_can_delete(project["status"], runs) or any(
-                    stage.project_id == project_id for stage in stages
-                ):
+                _, runs = self._deletable_sendoff(db, chat_id, project_id, revision)
+                if any(stage.project_id == project_id for stage in self.active_side_stages()):
                     raise Conflict("Stop the Sendoff and wait for its workers to finish before deleting it.")
-                if db.execute("""SELECT 1 FROM repository_reservations claim JOIN runs ON runs.id=claim.run_id
-                    WHERE runs.project_id=? AND claim.kind='takeover' LIMIT 1""", (project_id,)).fetchone():
-                    raise Conflict("Release editing access for the handed-back workspace before deleting this Sendoff.")
                 session_urls = {run["session_url"] for run in runs if run["session_url"]}
                 session_urls.update(row[0] for row in db.execute("""SELECT json_extract(events.data,'$.url')
                     FROM events JOIN runs ON runs.id=events.run_id WHERE runs.project_id=?
@@ -1083,6 +1087,7 @@ class Controller:
             raise Conflict("Reconnect the original Omnigent server to delete this Sendoff's worker chats.")
 
         with self.publish_guard, self.connect(True) as db:
+            project, _ = self._deletable_sendoff(db, chat_id, project_id, revision)
             db.execute("UPDATE projects SET parent_project_id=NULL WHERE parent_project_id=?", (project_id,))
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='collaboration_links'").fetchone():
                 if self.board_workflow is not None:

@@ -694,3 +694,72 @@ class TrustedProfileTest(TestCase):
         self.connect(config)
         with self.assertRaisesRegex(Conflict, "no trusted checks for tasks: totals"):
             self.direct_approval()
+
+    def test_send_requires_inherited_check_coverage_before_dispatch(self):
+        config = deepcopy(self.config)
+        config["live"]["checks"] = [config["live"]["checks"][-1]]
+        config.pop("profiles")
+        self.connect(config)
+
+        def build(work, task, prompt, interrupted, **options):
+            self.assertEqual(task["key"], "names")
+            (work / "change.txt").write_text("Covered task change\n")
+            return {}
+
+        def publish(repo, branch, base_branch, candidate, *args, **options):
+            return {"commit": candidate, "is_draft": True}
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(return_value=(0, "passed"))
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": ""})
+        self.live.publish = Mock(side_effect=publish)
+
+        uncovered = self.chat.stage(self.plan("default"))
+        with self.assertRaisesRegex(Conflict, "no trusted checks for tasks: totals"):
+            self.chat.action("send", uncovered["id"], uncovered["revision"])
+        self.assertIsNone(self.run_for(uncovered["id"]))
+        self.assertFalse(self.service.step())
+        self.live.build.assert_not_called()
+        self.live.run_container.assert_not_called()
+
+        plan_only = self.service.create({**self.plan("default"), "mode": "plan"})
+        self.service.project_action(plan_only["id"], "approve", plan_only["revision"])
+        self.assertIsNone(self.run_for(plan_only["id"]))
+
+        covered = self.service.create({**self.plan("default"), "tasks": demo.TASKS[1:2]})
+        self.service.project_action(covered["id"], "approve", covered["revision"])
+        for expected in ("build", "verify", "review", "publish", "draft"):
+            self.assertTrue(self.service.step())
+            run = self.run_for(covered["id"])
+            self.assertEqual(run["state"], expected, run["error"])
+        self.live.build.assert_called_once()
+        self.assertEqual([call.kwargs["executable"] for call in self.live.run_container.call_args_list],
+                         ["/trusted/names", "/trusted/names"])
+        self.live.publish.assert_called_once()
+        self.assertEqual(run["pr"]["commit"], run["candidate_sha"])
+
+    def test_auto_issue_poll_rejects_tasks_without_inherited_check_coverage(self):
+        config = deepcopy(self.config)
+        config["live"]["checks"] = [config["live"]["checks"][-1]]
+        config["live"]["checks"][0]["task_keys"] = ["names", "issue-25"]
+        config.pop("profiles")
+        config["live"]["github_issue_label"] = "factory-ready"
+        self.connect(config)
+        self.live.intake_issues = Mock(return_value=[
+            {"number": 24, "title": "Issue intake", "body": "Labeled GitHub task",
+             "url": "https://github.com/example/orders/issues/24"},
+            {"number": 25, "title": "Covered issue", "body": "Labeled GitHub task",
+             "url": "https://github.com/example/orders/issues/25"},
+        ])
+        project = self.service.create({**self.plan("default"), "mode": "auto",
+                                       "tasks": demo.TASKS[1:2], "issue_intake": True})
+        self.service.project_action(project["id"], "approve", project["revision"])
+        self.service.poll_issues()
+        self.service.poll_issues()
+        self.assertEqual(self.live.intake_issues.call_count, 2)
+        current, = self.service.state()["projects"]
+        self.assertEqual([task["key"] for task in current["tasks"]], ["names", "issue-25"])
+        with self.service.connect() as db:
+            self.assertEqual([row["source"] for row in db.execute("SELECT source FROM intake")], ["github:25"])
+            self.assertCountEqual([row["task_key"] for row in db.execute("SELECT task_key FROM runs")],
+                                  ["names", "issue-25"])

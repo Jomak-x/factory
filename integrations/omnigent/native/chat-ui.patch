@@ -15891,10 +15891,10 @@ index 3125a0c..7016430 100644
          testId={`extension-nav-${navigation.id}`}
 diff --git a/web/src/components/factory/FactoryLearning.test.tsx b/web/src/components/factory/FactoryLearning.test.tsx
 new file mode 100644
-index 0000000..09977b0
+index 0000000..32d1242
 --- /dev/null
 +++ b/web/src/components/factory/FactoryLearning.test.tsx
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,107 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -15963,6 +15963,17 @@ index 0000000..09977b0
 +    action: "save_learning", learning_note: "Verify the retry and error paths.", lesson_name: "error-paths",
 +    learning_source: { pr_number: 19, commit, feedback_id: "inline:1", feedback_digest: digest },
 +  });
++
++  const pullRequest = dialog.getByRole("textbox", { name: /pull request number/i });
++  await user.clear(pullRequest);
++  await user.type(pullRequest, "20");
++  expect(dialog.queryByRole("radio", { name: /CodeRabbit/i })).toBeNull();
++  expect(dialog.getByRole("textbox", { name: "Your feedback" })).toHaveValue("Verify the retry and error paths.");
++  await user.click(dialog.getByRole("button", { name: "Save lesson" }));
++  expect(request).toHaveBeenLastCalledWith({
++    action: "save_learning", learning_note: "Verify the retry and error paths.", lesson_name: "error-paths",
++    learning_source: undefined,
++  });
 +  expect(onDraft).not.toHaveBeenCalled();
 +});
 +
@@ -15993,10 +16004,10 @@ index 0000000..09977b0
 +});
 diff --git a/web/src/components/factory/FactoryLearning.tsx b/web/src/components/factory/FactoryLearning.tsx
 new file mode 100644
-index 0000000..475225a
+index 0000000..90b1b3b
 --- /dev/null
 +++ b/web/src/components/factory/FactoryLearning.tsx
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,216 @@
 +import { useMutation } from "@tanstack/react-query";
 +import { useId, useRef, useState } from "react";
 +
@@ -16113,7 +16124,11 @@ index 0000000..475225a
 +          <label htmlFor={id + "-pr"} className="font-medium">Pull request number <span className="font-normal text-muted-foreground">(optional)</span></label>
 +          <div className="flex items-center gap-2">
 +            <Input id={id + "-pr"} inputMode="numeric" maxLength={16} value={pr} disabled={mutation.isPending}
-+              onChange={(event) => setPr(event.target.value)} />
++              onChange={(event) => {
++                setPr(event.target.value);
++                setEvidence(undefined);
++                setFinding("");
++              }} />
 +            <Button type="submit" variant="outline" disabled={!number || !Number.isSafeInteger(number) || mutation.isPending}
 +              loading={mutation.isPending && mutation.variables?.action === "collect_learning"}>
 +              Load feedback

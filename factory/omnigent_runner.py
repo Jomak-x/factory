@@ -28,6 +28,10 @@ class FencedBuildFailure(RuntimeError):
     """A failed builder returned a validated workspace after the writer stopped."""
 
 
+class MissingNeonUsage(RuntimeError):
+    """The completed Pi turn has no request recorded on its approved lease."""
+
+
 def endpoint(value, *, local=False):
     url = urlsplit(value)
     if (
@@ -648,6 +652,7 @@ class OmnigentRunner:
         if lease:
             binding = {**binding, "neon": lease.worker_config()}
         job = self.control.create(host_id, expires=time.time() + self.timeout, read_only=read_only, **binding)
+        worker = f"Omnigent {role}" if role in {"builder", "reviewer", "researcher", "helper"} else "Omnigent worker"
         last_activity = {}
 
         def poll_activity(*, stopped=False):
@@ -721,7 +726,7 @@ class OmnigentRunner:
                 if lease:
                     usage = account.policy.neon_budget.lease_usage(lease)
                     if not usage.get("model_requests"):
-                        raise RuntimeError("The Pi worker did not use its approved Neon gateway")
+                        raise MissingNeonUsage(f"The {worker} completed without a request recorded by the approved Neon gateway.")
                     result["usage"] = usage
             except AccountPause as error:
                 pause = error
@@ -743,11 +748,13 @@ class OmnigentRunner:
                                "account_busy": {"status": "busy"},
                                "quota": {"limit_status": "low"}, "quota_unknown": {"limit_status": "unknown"}}
                     pause = AccountPause(reason, {**account.snapshot, **changes[reason]})
+                elif isinstance(error, MissingNeonUsage):
+                    failure = error
                 elif isinstance(error, TimeoutError):
-                    failure = RuntimeError("The managed Omnigent builder exceeded its time budget.")
+                    failure = RuntimeError(f"The {worker} exceeded its time budget.")
                 else:
                     # SDK error text can contain server-side detail or model data.
-                    failure = RuntimeError(f"Omnigent builder failed ({type(error).__name__}); inspect its session.")
+                    failure = RuntimeError(f"The {worker} failed. Inspect its session.")
             finally:
                 self.fence(host_id)
             if monitor:

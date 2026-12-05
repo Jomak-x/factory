@@ -61,10 +61,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..9a77813
+index 0000000..143a849
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1464 @@
+@@ -0,0 +1,1421 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -147,6 +147,7 @@ index 0000000..9a77813
 +  factoryChatRequest,
 +  factoryDiscussionReceipt,
 +  factoryTargetId,
++  githubDraftUrl,
 +  hasVerifiedDraft,
 +  needsRunDecision,
 +  nativeSessionPath,
@@ -192,52 +193,37 @@ index 0000000..9a77813
 +  return activity?.orbit ? activity.orbitContext : undefined;
 +}
 +
-+function OrbitChatControls({ activity, onDiscuss }: {
-+  activity: ChatActivity;
-+  onDiscuss: (receipt: string) => boolean;
-+}) {
-+  const client = useQueryClient();
-+  const { chatId, open, openSendOffs, projects, refreshFailed, orbitContext, switchMode } = activity;
++function OrbitChatControls({ activity }: { activity: ChatActivity }) {
++  const { chatId, open, openSendOffs, projects, refreshFailed, orbitContext, switchMode, demo } = activity;
 +  const { mode } = orbitContext;
-+  const returned = refreshFailed ? [] : projects.flatMap((project) =>
-+    orbitRuns(project).filter((run) =>
-+      ["draft", "ready_to_publish"].includes(run.state) || needsRunDecision(run),
-+    ).map((run) => ({ project, run })),
-+  );
-+  const alert = returned.find(({ run }) => needsRunDecision(run)) ?? returned[0];
-+  const inFlight = projects.filter((project) => orbitTabFor(project) === "flight").length;
-+  const currentProject = activity.project;
-+  const currentRun = activity.run;
-+  const draftIssue = useFactoryDraftIssue(activity.demo ? undefined : chatId, currentRun);
-+  const discussion = !refreshFailed && !draftIssue && currentProject && currentRun &&
-+    factoryDiscussionReceipt(currentProject, currentRun, activity.demo);
-+
-+  function discuss() {
-+    if (discussion && currentProject && currentRun) {
-+      const latest = currentFactoryReceipt(client, chatId, currentProject.id, currentRun);
-+      if (!latest || factoryDiscussionReceipt(latest.project, latest.run, latest.demo) !== discussion) {
-+        toast.error("Send off status changed. Open the current run before discussing it.");
-+      } else if (!onDiscuss(discussion)) toast.error("The chat draft is unavailable.");
-+      return;
-+    }
-+    if (!onDiscuss("What’s in Drafts, In flight, and Review? Summarize progress and anything that needs my input.")) {
-+      toast.error("The chat draft is unavailable.");
-+    }
-+  }
++  const returned = refreshFailed ? undefined : projects.flatMap((project) =>
++    orbitRuns(project)
++      .filter((run) => run.state === "draft" && hasVerifiedDraft(run) &&
++        (demo || (run.pr?.state === "open" && run.pr.is_draft !== false && githubDraftUrl(run))))
++      .map((run) => ({ project, run })),
++  )[0];
++  const draftIssue = useFactoryDraftIssue(demo ? undefined : chatId, returned?.run);
 +  return (
 +    <div data-testid="factory-chat-cockpit" className={`mx-auto w-full shrink-0 px-4 pb-1 md:px-7 ${CHAT_COLUMN_WIDTH}`}>
-+      {alert && (
-+        <div className="mb-2 flex min-w-0 items-center rounded-lg border border-border bg-muted/45 px-2.5">
-+          <button type="button" className="flex min-h-9 min-w-0 flex-1 items-center gap-2 text-left text-sm hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
-+            id={`factory-return-${chatId}`} onClick={(event) => activity.select(alert.project.id, alert.run.id, event.currentTarget.id)}>
++      {returned && !draftIssue && (
++        <div data-testid="factory-orbit-handback"
++          className="mb-2 flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg border border-border bg-muted/45 px-2.5 py-1">
++          <div className="flex min-w-0 items-center gap-2 text-sm" role="status">
 +            <GitPullRequestIcon className="size-4 shrink-0 text-muted-foreground" strokeWidth={1.6} aria-hidden />
-+            <span className="flex min-w-0 flex-wrap items-baseline gap-x-2" role="status">
-+              <span className="shrink-0 font-medium" data-testid="factory-chat-phase">
-+                <FactoryRunStatus run={alert.run} chatId={activity.demo ? undefined : chatId} />
-+              </span>
-+              <span className="min-w-0 truncate text-xs text-muted-foreground">{alert.project.title}</span>
++            <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
++              <span className="shrink-0 font-medium" data-testid="factory-chat-phase">Ready to review</span>
++              <span className="min-w-0 truncate text-xs text-muted-foreground">{returned.run.title}</span>
 +            </span>
-+          </button>
++          </div>
++          {demo ? (
++            <Button type="button" size="sm" variant="outline" id={`factory-return-${chatId}`}
++              onClick={(event) => activity.select(returned.project.id, returned.run.id, event.currentTarget.id)}>
++              Review draft
++            </Button>
++          ) : (
++            <FactoryReviewLink run={returned.run} projectId={returned.project.id} chatId={chatId}
++              demo={demo} draftIssue={draftIssue} />
++          )}
 +        </div>
 +      )}
 +      <div className="flex min-w-0 items-center justify-between gap-2">
@@ -249,23 +235,12 @@ index 0000000..9a77813
 +            </button>
 +          ))}
 +        </div>
-+        <div className="flex min-w-0 items-center gap-1">
-+          {mode === "control" && !refreshFailed && (
-+            <Button type="button" size="sm" variant="ghost" className="h-8 text-xs text-muted-foreground"
-+              onClick={discuss}>
-+              <MessageSquareIcon className="size-3.5" strokeWidth={1.7} /> {discussion ? "Discuss run" : "Check status"}
-+            </Button>
-+          )}
-+          <Button type="button" size="sm" variant="ghost" id={`factory-open-${chatId}`} aria-expanded={open}
-+            title={inFlight ? `${inFlight} in flight, including queued and paused Send offs` : "Open Send offs"}
-+            className="h-8 text-xs" onClick={openSendOffs}>
-+            <WorkflowIcon className="size-4" strokeWidth={1.7} aria-hidden />
-+            Send offs
-+            {inFlight > 0 && <span className="text-muted-foreground tabular-nums">{inFlight}</span>}
-+          </Button>
-+        </div>
++        <Button type="button" size="sm" variant="ghost" id={`factory-open-${chatId}`} aria-expanded={open}
++          className="h-8 text-xs" onClick={openSendOffs}>
++          <WorkflowIcon className="size-4" strokeWidth={1.7} aria-hidden />
++          Send offs
++        </Button>
 +      </div>
-+      {refreshFailed && <p className="mt-1 text-xs text-muted-foreground" role="status">Send off status unconfirmed</p>}
 +    </div>
 +  );
 +}
@@ -285,9 +260,9 @@ index 0000000..9a77813
 +  const client = useQueryClient();
 +  const activity = useContext(ChatActivityContext);
 +  const run = activity?.run;
-+  const draftIssue = useFactoryDraftIssue(activity?.demo ? undefined : activity?.chatId, run);
++  const draftIssue = useFactoryDraftIssue(activity?.demo || activity?.orbit ? undefined : activity?.chatId, run);
 +  if (!activity) return null;
-+  if (activity.orbit) return <OrbitChatControls activity={activity} onDiscuss={onDiscuss} />;
++  if (activity.orbit) return <OrbitChatControls activity={activity} />;
 +  const { project, show, chatId, demo, open, refreshFailed, orbit } = activity;
 +  const evidence = !refreshFailed && run ? verificationForCandidate(run) : undefined;
 +  const attention = !refreshFailed && run && runAttention(run);
@@ -637,24 +612,6 @@ index 0000000..9a77813
 +    railOpenedForRoute.current = route;
 +    openRail();
 +  }, [explicit, hasRail, inspecting, openRail, route]);
-+  const priorReturns = useRef<{ chatId: string | undefined; states: Map<string, string> } | null>(null);
-+  useEffect(() => {
-+    if (!orbit || !supported || state.isError) return;
-+    const prior = priorReturns.current;
-+    const states = new Map<string, string>();
-+    let returned: string | undefined;
-+    for (const entry of supported.projects) {
-+      for (const work of orbitRuns(entry)) {
-+        const previous = prior?.states.get(work.id);
-+        states.set(work.id, work.state);
-+        if (prior?.chatId === chatId && previous && previous !== work.state &&
-+          ["draft", "ready_to_publish"].includes(work.state)) returned ??= entry.title;
-+      }
-+    }
-+    priorReturns.current = { chatId, states };
-+    if (returned) toast.success("Send off ready for review", { description: returned });
-+  }, [chatId, orbit, state.isError, supported]);
-+
 +  // Keep unsent input above the branch that hides actions on a failed owner poll.
 +  const draftScope = JSON.stringify([route, project?.id, runId, section, panelOpen, !!editing]);
 +  const [previousDraftScope, setPreviousDraftScope] = useState(draftScope);

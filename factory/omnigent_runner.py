@@ -681,8 +681,12 @@ class OmnigentRunner:
         """Attach an already-published draft to the configured online review chat."""
         if not self.review_session_id:
             return {}
-        if not re.fullmatch(rf"https://github\.com/{re.escape(self.repository)}/pull/[1-9][0-9]*", pr_url):
+        repository = re.escape(self.repository)
+        draft = re.fullmatch(rf"https://github\.com/{repository}/pull/([1-9][0-9]*)", pr_url)
+        if draft is None:
             raise ValueError("Only drafts from the configured repository can be attached")
+        # Omnigent stores the GitHub owner and repository in lowercase.
+        attached_url = re.compile(rf"https://github\.com/(?ai:{repository})/pull/{draft[1]}")
         import httpx
 
         session = f"{self.url}/v1/sessions/{quote(self.review_session_id, safe='')}"
@@ -694,7 +698,8 @@ class OmnigentRunner:
                 request = client.get(f"{session}/pull-requests", params={"limit": 100})
                 request.raise_for_status()
                 linked = request.json().get("data", [])
-                if not any(isinstance(pr, dict) and pr.get("url") == pr_url for pr in linked):
+                if not any(isinstance(pr, dict) and isinstance(pr.get("url"), str)
+                           and attached_url.fullmatch(pr["url"]) for pr in linked):
                     raise ValueError("Draft absent from the native review session")
         except (httpx.HTTPError, TypeError, ValueError, AttributeError) as error:
             raise RuntimeError("Omnigent did not confirm the draft in its native review chat") from error

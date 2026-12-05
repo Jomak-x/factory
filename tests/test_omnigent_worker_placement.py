@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 
-from httpx import ConnectError
+from httpx import ConnectError, MockTransport, Response
 
 from factory.gitops import Interrupted
 from factory.omnigent_runner import OmnigentRunner, response_json
@@ -28,6 +28,39 @@ class WorkerReceiptTests(TestCase):
             {"type": "output_text", "text": '{"approach": "reuse"}\nI still need to review the tests.'},
         ]}
         self.assertEqual(response_json([item]), {})
+
+
+class ReviewAttachmentTests(TestCase):
+    draft = "https://github.com/Example-Owner/Factory/pull/23"
+
+    def attach_with_reported_url(self, url):
+        runner = object.__new__(OmnigentRunner)
+        runner.repository = "Example-Owner/Factory"
+        runner.review_session_id = "review"
+        runner.url = "http://127.0.0.1:3010"
+        runner.ui_url = "https://omnigent.example"
+        runner.api_token = Mock(return_value="test-token")
+        runner.review_transport = MockTransport(
+            lambda request: Response(200, json={"data": [{"url": url}]})
+        )
+        return runner.attach_pr(self.draft)
+
+    def test_confirms_normalized_github_repository_case(self):
+        self.assertEqual(self.attach_with_reported_url("https://github.com/example-owner/factory/pull/23"), {
+            "review_session_id": "review",
+            "review_session_url": "https://omnigent.example/c/review",
+        })
+
+    def test_requires_exact_host_path_and_pull_request(self):
+        for address in (
+            "https://github.example/example-owner/factory/pull/23",
+            "http://github.com/example-owner/factory/pull/23",
+            "https://github.com/example-owner/other/pull/23",
+            "https://github.com/example-owner/factory/PULL/23",
+            "https://github.com/example-owner/factory/pull/24",
+        ):
+            with self.subTest(address=address), self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                self.attach_with_reported_url(address)
 
 
 class OmnigentError(Exception):

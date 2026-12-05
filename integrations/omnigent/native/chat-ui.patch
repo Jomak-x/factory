@@ -15903,3 +15903,20 @@ index 3125a0c..7016430 100644
          onClick={onNavigate}
          componentId={`sidebar.extension.${navigation.id}`}
          testId={`extension-nav-${navigation.id}`}
+diff --git a/omnigent/server/app.py b/omnigent/server/app.py
+index b319c07..4fa0882 100644
+--- a/omnigent/server/app.py
++++ b/omnigent/server/app.py
+@@ -432,2 +432,4 @@ class ServerInfoResponse(BaseModel):
+     request_managed_sandbox_host_id: bool = True
++    # The server streams authenticated terminal receipts for paid Factory Pi turns.
++    factory_pi_terminal_receipt_v1: bool = True
+     # A managed fork accepts ``workspaces``; older servers reject the field.
+diff --git a/tests/server/test_managed_hosts.py b/tests/server/test_managed_hosts.py
+index f15a6c0..29cc31a 100644
+--- a/tests/server/test_managed_hosts.py
++++ b/tests/server/test_managed_hosts.py
+@@ -6152,2 +6152,3 @@ async def test_info_omits_prepared_factory_workers(
+     assert body["request_managed_sandbox_host_id"] is True
++    assert body["factory_pi_terminal_receipt_v1"] is True
+     assert deployment.for_provider("factorycodex") is configs[0]

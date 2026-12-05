@@ -24,12 +24,16 @@ python integrations/omnigent/native/tests/smoke_chat_factory.py "$OMNI_CHECKOUT"
 
 python integrations/omnigent/native/tests/smoke_chat_board.py "$OMNI_CHECKOUT" \
   --board-layout-only --output /tmp/factory-board-acceptance
+
+python integrations/omnigent/native/tests/smoke_chat_board.py "$OMNI_CHECKOUT" \
+  --claims-only --output /tmp/factory-claims-acceptance
 ```
 
 - Create and edit separate drafts in one Orbit chat. Approve the intended revision and follow its exact candidate through independent checks and review to the draft receipt and Factory Board.
 - Check the handback while CI is pending, on the wrong head, on the verified head, and after its evidence becomes stale.
 - At 320 px and 390 px, open the send-off panel with touch, enter a draft, and cancel deletion from the keyboard. Check that focus returns to the control and the draft can still be sent off.
 - At 1540, 1100, 390, and 320 px, switch between Board views and check heading and navigation geometry, overflow, and the Claims link. Use the keyboard on desktop and touch on mobile. Check the round trip from the board to Recent sessions.
+- Exercise overlapping edit scopes across projects, release the blocking claims through the Board and source chat, and follow the waiting run through verification to its draft receipt. Check that a stale collaboration fence cannot release a current claim.
 - Inspect the screenshots for layout and readable controls. Retain the recorded pass lines for any required interaction.
 
 Factory runs the approved browser checks from its separately maintained verifier configuration. For a new repo or profile, register the relevant fixture in the pinned verifier image and include the required outcomes in the approval. [Configure browser acceptance](docs/sendoff-evidence.md#browser-acceptance-for-rendered-changes)

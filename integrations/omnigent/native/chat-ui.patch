@@ -4329,10 +4329,10 @@ index 0000000..fa81aa8
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..401e4ed
+index 0000000..5015fb3
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,922 @@
+@@ -0,0 +1,928 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -4746,17 +4746,22 @@ index 0000000..401e4ed
 +      claims.push({
 +        id: writer.run_id ?? "board-claim",
 +        project: entry ? claimProject(entry.project) : workspaceClaimProject,
-+        title: entry?.run.title ?? "Board builder",
++        title: entry?.run.title ?? (writer.run_id ? "Sendoff" : "Board builder"),
 +        href: entry ? projectPath(entry.project, entry.run) : undefined,
 +        paths: writer.paths,
 +        status: entry?.run.worker_fence ? "Cleanup pending" : writer.kind === "takeover" ? "Handed back" : "Editing",
 +        narrowed: entry?.run.repository_narrowed,
 +      });
 +    }
++    const holders = new Map(claims.map((claim) => [claim.id, claim]));
 +    for (const { project, run } of runs) {
 +      if (run.repository_wait) claims.push({
 +        id: run.id, project: claimProject(project), title: run.title,
 +        href: projectPath(project, run), paths: run.repository_blocked_paths ?? ["."], status: "Waiting",
++        blockers: run.repository_blocker_run_ids?.flatMap((id) => {
++          const holder = holders.get(id ?? "board-claim");
++          return holder ? [holder] : [];
++        }),
 +      });
 +    }
 +  }
@@ -4768,6 +4773,7 @@ index 0000000..401e4ed
 +    }] : [];
 +  }) : [];
 +  const selectedClaimsProject = claimsProjectId ? (
++    (claimsProjectId === workspaceClaimProject.id ? workspaceClaimProject : undefined) ??
 +    omnigentProjects.data?.find(({ id }) => id === claimsProjectId) ??
 +    claims.find(({ project }) => project.id === claimsProjectId)?.project ??
 +    claimReleases.find(({ project }) => project.id === claimsProjectId)?.project
@@ -5257,10 +5263,10 @@ index 0000000..401e4ed
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..bc5a38b
+index 0000000..61ef126
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,397 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5409,6 +5415,7 @@ index 0000000..bc5a38b
 +  repository_wait?: boolean;
 +  repository_narrowed?: boolean;
 +  repository_blocked_paths?: string[];
++  repository_blocker_run_ids?: (string | null)[];
 +  repository_reserved?: boolean;
 +  retry_claim?: boolean;
 +  session_url?: string | null;
@@ -10820,10 +10827,10 @@ index 0000000..9339395
 +}
 diff --git a/web/src/components/factory/FactoryClaims.tsx b/web/src/components/factory/FactoryClaims.tsx
 new file mode 100644
-index 0000000..20476d7
+index 0000000..e698154
 --- /dev/null
 +++ b/web/src/components/factory/FactoryClaims.tsx
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,208 @@
 +import { ArrowUpRightIcon, FolderIcon } from "lucide-react";
 +import {
 +  Select,
@@ -10836,14 +10843,14 @@ index 0000000..20476d7
 +
 +export type ClaimProject = { id: string; title: string };
 +
-+export type PathClaim = {
-+  id: string;
++type ClaimOwner = { id: string; title: string; href?: string };
++
++export type PathClaim = ClaimOwner & {
 +  project: ClaimProject;
-+  title: string;
-+  href?: string;
 +  paths: string[];
 +  status: "Editing" | "Handed back" | "Waiting" | "Cleanup pending";
 +  narrowed?: boolean;
++  blockers?: ClaimOwner[];
 +};
 +
 +export type ClaimRelease = {
@@ -10861,27 +10868,37 @@ index 0000000..20476d7
 +  return "/extensions/jomak.factory-board/home?" + params;
 +}
 +
-+const rowGrid = "grid gap-x-4 gap-y-2 px-4 @min-[36rem]:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)_8rem]";
++const rowGrid = "grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-2 px-4 @min-[38rem]:grid-cols-[minmax(0,1fr)_minmax(0,1.65fr)_8.5rem]";
 +const statusTone: Record<PathClaim["status"], string> = {
-+  Editing: "bg-emerald-600 dark:bg-emerald-400",
-+  "Handed back": "bg-amber-600 dark:bg-amber-400",
-+  Waiting: "border border-current text-muted-foreground",
-+  "Cleanup pending": "bg-amber-600 dark:bg-amber-400",
++  Editing: "text-emerald-700 dark:text-emerald-400",
++  "Handed back": "text-foreground",
++  Waiting: "text-amber-800 dark:text-amber-400",
++  "Cleanup pending": "text-amber-800 dark:text-amber-400",
 +};
 +
-+function ClaimPaths({ paths }: { paths: string[] }) {
++function ClaimPaths({ paths, label }: { paths: string[]; label: string }) {
 +  return (
-+    <ul aria-label="Paths" className="flex min-w-0 flex-wrap gap-x-2 gap-y-1">
-+      {paths.map((path) => (
-+        <li key={path} className="min-w-0">
-+          <code className="block max-w-full rounded bg-muted/65 px-1.5 py-0.5 text-xs leading-4 [overflow-wrap:anywhere]">
-+            {path === "." ? "Whole repository" : path}
-+          </code>
-+        </li>
-+      ))}
++    <ul aria-label={label} className="min-w-0 space-y-1">
++      {paths.map((path) => {
++        const filename = path.lastIndexOf("/") + 1;
++        return (
++          <li key={path}>
++            {path === "." ? (
++              <span className="text-sm text-foreground">Whole repository</span>
++            ) : (
++              <code className="text-xs leading-5 [overflow-wrap:anywhere]">
++                <span className="text-muted-foreground">{path.slice(0, filename)}</span>
++                {path.slice(filename)}
++              </code>
++            )}
++          </li>
++        );
++      })}
 +    </ul>
 +  );
 +}
++
++const claimLink = "rounded-sm [overflow-wrap:anywhere] hover:underline focus-visible:outline-2 focus-visible:outline-ring";
 +
 +export function FactoryClaims({ claims, releases, project, onProjectChange }: {
 +  claims: PathClaim[];
@@ -10903,20 +10920,18 @@ index 0000000..20476d7
 +    .filter((group) => !project || group.project.id === project.id)
 +    .sort((a, b) => a.project.title.localeCompare(b.project.title));
 +  const activity = releases.filter((release) => !project || release.project.id === project.id);
-+  const waiting = visible.flatMap((group) => group.claims).filter((claim) => claim.status === "Waiting").length;
-+  const held = visible.reduce((count, group) => count + group.claims.length, 0) - waiting;
++  const visibleClaims = visible.flatMap((group) => group.claims);
++  const waiting = visibleClaims.filter((claim) => claim.status === "Waiting").length;
++  const held = visibleClaims.length - waiting;
 +
 +  return (
-+    <section aria-label="Edit claims" className="@container space-y-6">
-+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
-+        <h2 className="font-semibold">Edit claims</h2>
-+        <p className="inline-flex items-center gap-2 text-xs text-muted-foreground">
-+          <span className="size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" aria-hidden="true" />
-+          Updates every 5s
-+        </p>
++    <section aria-label="Edit claims" className="@container space-y-5">
++      <header>
++        <h2 className="text-lg font-semibold">Edit claims</h2>
++        <p className="mt-1 text-sm text-muted-foreground">Path reservations for builders and manual takeovers.</p>
 +      </header>
 +
-+      <div className="flex min-h-9 flex-wrap items-center justify-between gap-3">
++      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
 +        <Select value={project?.id ?? "all"} onValueChange={(value) => onProjectChange(value === "all" ? undefined : value)}>
 +          <SelectTrigger aria-label="Filter claims by project" className="h-9 w-[min(100%,14rem)]">
 +            <SelectValue />
@@ -10928,39 +10943,56 @@ index 0000000..20476d7
 +            ))}
 +          </SelectContent>
 +        </Select>
-+        <p className="text-sm tabular-nums text-muted-foreground" role="status">
-+          <span className="font-medium text-foreground">{held}</span> held
-+          {" · "}
-+          <span className="font-medium text-foreground">{waiting}</span> waiting
++        <p className="flex gap-2 text-sm tabular-nums text-muted-foreground" role="status">
++          <span><strong className="font-semibold text-foreground">{held}</strong> held</span>
++          <span aria-hidden="true">{" · "}</span>
++          <span className={waiting ? statusTone.Waiting : undefined}>
++            <strong className="font-semibold">{waiting}</strong> waiting
++          </span>
 +        </p>
 +      </div>
 +
 +      <div className="space-y-4">
 +        {visible.map((group) => (
-+          <section key={group.project.id} aria-label={group.project.title} className="rounded-xl border border-border bg-card/30">
-+            <h3 className="flex items-center gap-2 border-b border-border bg-muted/25 px-4 py-3 text-sm font-medium">
++          <section key={group.project.id} aria-label={group.project.title} className="overflow-hidden rounded-lg border border-border">
++            <h3 className="flex items-center gap-2 border-b border-border bg-muted/40 px-4 py-3 text-sm font-semibold">
 +              <FolderIcon size={16} strokeWidth={1.5} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-+              {group.project.title}
++              <span className="min-w-0 [overflow-wrap:anywhere]">{group.project.title}</span>
 +            </h3>
-+            <div aria-hidden="true" className={rowGrid + " hidden border-b border-border py-2 text-xs text-muted-foreground @min-[36rem]:grid"}>
++            <div aria-hidden="true" className={rowGrid + " hidden border-b border-border py-2 text-xs text-muted-foreground @min-[38rem]:grid"}>
 +              <span>Task</span><span>Paths</span><span>Status</span>
 +            </div>
 +            <ul className="divide-y divide-border">
 +              {group.claims.map((claim) => (
 +                <li key={claim.id} className={rowGrid + " items-start py-3 text-sm"}>
-+                  {claim.href ? (
-+                    <Link to={claim.href} className="group inline-flex min-w-0 items-baseline gap-1.5 rounded-sm font-medium hover:underline focus-visible:outline-2 focus-visible:outline-ring">
-+                      <span className="min-w-0 [overflow-wrap:anywhere]">{claim.title}</span>
-+                      <ArrowUpRightIcon size={14} strokeWidth={1.5} className="shrink-0 self-center text-muted-foreground" aria-hidden="true" />
-+                    </Link>
-+                  ) : <span className="font-medium">{claim.title}</span>}
-+                  <ClaimPaths paths={claim.paths} />
-+                  <div className="space-y-0.5">
-+                    <span className="inline-flex items-center gap-2">
-+                      <span className={"size-2 shrink-0 rounded-full " + statusTone[claim.status]} aria-hidden="true" />
++                  <div className="min-w-0 font-medium [overflow-wrap:anywhere]">
++                    {claim.href ? (
++                      <Link to={claim.href} className={claimLink}>
++                        {claim.title}
++                        <ArrowUpRightIcon size={13} strokeWidth={1.5} className="ml-1 inline-block align-text-bottom text-muted-foreground" aria-hidden="true" />
++                      </Link>
++                    ) : claim.title}
++                  </div>
++                  <div className="text-right @min-[38rem]:col-start-3 @min-[38rem]:row-start-1 @min-[38rem]:text-left">
++                    <span className={"inline-flex items-center gap-1.5 text-xs font-medium " + statusTone[claim.status]}>
++                      <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
 +                      {claim.status}
 +                    </span>
-+                    {claim.narrowed && <p className="pl-4 text-xs text-muted-foreground">Scope narrowed</p>}
++                    {claim.narrowed && <p className="mt-1 text-xs text-muted-foreground">Scope narrowed</p>}
++                  </div>
++                  <div className="col-span-2 min-w-0 space-y-1.5 @min-[38rem]:col-span-1 @min-[38rem]:col-start-2 @min-[38rem]:row-start-1">
++                    {!!claim.blockers?.length && (
++                      <p className="text-xs leading-5 text-muted-foreground">
++                        Blocked by{" "}
++                        {claim.blockers.map((blocker, index) => (
++                          <span className="text-foreground [overflow-wrap:anywhere]" key={blocker.id}>
++                            {index > 0 && ", "}
++                            {blocker.href ? <Link to={blocker.href} className={claimLink + " underline decoration-border underline-offset-2"}>{blocker.title}</Link> : blocker.title}
++                          </span>
++                        ))}
++                      </p>
++                    )}
++                    <ClaimPaths paths={claim.paths} label={claim.status === "Waiting" ? "Requested paths" : "Held paths"} />
 +                  </div>
 +                </li>
 +              ))}
@@ -10968,30 +11000,37 @@ index 0000000..20476d7
 +          </section>
 +        ))}
 +        {visible.length === 0 && (
-+          <p className="rounded-xl border border-border px-4 py-8 text-sm text-muted-foreground">
-+            {project ? "No paths held or waiting in this project" : "No paths held or waiting"}
-+          </p>
++          <div className="rounded-lg border border-border px-4 py-6">
++            <p className="text-sm font-medium">{project ? "No paths held or waiting in this project" : "No paths held or waiting"}</p>
++            <p className="mt-1 text-sm text-muted-foreground">Reservations appear here when a builder requests paths.</p>
++          </div>
 +        )}
 +      </div>
 +
 +      {activity.length > 0 && (
-+        <details className="border-t border-border pt-4">
-+          <summary className="w-fit cursor-pointer rounded-sm text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring">
++        <details className="border-t border-border pt-3">
++          <summary className="w-fit cursor-pointer rounded-sm py-1 text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring">
 +            Recent releases <span className="ml-1 tabular-nums text-muted-foreground">{activity.length}</span>
 +          </summary>
 +          <ol className="mt-2 divide-y divide-border">
 +            {activity.map((release) => (
-+              <li key={release.id} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-3 text-sm">
++              <li key={release.id} className="grid gap-2 py-3 text-sm @min-[38rem]:grid-cols-[minmax(0,1fr)_auto]">
 +                <div className="min-w-0">
-+                  <Link to={release.href} className="font-medium hover:underline">{release.title}</Link>
-+                  <p className="text-xs text-muted-foreground">{release.project.title}</p>
++                  <Link to={release.href} className={claimLink + " font-medium"}>{release.title}</Link>
++                  <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{release.project.title}</p>
 +                </div>
 +                <time className="text-xs tabular-nums text-muted-foreground" dateTime={release.at}>
-+                  {new Date(release.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
++                  {new Date(release.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}
 +                </time>
-+                <p className="w-full text-sm text-muted-foreground">
-+                  {release.kept.length ? "Released unused paths · Kept " + release.kept.join(", ") : "Released editing access"}
++                <p className="text-sm text-muted-foreground @min-[38rem]:col-span-2">
++                  {release.kept.length ? "Released unused paths" : "Released editing access"}
 +                </p>
++                {release.kept.length > 0 && (
++                  <div className="@min-[38rem]:col-span-2">
++                    <p className="text-xs text-muted-foreground">Kept paths</p>
++                    <ClaimPaths paths={release.kept} label="Kept paths" />
++                  </div>
++                )}
 +              </li>
 +            ))}
 +          </ol>

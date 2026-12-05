@@ -17,10 +17,7 @@ def get_manifest() -> ExtensionManifest:
         version="0.1.0",
         requires_omnigent=">=0.24.0.dev0,<1",
         extension_api=EXTENSION_API_VERSION,
-        entrypoints=ExtensionEntrypoints(
-            browser="dist/extension.js",
-            browser_css="dist/extension.css",
-        ),
+        entrypoints=ExtensionEntrypoints(browser="dist/extension.js"),
         permissions=frozenset({
             ExtensionPermission.NAVIGATION,
             ExtensionPermission.FACTORY_BOARD,
@@ -28,6 +25,9 @@ def get_manifest() -> ExtensionManifest:
         pages=(
             PageContribution(
                 id="jomak.factory-board.home", title="Factory board", route="home", view="home"
+            ),
+            PageContribution(
+                id="jomak.factory-board.policies", title="Policies", route="policies", view="policies"
             ),
         ),
         primary_navigation=(

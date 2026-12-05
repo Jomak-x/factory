@@ -12,27 +12,21 @@ Use **Filter runs** in the Factory monitor to find activity by project, task tit
 
 The controller uses disposable build workspaces, independent verification and exact-commit evidence. The native router uses Omnigent authentication and the session owner grant. The controller API stays on loopback. [Native add-on setup](integrations/omnigent/native/README.md) · [System sheet](docs/system-sheet.md) · [One-VPS setup](deploy/omnigent/README.md)
 
+## Set Send off policies
+
+Open **Factory board → Policies** in Omnigent. Set global defaults, then choose a project to override its run limits, skills, and PR actions.
+
+- Check the skills you want Factory to use. Projects follow the global selection until you change it. Use **Add skill** to write instructions or import the text from a `SKILL.md` file, then choose when the skill runs. Select **Edit** beside any skill to view or change its instructions and roles. Each edit saves a new version. Save the policy to use your selection on future plans. The version picker in **Edit** also lets you select the original or an earlier edit.
+- Factory checks the exact candidate before opening or updating a GitHub PR. UI changes run the bundled Unslop review and attach a screenshot. Backend, API, and database changes include a Mermaid diagram. Mixed changes include both. Evidence is committed under `docs/factory-evidence/<run-id>/` as `after.png`, optional `before.png`, and `architecture.mmd`. If evidence is missing, add it in the takeover workspace and submit the candidate for verification again.
+- When the run reaches its time limit, open its originating chat and choose **Approve more time**. Pick the length of the new window. Factory retains the last candidate or the builder's partial changes after the worker stops and resumes the same attempt. The extra time applies to that plan.
+
+Policies are pinned when saving a draft plan. The controller checks them again at approval, dispatch, and GitHub writes. Update and review a saved draft again after its effective policy changes. Active plans whose effective policy changes need a newly approved plan. Unlimited tasks removes the run's task cap for intake. An individual submitted plan still accepts up to 30 tasks. Unlimited time removes the project deadline while worker and account limits still apply.
+
+Factory-managed GitHub merges require a single non-stacked PR and current receipts for every configured GitHub check on its exact head. The publisher needs to read strict branch protection, and the branch must require those checks from the configured apps and enforce protection for administrators. Use **I merge in GitHub** for branches where these requirements aren't configured.
+
 ## Try the full workflow
 
-The same board can run by itself for a fixture smoke test. Use Python 3.12 and Git. The demo runs with simulated agents and publication while executing real Git and verification.
-
-```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m uvicorn factory.app:app --host 127.0.0.1 --port 3000
-```
-
-Open the dashboard on that machine, or forward port 3000 through your private Cloud preview.
-
-| To try | What to do |
-| --- | --- |
-| Auto and multi-round review | Select **Load demo project**, review the plan, and approve it. Open **Handle empty order totals** and inspect the timeline. The first two candidates fail the non-empty total check. The final candidate passes both checks. |
-| Dependencies | In the Auto demo, **Ignore case in order tags** waits for the totals draft to merge. Select **Demo merge** on the totals draft and watch the next task start. |
-| Stacked drafts | Create a PR-mode project with stacked PRs enabled. The tags draft targets the totals branch. Merge the totals draft and watch the tags draft use the same PR number with fresh evidence on its new base. |
-| Approval and budget | Set the review limit to one round for the totals task. The run stops in **Needs you** with the remaining blocker. |
-| Operations | Open **Health** to check stage timing, evidence receipts, and worker activity. Pause, renew the approved time window, or stop a project from its page. |
-| Take over | Stop a pinned run from its drawer. When the worker confirms it has stopped, open the listed checkout in the Cloud terminal. Edit it and select **Reverify workspace**. |
-| Replay | Select **Replay lab → Run demo replay**. Both implementations run the same checks. Select **Draft improvement plan** to turn the comparison into a proposal for review. |
+Run the [authenticated Omnigent demo](integrations/omnigent/native/README.md#open-the-authenticated-demo) with a fresh data directory. Open a chat you own, choose **Plan work**, and send off a plan. Use the native Factory board to review the run, inspect its evidence, or change policies.
 
 The demo uses real Git commits and independent Python test processes. Its agents use scripted responses and its draft PRs stay inside Factory. The fixture is an order-processing library with three tasks. Demo mode runs only that fixture unless you explicitly take over and edit a workspace.
 
@@ -40,14 +34,14 @@ For a stacked plan, each child waits for a base that contains its merged prerequ
 
 ## Run on a private VPS
 
-Run one controller against a persistent data directory. Use a Python virtual environment as above and publish the loopback app through your private HTTPS access layer, such as Tailscale Serve. Keep the data directory owned by the controller user. Set `FACTORY_DATA` to its absolute path and give the service user Git, OpenSSL and access to a dedicated, preferably rootless, Docker engine. Use a process supervisor and one Uvicorn worker. Back up the complete data directory while the service is stopped. It contains the SQLite database, Git evidence objects, and takeover workspaces.
+Run one controller against a persistent data directory. Use a Python virtual environment and keep the controller API on loopback. Publish Omnigent through your private HTTPS access layer, such as Tailscale Serve. Keep the data directory owned by the controller user. Set `FACTORY_DATA` to its absolute path and give the service user Git, OpenSSL and access to a dedicated, preferably rootless, Docker engine. Use a process supervisor and one Uvicorn worker. Back up the complete data directory while the service is stopped. It contains the SQLite database, Git evidence objects, and takeover workspaces.
 
 Set these values in the service environment or the private environment settings.
 
 | Setting | Use |
 | --- | --- |
 | `FACTORY_CONFIG` | Absolute path to an operator-owned JSON configuration containing `live`. The example describes the required values. |
-| `FACTORY_USER`, `FACTORY_PASSWORD` | Single-operator dashboard access. Live mode requires a password of at least 20 characters. Use private HTTPS. |
+| `FACTORY_USER`, `FACTORY_PASSWORD` | Internal API authentication for the Omnigent bridge. Live mode requires a password of at least 20 characters. |
 | `FACTORY_STAGE_TOKEN` | Separate, high-entropy bearer token for Omnigent's staging-only MCP tool. |
 | `FACTORY_DATA` | Durable path for the database and run workspaces. Use separate directories for live and demo. |
 
@@ -113,4 +107,4 @@ Approval pins the profile's skill digests and roles, plus the verifier image and
 
 Engine tests run against real local Git repos and independent regression checks. Live publisher tests use a local Git remote and a GitHub API test double. Omnigent integration tests and their prerequisites are listed in its guide. Production acceptance still requires a real model route, deployed Omnigent, the private VPS endpoint, and an authorized GitHub repository.
 
-For the browser smoke, start a fresh demo data directory on port 3093 and run `python scripts/browser_check.py`. Set `FACTORY_CHROMIUM` to a compatible installed Chromium executable or install Playwright's browser. Screenshot output defaults to `/tmp/factory-browser`.
+Run the [native Omnigent browser checks](integrations/omnigent/native/README.md#verify-the-integration) against a fixture.

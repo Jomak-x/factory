@@ -73,7 +73,7 @@ curl --fail --silent --show-error http://127.0.0.1:3000/healthz
 
 The preflight checks profile skill digests and local check selections before checking the configured images, network, and account. With `--check-github`, it verifies the configured App and installation IDs, account, permissions, and that the installation can access exactly the configured repository. It uses a short-lived read-only token for the installation inventory, then verifies read-only access to the configured base branch. The [managed Omnigent service chain](omnigent/README.md) also supports a split Codex subscription. Its optional `--check-account` flag verifies the default subscription’s identity and included quota without inference. An administrator can enable lingering for the dedicated user if its services must survive logout. Check `journalctl --user -u factory` for startup failures.
 
-For private phone access, set up HTTPS and access policy on your tailnet and run `tailscale serve --bg 3000` on the VPS. Keep the controller bound to loopback. Open the private address printed by `tailscale serve status` on a device already signed into the authorized tailnet. Use the app credentials configured above. Give the intended operator access through the tailnet policy. [Docker rootless mode](https://docs.docker.com/engine/security/rootless/) · [Tailscale Serve](https://tailscale.com/kb/1312/serve) · [Omnigent integration](../integrations/omnigent/README.md)
+For private browser access, serve the authenticated Omnigent origin through your private HTTPS access layer and keep the Factory controller on loopback. See the [Omnigent deployment guide](omnigent/README.md) for listener and bridge settings.
 
 ## Model gateway and verifier boundary
 
@@ -123,4 +123,4 @@ systemctl --user start factory
 
 Use a cleanly stopped controller for a portable backup. Backup and restore warn if the saved worker runtime is unclean or unverified. Keep that archive for recovery or inspection. Reopen the original data on its original runtime and path, stop Factory cleanly, and take a new backup before moving it.
 
-Restore to a new path with `python -m deploy.manage restore --data /new/path --archive /path/to/backup.tar.gz`. The helper validates SQLite, verifies that the Git repository is self-contained, and checks that resumable runs still have their exact commits. Point the stopped service's `FACTORY_DATA` at that path and start it. Keep the old directory until the restored dashboard and target project evidence are verified.
+Restore to a new path with `python -m deploy.manage restore --data /new/path --archive /path/to/backup.tar.gz`. The helper validates SQLite, verifies that the Git repository is self-contained, and checks that resumable runs still have their exact commits. Point the stopped service's `FACTORY_DATA` at that path and start it. Keep the old directory until the restored Omnigent board and target project evidence are verified.

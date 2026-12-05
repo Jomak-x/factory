@@ -17,4 +17,4 @@ factory_board = "omnigent_factory_board.plugin:get_manifest"
 where = ["src"]
 
 [tool.setuptools.package-data]
-omnigent_factory_board = ["dist/extension.js", "dist/extension.css"]
+omnigent_factory_board = ["dist/extension.js"]

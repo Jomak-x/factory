@@ -1001,7 +1001,7 @@ class FactoryLive:
     def required_status(self, pr, rules, run_id):
         return self.verified_draft_status(pr, run_id, rules=rules)
 
-    def verified_draft_status(self, pr, run_id, *, rules=None):
+    def verified_draft_status(self, pr, run_id, *, rules=None, allow_ready=False):
         """Read checks between two observations of the owned draft and its refs."""
         number = pr["number"]
         if type(number) is not int or number < 1:
@@ -1024,7 +1024,7 @@ class FactoryLive:
                 return {**current, "ci": "stale"}
             if current["state"] == "merged":
                 return current
-            if current["state"] != "open" or raw.get("draft") is not True:
+            if current["state"] != "open" or (raw.get("draft") is not True and not allow_ready):
                 return {**current, "ci": "stale"}
             ref_token = token if self.owner_publish_login else self.github.token("checkout")
             try:
@@ -1057,6 +1057,65 @@ class FactoryLive:
         if current["state"] == "open" and current["ci"] != "stale":
             current.update(checks)
         return current
+
+    def merge_policy_draft(self, pr, run_id, required, authorize):
+        """Merge one verified PR using strict branch protection and a head precondition."""
+        publish = self.github.token("publish")
+        branch = safe_ref(pr["base"])
+        if branch != self.base_branch or not required:
+            raise RuntimeError("Factory-managed merge requires the protected target branch and required checks")
+        branch_path = f"{self.github.repo_api}/branches/{quote(branch, safe='')}"
+        try:
+            protection = self.github.request("GET", branch_path + "/protection", publish)
+        except GitHubError as error:
+            if error.status not in (403, 404):
+                raise
+            raise RuntimeError("Factory-managed merge needs readable strict branch protection") from None
+        status_checks = protection.get("required_status_checks") or {}
+        enforced = {(entry.get("context"), entry.get("app_id")) for entry in status_checks.get("checks", [])}
+        if (status_checks.get("strict") is not True or (protection.get("enforce_admins") or {}).get("enabled") is not True
+                or not all((rule["name"], rule["app_id"]) in enforced for rule in required)):
+            raise RuntimeError("Require the exact checks on an up-to-date branch and enforce protection for administrators")
+        repository = self.github.request("GET", self.github.repo_api, publish)
+        method = next((method for method in ("squash", "merge", "rebase")
+                       if repository.get(f"allow_{method}_merge") is True), None)
+        if method is None:
+            raise RuntimeError("GitHub has no allowed merge method for this repository")
+        endpoint = f"{self.github.repo_api}/pulls/{pr['number']}"
+        commit = sha(pr["commit"])
+        current = self.verified_draft_status(pr, run_id, rules=required, allow_ready=True)
+        if current["state"] == "merged":
+            return sha(current["merge_commit_sha"])
+        if current["state"] != "open" or current.get("ci") != "passed":
+            raise RuntimeError("Required GitHub checks or the verified head and base are no longer current")
+        raw = self.github.request("GET", endpoint, publish)
+        if (raw.get("state") != "open" or (self.owner_publish_login and not self.github.matches_pr(raw))
+                or raw["head"]["sha"] != commit
+                or any((raw[side].get("repo") or {}).get("full_name", "").casefold() != self.repository.casefold()
+                       for side in ("head", "base"))
+                or raw["base"]["ref"] != branch or raw["base"]["sha"] != pr["base_sha"]
+                or raw["head"]["ref"] != pr["head"]
+                or f"<!-- factory-run:{run_id} -->" not in (raw.get("body") or "").splitlines()):
+            raise RuntimeError("GitHub no longer reports the verified Factory draft")
+        if raw.get("draft"):
+            node = raw.get("node_id")
+            if not isinstance(node, str) or not node:
+                raise RuntimeError("GitHub did not identify the draft")
+            authorize()
+            marked = self.github.request("POST", "/graphql", publish, {
+                "query": "mutation($id: ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) "
+                         "{ pullRequest { isDraft headRefOid baseRefOid baseRefName } } }",
+                "variables": {"id": node},
+            })
+            data = ((marked.get("data") or {}).get("markPullRequestReadyForReview") or {}).get("pullRequest") or {}
+            if (marked.get("errors") or data.get("isDraft") is not False or data.get("headRefOid") != commit
+                    or data.get("baseRefOid") != pr["base_sha"] or data.get("baseRefName") != branch):
+                raise RuntimeError("GitHub did not mark the exact draft ready for review")
+        authorize()
+        result = self.github.request("PUT", endpoint + "/merge", publish, {"sha": commit, "merge_method": method})
+        if result.get("merged") is not True:
+            raise RuntimeError("GitHub did not merge the verified draft")
+        return sha(result["sha"])
 
     def status(self, pr: dict, *, run_id=None):
         if self.owner_publish_login:

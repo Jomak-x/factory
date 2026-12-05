@@ -12,9 +12,8 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from .accounts import AccountRoutes
@@ -22,9 +21,9 @@ from .board_workflow import BoardWorkflow
 from .chat import ChatFactory
 from .collaboration import Collaboration
 from .engine import SEND_OFF_OPTIONS, Conflict, Controller, plan_tasks
+from .policies import PolicyEdit, Scope, SkillLookup, SkillRegistration
 from .profiles import Profiles
 
-WEB = Path(__file__).parent / "web"
 MODE = Literal["plan", "pr", "auto"]
 LOGGER = logging.getLogger(__name__)
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -111,11 +110,14 @@ class ProjectAction(BaseModel):
     action: Literal["approve", "pause", "resume", "renew", "stop"]
     revision: int | None = Field(None, ge=1)
     minutes: int | None = Field(None, ge=1, le=1440)
+    only_if_expired: bool = False
 
 
 class RunAction(BaseModel):
-    action: Literal["takeover", "cancel", "retry", "merge", "sync", "reverify", "release"]
+    action: Literal["takeover", "cancel", "retry", "merge", "sync", "reverify", "release", "publish", "approve_merge"]
     attempt: int | None = Field(None, ge=0, strict=True)
+
+    candidate_sha: str | None = Field(None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
     @model_validator(mode="after")
     def release_attempt(self):
@@ -138,7 +140,7 @@ class ChatAction(BaseModel):
 
     action: Literal["state", "stage", "delete_draft", "queue", "send", "follow_up", "pause", "resume",
                     "takeover", "sync", "reverify", "release", "stop", "cancel_queue", "renew",
-                    "account_resume", "answer", "intake", "publish_as_user"]
+                    "account_resume", "answer", "intake", "publish_as_user", "approve_merge"]
     plan: ChatPlan | None = None
     intake: Intake | None = None
     project_id: RecordId | None = None
@@ -149,6 +151,7 @@ class ChatAction(BaseModel):
     route_id: Key | None = None
     approved_cap_cents: int | None = Field(None, gt=0)
     minutes: int | None = Field(None, ge=1, le=1440)
+    only_if_expired: bool = False
     question_id: RecordId | None = None
     answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2500)] | None = None
     candidate_sha: str | None = Field(None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -175,11 +178,13 @@ class ChatAction(BaseModel):
             "account_resume": {"project_id", "run_id"},
             "answer": {"project_id", "run_id", "question_id", "answer"},
             "publish_as_user": {"project_id", "run_id", "candidate_sha"},
+            "approve_merge": {"project_id", "run_id", "candidate_sha"},
         }[self.action]
         optional = {
             "stage": {"request_id"} if not self.project_id else set(),
             "follow_up": {"request_id"},
             "account_resume": {"route_id", "approved_cap_cents"},
+            "renew": {"only_if_expired"},
         }.get(self.action, set())
         supplied = self.model_fields_set - {"action"}
         if not required <= supplied <= required | optional or any(
@@ -342,10 +347,6 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     Auth = [Depends(authenticated)]
     Service = Depends(service)
 
-    @app.get("/", dependencies=Auth)
-    def index():
-        return FileResponse(WEB / "index.html")
-
     @app.get("/healthz")
     def health():
         return {"ok": True}
@@ -372,6 +373,22 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         except ValueError as exc:
             raise HTTPException(422, "The planner returned tasks outside the requested plan shape") from exc
         return {"tasks": validated}
+
+    @app.get("/api/policies", dependencies=Auth)
+    def policy_state(svc: Controller = Service):
+        return svc.policy_state()
+
+    @app.patch("/api/policies", dependencies=Auth)
+    def save_policy(body: PolicyEdit, svc: Controller = Service):
+        return svc.save_policy(body.scope, body.revision, body.settings.model_dump(exclude_unset=True))
+
+    @app.post("/api/policies/skills", status_code=201, dependencies=Auth)
+    def register_policy_skill(body: SkillRegistration, svc: Controller = Service):
+        return svc.register_skill(**body.model_dump())
+
+    @app.post("/api/policies/skill-details", dependencies=Auth)
+    def policy_skill_details(body: SkillLookup, svc: Controller = Service):
+        return svc.policy_skill(body.id)
 
     @app.post("/api/projects", status_code=201, dependencies=Auth)
     def create(body: Project, svc: Controller = Service):
@@ -401,8 +418,11 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         return svc.create(plan, body.source_session, snapshot=snapshot, request_id=body.request_id)
 
     @app.post("/api/factory-chat/{chat_id}", dependencies=Auth)
-    def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service):
-        chat = ChatFactory(svc, chat_id)
+    def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service,
+                     policy_scope: Annotated[Scope | None, Header(alias="X-Factory-Policy-Scope")] = None):
+        if policy_scope is not None and not policy_scope.startswith("native:"):
+            raise ValueError("Invalid chat project policy scope")
+        chat = ChatFactory(svc, chat_id, policy_scope)
         if body.action in {"stage", "follow_up"}:
             plan = body.plan.model_dump(exclude={key for key in SEND_OFF_OPTIONS
                                                  if getattr(body.plan, key) is None})
@@ -415,13 +435,16 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         elif body.action != "state":
             chat.action(body.action, body.project_id, body.revision, body.run_id,
                         route_id=body.route_id, approved_cap_cents=body.approved_cap_cents,
-                        minutes=body.minutes, question_id=body.question_id, answer=body.answer,
+                        minutes=body.minutes, only_if_expired=body.only_if_expired, question_id=body.question_id, answer=body.answer,
                         candidate_sha=body.candidate_sha, attempt=body.attempt)
         return chat.state()
 
     @app.post("/api/factory-chat/{chat_id}/orbit-draft", dependencies=Auth)
-    def orbit_draft(chat_id: ChatId, body: OrbitDraft, svc: Controller = Service):
-        chat = ChatFactory(svc, chat_id)
+    def orbit_draft(chat_id: ChatId, body: OrbitDraft, svc: Controller = Service,
+                    policy_scope: Annotated[Scope | None, Header(alias="X-Factory-Policy-Scope")] = None):
+        if policy_scope is not None and not policy_scope.startswith("native:"):
+            raise ValueError("Invalid chat project policy scope")
+        chat = ChatFactory(svc, chat_id, policy_scope)
         if body.view == "control":
             return chat.control_status(body.project_id)
         if body.plan is None:
@@ -443,7 +466,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
 
     @app.post("/api/factory-chat/{chat_id}/board", dependencies=Auth)
     def factory_chat_board(chat_id: ChatId, body: dict, request: Request,
-                           actor: Annotated[str, Header(alias="X-Factory-Actor")]):
+                           actor: Annotated[str, Header(alias="X-Factory-Actor")],
+                           policy_scope: Annotated[Scope | None, Header(alias="X-Factory-Policy-Scope")] = None):
         board = request.app.state.collaboration
         if body.get("action") == "state":
             if not set(body) <= {"action", "task_id"}:
@@ -452,7 +476,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         if body.get("action") == "stage_task":
             if set(body) != {"action", "task_id"}:
                 raise ValueError("Choose one task to plan in this chat")
-            return request.app.state.board_workflow.stage_task(actor, chat_id, actor, body["task_id"])
+            return request.app.state.board_workflow.stage_task(actor, chat_id, actor, body["task_id"],
+                                                               policy_scope=policy_scope)
         return board.act(actor, chat_id, actor, body, operator=True)
 
     @app.patch("/api/projects/{project_id}/plan", dependencies=Auth)
@@ -461,7 +486,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
 
     @app.post("/api/projects/{project_id}/action", dependencies=Auth)
     def project_action(project_id: str, body: ProjectAction, svc: Controller = Service):
-        return svc.project_action(project_id, body.action, body.revision, body.minutes)
+        return svc.project_action(project_id, body.action, body.revision, body.minutes,
+                                  only_if_expired=body.only_if_expired)
 
     @app.post("/api/projects/{project_id}/intake", dependencies=Auth)
     def intake(project_id: str, body: Intake, svc: Controller = Service):
@@ -473,6 +499,13 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
 
     @app.post("/api/runs/{run_id}/action", dependencies=Auth)
     def run_action(run_id: str, body: RunAction, svc: Controller = Service):
+        if body.action in {"publish", "approve_merge"}:
+            if body.candidate_sha is None:
+                raise ValueError("Review the exact candidate commit before approving")
+            if body.action == "approve_merge":
+                return svc.merge_with_policy(run_id, candidate=body.candidate_sha)
+            return svc.approve_user_publication(None, svc.detail(run_id)["run"]["project_id"], run_id,
+                                                body.candidate_sha)
         return svc.run_action(run_id, body.action, attempt=body.attempt)
 
     @app.get("/api/drafts/{run_id}", dependencies=Auth)
@@ -490,7 +523,6 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     def replay_proposal(replay_id: str, svc: Controller = Service):
         return svc.propose_improvement(replay_id)
 
-    app.mount("/assets", StaticFiles(directory=WEB), name="assets")
     return app
 
 

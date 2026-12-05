@@ -562,16 +562,16 @@ class FactoryLive:
             marker = check.get("base_failure_contains")
             if marker is not None and (not isinstance(marker, str) or not 1 <= len(marker) <= 500):
                 raise ValueError("Expected base failure marker must be a short non-empty string")
-        if self.remote_verifier and not self.remote_verifier.check_names <= {
-            check["name"] for check in self.verify_checks
-        }:
-            raise ValueError("Overflow verifier names must match trusted verification checks")
             keys = check.get("task_keys")
             if keys is not None and (
                 not isinstance(keys, list) or not keys
                 or any(not isinstance(key, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", key) for key in keys)
             ):
                 raise ValueError("Check task_keys must contain valid task keys")
+        if self.remote_verifier and not self.remote_verifier.check_names <= {
+            check["name"] for check in self.verify_checks
+        }:
+            raise ValueError("Overflow verifier names must match trusted verification checks")
         self.timeout = int(config.get("runner_timeout_seconds", 240))
         if not 5 <= self.timeout <= 1800:
             raise ValueError("Runner timeout must be between 5 and 1800 seconds")

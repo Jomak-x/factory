@@ -214,6 +214,13 @@ class LivePublishTest(TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "verifier_pids_limit"):
                 FactoryLive({**self.live.config, "verifier_pids_limit": value}, self.root / "verifier-mirror")
 
+    def test_rejects_malformed_task_scope_on_a_verifier_check(self):
+        check = {"name": "Native browser acceptance", "command": ["/opt/verifier/check-native-browser"]}
+        for keys in ("orbit-mayhem", [], [1], ["Orbit-Mayhem"]):
+            checks = [{**check, "task_keys": keys}, *self.live.config["checks"]]
+            with self.subTest(task_keys=keys), self.assertRaisesRegex(ValueError, "Check task_keys"):
+                FactoryLive({**self.live.config, "checks": checks}, self.root / "verifier-mirror")
+
     def test_parallel_stages_require_explicit_boolean_opt_in(self):
         for option in ("parallel_verification", "parallel_builds", "parallel_ci_observations"):
             self.assertFalse(getattr(self.live, option))

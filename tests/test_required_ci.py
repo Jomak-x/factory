@@ -228,6 +228,87 @@ class RequiredCILifecycleTests(TestCase):
     def fail_ci(self):
         self.forge.report = lambda commit: [check_run(commit, conclusion="failure")]
 
+    def stage_legacy_publication(self, *, ask=False, auto_merge=False):
+        profile = "ponytail-pstack"
+        profiles = {"profiles": {profile: {"checks": ["local"]}}}
+        self.controller.profiles = Profiles(profiles)
+        self.controller.profiles.require(profile)["skills"] = []
+        self.controller.save_policy("global", 0, {"publish": "ask" if ask else "auto",
+                                                  "merge": "auto" if auto_merge else "manual"})
+        plan = {"title": "Fix orders", "goal": "Preserve totals", "mode": "pr", "profile": profile,
+                "tasks": demo.TASKS[:1]}
+        if ask:
+            chat = ChatFactory(self.controller, "conv_legacy_publication")
+            project = chat.stage(plan)
+            chat.action("send", project["id"], project["revision"])
+        else:
+            project = self.controller.create(plan)
+            self.controller.project_action(project["id"], "approve", project["revision"])
+        self.advance("ready_to_publish" if ask else "publish")
+        return profiles, project, self.run_row()
+
+    def test_restored_research_recovers_the_already_written_draft_without_new_writes(self):
+        profiles, _, run = self.stage_legacy_publication(auto_merge=True)
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertIsNone(self.run_row()["pr"])
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+
+        with patch.object(self.live, "publish", wraps=self.live.publish) as publish:
+            self.assertTrue(self.controller.step())
+        publish.assert_not_called()
+        recovered = self.run_row()
+        self.assertIsNotNone(recovered["pr"])
+        self.assertEqual(recovered["pr"]["commit"], run["candidate_sha"])
+        self.assertEqual(recovered["state"], "awaiting_ci")
+        saved = [event["data"] for event in self.controller.detail(run["id"])["events"] if event["kind"] == "draft"]
+        self.assertTrue(saved[0]["recovered_after_approval_change"])
+        with patch.object(self.live, "merge_policy_draft", wraps=self.live.merge_policy_draft) as merge:
+            self.sync()
+        self.assertEqual(self.run_row()["state"], "draft")
+        merge.assert_not_called()
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_restored_research_never_creates_a_draft_from_a_stale_intent(self):
+        profiles, _, run = self.stage_legacy_publication()
+        request = self.forge.request
+
+        def lose_controller_before_post(method, *args):
+            if method == "POST":
+                raise SystemExit()
+            return request(method, *args)
+
+        with patch.object(self.forge, "request", side_effect=lose_controller_before_post):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.assertTrue(any(event["kind"] == "publish_intent" for event in self.controller.detail(run["id"])["events"]))
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        with patch.object(self.live, "publish", wraps=self.live.publish) as publish:
+            self.assertTrue(self.controller.step())
+        publish.assert_not_called()
+        blocked = self.run_row()
+        self.assertEqual(blocked["state"], "needs_you")
+        self.assertIn("Start a new plan", blocked["error"])
+        self.assertIsNone(blocked["pr"])
+        self.assertEqual(self.forge.writes, [])
+
+    def test_stale_ready_candidate_tells_the_operator_how_to_replan(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        chat = ChatFactory(self.controller, "conv_legacy_publication")
+        public_run = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(public_run["candidate_sha"], run["candidate_sha"])
+        self.assertIsNone(public_run["publish_review"])
+        self.assertIn("Stop this Sendoff and approve a new plan", public_run.get("error", ""))
+        self.assertEqual(self.run_row()["error"], public_run["error"])
+        with self.assertRaisesRegex(Conflict, "Stop this Sendoff and approve a new plan"):
+            chat.action("publish_as_user", project["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
+        self.assertEqual(self.forge.writes, [])
+        self.assertEqual(len(self.build_prompts), 1)
+
     def use_demo_checks(self):
         self.live.verify_checks = [
             {"name": name, "command": [sys.executable, "-c", command], "task_keys": [key]}

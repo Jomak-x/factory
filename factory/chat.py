@@ -388,6 +388,8 @@ class ChatFactory:
             output["model_usage"] = {name: count for name, count in totals.items() if count < 2**53}
         if run["state"] == "ready_to_publish":
             output["publish_review"] = self.svc.user_publication_preview(db, run, project)
+            if output["publish_review"] is None and (error := self.svc.ready_publication_error(run, project)):
+                output["error"] = error
         if (project["status"] == "active" and run["state"] == "draft" and self.svc.policy_choice(project, "merge") == "ask"
                 and run["pr"] and run["candidate_sha"] == run["pr"].get("commit")
                 and (not self.svc.live or (project["required_ci"] and run["pr"].get("ci") == "passed"))

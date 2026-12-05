@@ -40,6 +40,7 @@ QUESTION_ERROR = "The worker is waiting for your answer"
 CAPACITY_ERROR = "Out of compute capacity. Queued until a worker is available."
 CAPACITY_RETRY_SECONDS = 15
 STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
+STALE_PUBLICATION_ERROR = "The approved Sendoff configuration changed. Stop this Sendoff and approve a new plan."
 SEND_OFF_OPTIONS = ("send_off_account", "send_off_account_pool", "send_off_models", "neon_cap_cents")
 GITHUB_SYNC_INTERVAL = 60
 DIFF_PREVIEW_LIMIT = 12000
@@ -1205,8 +1206,12 @@ class Controller:
                     for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],))
                 }
                 project["mayhem_draining"] = self.mayhem_has_drain(db, project, runs.values())
-                if project["worker_cleanup_started_at"]:
-                    for run in runs.values():
+                for run in runs.values():
+                    if run["state"] == "ready_to_publish":
+                        approval = self.row(db, "projects", project["id"])
+                        if error := self.ready_publication_error(run, approval):
+                            run["error"] = error
+                    if project["worker_cleanup_started_at"]:
                         hide_worker_chat_links(run)
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
@@ -1344,6 +1349,9 @@ class Controller:
     def detail(self, run_id):
         record = self.run_record(run_id)
         run = record["run"]
+        publish_review = self.publication_preview_for(run, record["project"])
+        if publish_review is None and (error := self.ready_publication_error(run, record["project"])):
+            run["error"] = error
         if record["project"]["worker_cleanup_started_at"]:
             hide_worker_chat_links(run, record["events"])
         diff = ""
@@ -1357,7 +1365,7 @@ class Controller:
                 pass
         return {
             "run": run, "events": record["events"],
-            "publish_review": self.publication_preview_for(run, record["project"]),
+            "publish_review": publish_review,
             "preview_diff": diff, "preview_diff_truncated": truncated,
         }
 
@@ -1453,6 +1461,11 @@ class Controller:
         except RuntimeError:
             return None
 
+    def ready_publication_error(self, run, project):
+        if run["state"] == "ready_to_publish" and self.stage_approval_change(project):
+            return STALE_PUBLICATION_ERROR
+        return None
+
     def approve_user_publication(self, chat_id, project_id, run_id, candidate_sha):
         with self.publish_guard, self.connect(True) as db:
             project = self.row(db, "projects", project_id)
@@ -1464,7 +1477,8 @@ class Controller:
             if (run["candidate_sha"] != candidate_sha or (
                     project["status"] != "active" and not self.mayhem_work_may_finish(project, run)
                 ) or not self.user_publication_eligible(db, run, project)):
-                raise Conflict("Review the current verified candidate before publishing")
+                raise Conflict(self.ready_publication_error(run, project)
+                               or "Review the current verified candidate before publishing")
             if time.time() >= deadline(project):
                 raise Conflict("Renew the project time window before publishing")
             if self.worker_fenced(db) or self.halt.is_set():
@@ -2435,24 +2449,15 @@ class Controller:
         elif self.side_executor is not None and self.model_work_interrupted():
             raise Interrupted()
         elif time.time() >= deadline(project):
-            if stage == "publish" and self.live and self.recover_expired_publication(run, project, task):
+            if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="budget"):
                 return
             self.update(run, "budget", BUDGET_ERROR, require_expired=True, fields={
                 "state": "needs_you", "error": BUDGET_ERROR, "budget_stage": stage})
-        elif project["profile"] not in self.profiles.items:
-            self.update(run, "profile_changed", "The approved Factory profile is unavailable", fields={
-                "state": "needs_you", "error": "Start a new plan to approve an available Factory profile"})
-        elif not self.routing_is_current(project):
-            self.update(run, "routing_changed", "Approved model routing or skill profile changed", fields={
-                "state": "needs_you", "error": "Start a new plan to approve the current routing and skill profile"})
-        elif self.profiles.signature(project["profile"]) != (
-            project["profile_signature"] or LEGACY_DEFAULT_SIGNATURE
-        ):
-            self.update(run, "profile_changed", "Approved skill configuration has changed", fields={
-                "state": "needs_you", "error": "Start a new plan to approve the current skill profile"})
-        elif self.approval_context_changed(project):
-            self.update(run, "approval_changed", "The approved repository, base branch, or checks changed", fields={
-                "state": "needs_you", "error": "Start a new plan to approve the current repository and checks"})
+        elif change := self.stage_approval_change(project):
+            if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="approval"):
+                return
+            kind, message, error = change
+            self.update(run, kind, message, fields={"state": "needs_you", "error": error})
         elif stage == "queued":
             branch, pinned, merged_commits = dep
             with self.git_guard:
@@ -2504,6 +2509,22 @@ class Controller:
                 if self.interrupted(run):
                     raise Interrupted()
                 self.publish(run, project, task)
+
+    def stage_approval_change(self, project):
+        profile = project["profile"]
+        if profile not in self.profiles.items:
+            return ("profile_changed", "The approved Factory profile is unavailable",
+                    "Start a new plan to approve an available Factory profile")
+        if not self.routing_is_current(project):
+            return ("routing_changed", "Approved model routing or skill profile changed",
+                    "Start a new plan to approve the current routing and skill profile")
+        if self.profiles.signature(profile) != (project["profile_signature"] or LEGACY_DEFAULT_SIGNATURE):
+            return ("profile_changed", "Approved skill configuration has changed",
+                    "Start a new plan to approve the current skill profile")
+        if self.approval_context_changed(project):
+            return ("approval_changed", "The approved repository, base branch, or checks changed",
+                    "Start a new plan to approve the current repository and checks")
+        return None
 
     @staticmethod
     def repository_context_changed(snapshot, current):
@@ -3425,16 +3446,21 @@ class Controller:
             receipt = self.demo_publish(run, branch)
         self.record_draft(run, project, receipt)
 
-    def record_draft(self, run, project, receipt, *, recovered=False):
+    def record_draft(self, run, project, receipt, *, recovery=None):
         if project["required_ci"]:
             receipt = {**receipt, "ci_required": True, "ci": "pending"}
             state, message = "awaiting_ci", "Draft published and waiting for required GitHub checks"
         else:
             state, message = "draft", "Draft is ready for human review"
-        if recovered:
+        recovered = {}
+        if recovery == "budget":
             message = "Recovered the existing draft after the work window expired"
+            recovered = {"recovered_after_budget": True}
+        elif recovery == "approval":
+            message = "Recovered the existing draft after the approved configuration changed"
+            recovered = {"recovered_after_approval_change": True}
         recorded = self.update(run, "draft", message, fields={"state": state, "pr": json_dump(receipt)},
-                               **receipt, **({"recovered_after_budget": True} if recovered else {}))
+                               **receipt, **recovered)
         if recorded and self.live:
             if self.policy_choice(project, "merge") == "auto" and not project["required_ci"]:
                 self.update({**run, "state": state}, "merge_blocked",
@@ -3444,7 +3470,7 @@ class Controller:
             self.try_policy_merge(run["id"])
         return recorded
 
-    def recover_expired_publication(self, run, project, task):
+    def recover_publication(self, run, project, task, *, recovery):
         if not self.has_publication_approval(run, project):
             return False
         with self.connect() as db:
@@ -3463,7 +3489,7 @@ class Controller:
             return False
         if receipt is None:
             return False
-        return self.record_draft(run, project, receipt, recovered=True)
+        return self.record_draft(run, project, receipt, recovery=recovery)
 
     def native_review(self, receipt, previous):
         runner = getattr(self.live, "omnigent", None)
@@ -3739,7 +3765,7 @@ class Controller:
                     AND json_extract(data,'$.candidate_sha')=? LIMIT 1""",
                     (run_id, run["candidate_sha"])).fetchone():
                     return {"id": run_id}
-            if self.approval_context_changed(project):
+            if self.stage_approval_change(project):
                 raise Conflict("The approved repository, checks or policy changed")
             if self.live and (not project["required_ci"] or run["pr"].get("ci") != "passed"):
                 raise Conflict("Factory-managed merges require configured, passing GitHub checks")

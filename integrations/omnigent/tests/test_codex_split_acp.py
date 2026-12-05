@@ -65,7 +65,7 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
                 "agentPath": "/root/test_scout", "model": "fixture-model",
             }))
             on_event(CodexToolEvent("completed", "subAgentActivity", "tool-4", "completed",
-                                    action="started", agents=("child-2",)))
+                                    action="started", agents=("child-2",), agent_model="incomplete-model"))
             on_event(_tool_event("item/completed", {
                 "id": "tool-5", "type": "collabAgentToolCall", "tool": "wait", "status": "completed",
                 "receiverThreadIds": ["child-1", "child-2"], "agentsStates": {
@@ -104,6 +104,7 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(usage["commands"], 1)
             self.assertEqual(usage["subagents_started"], 2)
             self.assertEqual(usage["subagents_completed"], 1)
+            self.assertEqual(usage["subagent_models"], ["fixture-model"])
             self.assertEqual(usage["tool_calls"], 4)
         self.assertEqual(result.usage.total_tokens, 11)
         self.assertEqual(result.usage.input_tokens, 2)

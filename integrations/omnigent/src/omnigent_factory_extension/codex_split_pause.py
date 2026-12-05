@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import stat
 from tempfile import NamedTemporaryFile
 
@@ -80,6 +81,12 @@ def worker_activity_fields(activity):
               if key in ACTIVITY_COUNTS and type(value) is int and 0 <= value < 2**53}
     if isinstance(tool := activity.get("active_tool"), str) and tool in ACTIVITY_TOOLS:
         result["active_tool"] = tool
+    models = activity.get("subagent_models")
+    if isinstance(models, list):
+        models = sorted({model for model in models[:5] if isinstance(model, str)
+                         and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,119}", model)})
+        if models:
+            result["subagent_models"] = models
     return result
 
 

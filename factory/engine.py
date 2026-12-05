@@ -30,7 +30,7 @@ from .required_ci import repeated_failed_check
 from .research import research_receipt
 from .sqlite_snapshot import read_stopped_database
 from .telemetry import Telemetry
-from .worker_evidence import render_worker_brief
+from .worker_evidence import draft_worker_summary, render_worker_brief
 
 WORKING = {"queued", "build", "verify", "review", "publish", "stopping"}
 TERMINAL = {"merged", "taken_over", "cancelled"}
@@ -1461,17 +1461,18 @@ class Controller:
         return account, {**detail, "model": account.model, "workload": workload,
                          "model_tier": receipt["model_tiers"].get(account.model)}
 
-    def record_model_usage(self, run, account, usage):
+    def record_model_usage(self, run, account, usage, *, role=None, worker_url=None):
         coverage = {}
         if account and getattr(account.route, "provider", None) == "neon" and isinstance(usage, dict):
             coverage = {key: usage[key] for key in ("model_requests", "usage_reports")
                         if type(usage.get(key)) is int and usage[key] >= 0}
-            coverage["provider"] = "neon"
         usage = reported_usage(usage)
         if account and (usage or "model_requests" in coverage) and self.update(
             run, "model_usage", "Provider reported model usage", route_id=account.route.id,
-            stage=run["state"], round=run["round"], attempt=run["attempt"], usage=usage, **coverage,
+            provider=account.route.provider, role=role, stage=run["state"], round=run["round"],
+            attempt=run["attempt"], usage=usage, **coverage,
             **({"model": account.model} if account.model else {}),
+            **({"worker_url": worker_url} if worker_url else {}),
         ):
             self.telemetry.record_model(account.route.id, usage)
 
@@ -2451,7 +2452,7 @@ class Controller:
                 placement["on_activity"] = lambda progress: self.record_worker_activity(run["id"], worker_url, progress)
             reply, usage = self.live.read_only_model(work, prompt, cancel, account, "helper", on_session=on_session,
                                                     **placement)
-            self.record_model_usage(run, account, usage)
+            self.record_model_usage(run, account, usage, role="helper", worker_url=worker_url)
         except (AccountPause, TimeoutError):
             reply = {}
         except WorkerFenceError:
@@ -2621,7 +2622,7 @@ class Controller:
         if self.reports_worker_activity(account):
             options["on_activity"] = lambda progress: self.record_worker_activity(run["id"], worker_url, progress)
         result = self.live.research(work, task, skills, cancel, **options)
-        self.record_model_usage(run, account, result.get("usage"))
+        self.record_model_usage(run, account, result.get("usage"), role="researcher", worker_url=worker_url)
         receipt = research_receipt(work, result)
         if cancel() or not self.update(
             run, "research", receipt["summary"], stage_project=stage_project, research=receipt,
@@ -2827,7 +2828,7 @@ class Controller:
                                        round=run["round"], base_sha=run["base_sha"], candidate_sha=previous):
                         self.capture_takeover(work, run, checkpoint=checkpoint)
                     return
-                self.record_model_usage(run, account, result.get("usage"))
+                self.record_model_usage(run, account, result.get("usage"), role=role, worker_url=worker_url)
             else:
                 demo.apply_patch(work, task["key"], run["round"])
                 result = {}
@@ -3037,7 +3038,7 @@ class Controller:
                     options.update(self.worker_chat_placement(run, project))
                     options.update(self.worker_continuity(run, account, "reviewer"))
                 finding = self.live.critique(work, task, prompt, lambda: self.interrupted(run), **options)
-                self.record_model_usage(run, account, finding.pop("usage", None))
+                self.record_model_usage(run, account, finding.pop("usage", None), role="reviewer", worker_url=worker_url)
                 if delivery and not delivery["missing"]:
                     finding["delivery_evidence_checked"] = True
                     if ui_changed:
@@ -3177,6 +3178,10 @@ class Controller:
             proof = self.accepted_verification(db, run, evidence=delivery, allow_legacy=not scoped_review)
             intent = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='publish_intent'
                 ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+            workers = (db.execute("""SELECT kind,data FROM events WHERE run_id=?
+                AND kind IN ('model_usage','session','helper_session')
+                AND json_extract(data,'$.attempt')=? ORDER BY idx""",
+                (run["id"], run["attempt"])).fetchall() if self.live and proof is not None else ())
         if proof is None:
             if delivery:
                 raise Conflict("The approved candidate needs valid PR evidence and an accepted review")
@@ -3193,6 +3198,10 @@ class Controller:
                 check_summary.append(f"- {check['name']}")
                 check_summary.extend(f"  - {line}" for line in check.get("required_output_lines", []))
             body += "\n\nRequired checks passed:\n" + "\n".join(check_summary)
+            workflow = draft_worker_summary(workers, ui_review=self.profiles.ui_review_skill
+                                            if delivery and "ui" in delivery["kinds"] else None)
+            if workflow:
+                body += "\n\n" + workflow
             if delivery:
                 attachments = change_evidence.pr_evidence(delivery, self.live.repository, run["candidate_sha"])
                 if attachments:

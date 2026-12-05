@@ -1,11 +1,15 @@
-"""Render verification evidence for model prompts without altering stored receipts."""
+"""Render stored evidence for worker prompts and published drafts."""
 from collections import Counter, defaultdict
 from copy import deepcopy
 from itertools import groupby
 import json
+import re
 
 
 MIN_SHARED_OUTPUT_LENGTH = 256
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,119}")
+WORKER_ROLES = {"researcher", "builder", "helper", "repair", "reviewer"}
+PROVIDER_NAMES = {"codex": "Codex", "neon": "Neon", "paid": "the approved gateway"}
 OUTPUT_REFERENCE_GUIDE = (
     'When a check has an output object with an "index", its verbatim output is the string at '
     'that zero-based index in the top-level "shared_check_outputs" array. A string output is '
@@ -77,3 +81,54 @@ def render_worker_evidence(evidence):
 def render_worker_brief(task, evidence):
     brief = "\n\n".join(part for part in (task["title"], task.get("description")) if part)
     return f"## Approved task\n{brief}\n\n## Run evidence\n\n{render_worker_evidence(evidence)}"
+
+
+def draft_worker_summary(rows, *, ui_review=None):
+    """Summarize observed turns and distinguish started from completed delegates."""
+    sessions, usage = {}, []
+    for row in rows:
+        data = json.loads(row["data"])
+        if row["kind"] == "model_usage":
+            usage.append(data)
+        else:
+            sessions[data.get("url")] = data
+
+    lines = []
+    if ui_review:
+        lines.append(f"- UI review used `{ui_review['name']}` (`{ui_review['digest'][:12]}`).")
+    workers = defaultdict(list)
+    for turn in usage:
+        role, provider, model = turn.get("role"), turn.get("provider"), turn.get("model")
+        if (role not in WORKER_ROLES or provider not in PROVIDER_NAMES
+                or not isinstance(model, str) or not MODEL_ID.fullmatch(model)):
+            continue
+        workers[role, provider, model].append(turn)
+
+    for (role, provider, model), turns in list(workers.items())[:20]:
+        line = f"- {role.capitalize()} used `{model}` through {PROVIDER_NAMES[provider]}."
+        started = completed = 0
+        child_models = set()
+        for url in {turn.get("worker_url") for turn in turns}:
+            session = sessions.get(url, {})
+            if session.get("role") != role or session.get("model") != model:
+                continue
+            activity = session.get("activity") or {}
+            observed_start, observed_end = activity.get("subagents_started"), activity.get("subagents_completed")
+            if (type(observed_start) is int and type(observed_end) is int
+                    and 0 <= observed_end <= observed_start < 2**53):
+                started += observed_start
+                completed += observed_end
+                models = activity.get("subagent_models")
+                if observed_end and isinstance(models, list):
+                    child_models.update(child for child in models[:5]
+                                        if isinstance(child, str) and MODEL_ID.fullmatch(child))
+        if started:
+            line += f" Native subagent activity recorded {started} started and {completed} completed."
+        if child_models:
+            line += " Reported child models " + ", ".join(f"`{child}`" for child in sorted(child_models)[:5]) + "."
+        if provider == "neon":
+            requests = sum(turn.get("model_requests", 0) for turn in turns)
+            reports = sum(turn.get("usage_reports", 0) for turn in turns)
+            line += f" Usage reported for {reports} of {requests} gateway requests."
+        lines.append(line)
+    return "### Workflow evidence\n\n" + "\n".join(lines) if lines else ""

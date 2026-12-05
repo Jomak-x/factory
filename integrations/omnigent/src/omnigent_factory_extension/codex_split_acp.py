@@ -214,9 +214,14 @@ class FactoryCodexAgent:
                         active_tools = {}
                         started_agents = set()
                         completed_agents = set()
+                        agent_models = {}
 
                         def report():
                             snapshot = {**activity, **usage_snapshot}
+                            if completed_agents and agent_models:
+                                snapshot["subagent_models"] = sorted({
+                                    agent_models[agent] for agent in completed_agents if agent in agent_models
+                                })[:5]
                             if active_tools:
                                 snapshot["active_tool"] = next(reversed(active_tools.values()))
                             try:
@@ -244,6 +249,9 @@ class FactoryCodexAgent:
                                 activity["subagents_started"] = len(started_agents)
                                 completed_agents.update(agent for agent in event.completed_agents if agent in started_agents)
                                 activity["subagents_completed"] = len(completed_agents)
+                                if event.agent_model:
+                                    agent_models.update({agent: event.agent_model for agent in event.agents
+                                                         if agent in started_agents})
                             report()
                             on_event(event)
 

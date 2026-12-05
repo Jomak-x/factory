@@ -205,6 +205,37 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(evidence["sources"], [])
         self.assertEqual(evidence["scope"], "repository")
 
+        worker_url = "https://omni.invalid/c/private-worker"
+        with self.service.connect(True) as db:
+            self.service.event(db, run["id"], "session", "Opened a builder", attempt=run["attempt"],
+                               role="builder", model="gpt-6.2-sol", url=worker_url,
+                               activity={"subagents_started": 3, "subagents_completed": 2,
+                                         "subagent_models": ["gpt-6.2-astra"]})
+            self.service.event(db, run["id"], "model_usage", "Provider reported model usage",
+                               attempt=run["attempt"], role="builder", provider="codex",
+                               model="gpt-6.2-sol", usage={"input_tokens": 30}, worker_url=worker_url)
+            self.service.event(db, run["id"], "model_usage", "Provider reported model usage",
+                               attempt=run["attempt"], role="reviewer", provider="neon", model="neon/fixture-review",
+                               usage={"input_tokens": 15}, model_requests=3, usage_reports=2)
+            self.service.event(db, run["id"], "model_usage", "Prior attempt",
+                               attempt=run["attempt"] + 1, role="reviewer", provider="neon", model="neon/other-attempt")
+            self.service.event(db, run["id"], "account_route", "Selected a route without a completed turn",
+                               attempt=run["attempt"], role="repair", provider="codex", model="unobserved-model")
+        self.live.publish = Mock(return_value={
+            "commit": run["candidate_sha"], "number": 1, "url": "https://github.com/example/orders/pull/1",
+        })
+        self.assertTrue(self.service.step())
+        body = self.live.publish.call_args.args[5]
+        self.assertIn("UI review used `unslop-ui-review`", body)
+        self.assertIn("Builder used `gpt-6.2-sol` through Codex.", body)
+        self.assertIn("3 started and 2 completed.", body)
+        self.assertIn("Reported child models `gpt-6.2-astra`", body)
+        self.assertIn("Reviewer used `neon/fixture-review` through Neon.", body)
+        self.assertIn("Usage reported for 2 of 3 gateway requests.", body)
+        self.assertNotIn("private-worker", body)
+        self.assertNotIn("other-attempt", body)
+        self.assertNotIn("unobserved-model", body)
+
     def test_public_research_cannot_be_added_after_staging(self):
         self.chat.stage(self.plan("ponytail-pstack"))
         staged, = self.chat.state()["projects"]

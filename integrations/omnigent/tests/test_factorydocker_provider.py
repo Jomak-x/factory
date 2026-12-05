@@ -52,7 +52,7 @@ class FactoryDockerProviderTests(unittest.TestCase):
         )
 
     def test_neon_launch_claims_before_writing_isolated_single_model_config(self):
-        job = self.staged_job(NEON_GRANT, read_only=True)
+        job = self.staged_job({**NEON_GRANT, "gateway_retries_429": True}, read_only=True)
         control = self.launcher.control
 
         def require_claim(network, gateway):
@@ -82,6 +82,18 @@ class FactoryDockerProviderTests(unittest.TestCase):
         self.assertEqual(provider["baseUrl"], NEON_GRANT["worker_origin"] + "/v1")
         self.assertEqual([model["id"] for model in provider["models"]], [NEON_GRANT["model"]])
         self.assertEqual(json.loads((job / "pi-settings.json").read_text())["retry"], {"enabled": False})
+
+    def test_legacy_neon_binding_preserves_pi_retry_settings(self):
+        job = self.staged_job(NEON_GRANT)
+        with patch.object(self.launcher.control, "check_account_network"), patch.object(
+            self.launcher.control, "call", return_value=SimpleNamespace(returncode=0)
+        ):
+            self.start()
+        self.assertNotIn("retry", json.loads((job / "pi-settings.json").read_text()))
+
+    def test_neon_binding_rejects_a_malformed_retry_capability(self):
+        with self.assertRaisesRegex(ValueError, "retry capability"):
+            self.staged_job({**NEON_GRANT, "gateway_retries_429": "true"})
 
     def test_neon_grant_cannot_target_a_different_gateway(self):
         job = self.staged_job({**NEON_GRANT, "worker_origin": "http://10.213.84.4:8783"})

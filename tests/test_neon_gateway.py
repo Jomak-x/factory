@@ -1,4 +1,5 @@
 import asyncio
+from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import formatdate
 from hashlib import sha256
@@ -40,6 +41,33 @@ class NeonGatewayTests(unittest.TestCase):
         root = TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.budget = NeonBudget(root.name, CONFIG)
+
+    def test_only_matching_socket_health_can_attest_gateway_retries_for_a_lease(self):
+        budget = NeonBudget(self.budget.path.parent, {**CONFIG, "socket_path": "/private/tmp/neon-test.sock"})
+        app = create_gateway(budget, "fictional-neon-token")
+        with TestClient(app) as client:
+            health = client.get("/healthz")
+        self.assertEqual(health.status_code, 204)
+        config = b"x-factory-neon-config: " + health.headers["x-factory-neon-config"].encode()
+        capability = b"x-factory-neon-retry: " + health.headers["x-factory-neon-retry"].encode()
+        self.assertEqual(capability, b"x-factory-neon-retry: pre-stream-429-v1")
+        for headers, expected in (([config, capability], True), ([capability, config], True),
+                                  ([config], False), ([config, b"x-factory-neon-retry: unknown"], False),
+                                  ([capability, b"x-factory-neon-config: wrong"], None)):
+            with self.subTest(headers=headers), patch("factory.neon_budget.socket.socket") as sock:
+                connection = sock.return_value.__enter__.return_value
+                wire = b"HTTP/1.0 204 No Content\r\n" + b"\r\n".join(headers) + b"\r\n\r\n"
+                connection.makefile.return_value = BytesIO(wire)
+                if expected is None:
+                    with self.assertRaises(BudgetDenied), budget.lease("health", "neon/fixture", 1, time.time() + 30):
+                        self.fail("Mismatched gateway configuration admitted a lease")
+                else:
+                    with budget.lease("health", "neon/fixture", 1, time.time() + 30) as lease:
+                        if expected:
+                            self.assertIs(lease.worker_config()["gateway_retries_429"], True)
+                        else:
+                            self.assertNotIn("gateway_retries_429", lease.worker_config())
+                connection.connect.assert_called_once_with(budget.config.socket_path)
 
     def test_parallel_requests_and_restart_share_one_plan_cap(self):
         restarted = NeonBudget(self.budget.path.parent, CONFIG)

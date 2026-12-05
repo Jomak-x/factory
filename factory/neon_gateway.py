@@ -158,7 +158,8 @@ def create_gateway(budget, token, *, transport=None):
 
     @app.get("/healthz", status_code=204)
     async def health():
-        return Response(status_code=204, headers={"X-Factory-Neon-Config": budget.config_digest})
+        return Response(status_code=204, headers={"X-Factory-Neon-Config": budget.config_digest,
+                                                  "X-Factory-Neon-Retry": "pre-stream-429-v1"})
 
     @app.post("/v1/chat/completions")
     async def completions(request: Request):

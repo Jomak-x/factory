@@ -28,6 +28,14 @@ class FencedBuildFailure(RuntimeError):
     """A failed builder returned a validated workspace after the writer stopped."""
 
 
+class MissingNeonUsage(RuntimeError):
+    """The completed Pi turn has no request recorded on its approved lease."""
+
+
+class MissingPiTerminalReceiptSupport(RuntimeError):
+    """The Omnigent host cannot attest completion of a paid Pi turn."""
+
+
 def endpoint(value, *, local=False):
     url = urlsplit(value)
     if (
@@ -126,14 +134,17 @@ class AccountsCredential:
             return token
 
 
-def response_json(output):
-    messages = [
+def response_text(output):
+    return "".join(
         block["text"]
         for item in output if item.get("type") == "message"
         for block in item.get("content", [])
         if block.get("type") == "output_text" and isinstance(block.get("text"), str)
-    ]
-    text = "".join(messages).strip()
+    )
+
+
+def response_json(output):
+    text = response_text(output).strip()
     if not text:
         return {}
     lines = text.splitlines()
@@ -324,10 +335,12 @@ class OmnigentRunner:
         subscription = account is not None and account.route.kind == "subscription"
         if native_codex is None:
             native_codex = subscription
+        native_pi = cls.uses_neon(account)
         active_turn = None
         native_usage = {}
         async with aclosing(client.sessions.stream(session_id)) as events:
             first_task = asyncio.create_task(anext(events, None))
+            first = None
             try:
                 try:
                     first = await asyncio.wait_for(asyncio.shield(first_task), timeout=2)
@@ -346,8 +359,13 @@ class OmnigentRunner:
                     "data": {"role": "user", "content": [{"type": "input_text", "text": prompt}]},
                 })
                 event = await first_task
+                # An event already observed before dispatch cannot open this Pi turn.
+                if native_pi and first is not None:
+                    event = await anext(events, None)
                 while event is not None:
-                    if not native_codex and event.type == "response.completed" and event.response.status == "completed":
+                    # Pi's executor reports this when it queues the prompt, not when Pi finishes.
+                    if (not (native_codex or native_pi) and event.type == "response.completed"
+                            and event.response.status == "completed"):
                         reply = response_json(event.response.output)
                         if split_codex and not reply:
                             message = await cls.retained_response(client, session_id, event.response.id)
@@ -365,6 +383,27 @@ class OmnigentRunner:
                             active_turn = turn
                         if event.status == "idle" and active_turn is not None and turn == active_turn:
                             return await cls.native_codex_receipt(client, session_id, active_turn, native_usage)
+                    if native_pi and event.type == "session.status":
+                        turn = getattr(event, "response_id", None)
+                        pi_turn = isinstance(turn, str) and re.fullmatch(r"pi-[0-9]{1,16}-[0-9]{1,12}", turn)
+                        if event.status == "running" and pi_turn:
+                            if active_turn is not None and active_turn != turn:
+                                raise RuntimeError("More than one Pi turn ran on the Factory worker")
+                            active_turn = turn
+                        outcome = getattr(event, "pi_turn_outcome", None)
+                        if pi_turn and outcome:
+                            if active_turn is None:
+                                raise RuntimeError("Pi reported an outcome before its turn start")
+                            if turn == active_turn:
+                                if outcome != "completed":
+                                    raise RuntimeError(f"Pi reported a {outcome} turn")
+                                completed = getattr(event, "completed_output_sha256", None)
+                                if not completed:
+                                    raise RuntimeError("Pi did not report verifiable final output")
+                                return await cls.native_pi_receipt(client, session_id, completed)
+                        if event.status == "failed" and pi_turn and active_turn is not None and turn != active_turn:
+                            event = await anext(events, None)
+                            continue
                     if native_codex and active_turn is not None and event.type == "session.usage":
                         buckets = getattr(event, "usage_by_model", None)
                         if isinstance(buckets, dict) and len(buckets) == 1:
@@ -397,6 +436,16 @@ class OmnigentRunner:
         if message is None:
             raise RuntimeError("No assistant response matched the completed Codex turn")
         return message
+
+    @staticmethod
+    async def native_pi_receipt(client, session_id, completed_sha256):
+        items = await client.sessions.list_items(session_id, order="desc", limit=50)
+        message = next((item for item in items.data if item.get("type") == "message"
+                        and item.get("role") == "assistant"), None)
+        if (message is None or not str(message.get("response_id", "")).startswith("pi-turn-")
+                or hashlib.sha256(response_text([message]).encode(errors="replace")).hexdigest() != completed_sha256):
+            raise RuntimeError("No assistant response matched the completed Pi turn")
+        return {"reply": response_json([message]), "usage": {}}
 
     @classmethod
     async def native_codex_receipt(cls, client, session_id, turn_id, usage):
@@ -469,6 +518,10 @@ class OmnigentRunner:
                 raise RuntimeError("This Omnigent server cannot choose an exact managed host ID")
             split = self.uses_split_codex(account)
             neon = self.uses_neon(account)
+            if neon and info.get("factory_pi_terminal_receipt_v1") is not True:
+                raise MissingPiTerminalReceiptSupport(
+                    "Upgrade the Omnigent host to support Factory's paid Pi completion receipts."
+                )
             agent_id = account.route.agent_id if account else self.agent_id
             if interrupted():
                 raise Interrupted()
@@ -648,6 +701,7 @@ class OmnigentRunner:
         if lease:
             binding = {**binding, "neon": lease.worker_config()}
         job = self.control.create(host_id, expires=time.time() + self.timeout, read_only=read_only, **binding)
+        worker = f"Omnigent {role}" if role in {"builder", "reviewer", "researcher", "helper"} else "Omnigent worker"
         last_activity = {}
 
         def poll_activity(*, stopped=False):
@@ -721,7 +775,7 @@ class OmnigentRunner:
                 if lease:
                     usage = account.policy.neon_budget.lease_usage(lease)
                     if not usage.get("model_requests"):
-                        raise RuntimeError("The Pi worker did not use its approved Neon gateway")
+                        raise MissingNeonUsage(f"The {worker} completed without a request recorded by the approved Neon gateway.")
                     result["usage"] = usage
             except AccountPause as error:
                 pause = error
@@ -743,11 +797,13 @@ class OmnigentRunner:
                                "account_busy": {"status": "busy"},
                                "quota": {"limit_status": "low"}, "quota_unknown": {"limit_status": "unknown"}}
                     pause = AccountPause(reason, {**account.snapshot, **changes[reason]})
+                elif isinstance(error, (MissingNeonUsage, MissingPiTerminalReceiptSupport)):
+                    failure = error
                 elif isinstance(error, TimeoutError):
-                    failure = RuntimeError("The managed Omnigent builder exceeded its time budget.")
+                    failure = RuntimeError(f"The {worker} exceeded its time budget.")
                 else:
                     # SDK error text can contain server-side detail or model data.
-                    failure = RuntimeError(f"Omnigent builder failed ({type(error).__name__}); inspect its session.")
+                    failure = RuntimeError(f"The {worker} failed. Inspect its session.")
             finally:
                 self.fence(host_id)
             if monitor:

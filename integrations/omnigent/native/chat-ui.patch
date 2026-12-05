@@ -8022,10 +8022,49 @@ index 5d1ff4d..c004e5d 100644
              conversation_id,
              publish_event,
 diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
-index d5181c2..d6eee1c 100644
+index d5181c2..3a42c8e 100644
 --- a/omnigent/server/routes/_sessions/helpers.py
 +++ b/omnigent/server/routes/_sessions/helpers.py
-@@ -9003,6 +9003,7 @@ async def _dispatch_skill_slash_command_to_runner(
+@@ -5434,6 +5434,8 @@ def _publish_status(
+     disconnect_evidence: Mapping[str, str] | None = None,
+     turn_completed: bool = False,
+     background_agents: list[BackgroundTaskInfo] | None = None,
++    completed_output_sha256: str | None = None,
++    pi_turn_outcome: Literal["completed", "cancelled", "failed"] | None = None,
+ ) -> None:
+     """
+     Publish a typed :class:`SessionStatusEvent` to the live stream and
+@@ -5477,6 +5479,9 @@ def _publish_status(
+     :param background_agents: Background agents a finished claude-native turn
+         left running, on its ``"waiting"`` edge. Kept for snapshots until the
+         next non-``waiting`` edge; ignored on every other status.
++    :param completed_output_sha256: Digest of the persisted output reported by
++        a confirmed Pi turn. Preliminary idle edges do not carry it.
++    :param pi_turn_outcome: Confirmed result reported by Pi with transcript authority.
+     """
+     # ``failed`` is sticky against a trailing ``idle``. A turn error is
+     # terminal — it must not be silently downgraded to ``idle`` by a
+@@ -5623,6 +5628,8 @@ def _publish_status(
+         conversation_id=session_id,
+         status=status,  # type: ignore[arg-type]
+         response_id=response_id,
++        completed_output_sha256=completed_output_sha256,
++        pi_turn_outcome=pi_turn_outcome,
+         error=error,
+         background_task_count=background_task_count,
+         background_tasks=background_tasks,
+@@ -5632,6 +5639,10 @@ def _publish_status(
+     payload = event.model_dump()
+     if response_id is None:
+         payload.pop("response_id", None)
++    if completed_output_sha256 is None:
++        payload.pop("completed_output_sha256", None)
++    if pi_turn_outcome is None:
++        payload.pop("pi_turn_outcome", None)
+     if background_task_count is None:
+         payload.pop("background_task_count", None)
+     # Only put detail on the wire when there's something to show — an absent or
+@@ -9003,6 +9014,7 @@ async def _dispatch_skill_slash_command_to_runner(
      )
 
      from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
@@ -8033,7 +8072,7 @@ index d5181c2..d6eee1c 100644
 
      runner_body: dict[str, Any] = {
          "type": "message",
-@@ -9016,6 +9017,7 @@ async def _dispatch_skill_slash_command_to_runner(
+@@ -9016,6 +9028,7 @@ async def _dispatch_skill_slash_command_to_runner(
          # the turn when no renderer is subscribed to the session stream.
          "browser_renderer_available": session_stream.has_subscribers(session_id),
          **browser_agent_tools_turn_flag(conv.labels),
@@ -9574,7 +9613,7 @@ index cd9de2d..236d096 100644
  } as const satisfies Record<string, WorkspacePlace>;
 
 diff --git a/omnigent/server/schemas.py b/omnigent/server/schemas.py
-index f80b56b..c738ee7 100644
+index 9432087..9fd87c4 100644
 --- a/omnigent/server/schemas.py
 +++ b/omnigent/server/schemas.py
 @@ -2460,6 +2460,8 @@ class SessionResponse(BaseModel):
@@ -9594,6 +9633,25 @@ index f80b56b..c738ee7 100644
      harness: str | None = None
      permission_mode: str | None = None
      model_override: str | None = None
+@@ -4496,6 +4499,9 @@ class SessionStatusEvent(_SSEEventBase):
+         integrations, e.g. ``"codex_turn_abc123"``. Clients use it to
+         associate coarse session status edges with the assistant bubble
+         they describe. ``None`` for ordinary in-process runtime edges.
++    :param completed_output_sha256: Digest of the persisted output reported by
++        a confirmed Pi turn. A quiet or preliminary idle edge omits it.
++    :param pi_turn_outcome: Confirmed result reported by Pi with transcript authority.
+     :param error: Machine-readable failure detail, present only
+         when ``status == "failed"``. Carries the message the
+         runner attached when a turn died — most importantly a
+@@ -4531,6 +4537,8 @@ class SessionStatusEvent(_SSEEventBase):
+     conversation_id: str
+     status: Literal["idle", "launching", "running", "waiting", "failed"]
+     response_id: str | None = None
++    completed_output_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
++    pi_turn_outcome: Literal["completed", "cancelled", "failed"] | None = None
+     error: ErrorDetail | None = None
+     background_task_count: int | None = None
+     background_tasks: list[BackgroundTaskInfo] | None = None
 diff --git a/tests/server/routes/test_sessions_snapshot.py b/tests/server/routes/test_sessions_snapshot.py
 index 30b3c2e..541aee2 100644
 --- a/tests/server/routes/test_sessions_snapshot.py
@@ -15580,10 +15638,24 @@ index 022e695..2544eb8 100644
              </ul>
            )}
 diff --git a/omnigent/server/routes/sessions/routes_events.py b/omnigent/server/routes/sessions/routes_events.py
-index 299b93e..5e78c74 100644
+index 299b93e..eca8cd4 100644
 --- a/omnigent/server/routes/sessions/routes_events.py
 +++ b/omnigent/server/routes/sessions/routes_events.py
-@@ -1684,16 +1684,17 @@ def register_events_routes(
+@@ -7,11 +7,13 @@ import base64
+ import binascii
+ import contextlib
+ import itertools
++import re
+ import secrets
+ import time
+ import weakref
+ from collections.abc import Awaitable, Callable, Mapping
+ from dataclasses import dataclass
++from hashlib import sha256
+ from typing import Any, Literal, Never, cast
+
+ import httpx
+@@ -1684,16 +1686,17 @@ def register_events_routes(
                  forwarding_source_id = source.id
              body = orchestration_message(source.id, body.data.get("message"), context=context)
          native_shell_authorized = False
@@ -15611,6 +15683,45 @@ index 299b93e..5e78c74 100644
          if body.type == "message" and _is_native_terminal_session(conv):
              _logger.info(
                  "Native input received before runner initialization",
+@@ -3013,6 +3016,29 @@ def register_events_routes(
+                 )
+                 return {"queued": False}
+             assert isinstance(status, str)
++            pi_turn_outcome = None
++            completed_output_sha256 = None
++            if isinstance(response_id, str) and re.fullmatch(r"pi-[0-9]{1,16}-[0-9]{1,12}", response_id):
++                reported_outcome = body.data.get("turn_outcome")
++                if status == "idle" and body.data.get("turn_completed") is True:
++                    pi_turn_outcome = "completed"
++                elif status == "idle" and reported_outcome == "cancelled":
++                    pi_turn_outcome = "cancelled"
++                elif status == "failed" and reported_outcome == "failed":
++                    pi_turn_outcome = "failed"
++                if pi_turn_outcome is not None:
++                    try:
++                        await _authorized_conversation(request, session_id, external_transcript=True)
++                    except OmnigentError as exc:
++                        if exc.code != ErrorCode.FORBIDDEN:
++                            raise
++                        pi_turn_outcome = None
++                    raw_output = body.data.get("output")
++                    if (pi_turn_outcome == "completed" and isinstance(raw_output, str)
++                            and 0 < len(raw_output) <= 65536):
++                        encoded_output = raw_output.encode(errors="replace")
++                        if len(encoded_output) <= 65536:
++                            completed_output_sha256 = sha256(encoded_output).hexdigest()
+             # A background-task ``waiting`` marks an ended turn, so deliver it
+             # as ``idle``: the session takes a new message now, and for a
+             # sub-agent the terminal-delivery branch below must fire (otherwise
+@@ -3145,6 +3171,8 @@ def register_events_routes(
+                 status,
+                 status_error,
+                 turn_completed=turn_completed,
++                completed_output_sha256=completed_output_sha256,
++                pi_turn_outcome=pi_turn_outcome,
+                 failure_origin="external_session_status",
+                 failure_intake=failure_intake,
+                 failure_context=data.get("failure_context"),
 diff --git a/omnigent/server/routes/sessions/routes_hooks.py b/omnigent/server/routes/sessions/routes_hooks.py
 index 673dde8..b164a42 100644
 --- a/omnigent/server/routes/sessions/routes_hooks.py
@@ -15792,3 +15903,20 @@ index 3125a0c..7016430 100644
          onClick={onNavigate}
          componentId={`sidebar.extension.${navigation.id}`}
          testId={`extension-nav-${navigation.id}`}
+diff --git a/omnigent/server/app.py b/omnigent/server/app.py
+index b319c07..4fa0882 100644
+--- a/omnigent/server/app.py
++++ b/omnigent/server/app.py
+@@ -432,2 +432,4 @@ class ServerInfoResponse(BaseModel):
+     request_managed_sandbox_host_id: bool = True
++    # The server streams authenticated terminal receipts for paid Factory Pi turns.
++    factory_pi_terminal_receipt_v1: bool = True
+     # A managed fork accepts ``workspaces``; older servers reject the field.
+diff --git a/tests/server/test_managed_hosts.py b/tests/server/test_managed_hosts.py
+index f15a6c0..29cc31a 100644
+--- a/tests/server/test_managed_hosts.py
++++ b/tests/server/test_managed_hosts.py
+@@ -6152,2 +6152,3 @@ async def test_info_omits_prepared_factory_workers(
+     assert body["request_managed_sandbox_host_id"] is True
++    assert body["factory_pi_terminal_receipt_v1"] is True
+     assert deployment.for_provider("factorycodex") is configs[0]

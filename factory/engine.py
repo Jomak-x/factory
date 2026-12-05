@@ -72,6 +72,7 @@ class SideStage:
     project_id: str
     route: Route | None
     future: Future
+    state: str
 
 
 def iso():
@@ -155,10 +156,11 @@ class Controller:
         self.github_read_slots = threading.BoundedSemaphore(self.github_lanes)
         self.parallel_verification = getattr(live, "parallel_verification", False) is True
         self.parallel_builds = getattr(live, "parallel_builds", False) is True
+        self.parallel_workers = getattr(live, "parallel_workers", None) if self.parallel_builds else None
         self.repository_write_reservations = getattr(live, "repository_write_reservations", True)
-        self.side_executor = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="factory-side-stage")
+        self.side_executor = (ThreadPoolExecutor(max_workers=self.parallel_workers or 1, thread_name_prefix="factory-stage")
                               if self.parallel_verification or self.parallel_builds else None)
-        self.side_stage = None
+        self.side_stages = {}
         sqlite_version = sqlite3.sqlite_version_info
         fixed_wal_reset = (
             sqlite_version >= (3, 51, 3)
@@ -258,6 +260,7 @@ class Controller:
                 ("model_accounts", "TEXT"),
                 ("queued_at", "REAL"),
                 ("queue_error", "TEXT"),
+                ("queue_wait_chat", "INTEGER NOT NULL DEFAULT 1"),
                 ("budget_renewed_at", "REAL"),
                 ("chat_snapshot", "TEXT"),
                 ("policy_scope", "TEXT"),
@@ -845,6 +848,10 @@ class Controller:
 
     def model_capacity_ready(self):
         capacity = getattr(self.live, "capacity", None)
+        if self.parallel_workers and sum(
+            not stage.future.done() for stage in self.side_stages.copy().values()
+        ) >= self.parallel_workers:
+            return False
         return not capacity or capacity.model_ready()
 
     def start_queued_project(self, db, project):
@@ -889,17 +896,18 @@ class Controller:
                     if capacity_wait:
                         if project["status"] == "queued":
                             self.show_queued_capacity(db, project_id)
+                        db.execute("UPDATE projects SET queue_wait_chat=0 WHERE id=?", (project_id,))
                     else:
                         self.start_queued_project(db, project)
                 else:
                     signature, checks, rules = self.validate_project_approval(db, project)
-                    hold = hold or capacity_wait
-                    status = "planning" if project["mode"] == "plan" else "queued" if hold else "active"
+                    wait = hold or capacity_wait
+                    status = "planning" if project["mode"] == "plan" else "queued" if wait else "active"
                     now = time.time()
                     db.execute("""UPDATE projects SET approved_revision=?,approved_at=?,status=?,profile_signature=?,
-                        approved_checks_sha256=?,required_ci=?,queued_at=? WHERE id=?""", (
-                        revision, None if hold else now, status, signature, checks,
-                        json_dump(rules) if rules else None, now if hold else None, project_id,
+                        approved_checks_sha256=?,required_ci=?,queued_at=?,queue_wait_chat=? WHERE id=?""", (
+                        revision, None if wait else now, status, signature, checks,
+                        json_dump(rules) if rules else None, now if wait else None, hold, project_id,
                     ))
                     if status != "planning":
                         for task in project["tasks"]:
@@ -980,9 +988,11 @@ class Controller:
                     raise KeyError("Plan is not in this chat")
                 if project["revision"] != revision:
                     raise Conflict("The Sendoff changed. Refresh it before deleting.")
-                side = self.active_side_stage()
+                stages = self.active_side_stages()
                 runs = [dict(row) for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project_id,))]
-                if not sendoff_can_delete(project["status"], runs) or (side and side.project_id == project_id):
+                if not sendoff_can_delete(project["status"], runs) or any(
+                    stage.project_id == project_id for stage in stages
+                ):
                     raise Conflict("Stop the Sendoff and wait for its workers to finish before deleting it.")
                 session_urls = {run["session_url"] for run in runs if run["session_url"]}
                 session_urls.update(row[0] for row in db.execute("""SELECT json_extract(events.data,'$.url')
@@ -1102,10 +1112,10 @@ class Controller:
                 FROM (SELECT * FROM stage_samples ORDER BY id DESC LIMIT 10000)
                 GROUP BY stage ORDER BY stage""")]
             quarantined = self.worker_fenced(db)
-            side = self.side_stage
             return {
                 **grouped, "checks": dict(check_rows.fetchone()), "stages": stages,
-                "worker": {"active": self.execution_guard.locked() or bool(side and not side.future.done()),
+                "worker": {"active": self.execution_guard.locked()
+                           or any(not handle.future.done() for handle in self.side_stages.copy().values()),
                            "last_tick": self.last_tick,
                            "last_error": ("A worker is quarantined until termination is confirmed"
                                           if quarantined else self.last_worker_error)},
@@ -1119,9 +1129,9 @@ class Controller:
         if not self.execution_guard.acquire(blocking=False):
             raise Conflict("Wait for the active job before requesting a plan")
         try:
-            side = self.active_side_stage()
-            if side is not None and side.route is not None:
-                raise Conflict("Wait for the active build before requesting a plan")
+            for stage in self.active_side_stages():
+                if stage.state in {"build", "review"}:
+                    raise Conflict(f"Wait for the active {stage.state} before requesting a plan")
             if self.model_work_interrupted():
                 raise Conflict("Factory is stopping or waiting for worker termination")
             with TemporaryDirectory(dir=self.root) as scratch:
@@ -1739,7 +1749,12 @@ class Controller:
             return False
         return not (first_home.is_relative_to(second_home) or second_home.is_relative_to(first_home))
 
-    def next_run(self, side=None):
+    def next_run(self, side=None, *, running=()):
+        running_ids = {stage.run_id for stage in running}
+        pool_full = self.parallel_workers and len(running) >= self.parallel_workers
+        build_without_claims = not self.repository_write_reservations and any(
+            stage.state == "build" for stage in running
+        )
         with self.connect(True) as db:
             fenced = self.worker_fenced(db)
             writers = self.repository_writers(db)
@@ -1747,6 +1762,8 @@ class Controller:
                 WHERE runs.state IN ('queued','build','verify','review','publish','stopping')
                 ORDER BY (runs.state='stopping') DESC, (runs.state!='queued') DESC, runs.rowid"""):
                 run = decode(row, "pr")
+                if run["id"] in running_ids:
+                    continue
                 if side is not None and (run["id"] == side.run_id or run["state"] in {"verify", "review", "publish"}):
                     continue
                 project = self.row(db, "projects", run["project_id"])
@@ -1772,6 +1789,10 @@ class Controller:
                 task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
                 if time.time() >= deadline(project):
                     return run, project, task, None
+                if (pool_full and run["state"] in {"queued", "build", "verify", "review"}
+                        or (running and run["state"] == "verify" and not self.parallel_verification)
+                        or (build_without_claims and run["state"] == "build")):
+                    continue
                 if repository_writes.run_status(run, task_paths(project, run), writers).get("repository_wait"):
                     continue
                 if run["retry_after"] is not None and time.time() < run["retry_after"]:
@@ -1816,14 +1837,15 @@ class Controller:
             side_chat = self.row(db, "projects", side.project_id)["source_session"] if side else None
             checked_chats = set()
             changed = False
-            for row in db.execute("""SELECT id,source_session FROM projects
+            for row in db.execute("""SELECT id,source_session,queue_wait_chat FROM projects
                 WHERE status='queued' ORDER BY queued_at,rowid""").fetchall():
                 chat_id = row["source_session"]
-                if chat_id in checked_chats or (side and chat_id == side_chat):
-                    continue
-                checked_chats.add(chat_id)
-                if self.chat_has_pending_work(db, chat_id):
-                    continue
+                if not self.parallel_workers or row["queue_wait_chat"]:
+                    if chat_id in checked_chats or (side and chat_id == side_chat):
+                        continue
+                    checked_chats.add(chat_id)
+                    if self.chat_has_pending_work(db, chat_id):
+                        continue
                 project = self.row(db, "projects", row["id"])
                 if self.issue_consumer_in_use(db, project):
                     continue
@@ -1851,7 +1873,8 @@ class Controller:
             or any(current[key] != run[key] for key in STAGE_IDENTITY)
             or any(project[key] != approved_project[key] for key in STAGE_APPROVAL)
             or (self.side_executor is not None and self.worker_fenced(db))
-            or ((run["state"] == "build" or self.parallel_verification or (run["pr"] or {}).get("ci_required"))
+            or ((self.parallel_workers or run["state"] == "build" or self.parallel_verification
+                 or (run["pr"] or {}).get("ci_required"))
                 and project["status"] != "active")
         )
 
@@ -1895,15 +1918,15 @@ class Controller:
                 raise RuntimeError("Worker launch does not belong to the approved Sendoff")
             self.event(db, run_id, "worker_launch", "Reserved the managed worker host", host_id=host_id)
 
-    def wait_for_capacity(self, run, project, reason):
+    def wait_for_capacity(self, run, project, reason, *, message=CAPACITY_ERROR, delay=CAPACITY_RETRY_SECONDS):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
             if self.stage_obsolete(db, run, current, project):
                 return
             db.execute("UPDATE runs SET capacity_wait=1,retry_after=? WHERE id=?",
-                       (time.time() + CAPACITY_RETRY_SECONDS, run["id"]))
+                       (time.time() + delay, run["id"]))
             if not current["capacity_wait"]:
-                self.event(db, run["id"], "capacity_wait", CAPACITY_ERROR, reason=str(reason)[:500], stage=run["state"])
+                self.event(db, run["id"], "capacity_wait", message, reason=str(reason)[:500], stage=run["state"])
 
     def capacity_ready(self, run, project):
         if run["capacity_wait"]:
@@ -1927,7 +1950,10 @@ class Controller:
                 or (run["state"] == "publish" and project["status"] != "active"
                     and (self.user_publisher() or project["policy_snapshot"]))
                 or (self.side_executor is not None and self.worker_fenced(db))
-                or (self.parallel_verification and run["state"] == "verify" and project["status"] != "active")
+                or (project["status"] != "active" and (
+                    (self.parallel_verification and run["state"] == "verify")
+                    or (self.parallel_workers and run["state"] in {"build", "verify", "review"})
+                ))
             )
 
     def takeover_path(self, run_id, attempt=0):
@@ -2049,17 +2075,21 @@ class Controller:
         finally:
             self.execution_guard.release()
 
-    def active_side_stage(self):
+    @property
+    def side_stage(self):
+        return next(iter(self.side_stages.values()), None)
+
+    def active_side_stages(self):
         # Admission and retirement share execution_guard with the primary worker.
-        side = self.side_stage
-        if side is not None and side.future.done():
-            self.side_stage = None
+        for run_id, side in tuple(self.side_stages.items()):
+            if not side.future.done():
+                continue
+            del self.side_stages[run_id]
             try:
                 side.future.result()
             except Exception:
                 LOGGER.exception("The parallel worker could not finish recording its stage")
-            return None
-        return side
+        return tuple(self.side_stages.values())
 
     def close_verification(self):
         if self.side_executor is not None:
@@ -2075,39 +2105,60 @@ class Controller:
     def locked_step(self):
         if self.halt.is_set():
             return False
-        side = self.active_side_stage()
-        item = self.next_run() if side is None else self.next_run(side=side)
+        running = self.active_side_stages()
+        side = running[0] if running and not self.parallel_workers else None
+        pooled = running if self.parallel_workers else ()
+        item = self.next_run(side=side, running=pooled)
         if not item and self.promote_queued(side):
-            item = self.next_run() if side is None else self.next_run(side=side)
+            item = self.next_run(side=side, running=pooled)
             if not item:
                 return True
         if not item:
             return False
         run, project, _, _ = item
-        route = self.parallel_builder_route(run, project) if side is None and run["state"] == "build" else None
-        if side is None and (route is not None or (run["state"] == "verify" and self.parallel_verification)):
-            future = self.side_executor.submit(self.run_stage, item)
-            self.side_stage = SideStage(run["id"], project["id"], route, future)
+        route = None
+        if side is None and not self.parallel_workers and run["state"] == "build":
+            route = self.parallel_builder_route(run, project)
+        verify_in_background = run["state"] == "verify" and self.parallel_verification
+        pooled_stage = (self.parallel_workers and (verify_in_background or run["state"] in {"build", "review"})
+                        and time.time() < deadline(project))
+        legacy_stage = not self.parallel_workers and side is None and (route is not None or verify_in_background)
+        if pooled_stage or legacy_stage:
+            writer_reserved = pooled_stage and self.repository_write_reservations and run["state"] == "build"
+            if writer_reserved and not self.reserve_stage_writer(run, project):
+                return False
+            try:
+                future = self.side_executor.submit(self.run_stage, item, writer_reserved=writer_reserved)
+            except RuntimeError:
+                if writer_reserved:
+                    with self.connect(True) as db:
+                        repository_writes.release(db, run, "builder")
+                raise
+            self.side_stages[run["id"]] = SideStage(run["id"], project["id"], route, future, run["state"])
             future.add_done_callback(lambda _: self.wakeup.set())
         else:
             self.run_stage(item)
         return True
 
-    def run_stage(self, item):
+    def reserve_stage_writer(self, run, project):
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            return (not self.worker_fenced(db)
+                    and all(current[key] == run[key] for key in (*STAGE_IDENTITY, "stop_action"))
+                    and repository_writes.reserve(db, run, "builder", task_paths(project, run)))
+
+    def run_stage(self, item, *, writer_reserved=False):
         run, project, task, dep = item
-        reserve_writer = self.repository_write_reservations and (
+        reserve_writer = writer_reserved or self.repository_write_reservations and (
             (run["state"] == "build" and time.time() < deadline(project))
             or (run["state"] == "stopping" and run["stop_action"] == "takeover")
         )
-        if reserve_writer:
-            with self.connect(True) as db:
-                current = self.row(db, "runs", run["id"])
-                if (self.worker_fenced(db)
-                        or any(current[key] != run[key] for key in (*STAGE_IDENTITY, "stop_action"))
-                        or not repository_writes.reserve(db, run, "builder", task_paths(project, run))):
-                    return
+        if reserve_writer and not writer_reserved and not self.reserve_stage_writer(run, project):
+            return
         unconfirmed_cleanup = keep_claim = False
-        stage_project = project if run["state"] == "verify" or self.parallel_builder_route(run, project) else None
+        stage_project = project if self.parallel_workers or run["state"] == "verify" or self.parallel_builder_route(
+            run, project
+        ) else None
         started = time.monotonic()
         try:
             with self.telemetry.stage(run, project) as span:
@@ -2116,8 +2167,13 @@ class Controller:
                 except Interrupted:
                     outcome = "interrupted"
                 except AccountPause as exc:
-                    outcome = "account_paused"
-                    self.pause_account(run, exc, stage_project=stage_project)
+                    if self.parallel_workers and exc.reason == "account_busy":
+                        outcome = "account_wait"
+                        self.wait_for_capacity(run, project, exc, delay=2,
+                                               message="Waiting for the approved Codex account to become available")
+                    else:
+                        outcome = "account_paused"
+                        self.pause_account(run, exc, stage_project=stage_project)
                 except CapacityWait as exc:
                     outcome = "capacity_wait"
                     self.wait_for_capacity(run, project, exc)
@@ -2244,8 +2300,8 @@ class Controller:
                 reservation_id = self.recheck_ci_repair(run, project)
                 if reservation_id is None:
                     return
-            route = self.parallel_builder_route(run, project)
-            if route is not None and self.interrupted(run, stage_project=project):
+            route = self.parallel_builder_route(run, project) if not self.parallel_workers else None
+            if (route is not None or self.parallel_workers) and self.interrupted(run, stage_project=project):
                 raise Interrupted()
             account = self.account_binding(run)
             if route is not None and (account is None or account.route != route):
@@ -2545,7 +2601,7 @@ class Controller:
 
     def build(self, run, project, task, account=None, *, ci_repair_reservation=None):
         managed = getattr(self.live, "omnigent", None)
-        stage_project = project if self.parallel_builder_route(run, project) else None
+        stage_project = project if self.parallel_workers or self.parallel_builder_route(run, project) else None
         time_expired = False
 
         def cancel():
@@ -3626,9 +3682,8 @@ class Controller:
         if not self.execution_guard.acquire(blocking=False):
             raise Conflict("Wait for the active stage before starting a replay")
         try:
-            side = self.active_side_stage()
-            if side is not None:
-                stage = "build" if side.route is not None else "verification"
+            if running := self.active_side_stages():
+                stage = {"verify": "verification"}.get(running[0].state, running[0].state)
                 raise Conflict(f"Wait for the active {stage} before starting a replay")
             if self.model_work_interrupted():
                 raise Conflict("Factory is stopping or waiting for worker termination")

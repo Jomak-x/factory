@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from time import monotonic
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from unittest.mock import patch
 from evidence_fixture import write_fixture_evidence
 
 from factory import demo
-from factory.accounts import AccountRoutes
+from factory.accounts import AccountPause, AccountRoutes
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import WorkerFenceError, git
@@ -61,13 +62,14 @@ class BuildLive(OfflineLive):
 
 
 class ParallelBuildTests(TestCase):
-    def start(self, *, enabled=True, reservations=False):
+    def start(self, *, enabled=True, reservations=False, workers=None):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         seed = Controller(root)
         seed.telemetry.close()
         self.live = BuildLive(seed.repo, enabled=enabled, reservations=reservations)
+        self.live.parallel_workers = workers
         profiles = Profiles({"profiles": {"primary": {}, "backup": {}, "unbound": {}}})
         self.controller = Controller(root, self.live, profiles=profiles)
         self.controller.prepare_verification_storage()
@@ -126,6 +128,105 @@ class ParallelBuildTests(TestCase):
 
     def row(self, run_id):
         return self.controller.detail(run_id)["run"]
+
+    def advance_until(self, predicate):
+        deadline = monotonic() + 8
+        while not predicate():
+            if monotonic() >= deadline:
+                self.fail(f"Pooled runs did not settle: {self.controller.state()}")
+            if not self.controller.step():
+                self.controller.wakeup.wait(0.05)
+                self.controller.wakeup.clear()
+
+    def test_pool_overlaps_same_login_builders_and_reviews_from_one_orbit(self):
+        self.start(reservations=True, workers=3)
+        chat = ChatFactory(self.controller, "shared-source-chat")
+        scopes = {
+            "orders": "orders/total.txt", "labels": "labels/trim.txt", "cart": "cart/sum.txt",
+            "held": "index/order.txt", "overlap": "orders/total.txt", "capacity": "users/name.txt",
+        }
+        self.live.fixture_edits.update(scopes)
+        self.live.verify_checks = [
+            {"name": f"Check {key}", "task_keys": [key],
+             "command": [sys.executable, "-c", f"assert open({path!r}).read() == 'Fixture edit\\n'"]}
+            for key, path in scopes.items()
+        ]
+
+        def send(key, *, hold=False):
+            chat.stage({"title": f"Update {key}", "goal": "Verify one scoped change", "mode": "pr", "profile": "primary",
+                        "tasks": [{"key": key, "title": f"Update {key}",
+                                   "description": "Exercise the approved checks", "depends": [],
+                                   "write_paths": [scopes[key]]}]})
+            current = next(project for project in chat.state()["projects"] if project["title"] == f"Update {key}")
+            chat.action("queue" if hold else "send", current["id"], current["revision"])
+            return chat.project(current["id"])["id"]
+
+        def run_ids():
+            return {task["key"]: task["run"]["id"] for project in chat.state()["projects"]
+                    for task in project["tasks"] if task["run"]}
+
+        for key in ("orders", "labels", "cart", "capacity", "review"):
+            self.live.gates[key] = BuilderGate()
+        orders, labels, cart = (self.live.gates[key] for key in ("orders", "labels", "cart"))
+        review = self.live.gates["review"]
+        critique = self.live.critique
+
+        def verify_findings(work, task, prompt, interrupted, **options):
+            if task["key"] == "cart":
+                review.started.set()
+                if not review.release.wait(8):
+                    raise RuntimeError("Fixture reviewer release did not arrive")
+            return critique(work, task, prompt, interrupted, **options)
+
+        self.live.critique = verify_findings
+        for key in ("orders", "labels", "cart"):
+            send(key)
+        self.advance_until(lambda: all(gate.started.is_set() for gate in (orders, labels, cart)))
+        self.assertEqual([gate.route for gate in (orders, labels, cart)], ["primary"] * 3)
+        self.assertEqual(len(self.controller.side_stages), 3)
+        held_project = send("held", hold=True)
+        send("overlap")
+        send("capacity")
+        ids = run_ids()
+        self.assertTrue(self.row(ids["overlap"])["repository_wait"])
+        self.assertTrue(self.row(ids["capacity"])["capacity_wait"])
+        self.assertEqual(len(self.controller.state()["repository_writers"]), 3)
+
+        cart.release.set()
+        self.advance_until(review.started.is_set)
+        self.assertEqual(self.controller.side_stages[ids["cart"]].state, "review")
+        self.assertFalse(orders.release.is_set() or labels.release.is_set())
+        review.release.set()
+        self.advance_until(self.live.gates["capacity"].started.is_set)
+        self.assertEqual(chat.project(held_project)["status"], "queued")
+        self.assertEqual(self.row(ids["overlap"])["repository_blocker_run_ids"], [ids["orders"]])
+
+        for gate in self.live.gates.values():
+            gate.release.set()
+        self.advance_until(lambda: all(self.row(run_id)["state"] == "draft" for run_id in ids.values()))
+        for key, run_id in ids.items():
+            record = self.controller.detail(run_id)
+            run = record["run"]
+            self.assertEqual(run["candidate_sha"], run["pr"]["commit"])
+            accepted, = [event["data"] for event in record["events"] if event["kind"] == "review"]
+            self.assertEqual(accepted["candidate_sha"], run["candidate_sha"])
+            self.assertEqual(git(self.controller.repo, "show", f"{run['candidate_sha']}:{scopes[key]}"), "Fixture edit")
+
+    def test_pool_retries_a_busy_account_without_pausing_sendoff(self):
+        self.start(reservations=True, workers=3)
+        run_id = self.approve(0, "primary", paths=["orders.py"])
+        busy = self.live.gates["totals"] = BuilderGate(AccountPause("account_busy", {"id": "primary"}))
+        busy.release.set()
+        self.advance_until(lambda: self.row(run_id)["capacity_wait"])
+        self.assertEqual(self.row(run_id)["state"], "build")
+        self.assertEqual(self.row(run_id)["attempt"], 0)
+        self.assertFalse(any(event["kind"] == "account_pause"
+                             for event in self.controller.detail(run_id)["events"]))
+        self.live.gates.pop("totals")
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET retry_after=0 WHERE id=?", (run_id,))
+        self.advance_until(lambda: self.row(run_id)["state"] == "draft")
+        self.assertEqual(self.row(run_id)["attempt"], 0)
 
     def started_side(self, *, error=None, paths=None):
         gate = self.live.gates["totals"] = BuilderGate(error)

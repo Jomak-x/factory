@@ -541,12 +541,16 @@ class FactoryLive:
         self.verifier_pids_limit = config.get("verifier_pids_limit", 128)
         if type(self.verifier_pids_limit) is not int or not 1 <= self.verifier_pids_limit <= 4096:
             raise ValueError("verifier_pids_limit must be an integer from 1 to 4096")
-        self.parallel_verification = config.get("parallel_verification", False)
-        if type(self.parallel_verification) is not bool:
-            raise ValueError("parallel_verification must be a boolean")
-        self.parallel_builds = config.get("parallel_builds", False)
+        self.parallel_builds = config.get("parallel_builds", bool(omnigent_config and self.capacity))
         if type(self.parallel_builds) is not bool:
             raise ValueError("parallel_builds must be a boolean")
+        self.parallel_verification = config.get("parallel_verification", self.parallel_builds)
+        if type(self.parallel_verification) is not bool:
+            raise ValueError("parallel_verification must be a boolean")
+        capacity_limit = max(2, self.capacity.pool // min(self.capacity.costs.values())) if self.capacity else 4
+        self.parallel_workers = config.get("parallel_workers", capacity_limit)
+        if type(self.parallel_workers) is not int or self.parallel_workers < 2:
+            raise ValueError("parallel_workers must be an integer of at least two")
         self.repository_write_reservations = config.get("repository_write_reservations", True)
         if type(self.repository_write_reservations) is not bool:
             raise ValueError("repository_write_reservations must be a boolean")

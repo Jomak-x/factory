@@ -264,6 +264,23 @@ class LivePublishTest(TestCase):
                 with self.subTest(option=option, value=value), self.assertRaisesRegex(ValueError, option):
                     FactoryLive({**config, option: value}, self.root / "parallel-mirror")
 
+    def test_managed_parallel_workers_default_to_configured_capacity(self):
+        config = {**self.live.config, "omnigent": {"fixture": True}, "capacity": {
+            "headroom_mib": 4096, "pool_mib": 16384, "model_mib": 4096, "verifier_mib": 2048,
+        }}
+        with patch("factory.omnigent_runner.OmnigentRunner"):
+            live = FactoryLive(config, self.root / "parallel-mirror")
+            self.assertTrue(live.parallel_builds)
+            self.assertTrue(live.parallel_verification)
+            self.assertEqual(live.parallel_workers, 8)
+            serial = FactoryLive({**config, "parallel_builds": False, "parallel_workers": 5},
+                                 self.root / "serial-mirror")
+            self.assertFalse(serial.parallel_builds)
+            self.assertEqual(serial.parallel_workers, 5)
+            for limit in (True, 1, 0, "4"):
+                with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "parallel_workers"):
+                    FactoryLive({**config, "parallel_workers": limit}, self.root / "parallel-mirror")
+
     def publish(self, candidate=None, base="main", previous_sha=None, **options):
         return self.live.publish(
             self.repo, "factory/project/item", base, candidate or self.candidate,

@@ -4,7 +4,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from fastapi import FastAPI
@@ -102,6 +102,46 @@ class RouterTests(unittest.TestCase):
             self.assertIsNone(project["approved_revision"])
             self.assertEqual(project["tasks"][0]["write_paths"], ["ui", "tests"])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 0)
+
+    def test_only_owner_learning_can_import_and_use_earlier_feedback(self):
+        svc = self.factory.state.service
+        head, earlier, digest = "a" * 40, "b" * 40, "c" * 64
+        feedback = Mock(return_value={
+            "number": 7, "commit": head, "url": "https://github.com/example/orders/pull/7", "truncated": False,
+            "items": [{"id": "review:15", "digest": digest, "commit": earlier, "historical": True,
+                       "source": "coderabbit", "text": "Untrusted review prose"}],
+        })
+        svc.live = SimpleNamespace(repository="example/orders", base_branch="main", verifier_image="fixture",
+                                   verify_checks=[], review_feedback=feedback)
+        path = "/v1/extensions/factory-chat/conv_first"
+        browser = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        runner = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        collect = {"action": "collect_learning", "pr_number": 7, "retrospective": True}
+        source = {"pr_number": 7, "commit": earlier, "feedback_id": "review:15",
+                  "feedback_digest": digest, "retrospective": True}
+        note = "Verify the reported behavior on the pinned base."
+        self.assertEqual(self.client.post(path, headers={**browser, "Origin": RUNNER_ORIGIN}, json=collect).status_code, 403)
+        self.assertEqual(self.client.post(path.replace("conv_first", "d" * 32),
+                                          headers=browser, json=collect).status_code, 404)
+        self.assertEqual(self.client.post(
+            "/v1/extensions/factory-orbit/conv_first/draft", headers=runner,
+            json={"request_id": "1234567890abcdef", "learning": {"note": note, "write_paths": ["factory"], "source": source}},
+        ).status_code, 422)
+        feedback.assert_not_called()
+
+        imported = self.client.post(path, headers=browser, json=collect)
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertEqual(imported.json()["learning_feedback"], feedback.return_value)
+        feedback.assert_called_once_with(7, expected_commit=None, retrospective=True)
+        saved = self.client.post(path, headers=browser, json={
+            "action": "save_learning", "lesson_name": "regression-on-base", "learning_note": note,
+            "learning_source": source,
+        })
+        self.assertEqual(saved.status_code, 200, saved.text)
+        feedback.assert_called_with(7, expected_commit=earlier, retrospective=True)
+        skill = svc.policy_skill(saved.json()["lesson_receipt"]["id"])
+        self.assertEqual(skill["instructions"], note)
+        self.assertNotIn("Untrusted review prose", skill["content"])
 
     def test_saved_owner_lesson_reaches_workers_only_after_policy_selection_and_approval(self):
         path = "/v1/extensions/factory-chat/conv_first"

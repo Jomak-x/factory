@@ -127,13 +127,15 @@ class ChatFactory:
         return self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
                                request_id=request_id, policy_scope=scope, staged_policy=policy)
 
-    def collect_learning(self, pr_number):
-        return self.read_learning_feedback(pr_number)
+    def collect_learning(self, pr_number, *, retrospective=False):
+        return self.read_learning_feedback(pr_number, retrospective=retrospective)
 
-    def read_learning_feedback(self, pr_number, *, expected_commit=None):
+    def read_learning_feedback(self, pr_number, *, expected_commit=None, retrospective=False):
         if not self.svc.live:
             raise Conflict("Connect a live GitHub repository to collect review feedback")
         try:
+            if retrospective:
+                return self.svc.live.review_feedback(pr_number, expected_commit=expected_commit, retrospective=True)
             return self.svc.live.review_feedback(pr_number, expected_commit=expected_commit)
         except StaleReviewFeedback as exc:
             raise Conflict("The pull request changed. Reload its review feedback.") from exc
@@ -155,11 +157,14 @@ class ChatFactory:
             return None
         number, commit = source["pr_number"], source["commit"]
         feedback_id, digest = source["feedback_id"], source["feedback_digest"]
-        review = self.read_learning_feedback(number, expected_commit=commit)
-        if review["number"] != number or review["commit"] != commit or not any(
-                item["id"] == feedback_id and item["digest"] == digest for item in review["items"]):
+        retrospective = source.get("retrospective", False)
+        review = self.read_learning_feedback(number, expected_commit=commit, retrospective=retrospective)
+        if review["number"] != number or not any(
+                item["id"] == feedback_id and item["digest"] == digest
+                and (item.get("commit") if retrospective else review["commit"]) == commit for item in review["items"]):
             raise Conflict("This finding changed or is no longer available. Reload the review feedback.")
-        return f"GitHub PR #{number}, commit {commit}, feedback {feedback_id}, digest {digest}"
+        reference = f"GitHub PR #{number}, commit {commit}, feedback {feedback_id}, digest {digest}"
+        return f"{reference}, earlier review" if retrospective else reference
 
     def stage_learning(self, note, paths, request_id, source=None):
         if not self.svc.live:
@@ -178,7 +183,13 @@ class ChatFactory:
             "it through its normal entry point. Report any result you cannot confirm and summarize the "
             "verification evidence in the PR."
         )
-        if reference:
+        if reference and source.get("retrospective"):
+            description += (
+                "\n\nCheck whether the pinned base still exhibits the behavior from this earlier review. "
+                "If it has been fixed, verify the regression coverage before proposing changes. "
+                f"Include the source reference in the PR summary. {reference}."
+            )
+        elif reference:
             description += (
                 "\n\nCheck whether the pinned base contains the behavior reported in the source review. "
                 "If it only occurs in the unmerged source pull request, report where it occurs and what you "

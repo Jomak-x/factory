@@ -1,4 +1,4 @@
-"""Read-only GitHub review evidence pinned to a single pull request head."""
+"""Read-only GitHub review evidence pinned to the reviewed revision."""
 
 from hashlib import sha256
 import re
@@ -60,7 +60,7 @@ def inline_path(value):
             and not any(ord(char) < 32 or char == "\\" for char in value))
 
 
-def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern):
+def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern, retrospective=False):
     if not valid_id(number):
         raise ValueError("Invalid pull request number")
     if expected_commit is not None:
@@ -104,24 +104,37 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern)
 
     pinned = observe()
     commit = pinned[0]
-    if expected_commit is not None and commit != expected_commit:
+    if not retrospective and expected_commit is not None and commit != expected_commit:
         raise StaleReviewFeedback("The pull request head no longer matches the selected commit")
 
     reviews = {}
     for raw in list_endpoint("reviews"):
         author = identity(object_field(raw, "user"), login_pattern)
-        if (author and raw.get("commit_id") == commit and raw.get("state") in REVIEW_STATES
+        review_commit = raw.get("commit_id")
+        if retrospective:
+            try:
+                review_commit = validate_sha(review_commit)
+            except ValueError:
+                continue
+            if expected_commit is not None and review_commit != expected_commit:
+                continue
+        elif review_commit != commit:
+            continue
+        if (author and raw.get("state") in REVIEW_STATES
                 and isinstance(raw.get("submitted_at"), str) and raw["submitted_at"]):
-            reviews[raw["id"]] = (raw, author)
+            reviews[raw["id"]] = (raw, author, review_commit)
 
     comments = {}
     for raw in list_endpoint("comments"):
         author = identity(object_field(raw, "user"), login_pattern)
         review_id = raw.get("pull_request_review_id")
-        if (author and valid_id(review_id) and review_id in reviews
-                and raw.get("original_commit_id") == raw.get("commit_id") == commit
-                and inline_path(raw.get("path"))):
-            comments[raw["id"]] = (raw, author)
+        parent = reviews.get(review_id) if valid_id(review_id) else None
+        if not (author and parent and inline_path(raw.get("path"))):
+            continue
+        review_commit = parent[2]
+        if raw.get("original_commit_id") != review_commit or (review_commit == commit and raw.get("commit_id") != commit):
+            continue
+        comments[raw["id"]] = (raw, author, review_commit)
 
     if observe(recheck=True) != pinned:
         raise StaleReviewFeedback("The pull request changed while reading its reviews")
@@ -130,14 +143,14 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern)
     remaining = MAX_TEXT_BYTES
     for kind, entries, fragment in (("review", reviews, "pullrequestreview-"),
                                     ("inline", comments, "discussion_r")):
-        for item_id, (raw, (source, author)) in entries.items():
+        for item_id, (raw, (source, author), review_commit) in entries.items():
             path = {}
             if kind == "inline":
                 reply = raw.get("in_reply_to_id")
                 if reply is not None:
                     anchor = comments.get(reply) if valid_id(reply) else None
                     if (not anchor or anchor[0].get("in_reply_to_id") is not None
-                            or anchor[0]["path"] != raw["path"]):
+                            or anchor[0]["path"] != raw["path"] or anchor[2] != review_commit):
                         continue
                 path = {"path": raw["path"]}
             body = review_text(raw.get("body"), source)
@@ -151,7 +164,8 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern)
             content = encoded[:remaining].decode(errors="ignore")
             remaining -= min(remaining, len(encoded))
             if content:
+                revision = {"commit": review_commit, "historical": review_commit != commit} if retrospective else {}
                 items.append({"id": f"{kind}:{item_id}", "source": source, "author": author,
                               "text": content, "digest": sha256(encoded).hexdigest(),
-                              "url": f"{url}#{fragment}{item_id}", **path})
+                              "url": f"{url}#{fragment}{item_id}", **path, **revision})
     return {"number": number, "commit": commit, "url": url, "items": items, "truncated": truncated}

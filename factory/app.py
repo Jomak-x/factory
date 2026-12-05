@@ -81,6 +81,7 @@ class LearningSource(BaseModel):
     commit: str = Field(pattern=r"^[0-9a-f]{40}$")
     feedback_id: str = Field(pattern=r"^(?:review|inline):[1-9][0-9]{0,19}$")
     feedback_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    retrospective: StrictBool = False
 
 
 class OrbitLearningDraft(BaseModel):
@@ -110,6 +111,8 @@ class OrbitDraft(BaseModel):
         if "learning" in self.model_fields_set:
             if self.learning is None or not self.request_id or self.model_fields_set - {"learning", "request_id"}:
                 raise ValueError("Create a learning draft with its feedback, edit paths and request ID")
+            if self.learning.source and self.learning.source.retrospective:
+                raise ValueError("Choose earlier review feedback in the Orbit Learning panel")
             return self
         if self.view == "control" and self.model_fields_set - {"view", "project_id", "run_id", "after_event"}:
             raise ValueError("Control only reads Send off status")
@@ -199,6 +202,7 @@ class ChatAction(BaseModel):
     answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2500)] | None = None
     candidate_sha: str | None = Field(None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
     pr_number: PullNumber | None = None
+    retrospective: StrictBool = False
     learning_note: LearningNote | None = None
     learning_source: LearningSource | None = None
     write_paths: LearningPaths | None = None
@@ -240,6 +244,7 @@ class ChatAction(BaseModel):
             "follow_up": {"request_id"},
             "account_resume": {"route_id", "approved_cap_cents"},
             "renew": {"only_if_expired"},
+            "collect_learning": {"retrospective"},
             "stage_learning": {"learning_source"},
             "save_learning": {"learning_source"},
         }.get(self.action, set())
@@ -490,7 +495,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
             raise ValueError("Invalid chat project policy scope")
         chat = ChatFactory(svc, chat_id, policy_scope)
         if body.action == "collect_learning":
-            feedback = chat.collect_learning(body.pr_number)
+            feedback = chat.collect_learning(body.pr_number, retrospective=body.retrospective)
             return {**chat.state(), "learning_feedback": feedback}
         if body.action in {"stage_learning", "save_learning"}:
             source = body.learning_source.model_dump() if body.learning_source else None

@@ -1197,10 +1197,10 @@ class FactoryLive:
     def required_status(self, pr, rules, run_id):
         return self.verified_draft_status(pr, run_id, rules=rules)
 
-    def review_feedback(self, number, *, expected_commit=None):
-        """Return bounded, untrusted review evidence for the selected pull request head."""
+    def review_feedback(self, number, *, expected_commit=None, retrospective=False):
+        """Return bounded, untrusted review evidence for the selected pull request."""
         return read_feedback(self, number, expected_commit=expected_commit, validate_sha=sha,
-                             login_pattern=GITHUB_LOGIN)
+                             login_pattern=GITHUB_LOGIN, retrospective=retrospective)
 
     def verified_draft_status(self, pr, run_id, *, rules=None, allow_ready=False):
         """Read checks between two observations of the owned draft and its refs."""

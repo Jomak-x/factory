@@ -107,6 +107,32 @@ class ReviewFeedbackTest(TestCase):
                 self.assertIs(type(raised.exception), error)
                 self.assertEqual(self.live.github.request.call_count, len(responses))
 
+    def test_retrospective_uses_the_original_review_and_inline_revision(self):
+        def responses():
+            return [
+                pull(),
+                [review(10), review(11, user=RABBIT, commit=OLD), review(12, commit="invalid")],
+                [inline(21), inline(22, review_id=11, original=OLD),
+                 inline(23, review_id=10, original=OLD), inline(24, review_id=11, original=OLD, reply_to=21),
+                 inline(25, review_id=10, commit=OLD)],
+                pull(),
+            ]
+
+        self.live.github.request.side_effect = responses()
+        collected = self.live.review_feedback(7, retrospective=True)
+        self.assertEqual(collected["commit"], HEAD)
+        self.assertEqual({item["id"]: (item["commit"], item["historical"]) for item in collected["items"]}, {
+            "review:10": (HEAD, False), "inline:21": (HEAD, False),
+            "review:11": (OLD, True), "inline:22": (OLD, True),
+        })
+        self.live.github.request.side_effect = responses()
+        selected_commit = self.live.review_feedback(7, expected_commit=OLD, retrospective=True)
+        self.assertEqual([item["id"] for item in selected_commit["items"]], ["review:11", "inline:22"])
+        self.assertEqual(selected_commit["commit"], HEAD)
+        self.live.github.request.side_effect = [*responses()[:-1], pull(OLD)]
+        with self.assertRaises(StaleReviewFeedback):
+            self.live.review_feedback(7, expected_commit=OLD, retrospective=True)
+
     def test_invalid_number_and_revision_fail_before_github(self):
         for number, commit in [(False, HEAD), (0, HEAD), (7, "HEAD")]:
             with self.subTest(number=number, commit=commit), self.assertRaises(ValueError):

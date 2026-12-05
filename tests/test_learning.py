@@ -102,6 +102,36 @@ class LearningTests(TestCase):
         self.live.prepare.assert_not_called()
         self.assertEqual(self.chat.editable_drafts(), [])
 
+    def test_owner_can_learn_from_exact_older_review_after_the_head_changes(self):
+        self.feedback["commit"] = "7" * 40
+        self.feedback["items"][0].update(commit=self.source["commit"], historical=True)
+        collected = self.chat.collect_learning(12, retrospective=True)
+        self.assertEqual(collected, self.feedback)
+        self.live.review_feedback.assert_called_once_with(12, expected_commit=None, retrospective=True)
+        with self.assertRaisesRegex(Conflict, "Reload the review feedback"):
+            self.chat.stage_learning(self.note, ["factory"], self.request_id, self.source)
+
+        source = {**self.source, "retrospective": True}
+        draft = self.chat.stage_learning(self.note, ["factory"], self.request_id, source)
+        self.live.review_feedback.assert_called_with(12, expected_commit=self.source["commit"], retrospective=True)
+        project = self.chat.project(draft["id"])
+        self.assertIsNone(project["approved_revision"])
+        description = project["tasks"][0]["description"]
+        self.assertIn("earlier review", description)
+        self.assertIn(self.source["feedback_digest"], description)
+        self.assertNotIn(self.review_text, description)
+        lesson = self.chat.save_learning("claim-keyboard", self.note, source)
+        skill = self.service.policy_skill(lesson["id"])
+        self.assertIn("earlier review", skill["description"])
+        self.assertEqual(skill["instructions"], self.note)
+
+        self.feedback["items"][0]["commit"] = self.feedback["commit"]
+        with self.assertRaisesRegex(Conflict, "Reload the review feedback"):
+            self.chat.save_learning("claim-keyboard", self.note, source)
+        self.feedback["items"][0].update(commit=self.source["commit"], digest="8" * 64)
+        with self.assertRaisesRegex(Conflict, "Reload the review feedback"):
+            self.chat.save_learning("claim-keyboard", self.note, source)
+
     def test_reports_a_moved_pr_as_a_reload_conflict(self):
         self.live.review_feedback.side_effect = StaleReviewFeedback("internal transport detail")
         with self.assertRaisesRegex(Conflict, "^The pull request changed\\. Reload its review feedback\\.$"):

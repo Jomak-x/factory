@@ -612,6 +612,7 @@ class OmnigentRunner:
 
         def poll_activity(*, stopped=False):
             nonlocal last_activity
+            activity = {}
             try:
                 if lease:
                     activity = account.policy.neon_budget.lease_usage(lease)
@@ -628,6 +629,7 @@ class OmnigentRunner:
                 # Activity is observational. A busy or unavailable ledger or
                 # receipt must not interrupt the turn or the fenced handback.
                 pass
+            return activity
 
         monitor = bool(on_activity and (lease or binding.get("split_route")))
         pause = None
@@ -650,7 +652,7 @@ class OmnigentRunner:
                     usage = account.policy.neon_budget.lease_usage(lease)
                     if not usage.get("model_requests"):
                         raise RuntimeError("The Pi worker did not use its approved Neon gateway")
-                    result["usage"] = reported_usage(usage)
+                    result["usage"] = usage
             except AccountPause as error:
                 pause = error
             except Interrupted:
@@ -679,9 +681,14 @@ class OmnigentRunner:
             finally:
                 self.fence(host_id)
             if monitor:
-                poll_activity(stopped=True)
-                if failure is None and pause is None and not stopped:
-                    result["usage"] = {**result.get("usage", {}), **reported_usage(last_activity)}
+                final_activity = poll_activity(stopped=True)
+                if final_activity and failure is None and pause is None and not stopped:
+                    final_usage = result.get("usage", {})
+                    if lease:
+                        result["usage"] = final_activity
+                    elif all(final_activity.get(key, -1) >= amount for key, amount in final_usage.items()
+                             if key in ("input_tokens", "output_tokens", "total_tokens")):
+                        result["usage"] = reported_usage(final_activity)
             stopped = stopped or interrupted()
             if stopped and (not seeded or read_only or not capture_interrupted or not capture_interrupted()):
                 raise Interrupted()

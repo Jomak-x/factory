@@ -57,7 +57,9 @@ def complete_usage(worker):
     if worker.get("timing_end") != "model_usage":
         return False
     requests = worker.get("model_requests")
-    return requests is None or worker.get("usage_reports") == requests
+    if requests is None:
+        return worker.get("provider") != "neon"
+    return requests > 0 and worker.get("usage_reports") == requests
 
 
 def workers_for(events):
@@ -103,8 +105,14 @@ def workers_for(events):
                 details.setdefault("role", {"build": "builder", "review": "reviewer"}.get(data.get("stage")))
                 active = {**details, "opened_at": None, "elapsed_ms": None, "usage": {}}
                 workers.append(active)
-            active.update(fields(data, ("model", "route_id")))
-            active["usage"].update(reported_usage(data.get("usage")))
+            final_usage = reported_usage(data.get("usage"))
+            if "model_requests" in active and "model_requests" not in data and final_usage != active["usage"]:
+                # A legacy gateway poll can precede the terminal token receipt.
+                active.setdefault("provider", "neon")
+                active.pop("model_requests")
+                active.pop("usage_reports", None)
+            active.update(fields(data, ("model", "route_id", "provider", "model_requests", "usage_reports")))
+            active["usage"] = final_usage
             active["elapsed_ms"] = elapsed(active["opened_at"], at)
             active["completed_at"] = at
             active["timing_end"] = "model_usage"

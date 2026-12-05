@@ -52,6 +52,7 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
 
         def complete(text, *, on_event, on_usage):
             self.assertEqual(text, self.prompt)
+            on_usage({"reasoning_output_tokens": 1, "subagent_cached_input_tokens": 4})
             on_usage({"input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4,
                       "total_tokens": 11, "context_window": 20, "last_request_tokens": 8,
                       "peak_request_tokens": 9, "usage_samples": 2})
@@ -92,6 +93,8 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             from omnigent_factory_extension.codex_split_pause import read_worker_activity
 
             usage = read_worker_activity(Path(temporary), "d" * 32)
+            self.assertNotIn("reasoning_output_tokens", usage)
+            self.assertNotIn("subagent_cached_input_tokens", usage)
             self.assertEqual(usage["input_tokens"], 7)
             self.assertEqual(usage["cached_input_tokens"], 5)
             self.assertEqual(usage["last_request_tokens"], 8)

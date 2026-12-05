@@ -772,14 +772,19 @@ class CodexSplitAppServer:
         text, final_text, totals = "", None, {}
         usage_details = {}
         usage_samples = 0
+        peak_request = 0
         tool_events = []
         children = set()
         child_totals = {}
 
+        def turn_usage():
+            return {name: amount - self._previous_usage[name] for name, amount in totals.items()
+                    if name in self._previous_usage}
+
         def report_usage():
             if on_usage is None:
                 return
-            usage = {**totals, **usage_details}
+            usage = {**turn_usage(), **usage_details}
             if usage_samples:
                 usage["usage_samples"] = usage_samples
             observed = [sample for thread, sample in child_totals.items() if thread in children]
@@ -820,19 +825,17 @@ class CodexSplitAppServer:
                 continue
             if method == "thread/tokenUsage/updated":
                 sample = _usage_totals(params)
-                previous = totals.get("total_tokens", self._previous_usage["total_tokens"])
+                previous = totals.get("total_tokens", self._previous_usage.get("total_tokens", 0))
                 if sample.get("total_tokens", 0) <= previous or any(
-                    amount < totals.get(name, self._previous_usage[name]) for name, amount in sample.items()
+                    amount < totals.get(name, self._previous_usage.get(name, 0)) for name, amount in sample.items()
                 ):
                     continue
-                totals.update(sample)
+                totals = sample
                 usage_samples += 1
-                detail = _latest_request_usage(params, sample["total_tokens"] - previous)
-                usage_details.update(detail)
-                if "last_request_tokens" in detail:
-                    usage_details["peak_request_tokens"] = max(
-                        usage_details.get("peak_request_tokens", 0), detail["last_request_tokens"],
-                    )
+                usage_details = _latest_request_usage(params, sample["total_tokens"] - previous)
+                peak_request = max(peak_request, usage_details.get("last_request_tokens", 0))
+                if peak_request:
+                    usage_details["peak_request_tokens"] = peak_request
                 report_usage()
             elif method in {"item/started", "item/completed"}:
                 item = _object(params.get("item"), "turn item")
@@ -864,11 +867,8 @@ class CodexSplitAppServer:
         if not self._turn_policy_confirmed:
             raise CodexProtocolError("Codex did not confirm the turn's execution policy")
         self._remaining(deadline)
-        usage = {
-            name: amount - self._previous_usage[name] for name, amount in totals.items()
-            if name in self._previous_usage and amount >= self._previous_usage[name]
-        }
-        self._previous_usage.update(totals)
+        usage = turn_usage()
+        self._previous_usage = totals
         return CodexTurnResult(
             self._thread_id, turn_id, text if final_text is None else final_text, usage, tuple(tool_events),
             model=self._thread_model,

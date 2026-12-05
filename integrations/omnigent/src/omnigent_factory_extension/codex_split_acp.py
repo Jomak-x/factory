@@ -193,12 +193,13 @@ class FactoryCodexAgent:
                         client.start()
                         activity = {"tool_calls": 0, "commands": 0, "patches": 0,
                                     "subagents_started": 0, "subagents_completed": 0}
+                        usage_snapshot = {}
                         active_tools = {}
                         started_agents = set()
                         completed_agents = set()
 
                         def report():
-                            snapshot = activity.copy()
+                            snapshot = {**activity, **usage_snapshot}
                             if active_tools:
                                 snapshot["active_tool"] = next(reversed(active_tools.values()))
                             try:
@@ -207,9 +208,8 @@ class FactoryCodexAgent:
                                 pass
 
                         def usage_update(usage):
-                            if "subagent_cached_input_tokens" not in usage:
-                                activity.pop("subagent_cached_input_tokens", None)
-                            activity.update(usage)
+                            nonlocal usage_snapshot
+                            usage_snapshot = usage
                             report()
 
                         def tool_update(event):

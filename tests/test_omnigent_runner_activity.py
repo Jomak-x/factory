@@ -44,7 +44,7 @@ class WorkerActivityTests(TestCase):
                 "builder", False, None, {}, None, None, lease=lease, on_activity=on_activity,
             )
 
-            self.assertEqual(result["usage"], {"input_tokens": 20, "output_tokens": 5})
+            self.assertEqual(result["usage"], totals)
             self.assertEqual((workspace / "orders.py").read_text(), "Fenced candidate\n")
             runner.fence.assert_called_once_with("test-job")
             on_activity.assert_called_once_with(totals)

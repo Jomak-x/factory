@@ -290,13 +290,15 @@ class CodexSplitAppServerTests(unittest.TestCase):
         with CodexSplitAppServer(process, "fixture-worker", timeout=3) as app_server:
             self.assertEqual(app_server.start(), "factory-thread")
             first = app_server.turn("prompt 1", on_event=observed.append)
-            second = app_server.turn("prompt 2")
+            samples = []
+            second = app_server.turn("prompt 2", on_usage=samples.append)
         self.assert_attachment_closed(process)
 
         self.assertEqual((first.thread_id, first.turn_id, first.text), ("factory-thread", "turn-1", "Result 1"))
         self.assertEqual((second.turn_id, second.text), ("turn-2", "Result 2"))
         self.assertEqual(first.usage, {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40})
         self.assertEqual(second.usage, first.usage)
+        self.assertEqual(samples, [{**second.usage, "usage_samples": 1}])
         self.assertEqual(tuple(observed), first.tool_events)
         self.assertEqual(first.tool_events, (
             CodexToolEvent("started", "commandExecution", "command-1", "inProgress"),
@@ -334,11 +336,11 @@ class CodexSplitAppServerTests(unittest.TestCase):
 
         self.assertEqual([item["usage_samples"] for item in samples], [1, 2, 3, 4])
         self.assertEqual([item["total_tokens"] for item in samples], [40, 75, 111, 130])
-        self.assertEqual([item["last_request_tokens"] for item in samples], [40, 35, 35, 35])
+        self.assertEqual([item.get("last_request_tokens") for item in samples], [40, 35, None, None])
         self.assertEqual([item["peak_request_tokens"] for item in samples], [40, 40, 40, 40])
-        self.assertEqual([item["context_window"] for item in samples], [64, 128, 128, 128])
-        self.assertEqual(samples[2]["cached_input_tokens"], 35)
-        self.assertEqual(samples[2]["reasoning_output_tokens"], 8)
+        self.assertEqual([item.get("context_window") for item in samples], [64, 128, None, 128])
+        self.assertNotIn("cached_input_tokens", samples[2])
+        self.assertNotIn("reasoning_output_tokens", samples[2])
         self.assertEqual(result.usage, {
             "input_tokens": 95, "cached_input_tokens": 60, "output_tokens": 35,
             "reasoning_output_tokens": 9, "total_tokens": 130,

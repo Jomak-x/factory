@@ -1,6 +1,9 @@
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 
-from scripts.benchmark_sendoff_runs import comparison, complete_usage, delivery_for, usage_totals, workers_for
+from factory.engine import Controller
+from scripts.benchmark_sendoff_runs import comparison, complete_usage, delivery_for, read_run, usage_totals, workers_for
 
 
 def event(kind, seconds, **data):
@@ -41,10 +44,55 @@ class SendoffRunBenchmarkTests(TestCase):
         self.assertEqual(usage_totals({"input_tokens": 300, "cached_input_tokens": 270})["uncached_input_tokens"], 30)
         self.assertNotIn("uncached_input_tokens", usage_totals({"input_tokens": 1, "cached_input_tokens": 2}))
 
+    def test_late_final_receipt_does_not_inherit_cache_from_earlier_activity(self):
+        worker, stopped = workers_for([
+            event("session", 1, role="builder", activity={"input_tokens": 100, "cached_input_tokens": 80}),
+            event("model_usage", 2, usage={"input_tokens": 300}),
+            event("session", 3, role="reviewer", activity={"input_tokens": 20, "cached_input_tokens": 10}),
+            event("error", 4),
+        ])
+        self.assertEqual(usage_totals(worker["usage"]), {"input_tokens": 300})
+        self.assertEqual(usage_totals(stopped["usage"])["uncached_input_tokens"], 10)
+        self.assertFalse(complete_usage(stopped))
+
+    def test_gateway_coverage_uses_the_terminal_request_counts(self):
+        old = {"model_requests": 1, "usage_reports": 1, "input_tokens": 20}
+        final = {"input_tokens": 100}
+        for coverage in ({}, {"model_requests": 3, "usage_reports": 2},
+                         {"model_requests": 3, "usage_reports": 3}):
+            with self.subTest(coverage=coverage):
+                worker, = workers_for([
+                    event("session", 1, role="builder", activity=old),
+                    event("model_usage", 2, usage=final, **coverage),
+                ])
+                self.assertEqual(complete_usage(worker), coverage.get("usage_reports") == 3)
+                self.assertEqual(worker["usage"], final)
+
+    def test_gateway_terminal_ledger_receipt_survives_missing_activity(self):
+        with TemporaryDirectory() as scratch:
+            controller = Controller(scratch)
+            project = controller.create({"title": "Fix orders", "goal": "Support empty orders", "mode": "pr"})
+            controller.project_action(project["id"], "approve", 1)
+            run_id = controller.state()["projects"][0]["tasks"][0]["run"]["id"]
+            self.assertTrue(controller.step())
+            run = controller.detail(run_id)["run"]
+            controller.record_worker_session(run, "session", "Fixture", url="https://fixture.invalid/c/worker",
+                                             stage=run["state"], role="builder")
+            account = SimpleNamespace(route=SimpleNamespace(id="test-pi", provider="neon"), model="test")
+            controller.record_model_usage(run, account, {"input_tokens": 300, "output_tokens": 20,
+                                                         "model_requests": 3, "usage_reports": 2})
+            report = read_run(controller.database, run_id)
+            worker, = report["workers"]
+            self.assertEqual((worker["model_requests"], worker["usage_reports"]), (3, 2))
+            self.assertEqual(report["usage_tokens"], {"input_tokens": 300, "output_tokens": 20})
+            self.assertEqual(report["workers_with_complete_usage"]["input_tokens"], 0)
+
     def test_partial_gateway_usage_cannot_produce_a_comparative_delta(self):
         worker = {"timing_end": "model_usage", "model_requests": 4, "usage_reports": 1}
         self.assertFalse(complete_usage(worker))
         self.assertTrue(complete_usage({**worker, "usage_reports": 4}))
+        self.assertFalse(complete_usage({"timing_end": "model_usage", "provider": "neon"}))
+        self.assertFalse(complete_usage({**worker, "model_requests": 0, "usage_reports": 0}))
         self.assertFalse(complete_usage({"timing_end": "error"}))
         before = {"recorded_wall_ms": 1000, "stage_processing": {}, "plan": {}, "workers": [worker],
                   "usage_tokens": {"input_tokens": 100}, "workers_reporting_tokens": {"input_tokens": 1},

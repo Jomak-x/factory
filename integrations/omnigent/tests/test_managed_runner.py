@@ -411,6 +411,28 @@ class RunnerTests(unittest.TestCase):
                     "input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4, "total_tokens": 11,
                 })
 
+    def test_stale_worker_activity_cannot_replace_completed_response_usage(self):
+        runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,
+                                client_factory=object, allow_split_fixture=True)
+        account = SimpleNamespace(route=SimpleNamespace(id="codex", kind="subscription"))
+        early = {"input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4, "total_tokens": 11}
+        final = {"input_tokens": 20, "output_tokens": 6, "total_tokens": 26}
+
+        async def completed(*args, poll_activity, **kwargs):
+            poll_activity()
+            return {"usage": final}
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        for last in (early, OSError("receipt unavailable"), final):
+            with self.subTest(last=last), patch.object(runner, "cancellable", side_effect=completed), patch.object(
+                runner.control, "call", return_value=absent,
+            ), patch("omnigent_factory_extension.codex_split_pause.read_worker_activity", side_effect=[early, last]):
+                seen = []
+                result = runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                                      read_only=True, on_activity=seen.append)
+                self.assertEqual(seen[0], early)
+                self.assertEqual(result["usage"], final)
+
     def test_split_broker_quota_receipt_preserves_the_fenced_workspace(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,
                                 client_factory=object, allow_split_fixture=True)

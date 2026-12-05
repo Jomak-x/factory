@@ -1412,10 +1412,15 @@ class Controller:
                          "model_tier": receipt["model_tiers"].get(account.model)}
 
     def record_model_usage(self, run, account, usage):
+        coverage = {}
+        if account and getattr(account.route, "provider", None) == "neon" and isinstance(usage, dict):
+            coverage = {key: usage[key] for key in ("model_requests", "usage_reports")
+                        if type(usage.get(key)) is int and usage[key] >= 0}
+            coverage["provider"] = "neon"
         usage = reported_usage(usage)
-        if account and usage and self.update(
+        if account and (usage or "model_requests" in coverage) and self.update(
             run, "model_usage", "Provider reported model usage", route_id=account.route.id,
-            stage=run["state"], round=run["round"], attempt=run["attempt"], usage=usage,
+            stage=run["state"], round=run["round"], attempt=run["attempt"], usage=usage, **coverage,
             **({"model": account.model} if account.model else {}),
         ):
             self.telemetry.record_model(account.route.id, usage)

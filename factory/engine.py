@@ -724,7 +724,7 @@ class Controller:
         previews = []
         for skill in selected:
             preview = {key: skill[key] for key in ("name", "roles", "paths", "digest", "version") if key in skill}
-            if self.live and skill is self.profiles.ui_review_skill:
+            if self.live and skill == self.profiles.ui_review_skill:
                 preview["roles"] = ["builder", "reviewer"]
             previews.append(preview)
         return previews

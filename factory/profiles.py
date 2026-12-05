@@ -197,7 +197,7 @@ class Profiles:
     def instruction_skills(self, profile, role, skills=(), *, registered=(), changed_paths=(),
                            paths_incomplete=False, ui_changed=None):
         documents = [skill for skill in self.selected_skills(profile, skills, registered=registered) if role in skill["roles"]
-                     and not (skill is self.ui_review_skill and ui_changed is not None) and (
+                     and not (skill == self.ui_review_skill and ui_changed is not None) and (
             "paths" not in skill or paths_incomplete or any(
                 fnmatchcase(path, pattern) for path in changed_paths for pattern in skill["paths"]
             )

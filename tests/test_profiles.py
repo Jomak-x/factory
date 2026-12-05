@@ -15,7 +15,7 @@ from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, git
 from factory.live import FactoryLive, bounded_runner
-from factory.profiles import Profiles
+from factory.profiles import BUNDLED_SKILLS, Profiles
 from factory.research import research_receipt
 
 
@@ -222,6 +222,23 @@ class TrustedProfileTest(TestCase):
         # Ordinary checks run on each candidate. Replay runs the deferred base controls.
         self.assertEqual([call.kwargs["executable"] for call in self.live.run_container.call_args_list],
                          ["/trusted/scoped"] * 2)
+
+    def test_custom_profile_with_same_ui_skill_preserves_its_builder_approval(self):
+        config = deepcopy(self.config)
+        config["skills_dir"] = str(BUNDLED_SKILLS)
+        bundle = json.loads((BUNDLED_SKILLS / "ponytail-pstack/profiles.json").read_text())
+        entry, = (skill for skill in bundle["profiles"]["ponytail-pstack"]["skills"] if "paths" in skill)
+        config["profiles"]["orders"]["skills"] = [entry]
+        self.connect(config)
+        self.chat.stage(self.plan())
+        project, = self.chat.state()["projects"]
+        preview, = project["chat_snapshot"]["approval_preview"]["skills"]
+        self.assertEqual(preview["roles"], ["builder", "reviewer"])
+        self.chat.action("send", project["id"], project["revision"])
+        self.assertEqual(self.chat.project(project["id"])["approved_ui_builder_digest"], preview["digest"])
+        _, receipt = self.service.worker_instructions(self.chat.project(project["id"]), "reviewer",
+                                                      changed_paths=["web/app.tsx"], ui_changed=True)
+        self.assertEqual(receipt, [{"name": preview["name"], "digest": preview["digest"]}])
 
     def test_direct_approval_supplies_unslop_to_scoped_ui_repair(self):
         scope = "frontend"

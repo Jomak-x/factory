@@ -191,18 +191,25 @@ class ParallelBuildTests(TestCase):
     def test_disjoint_paths_build_in_parallel_and_overlapping_paths_wait(self):
         self.start(reservations=True)
         self.live.fixture_edits = {"totals": "web/card.tsx", "names": "api/records.py"}
-        first, web_gate, web = self.started_side(paths=["web/"])
-        overlap = self.approve(2, "backup", "overlapping-chat", ["web/card.tsx"])
+        first, web_gate, web = self.started_side(paths=["web/", "café"])
+        overlap = self.approve(2, "backup", "overlapping-chat",
+                               ["WEB/card.tsx", "cafe\u0301/tab.tsx", "API/records.py", "web-old/file.tsx"])
         second, api_gate, api = self.started_primary(paths=["api"], source="backend-chat")
-        writers = self.controller.state()["repository_writers"]
+        snapshot = self.controller.state()
+        writers = snapshot["repository_writers"]
         self.assertEqual({writer["run_id"]: writer["paths"] for writer in writers},
-                         {first: ["web"], second: ["api"]})
-        self.assertEqual(self.row(overlap)["repository_blocked_paths"], ["web/card.tsx"])
+                         {first: ["web", "café"], second: ["api"]})
+        snapshot_run = next(task["run"] for project in snapshot["projects"] for task in project["tasks"]
+                            if task["run"]["id"] == overlap)
+        self.assertEqual(snapshot_run["repository_blocked_paths"], ["WEB/card.tsx", "cafe\u0301/tab.tsx", "API/records.py"])
+        self.assertEqual(snapshot_run["repository_blocker_run_ids"], [first, second])
+        scoped, = ChatFactory(self.controller, "overlapping-chat").state()["projects"]
+        self.assertNotIn("repository_blocker_run_ids", scoped["tasks"][0]["run"])
         self.assertNotIn("repository_wait", self.row(second))
         api_gate.release.set()
         self.assertTrue(api.result(timeout=3))
         self.assertEqual(self.row(second)["state"], "verify")
-        self.assertTrue(self.row(overlap)["repository_wait"])
+        self.assertEqual(self.row(overlap)["repository_blocker_run_ids"], [first])
         web_gate.release.set()
         web.result(timeout=3)
         self.assertEqual(self.row(first)["state"], "verify")
@@ -492,9 +499,11 @@ class ParallelBuildTests(TestCase):
         self.assertFalse(self.controller.step())
         self.controller.recover_repository_writer()
         self.assertTrue(self.row(second)["repository_wait"])
+        self.assertEqual(self.row(second)["repository_blocker_run_ids"], [first])
         self.controller.recover_fences(("docker",))
         self.controller.recover_repository_writer()
         self.assertEqual(self.controller.state()["repository_writers"], [])
+        self.assertNotIn("repository_blocker_run_ids", self.row(second))
         self.assertTrue(self.controller.step())
 
     def test_shared_user_workspace_or_credentials_cannot_open_a_second_slot(self):

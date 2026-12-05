@@ -1055,7 +1055,8 @@ class Controller:
                 project["time_window_expired"] = bool(project["deadline_at"] and time.time() >= deadline(project))
                 runs = {
                     row["task_key"]: {**self.run_with_duration(db, row),
-                                      **repository_writes.run_status(row, task_paths(project, row), writers)}
+                                      **repository_writes.run_status(row, task_paths(project, row), writers,
+                                                                     include_blockers=True)}
                     for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],))
                 }
                 for task in project["tasks"]:
@@ -1183,7 +1184,8 @@ class Controller:
             db.execute("BEGIN")
             run = self.row(db, "runs", run_id)
             project = self.row(db, "projects", run["project_id"])
-            run.update(repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db)))
+            run.update(repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db),
+                                                    include_blockers=True))
             run.pop("edit_paths", None)
             events = [self.run_event(run_id, row) for row in db.execute(
                 "SELECT kind,created_at,message,data FROM events WHERE run_id=? ORDER BY idx", (run_id,)

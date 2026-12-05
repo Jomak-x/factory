@@ -70,10 +70,19 @@ def current_writers(db, *, now=None):
     return writers
 
 
-def blocked_paths(paths, writers, run_id):
-    held = [path_key(path) for writer in writers if writer["run_id"] != run_id for path in writer["paths"]]
-    return [path for path in (paths or ALL_PATHS)
-            if any(contains(other, path_key(path)) or contains(path_key(path), other) for other in held)]
+def conflicting_claims(paths, writers, run_id):
+    requested = {path: path_key(path) for path in (paths or ALL_PATHS)}
+    blocked, blockers = set(), []
+    for writer in writers:
+        if writer["run_id"] == run_id:
+            continue
+        held = [path_key(path) for path in writer["paths"]]
+        overlaps = [path for path, key in requested.items()
+                    if any(contains(other, key) or contains(key, other) for other in held)]
+        if overlaps:
+            blocked.update(overlaps)
+            blockers.append(writer["run_id"])
+    return [path for path in requested if path in blocked], blockers
 
 
 def reserve(db, run, kind, paths):
@@ -83,7 +92,8 @@ def reserve(db, run, kind, paths):
     if existing:
         return (existing["attempt"] == run["attempt"] and existing["kind"] == kind
                 and existing["paths"] == (paths or ALL_PATHS))
-    if blocked_paths(paths, writers, run["id"]):
+    blocked, _ = conflicting_claims(paths, writers, run["id"])
+    if blocked:
         return False
     db.execute("INSERT INTO repository_reservations(run_id,attempt,kind,paths) VALUES(?,?,?,?)",
                (run["id"], run["attempt"], kind, json.dumps(paths or ALL_PATHS)))
@@ -108,7 +118,7 @@ def smaller_scope(current, requested):
     return kept
 
 
-def run_status(run, paths, writers):
+def run_status(run, paths, writers, *, include_blockers=False):
     result = {}
     if paths:
         result["write_paths"] = paths
@@ -118,8 +128,11 @@ def run_status(run, paths, writers):
         result["repository_reserved"] = True
     if (run["state"] in {"queued", "build"} or
             (run["state"] == "stopping" and run["stop_action"] == "takeover")):
-        if blocked := blocked_paths(paths, writers, run["id"]):
+        blocked, blockers = conflicting_claims(paths, writers, run["id"])
+        if blocked:
             result.update(repository_wait=True, repository_blocked_paths=blocked)
+            if include_blockers:
+                result["repository_blocker_run_ids"] = blockers
     return result
 
 

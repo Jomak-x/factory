@@ -122,6 +122,7 @@ class CollaborationTest(unittest.TestCase):
         self.controller.project_action(project["id"], "approve", project["revision"])
         waiting = self.controller.state()["projects"][0]["tasks"][0]["run"]
         self.assertTrue(waiting["repository_wait"])
+        self.assertEqual(waiting["repository_blocker_run_ids"], [None])
         self.assertFalse(self.controller.step())
 
         self.scope = "source-chat-a"

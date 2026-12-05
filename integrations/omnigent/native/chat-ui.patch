@@ -275,10 +275,10 @@ index 0000000..5a5f543
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..7bcdcf7
+index 0000000..d3810be
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1548 @@
+@@ -0,0 +1,1558 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -327,6 +327,9 @@ index 0000000..7bcdcf7
 +} from "@/components/ui/select";
 +import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 +import { useHosts } from "@/hooks/useHosts";
++import { useViewerId } from "@/hooks/useViewerId";
++import { durableServerScope } from "@/lib/durableServerScope";
++import { getCurrentUserId } from "@/lib/identity";
 +import { Link, useSearchParams } from "@/lib/routing";
 +import type { OrbitComposerContext, OrbitComposerMode } from "@/lib/messageQueue";
 +import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
@@ -771,7 +774,10 @@ index 0000000..7bcdcf7
 +  const [orbitView, setOrbitView] = useState<"plan" | "control">("plan");
 +  const [orbitTab, setOrbitTab] = useState<OrbitTab>(explicit ? "flight" : "draft");
 +  const [inspecting, setInspecting] = useState(explicit);
-+  const learningScope = JSON.stringify([hostId, chatId]);
++  const learningViewer = useViewerId();
++  const learningServer = durableServerScope();
++  const learningScope = JSON.stringify([learningServer, learningViewer, hostId, chatId]);
++  const learningScopeCurrent = () => durableServerScope() === learningServer && getCurrentUserId() === learningViewer;
 +  const learningDraftRetry = useRef<LearningDraftRetry | null>(null);
 +  useLayoutEffect(() => {
 +    if (learningDraftRetry.current?.scope !== learningScope) learningDraftRetry.current = null;
@@ -1636,10 +1642,14 @@ index 0000000..7bcdcf7
 +      <OrbitTabs value={visibleTab} select={chooseOrbitTab} projects={sendOffs}
 +        action={supported && (
 +          <FactoryLearning key={learningScope} draftScope={learningScope} draftRetry={learningDraftRetry}
-+            request={(action) => factoryChatRequest(chatId, action)}
++            persistRetryId={!!learningViewer && !!learningServer}
++            request={(action) => {
++              if (!learningScopeCurrent()) throw new Error("The Factory server or viewer changed. Open Learning again.");
++              return factoryChatRequest(chatId, action);
++            }}
 +            prefillPr={!demo && run && githubDraftUrl(run) ? run.pr?.number : undefined}
 +            onDraft={(next, id) => {
-+              if (activeRoute.current.chatId !== chatId) return;
++              if (activeRoute.current.chatId !== chatId || !learningScopeCurrent()) return;
 +              queryClient.setQueryData(queryKey, next);
 +              setEditing(null);
 +              inspectDraft(id);
@@ -16076,10 +16086,11 @@ index f15a6c0..29cc31a 100644
      assert deployment.for_provider("factorycodex") is configs[0]
 diff --git a/web/src/components/factory/FactoryLearning.test.tsx b/web/src/components/factory/FactoryLearning.test.tsx
 new file mode 100644
-index 0000000..e118e9f
+index 0000000..f4a1d54
 --- /dev/null
 +++ b/web/src/components/factory/FactoryLearning.test.tsx
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,203 @@
++import { webcrypto } from "node:crypto";
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -16089,23 +16100,28 @@ index 0000000..e118e9f
 +import { FactoryLearning, type LearningDraftRetry } from "./FactoryLearning";
 +import type { FactoryChatState, FactoryLearningAction } from "./factoryChatApi";
 +
-+afterEach(cleanup);
++afterEach(() => {
++  cleanup();
++  sessionStorage.clear();
++  vi.unstubAllGlobals();
++});
 +
 +const state = { backend: "live", projects: [] } satisfies FactoryChatState;
 +
-+function openLearning(request: (action: FactoryLearningAction) => Promise<FactoryChatState>, prefillPr?: number) {
++function openLearning(request: (action: FactoryLearningAction) => Promise<FactoryChatState>, prefillPr?: number,
++  draftScope = "fixture", persistRetryId = false) {
 +  const onDraft = vi.fn();
 +  const draftRetry = { current: null as LearningDraftRetry | null };
 +  const user = userEvent.setup();
-+  render(
++  const view = render(
 +    <QueryClientProvider client={new QueryClient()}>
 +      <MemoryRouter>
 +        <FactoryLearning request={request} onDraft={onDraft} prefillPr={prefillPr}
-+          draftScope="fixture" draftRetry={draftRetry} />
++          draftScope={draftScope} draftRetry={draftRetry} persistRetryId={persistRetryId} />
 +      </MemoryRouter>
 +    </QueryClientProvider>,
 +  );
-+  return { user, onDraft };
++  return { user, onDraft, unmount: view.unmount };
 +}
 +
 +it("keeps imported findings inert and saves only the owner’s lesson with a pinned source", async () => {
@@ -16234,12 +16250,55 @@ index 0000000..e118e9f
 +    learning_source: { pr_number: 19, commit: previous, feedback_id: "review:1", feedback_digest: digest, retrospective: true },
 +  });
 +});
++
++it("keeps only a canonical retry ID across reloads and retires it upon confirmation", async () => {
++  vi.stubGlobal("crypto", webcrypto);
++  const originalScope = JSON.stringify(["server", "First Owner", "host", "chat"]);
++  const differentHost = JSON.stringify(["server", "First Owner", "Host", "chat"]);
++  const differentOwner = JSON.stringify(["server", "first owner", "host", "chat"]);
++  const differentChat = JSON.stringify(["server", "First Owner", "host", "Chat"]);
++  const differentServer = JSON.stringify(["Server", "First Owner", "host", "chat"]);
++  const note = "Privately check the fallback path.";
++  const path = "tests/Fallback.ts";
++
++  async function submit(scope: string, confirmed = false) {
++    const request = vi.fn<(action: FactoryLearningAction) => Promise<FactoryChatState>>().mockResolvedValue(confirmed
++      ? { ...state, draft_receipt: { id: "001122334455", revision: 1 } }
++      : state);
++    const { user, unmount } = openLearning(request, undefined, scope, true);
++    await user.click(screen.getByRole("button", { name: "Learning" }));
++    const dialog = within(screen.getByRole("dialog", { name: "Factory Learning" }));
++    expect(dialog.getByRole("textbox", { name: "Your feedback" })).toHaveValue("");
++    await user.type(dialog.getByRole("textbox", { name: "Your feedback" }), note);
++    await user.type(dialog.getByRole("textbox", { name: "Write paths" }), path);
++    await user.click(dialog.getByRole("button", { name: "Stage improvement" }));
++    if (confirmed) await waitFor(() => expect(screen.queryByRole("dialog", { name: "Factory Learning" })).toBeNull());
++    else expect(await dialog.findByRole("alert")).toHaveTextContent("Retry to open the same draft.");
++    const action = request.mock.calls[0]?.[0];
++    expect(action?.action).toBe("stage_learning");
++    unmount();
++    return action?.action === "stage_learning" ? action.request_id : undefined;
++  }
++
++  const first = await submit(originalScope);
++  expect(Object.entries(sessionStorage)).toEqual([
++    [expect.stringMatching(/^omnigent\.factory\.learning\.retry\.[0-9a-f]{64}$/), first],
++  ]);
++  const [originalKey] = Object.keys(sessionStorage);
++  expect(await submit(differentHost)).not.toBe(first);
++  expect(await submit(differentOwner)).not.toBe(first);
++  expect(await submit(differentChat)).not.toBe(first);
++  expect(await submit(differentServer)).not.toBe(first);
++  expect(await submit(originalScope, true)).toBe(first);
++  expect(sessionStorage.getItem(originalKey)).toBeNull();
++  expect(await submit(originalScope)).not.toBe(first);
++});
 diff --git a/web/src/components/factory/FactoryLearning.tsx b/web/src/components/factory/FactoryLearning.tsx
 new file mode 100644
-index 0000000..3d24c0b
+index 0000000..8dddd4d
 --- /dev/null
 +++ b/web/src/components/factory/FactoryLearning.tsx
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,302 @@
 +import { useMutation } from "@tanstack/react-query";
 +import { useId, useState, type RefObject } from "react";
 +
@@ -16272,22 +16331,56 @@ index 0000000..3d24c0b
 +}
 +
 +type StageLearning = Extract<FactoryLearningAction, { action: "stage_learning" }>;
++type LearningDraftBody = Omit<StageLearning, "action" | "request_id">;
++interface StoredDraftId {
++  key: string;
++  id: string;
++}
++
++async function reserveDraftId(scope: string, body: LearningDraftBody, id: string): Promise<StoredDraftId | undefined> {
++  const source = body.learning_source;
++  const payload = JSON.stringify([scope, body.learning_note, body.write_paths,
++    source ? [source.pr_number, source.commit, source.feedback_id, source.feedback_digest, source.retrospective ?? false] : null]);
++  try {
++    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
++    const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
++    // A tab keeps the ID for an exact payload. No feedback, paths, or account identifiers are stored.
++    const key = "omnigent.factory.learning.retry." + hex;
++    const existing = sessionStorage.getItem(key);
++    if (existing && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(existing)) return { key, id: existing };
++    sessionStorage.setItem(key, id);
++    return { key, id };
++  } catch {
++    // Storage or Web Crypto may be disabled. The open frame still has its retry ID.
++    return undefined;
++  }
++}
++
++function retireDraftId(token: StoredDraftId | undefined) {
++  try {
++    if (token && sessionStorage.getItem(token.key) === token.id) sessionStorage.removeItem(token.key);
++  } catch {
++    // A storage preference must not hide a confirmed draft.
++  }
++}
 +
 +export interface LearningDraftRetry {
 +  scope: string;
-+  body: Omit<StageLearning, "action" | "request_id">;
++  body: LearningDraftBody;
 +  id: string;
 +  evidence?: LearningFeedback;
 +  includeEarlier: boolean;
 +  response?: Promise<FactoryChatState | null>;
++  storedId?: StoredDraftId;
 +}
 +
-+export function FactoryLearning({ request, onDraft, prefillPr, draftScope, draftRetry }: {
++export function FactoryLearning({ request, onDraft, prefillPr, draftScope, draftRetry, persistRetryId }: {
 +  request: (action: FactoryLearningAction) => Promise<FactoryChatState | null>;
 +  onDraft: (state: FactoryChatState, id: string) => void;
 +  prefillPr?: number;
 +  draftScope: string;
 +  draftRetry: RefObject<LearningDraftRetry | null>;
++  persistRetryId?: boolean;
 +}) {
 +  const id = useId();
 +  const pending = draftRetry.current?.scope === draftScope ? draftRetry.current : null;
@@ -16300,13 +16393,23 @@ index 0000000..3d24c0b
 +  const [paths, setPaths] = useState(() => pending?.body.write_paths.join("\n") ?? "");
 +  const [name, setName] = useState("");
 +  const [lesson, setLesson] = useState<FactoryChatState["lesson_receipt"]>();
++
++  async function submitDraft(action: StageLearning, retry: LearningDraftRetry) {
++    if (persistRetryId) {
++      retry.storedId = await reserveDraftId(retry.scope, retry.body, retry.id);
++      if (retry.storedId) retry.id = retry.storedId.id;
++    }
++    return request({ ...action, request_id: retry.id });
++  }
++
 +  const mutation = useMutation({
 +    mutationFn: async (action: FactoryLearningAction) => {
 +      const draft = draftRetry.current;
 +      const retry = action.action === "stage_learning" && draft?.scope === draftScope && draft.id === action.request_id
 +        ? draft : null;
-+      if (retry) retry.response ??= request(action).finally(() => { retry.response = undefined; });
-+      const next = await (retry ? retry.response : request(action));
++      const next = await (action.action === "stage_learning" && retry
++        ? retry.response ??= submitDraft(action, retry).finally(() => { retry.response = undefined; })
++        : request(action));
 +      if (!next) throw new Error("Factory Learning is unavailable in this chat.");
 +      switch (action.action) {
 +        case "collect_learning":
@@ -16315,6 +16418,7 @@ index 0000000..3d24c0b
 +          break;
 +        case "stage_learning":
 +          if (!next.draft_receipt) throw new Error("Factory did not return a draft receipt. Retry to open the same draft.");
++          retireDraftId(retry?.storedId);
 +          if (retry && draftRetry.current === retry) draftRetry.current = null;
 +          setOpen(false);
 +          onDraft(next, next.draft_receipt.id);

@@ -50,11 +50,12 @@ class AccountPause(RuntimeError):
 
     def __init__(self, reason, snapshot):
         messages = {
-            "quota": "Subscription quota is low. Switch accounts or wait for reset.",
+            "quota": "The Codex usage limit is blocking this account.",
             "quota_unknown": "Wait for the provider to confirm included usage is available, or switch accounts.",
             "authorization": "Connect the approved ChatGPT account before running this workflow.",
             "account_busy": "The approved Codex account is in use. Wait or switch to another connected account.",
             "paid_cap": "This billed route requires explicit approval and an enforced spend cap.",
+            "neon_gateway": "The managed Neon gateway is unavailable.",
         }
         super().__init__(messages[reason])
         self.reason = reason
@@ -197,7 +198,7 @@ class AccountRoutes:
         if not isinstance(config, dict):
             raise ValueError("Accounts must be configured as an object")
         self.routes = {}
-        self.low_percent = config.get("pause_at_used_percent", 90)
+        self.low_percent = config.get("pause_at_used_percent", 98)
         if type(self.low_percent) is not int or not 50 <= self.low_percent <= 100:
             raise ValueError("Subscription pause threshold must be between 50 and 100 percent")
         self.default = config.get("default", "codex")
@@ -440,6 +441,8 @@ class AccountRoutes:
     @staticmethod
     def receipt_binding(route):
         data = asdict(route)
+        if route.broker and not route.broker.allow_prepaid_credits:
+            data["broker"].pop("allow_prepaid_credits")
         if route.provider == "codex":
             data.pop("provider")
         return data
@@ -533,8 +536,9 @@ class AccountRoutes:
         if route.provider == "neon":
             budget_scope = f"{project_id}:{revision}"
             snapshot = self.snapshot(route)
-            if (not self.neon_budget or not self.neon_budget.ready()
-                    or not self.neon_budget.affords(budget_scope, choice["model"], receipt["neon_cap_cents"])):
+            if not self.neon_budget or not self.neon_budget.ready():
+                raise AccountPause("neon_gateway", snapshot)
+            if not self.neon_budget.affords(budget_scope, choice["model"], receipt["neon_cap_cents"]):
                 raise AccountPause("paid_cap", snapshot)
             return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, receipt["neon_cap_cents"])
         account = self.bind(route.id, run_id=run_id, require_recovered=True)
@@ -627,12 +631,23 @@ class AccountRoutes:
                     "resets_at": reset if type(reset) is int and 0 < reset <= 2**53 - 1 else None,
                     "window_minutes": minutes if type(minutes) is int and 0 < minutes <= 2**53 - 1 else None})
         result["ordinary_usage_allowed"] = allowed if type(allowed) is bool else None
+        balance = report.get("credit_balance")
+        if isinstance(balance, str) and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,8})?", balance):
+            result["credit_balance"] = balance
+        fresh = result["observed_at"] is not None and self.now() - result["observed_at"] <= 60
+        credits_allowed = bool(
+            route.broker.allow_prepaid_credits and report.get("credit_usage_allowed") is True
+            and report.get("limit_status") == "reported" and fresh
+            and "credit_balance" in result and float(balance) > 0
+        )
         low = [item for item in result["limits"] if item["used_percent"] >= self.low_percent]
-        if allowed is False or low or report.get("limit_status") == "low":
+        if credits_allowed:
+            result.update(limit_status="reported", credit_usage_allowed=True)
+        elif allowed is False or low or report.get("limit_status") == "low":
             result["limit_status"] = "low"
         elif (allowed is True and result["limits"] and isinstance(values, list)
               and len(result["limits"]) == len(values) and report.get("limit_status") == "reported"
-              and result["observed_at"] is not None and self.now() - result["observed_at"] <= 60):
+              and fresh):
             result["limit_status"] = "reported"
         result["resets_at"] = max((window["resets_at"] for window in low if window["resets_at"]), default=None)
         return result
@@ -642,7 +657,11 @@ class AccountRoutes:
         if route.broker:
             return self.broker_snapshot(route, result)
         if route.kind != "subscription":
-            result["status"] = "approval_required"
+            if route.provider == "neon":
+                result.update(status="connected" if self.neon_budget and self.neon_budget.ready() else "unavailable",
+                              limit_status="not_applicable")
+            else:
+                result["status"] = "approval_required"
             return result
         try:
             account, report = self.probe(route.socket)
@@ -770,7 +789,8 @@ class AccountRoutes:
                 raise AccountPause("quota", snapshot)
             if route.broker and snapshot["limit_status"] != "reported":
                 raise AccountPause("quota_unknown", snapshot)
-            if require_recovered and snapshot["ordinary_usage_allowed"] is not True:
+            if (require_recovered and snapshot["ordinary_usage_allowed"] is not True
+                    and snapshot.get("credit_usage_allowed") is not True):
                 raise AccountPause("quota_unknown", snapshot)
         return route, snapshot
 

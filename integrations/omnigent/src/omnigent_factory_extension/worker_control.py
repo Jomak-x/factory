@@ -23,8 +23,11 @@ ACCOUNT_IDENTIFIER = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
 
 
 def validate_split_subscription(subscription):
-    if not isinstance(subscription, dict) or set(subscription) not in (SUBSCRIPTION_KEYS, SUBSCRIPTION_KEYS | {"model"}):
+    if (not isinstance(subscription, dict) or not SUBSCRIPTION_KEYS <= subscription.keys()
+            or subscription.keys() - SUBSCRIPTION_KEYS - {"model", "allow_prepaid_credits"}):
         raise ValueError("A Codex subscription job requires its approved identity and usage threshold")
+    if "allow_prepaid_credits" in subscription and subscription["allow_prepaid_credits"] is not True:
+        raise ValueError("Prepaid credit use requires explicit approval")
     if "model" in subscription and (not isinstance(subscription["model"], str)
                                     or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", subscription["model"])):
         raise ValueError("Specify the approved Codex model ID")

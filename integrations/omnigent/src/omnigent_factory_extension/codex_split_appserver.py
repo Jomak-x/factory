@@ -93,12 +93,15 @@ class CodexAccountExpectation:
     user_id: str
     pause_at_used_percent: int
     model: str | None = None
+    allow_prepaid_credits: bool = False
 
     def __post_init__(self):
         if not _identifier(self.workspace_id) or not _identifier(self.user_id):
             raise ValueError("Specify the approved ChatGPT workspace and user IDs")
         if type(self.pause_at_used_percent) is not int or not 1 <= self.pause_at_used_percent <= 100:
             raise ValueError("Specify a Codex usage threshold between 1 and 100 percent")
+        if type(self.allow_prepaid_credits) is not bool:
+            raise ValueError("Specify whether prepaid Codex credit use is approved")
 
 
 @dataclass(frozen=True)
@@ -173,17 +176,46 @@ def _reached_rate_limit(bucket):
     ) or bucket.get("spendControlReached") is True
 
 
-def _pause_on_rolling_limit(params, expectation):
+def _credit_balance(bucket):
+    credits = bucket.get("credits") if bucket else None
+    if not isinstance(credits, dict) or credits.get("unlimited") is not False:
+        return None
+    value = credits.get("balance")
+    if (type(credits.get("hasCredits")) is not bool or not isinstance(value, str)
+            or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,8})?", value)):
+        return None
+    return value
+
+
+def _has_prepaid_credits(bucket):
+    balance = _credit_balance(bucket)
+    return balance is not None and bucket["credits"]["hasCredits"] and float(balance) > 0
+
+
+def _hard_limit(bucket):
+    reached = bucket.get("rateLimitReachedType")
+    return bucket.get("spendControlReached") is True or (
+        _reached_rate_limit(bucket) and reached != "rate_limit_reached"
+    )
+
+
+def _pause_on_rolling_limit(params, expectation, prepaid_confirmed):
     # This event belongs to the token stream of the job's dedicated thread.
     # It carries neither account identity nor proof that ordinary usage recovered.
     bucket = params.get("rateLimits") if isinstance(params, dict) else None
-    if not isinstance(bucket, dict):
-        return
-    if _reached_rate_limit(bucket) or any(
+    if not isinstance(bucket, dict) or bucket.get("limitId") not in (None, "codex"):
+        return prepaid_confirmed
+    if _hard_limit(bucket):
+        raise CodexAccountPreflightFailed("quota")
+    if bucket.get("credits") is not None:
+        prepaid_confirmed = expectation.allow_prepaid_credits and _has_prepaid_credits(bucket)
+    reached = _reached_rate_limit(bucket) or any(
         type(used) is int and used >= expectation.pause_at_used_percent
         for used in _reported_window_usage(bucket)
-    ):
+    )
+    if reached and not prepaid_confirmed:
         raise CodexAccountPreflightFailed("quota")
+    return prepaid_confirmed
 
 
 def _codex_limit_bucket(report):
@@ -201,24 +233,29 @@ def _check_included_usage(report, expectation):
     if account_id != expectation.workspace_id:
         raise CodexAccountPreflightFailed("authorization")
     ordinary = report.get("ordinaryUsageAllowed")
-    if ordinary is False:
-        raise CodexAccountPreflightFailed("quota")
-
     bucket = _codex_limit_bucket(report)
     if bucket is None:
+        if ordinary is False:
+            raise CodexAccountPreflightFailed("quota")
         raise CodexAccountPreflightFailed("quota_unknown")
     reached = bucket.get("rateLimitReachedType")
     spend_control = bucket.get("spendControlReached")
-    if _reached_rate_limit(bucket):
+    if _hard_limit(bucket):
         raise CodexAccountPreflightFailed("quota")
-    if reached is not None or (spend_control is not None and spend_control is not False):
+    if reached not in (None, "rate_limit_reached") or (spend_control is not None and spend_control is not False):
         raise CodexAccountPreflightFailed("quota_unknown")
 
     used = _reported_window_usage(bucket)
+    prepaid = expectation.allow_prepaid_credits and _has_prepaid_credits(bucket)
+    if ordinary is False or reached == "rate_limit_reached":
+        if prepaid:
+            return True
+        raise CodexAccountPreflightFailed("quota")
     if ordinary is not True or not used or any(type(value) is not int or value < 0 for value in used):
         raise CodexAccountPreflightFailed("quota_unknown")
-    if max(used) >= expectation.pause_at_used_percent:
+    if max(used) >= expectation.pause_at_used_percent and not prepaid:
         raise CodexAccountPreflightFailed("quota")
+    return prepaid
 
 
 def _chatgpt_account_ids(account):
@@ -312,6 +349,7 @@ class CodexSplitAppServer:
         self.cancelled = cancelled
         self.timeout = timeout
         self._account_expectation = account_expectation
+        self._prepaid_confirmed = False
         self._input = process.stdin.fileno()
         self._output = process.stdout.fileno()
         self._response = bytearray()
@@ -409,7 +447,9 @@ class CodexSplitAppServer:
             self._thread_id is not None and self._account_expectation is not None
             and message.get("method") == ROLLING_RATE_LIMIT
         ):
-            _pause_on_rolling_limit(message.get("params"), self._account_expectation)
+            self._prepaid_confirmed = _pause_on_rolling_limit(
+                message.get("params"), self._account_expectation, self._prepaid_confirmed,
+            )
         return message
 
     def _write(self, message, deadline):
@@ -508,7 +548,7 @@ class CodexSplitAppServer:
             report = self._read_account_limits(deadline)
         except (CodexProtocolError, TimeoutError):
             raise CodexAccountPreflightFailed("quota_unknown") from None
-        _check_included_usage(report, expectation)
+        self._prepaid_confirmed = _check_included_usage(report, expectation)
 
     def probe_account(self):
         """Observe the pinned account and included quota without creating a thread."""
@@ -534,17 +574,25 @@ class CodexSplitAppServer:
                 return account_probe_status(status, plan=plan, observed_at=observed_at)
             if account_id != expectation.workspace_id:
                 return account_probe_status("unexpected_account", observed_at=observed_at)
+            prepaid = False
             try:
-                _check_included_usage(report, expectation)
+                prepaid = _check_included_usage(report, expectation)
             except CodexAccountPreflightFailed as error:
                 limit_status = "low" if error.code == "quota" else "unknown"
             else:
                 limit_status = "reported"
             ordinary = report.get("ordinaryUsageAllowed")
-            return account_probe_status(
-                status, plan=plan, limit_status=limit_status, limits=_public_limits(_codex_limit_bucket(report)),
+            bucket = _codex_limit_bucket(report)
+            snapshot = account_probe_status(
+                status, plan=plan, limit_status=limit_status, limits=_public_limits(bucket),
                 ordinary_usage_allowed=ordinary if type(ordinary) is bool else None, observed_at=observed_at,
             )
+            balance = _credit_balance(bucket)
+            if balance is not None:
+                snapshot["credit_balance"] = balance
+            if prepaid:
+                snapshot["credit_usage_allowed"] = True
+            return snapshot
 
     def identify_account(self):
         """Return only stable IDs for an explicit owner setup invocation."""

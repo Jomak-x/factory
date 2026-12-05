@@ -45,14 +45,14 @@ def account_report(used=32, allowed=True, kind="chatgpt"):
 class AccountPolicyTests(unittest.TestCase):
     def test_codex_first_usage_is_private_and_other_routes_never_selected_automatically(self):
         def probe(socket):
-            return account_report(95 if socket == PRIMARY else 32)
+            return account_report(98 if socket == PRIMARY else 32)
 
         routes = AccountRoutes(configuration(), probe=probe)
         status = routes.catalog()
         self.assertEqual(status["selected_route"], "codex")
         self.assertEqual(status["neon"], {"status": "unknown", "reported_credits": None})
         primary = status["accounts"][0]
-        self.assertEqual(primary["limits"][0]["used_percent"], 95)
+        self.assertEqual(primary["limits"][0]["used_percent"], 98)
         self.assertEqual(primary["resets_at"], 2500000000)
         self.assertNotIn("email", primary)
         with self.assertRaises(AccountPause) as paused:
@@ -147,7 +147,7 @@ class AccountPolicyTests(unittest.TestCase):
                 routes.select()
             self.assertEqual(busy.exception.reason, "account_busy")
             self.assertEqual(busy.exception.snapshot["observed_at"], now)
-        self.assertEqual(calls, [("codex", 90)])
+        self.assertEqual(calls, [("codex", 98)])
         for changes, reason in (({"ordinary_usage_allowed": None}, "quota_unknown"),
                                 ({"observed_at": now - 120}, "quota_unknown"),
                                 ({"limits": []}, "quota_unknown"),
@@ -159,6 +159,26 @@ class AccountPolicyTests(unittest.TestCase):
                     routes.select()
                 self.assertEqual(blocked.exception.reason, reason)
                 report = original
+
+    def test_prepaid_credit_admission_is_opt_in_and_rechecks_staleness(self):
+        config = self.broker_configuration("/private/codex")
+        now = 2_000_000_000
+        report = {
+            "status": "connected", "observed_at": now, "limit_status": "reported",
+            "ordinary_usage_allowed": False, "limits": [{"name": "primary", "used_percent": 100}],
+            "credit_usage_allowed": True, "credit_balance": "2500.00",
+        }
+        with self.assertRaises(AccountPause):
+            AccountRoutes(config, broker_probe=lambda *_: report, now=lambda: now).select()
+        config["routes"][0]["codex_broker"]["allow_prepaid_credits"] = True
+        routes = AccountRoutes(config, broker_probe=lambda *_: report, now=lambda: now)
+        snapshot = routes.select(require_recovered=True)[1]
+        self.assertEqual(snapshot["credit_balance"], "2500.00")
+        self.assertIs(snapshot["ordinary_usage_allowed"], False)
+        self.assertIs(snapshot["credit_usage_allowed"], True)
+        report["observed_at"] -= 61
+        with self.assertRaises(AccountPause):
+            routes.select(require_recovered=True)
 
     def test_account_probe_mounts_only_the_registered_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -254,7 +274,7 @@ class AccountPolicyTests(unittest.TestCase):
             release.set()
             routes.close()
         self.assertEqual(routes.catalog()["accounts"][0]["status"], "connected")
-        self.assertEqual(calls, [("codex", 90)])
+        self.assertEqual(calls, [("codex", 98)])
 
     def test_distinct_broker_accounts_can_share_the_registered_split_profile(self):
         config = self.broker_configuration("/private/primary")
@@ -335,9 +355,9 @@ class CheckpointTests(unittest.TestCase):
 
             engine = Controller(directory, Live())
             engine.accounts = AccountRoutes(configuration(), probe=lambda socket: account_report(
-                95 if socket == PRIMARY else 32,
+                98 if socket == PRIMARY else 32,
             ))
-            with self.assertRaisesRegex(Conflict, "quota is low"):
+            with self.assertRaisesRegex(Conflict, "usage limit"):
                 engine.resume_account(run_id)
             self.assertEqual(engine.resume_account(run_id, "codex-backup"),
                              {"id": run_id, "route_id": "codex-backup"})

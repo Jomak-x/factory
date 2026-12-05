@@ -1291,10 +1291,10 @@ class Controller:
             message = str(error)
             if pinned:
                 message = {
-                    "quota": "Wait for included quota on the approved subscription to reset.",
-                    "quota_unknown": "Wait for the approved subscription to confirm included quota.",
+                    "quota": "The approved Codex account reached its usage limit.",
+                    "quota_unknown": "The approved Codex account needs a fresh quota reading.",
                     "account_busy": "Wait for the approved subscription to finish its current job.",
-                    "paid_cap": "The approved Neon route is unavailable within its spend cap.",
+                    "paid_cap": "The remaining Neon spend cap cannot cover the next model request.",
                 }.get(error.reason, message)
             db.execute("UPDATE runs SET state='needs_you',error=?,retry_after=NULL WHERE id=?",
                        (message, run["id"]))

@@ -318,6 +318,8 @@ class OmnigentRunner:
             raise ValueError("Select a verified broker subscription for the split Codex worker")
         marker = {"workspace_id": account.route.workspace_id, "user_id": account.route.user_id,
                   "pause_at_used_percent": account.policy.low_percent}
+        if account.route.broker.allow_prepaid_credits:
+            marker["allow_prepaid_credits"] = True
         if account.model is not None:
             marker["model"] = account.model
         return marker
@@ -502,7 +504,8 @@ class OmnigentRunner:
                                            role, read_only, capture_interrupted, binding, source_chat, task_title,
                                            lease=lease)
                 except BudgetDenied:
-                    raise AccountPause("paid_cap", account.snapshot) from None
+                    reason = "paid_cap" if budget.ready() else "neon_gateway"
+                    raise AccountPause(reason, account.snapshot) from None
             return self._build(host_id, workspace, instructions, interrupted, on_session, account,
                                role, read_only, capture_interrupted, binding, source_chat, task_title)
 
@@ -539,8 +542,10 @@ class OmnigentRunner:
                     from omnigent_factory_extension.codex_split_pause import read_account_pause
 
                     reason = read_account_pause(job / "account", host_id)
-                if lease and not account.policy.neon_budget.affords(account.budget_scope, account.model,
-                                                                   account.neon_cap_cents):
+                if lease and not account.policy.neon_budget.ready():
+                    pause = AccountPause("neon_gateway", account.snapshot)
+                elif lease and not account.policy.neon_budget.affords(account.budget_scope, account.model,
+                                                                     account.neon_cap_cents):
                     pause = AccountPause("paid_cap", account.snapshot)
                 elif reason:
                     changes = {"authorization": {"status": "unexpected_account"},

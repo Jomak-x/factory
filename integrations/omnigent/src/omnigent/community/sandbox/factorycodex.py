@@ -13,6 +13,7 @@ from omnigent.onboarding.sandboxes.registry import SandboxProviderContribution, 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from omnigent.community.sandbox.factorydocker import FactoryDockerLauncher, ProviderConfig
+from omnigent_factory_extension.codex_continuity import seed_context
 from omnigent_factory_extension.codex_split_broker import prepare_tunnel
 from omnigent_factory_extension.split_executor import prepare_bridge, prepare_claim_directory
 from omnigent_factory_extension.worker_control import SPLIT_PROVIDER as PROVIDER, account_proxy_address
@@ -262,6 +263,10 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
         }
         if state.get("no_delegation"):
             binding["no_delegation"] = state["no_delegation"]
+        if state.get("continuity") is True:
+            binding["continuity"] = True
+            if context := seed_context(job, codex):
+                binding["context"] = context
         if credentials is not None:
             binding.update(subscription=expected, egress_proxy=account.egress_proxy)
         if models is not None:

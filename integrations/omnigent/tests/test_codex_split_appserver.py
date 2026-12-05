@@ -135,10 +135,10 @@ if scenario.startswith("account_model_"):
     result(listing, {"data": [{"model": "fixture-repair", "hidden": scenario == "account_model_hidden"}],
                      "nextCursor": None})
     pin = {"model": "fixture-repair", "modelProvider": "openai"}
-start = read("thread/start")
-assert start["params"] == {
-    **scope, **pin, "sandbox": "read-only", "ephemeral": True, "allowProviderModelFallback": False,
-}
+resuming = scenario.startswith("resume")
+start = read("thread/resume" if resuming else "thread/start")
+resume = {"threadId": thread_id, "excludeTurns": True} if resuming else {"ephemeral": True}
+assert start["params"] == {**scope, **pin, **resume, "sandbox": "read-only", "allowProviderModelFallback": False}
 thread_scope = [environment, {"environmentId": "local", "cwd": "/workspace"}] if scenario == "fallback" else [environment]
 if scenario == "account_model_mismatch":
     pin["model"] = "other"
@@ -147,7 +147,8 @@ if scenario == "account_model_provider":
 result(start, {
     **pin, "cwd": "/workspace", "approvalPolicy": "never",
     "sandbox": {"type": "readOnly", "networkAccess": False},
-    "thread": {"id": thread_id, "cwd": "/workspace", "environments": thread_scope},
+    "thread": {"id": "other-thread" if scenario == "resume_mismatch" else thread_id,
+               "cwd": "/workspace", "environments": thread_scope},
 })
 turns = 0
 while True:
@@ -230,10 +231,15 @@ while True:
         usage(2**53, 100, 50, 10, 1000)
         usage(130, 95, 35, 100, 128, cachedInputTokens=60, reasoningOutputTokens=9)
     elif scenario != "no_usage":
+        if resuming:
+            event("thread/tokenUsage/updated", turnId=turn_id, tokenUsage={"total": {
+                "inputTokens": 30, "outputTokens": 10, "totalTokens": 40,
+            }})
+        observed_turns = turns + int(resuming)
         event("thread/tokenUsage/updated", turnId=turn_id, tokenUsage={"total": {
-            "inputTokens": turns * 30,
-            "outputTokens": turns * 10,
-            "totalTokens": turns * 40,
+            "inputTokens": observed_turns * 30,
+            "outputTokens": observed_turns * 10,
+            "totalTokens": observed_turns * 40,
             "hidden": "fixture-private-marker",
         }})
     if scenario == "child_usage":
@@ -283,6 +289,19 @@ class CodexSplitAppServerTests(unittest.TestCase):
         self.assertIsNotNone(process.poll())
         self.assertTrue(process.stdin.closed)
         self.assertTrue(process.stdout.closed)
+
+    def test_resumed_thread_rechecks_scope_and_only_reports_new_tokens(self):
+        context = {"thread": "factory-thread", "usage": {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40}}
+        process = self.start_process("resume")
+        with CodexSplitAppServer(process, "fixture-worker", timeout=5) as client:
+            self.assertEqual(client.start(persistent=True, context=context), "factory-thread")
+            usage = client.turn("prompt 1").usage
+            self.assertEqual(usage, context["usage"])
+            self.assertEqual(client.usage_baseline["total_tokens"], 80)
+        process = self.start_process("resume_mismatch")
+        with CodexSplitAppServer(process, "fixture-worker", timeout=5) as client:
+            with self.assertRaisesRegex(CodexProtocolError, "unexpected thread configuration"):
+                client.start(persistent=True, context=context)
 
     def test_pins_environment_and_returns_final_text_sanitized_events_and_current_usage(self):
         process = self.start_process("ok")

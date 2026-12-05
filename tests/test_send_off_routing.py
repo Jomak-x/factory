@@ -527,6 +527,22 @@ class RoutingTests(unittest.TestCase):
         self.assert_state(run_id, "needs_you")
         self.assertEqual(self.engine.detail(run_id)["run"]["repair_attempt"], 0)
 
+    def test_managed_review_handoff_pins_builder_and_reviewer_after_restart(self):
+        run_id = self.send()
+        with patch.object(Controller, "keeps_worker_context", return_value=True):
+            for _ in range(4):
+                self.assertTrue(self.engine.step())
+            self.assert_state(run_id, "build")
+            self.engine = Controller(self.root)
+            self.configure()
+            for _ in range(3):
+                self.assertTrue(self.engine.step())
+        detail = self.engine.detail(run_id)
+        self.assertEqual([event["data"]["model"] for event in detail["events"] if event["kind"] == "account_route"],
+                         ["fixture-builder", "fixture-reviewer", "fixture-builder", "fixture-reviewer"])
+        self.assertTrue(any("returned the candidate to its approved builder" in event["message"]
+                            for event in detail["events"]))
+
     def test_chat_receipt_keeps_the_worker_model_after_newer_events(self):
         run_id = self.send()
         with self.engine.connect(True) as db:

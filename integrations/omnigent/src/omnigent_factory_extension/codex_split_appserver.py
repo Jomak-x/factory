@@ -690,8 +690,12 @@ class CodexSplitAppServer:
             workspace_id, user_id = identities
             return {"workspace_id": workspace_id, "user_id": user_id}
 
-    def start(self) -> str:
-        """Initialize a fresh ephemeral thread, pinned to the job's environment."""
+    @property
+    def usage_baseline(self):
+        return self._previous_usage
+
+    def start(self, *, persistent=False, context=None) -> str:
+        """Start or resume a thread using this job's pinned execution environment."""
         if self._thread_id is not None:
             raise CodexProtocolError("This Codex attachment already owns a thread")
         with self._operation():
@@ -704,10 +708,14 @@ class CodexSplitAppServer:
             if model:
                 self._verify_model(model, deadline)
                 route = {"model": model, "modelProvider": "openai"}
-            result = self._request("thread/start", {
-                **self._scope(), **route, "sandbox": "read-only", "ephemeral": True,
-                "allowProviderModelFallback": False,
-            }, deadline)
+            params = {**self._scope(), **route, "sandbox": "read-only", "allowProviderModelFallback": False}
+            if context:
+                result = self._request("thread/resume", {
+                    **params, "threadId": context["thread"], "excludeTurns": True,
+                }, deadline)
+                self._previous_usage = context["usage"]
+            else:
+                result = self._request("thread/start", {**params, "ephemeral": not persistent}, deadline)
             if model and (result.get("model") != model or result.get("modelProvider") != "openai"):
                 raise CodexProtocolError("Codex did not confirm the approved model and provider")
             thread = _object(result.get("thread"), "thread")
@@ -716,9 +724,11 @@ class CodexSplitAppServer:
                 or result.get("sandbox") != {"type": "readOnly", "networkAccess": False}
                 or thread.get("cwd") != WORKSPACE or thread.get("environments") != [self._environment()]
                 or not _identifier(thread.get("id"))
+                or (context and thread["id"] != context["thread"])
             ):
                 raise CodexProtocolError("Codex returned an unexpected thread configuration")
             self._thread_id = thread["id"]
+            self.rollout = thread.get("path")
             confirmed_model = result.get("model")
             self._thread_model = confirmed_model if _identifier(confirmed_model) else None
         return self._thread_id
@@ -868,6 +878,8 @@ class CodexSplitAppServer:
             raise CodexProtocolError("Codex did not confirm the turn's execution policy")
         self._remaining(deadline)
         usage = turn_usage()
+        # If no usage was emitted, we cannot safely derive deltas from a later
+        # resumed thread until that app-server exposes a fresh absolute total.
         self._previous_usage = totals
         return CodexTurnResult(
             self._thread_id, turn_id, text if final_text is None else final_text, usage, tuple(tool_events),

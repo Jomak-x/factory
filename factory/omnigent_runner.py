@@ -228,6 +228,31 @@ class OmnigentRunner:
             if not static_token and self.accounts_credential is None:
                 raise ValueError("Bind the dedicated Omnigent account token to the Factory controller")
 
+    @property
+    def continuity_enabled(self):
+        return self.split_codex
+
+    def worker_context_path(self, scope, account):
+        run_id, attempt, base_sha, role = scope
+        if (not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{12}", run_id)
+                or type(attempt) is not int or attempt < 0 or not re.fullmatch(r"[0-9a-f]{40}", base_sha or "")
+                or role not in {"builder", "reviewer", "ci-repair"}):
+            raise ValueError("Invalid approved worker context scope")
+        route = account.route
+        identity = json.dumps([attempt, base_sha, role, route.id, route.agent_id,
+                               route.workspace_id, route.user_id, account.model])
+        return self.spool / "worker-contexts" / run_id / hashlib.sha256(identity.encode()).hexdigest()
+
+    def delete_worker_contexts(self, run_ids):
+        for run_id in run_ids:
+            if not re.fullmatch(r"[0-9a-f]{12}", run_id):
+                raise ValueError("Invalid run context identifier")
+            directory = self.spool / "worker-contexts" / run_id
+            if directory.resolve() != directory:
+                raise ValueError("A Codex context directory cannot contain symlinks")
+            if directory.exists():
+                shutil.rmtree(directory)
+
     def api_token(self, minimum_lifetime=0):
         if self.accounts_credential is not None:
             return self.accounts_credential.token(minimum_lifetime)
@@ -567,10 +592,11 @@ class OmnigentRunner:
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
-              public_research=False, on_activity=None, sendoff_labels=None):
+              public_research=False, on_activity=None, sendoff_labels=None, worker_context=None, on_context_resume=None):
         if interrupted():
             raise Interrupted()
         binding = {}
+        context = None
         if self.uses_split_codex(account):
             from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
 
@@ -579,6 +605,9 @@ class OmnigentRunner:
                 raise ValueError("The approved Codex prompt is too large. Shorten the skill instructions or split the task.")
             binding = {"split_route": account.route.id,
                        "prompt_sha256": hashlib.sha256(encoded).hexdigest()}
+            if worker_context:
+                context = self.worker_context_path(worker_context, account)
+                binding["continuity"] = True
         if role == "helper":
             if not (read_only and binding.get("split_route")):
                 raise ValueError("An approved helper requires a read-only split Codex worker")
@@ -602,13 +631,16 @@ class OmnigentRunner:
             except BudgetDenied:
                 reason = "paid_cap" if budget.ready() else "neon_gateway"
                 raise AccountPause(reason, account.snapshot) from None
-        return self._build(host_id, workspace, instructions, interrupted, on_session, account,
-                           role, read_only, capture_interrupted, binding, source_chat, task_title,
-                           on_activity=on_activity, sendoff_labels=sendoff_labels)
+        result = self._build(host_id, workspace, instructions, interrupted, on_session, account,
+                             role, read_only, capture_interrupted, binding, source_chat, task_title,
+                             on_activity=on_activity, sendoff_labels=sendoff_labels, context=context)
+        if on_context_resume and result.get("context_resumed"):
+            on_context_resume(result["session_url"])
+        return result
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
                role, read_only, capture_interrupted, binding, source_chat, task_title, *,
-               lease=None, on_activity=None, sendoff_labels=None):
+               lease=None, on_activity=None, sendoff_labels=None, context=None):
         from .live import copy_tree, workspace_handoff
 
         if interrupted():
@@ -656,10 +688,28 @@ class OmnigentRunner:
         failure = None
         stopped = False
         seeded = False
+        resuming = False
+
+        def completed(result):
+            if context is not None:
+                from omnigent_factory_extension.codex_continuity import retain_context
+
+                retained = retain_context(job, context)
+                if resuming and not retained:
+                    raise RuntimeError("The broker did not confirm the retained Codex conversation")
+                if resuming:
+                    result["context_resumed"] = True
+            return result
+
         try:
             try:
                 copy_tree(workspace, job / "snapshot")
                 seeded = True
+                if context is not None and context.exists():
+                    from omnigent_factory_extension.codex_continuity import JOB_HISTORY
+
+                    os.link(context, job / JOB_HISTORY, follow_symlinks=False)
+                    resuming = True
                 options = {"account": account, "role": role} if account or role != "builder" else {}
                 if source_chat:
                     options.update(source_chat=source_chat, task_title=task_title)
@@ -723,7 +773,7 @@ class OmnigentRunner:
                     from omnigent_factory_extension.codex_split_pause import read_public_search
 
                     result["public_search_used"] = read_public_search(job / "account", host_id)
-                return result
+                return completed(result)
             sealed = job / "sealed"
             if not sealed.is_dir():
                 if stopped:
@@ -744,7 +794,7 @@ class OmnigentRunner:
                 raise pause
             if failure:
                 raise FencedBuildFailure(str(failure)) from None
-            return result
+            return completed(result)
         finally:
             if self.control.state(job).get("state") == "fenced":
                 shutil.rmtree(job)

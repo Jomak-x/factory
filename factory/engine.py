@@ -1008,6 +1008,8 @@ class Controller:
         if runner is not None and (session_urls or launches):
             try:
                 runner.delete_sendoff_sessions(chat_id, project_id, launches, session_urls)
+                if getattr(runner, "continuity_enabled", False) is True:
+                    runner.delete_worker_contexts(run["id"] for run in runs)
             except (RuntimeError, ValueError) as exc:
                 raise Conflict(str(exc)) from None
         elif session_urls or launches:
@@ -1424,8 +1426,12 @@ class Controller:
         receipt = project["routing"]
         scope = {"project_id": project["id"], "revision": project["approved_revision"], "run_id": run["id"]}
         detail = {"role": role, "round": run["round"]}
+        continuity = self.keeps_worker_context()
+        ci_repair = bool(project["required_ci"] and run["pr"] and run["pr"].get("ci") == "failed"
+                         and run["pr"].get("commit") == run["candidate_sha"])
+        approved_role = "builder" if role == "repair" and continuity and not ci_repair else role
         if not receipt.get("smart"):
-            account = self.accounts.bind_approved_role(receipt, role, **scope)
+            account = self.accounts.bind_approved_role(receipt, approved_role, **scope)
             return account, {**detail, "model": account.model}
         task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
         with self.connect() as db:
@@ -1435,13 +1441,15 @@ class Controller:
             """, (run["id"], run["attempt"]))]
         same_round = [choice for choice in choices if choice.get("round") == run["round"]]
         prior = next((choice for choice in same_round if choice.get("role") == role), None)
+        if not prior and continuity and approved_role != "repair":
+            prior = next((choice for choice in choices if choice.get("role") == approved_role), None)
         pinned = {"route": prior["route_id"], "model": prior["model"]} if prior else None
         builder = next((choice for choice in same_round if choice.get("role") in {"builder", "repair"}), {})
         repair_exclude = next((choice["model"] for choice in choices if choice.get("role") == "builder"), None)
         account, workload = self.accounts.bind_smart_role(
-            receipt, role, task, pinned=pinned, builder_route=builder.get("route_id") if role == "reviewer" else None,
+            receipt, approved_role, task, pinned=pinned, builder_route=builder.get("route_id") if role == "reviewer" else None,
             builder_model=builder.get("model") if role == "reviewer" else None,
-            repair_exclude=repair_exclude if role == "repair" else None, **scope,
+            repair_exclude=repair_exclude if approved_role == "repair" else None, **scope,
         )
         return account, {**detail, "model": account.model, "workload": workload,
                          "model_tier": receipt["model_tiers"].get(account.model)}
@@ -2386,6 +2394,22 @@ class Controller:
                                    "factory_sendoff_title": project["title"][:100],
                                    "factory_run_id": run["id"]}}
 
+    def keeps_worker_context(self):
+        return getattr(getattr(self.live, "omnigent", None), "continuity_enabled", False) is True
+
+    def worker_continuity(self, run, account, role, *, ci_repair=False):
+        if not account or not self.keeps_worker_context():
+            return {}
+        context_role = "ci-repair" if ci_repair else "reviewer" if role == "reviewer" else "builder"
+
+        def on_resume(url):
+            self.record_worker_session(run, "worker_context_resumed", "Continued the previous Codex conversation",
+                                       url=url, role=role, stage=run["state"], context_resumed=True,
+                                       round=run["round"], attempt=run["attempt"], model=account.model)
+
+        return {"worker_context": (run["id"], run["attempt"], run["base_sha"], context_role),
+                "on_context_resume": on_resume}
+
     def run_helper(self, work, run, project, task, request, cancel, stage_project):
         kind = request["helper_kind"]
         choice = project["routing"]["helpers"][kind]
@@ -2758,6 +2782,8 @@ class Controller:
                                 run["id"], worker_url, progress)
                     if managed:
                         options.update(self.worker_chat_placement(run, project))
+                        options.update(self.worker_continuity(run, account, role,
+                                                              ci_repair=ci_repair_reservation is not None))
                     if ci_repair_reservation is not None:
                         ci_repair_dispatch = self.recheck_ci_repair(run, project, admit=ci_repair_reservation)
                         if ci_repair_dispatch is None:
@@ -2998,6 +3024,7 @@ class Controller:
                     options["on_activity"] = lambda progress: self.record_worker_activity(run["id"], worker_url, progress)
                 if account:
                     options.update(self.worker_chat_placement(run, project))
+                    options.update(self.worker_continuity(run, account, "reviewer"))
                 finding = self.live.critique(work, task, prompt, lambda: self.interrupted(run), **options)
                 self.record_model_usage(run, account, finding.pop("usage", None))
                 if delivery and not delivery["missing"]:
@@ -3106,7 +3133,8 @@ class Controller:
                         message = reason
                     else:
                         fields.update(repair_attempt=run["attempt"], repair_round=run["round"] + 1)
-                        message = "Reviewer requested the approved repair model for one round"
+                        message = ("Reviewer returned the candidate to its approved builder" if self.keeps_worker_context()
+                                   else "Reviewer requested the approved repair model for one round")
             else:
                 fields = {"state": "needs_you", "error": finding["finding"]}
                 message += " and the review budget was exhausted"

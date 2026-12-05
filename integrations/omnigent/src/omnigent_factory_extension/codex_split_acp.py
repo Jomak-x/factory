@@ -23,6 +23,7 @@ from .codex_credentials import (
     CODEX_BINARY, CREDENTIALS_DIRECTORY, FILE_STORE_CONFIG, CodexCredentialsBusy,
     CodexCredentialsUnavailable, codex_process_env, codex_turn_lease, validate_egress_proxy,
 )
+from .codex_continuity import record_context, validate_context
 from .codex_split_appserver import (
     CodexAccountExpectation, CodexAccountPreflightFailed, CodexCancelled, CodexProtocolError,
     CodexSplitAppServer, CodexTurnFailed,
@@ -56,6 +57,8 @@ class Binding:
     egress_proxy: str | None
     account: CodexAccountExpectation | None = None
     no_delegation: bool = False
+    continuity: bool = False
+    context: dict | None = None
 
     @classmethod
     def load(cls, directory=CONTROL):
@@ -65,17 +68,21 @@ class Binding:
         data = json.loads(path.read_text())
         if not isinstance(data, dict) or set(data) - {
             "job_id", "prompt_sha256", "timeout_seconds", "egress_proxy", "subscription", "no_delegation",
+            "continuity", "context",
         }:
             raise ValueError("Invalid Codex job binding")
         job_id, digest = data.get("job_id"), data.get("prompt_sha256")
         timeout = data.get("timeout_seconds", 180)
         proxy = data.get("egress_proxy")
         no_delegation = data.get("no_delegation", False)
+        continuity = data.get("continuity", False)
+        context = validate_context(data["context"]) if "context" in data else None
         if (not isinstance(job_id, str) or not re.fullmatch(r"[a-f0-9]{32}", job_id)
                 or (directory / "job-id").read_text() != f"{job_id}\n"
                 or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
                 or type(timeout) is not int or not 10 <= timeout <= 1800
-                or type(no_delegation) is not bool):
+                or type(no_delegation) is not bool or type(continuity) is not bool
+                or (continuity and no_delegation) or (context is not None and not continuity)):
             raise ValueError("Invalid Codex job binding")
         if proxy is not None:
             validate_egress_proxy(proxy)
@@ -86,7 +93,7 @@ class Binding:
             if not proxy:
                 raise ValueError("A Codex subscription job requires approved account routing")
             account = CodexAccountExpectation(**subscription)
-        return cls(job_id, digest, timeout, proxy, account, no_delegation)
+        return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context)
 
     def start_app_server(self, *, credential_lease=None):
         # Codex reads a per-job config from its supported application-home setting.
@@ -197,7 +204,10 @@ class FactoryCodexAgent:
                         process, f"factory-{self.binding.job_id}", cancelled=self.cancelled.is_set,
                         timeout=self.binding.timeout_seconds, account_expectation=self.binding.account,
                     ) as client:
-                        client.start()
+                        if self.binding.continuity:
+                            client.start(persistent=True, context=self.binding.context)
+                        else:
+                            client.start()
                         activity = {"tool_calls": 0, "commands": 0, "patches": 0,
                                     "subagents_started": 0, "subagents_completed": 0}
                         usage_snapshot = {}
@@ -247,6 +257,8 @@ class FactoryCodexAgent:
                             raise CodexProtocolError("The Codex attachment has not stopped") from None
                 if lease is not None:
                     lease.require_auth()
+                if self.binding.continuity:
+                    record_context(CONTROL, result.thread_id, client.rollout, client.usage_baseline)
                 return result
         except CodexCredentialsUnavailable:
             raise CodexAccountPreflightFailed("authorization") from None
@@ -282,7 +294,7 @@ class FactoryCodexAgent:
                 record_account_pause(CONTROL, self.binding.job_id, reason)
             raise RequestError(-32010, "Factory Codex did not complete the turn",
                                {"reason": error.code or "unknown"}) from None
-        except (CodexCancelled, CodexProtocolError, TimeoutError, OSError):
+        except (CodexCancelled, CodexProtocolError, TimeoutError, OSError, ValueError):
             raise RequestError(-32010, "The approved Factory Codex turn did not finish") from None
         if self.binding.account and any(
             event.kind == "webSearch" and event.event == "completed" and event.status in {None, "completed"}

@@ -11,6 +11,7 @@ from unittest.mock import patch
 from evidence_fixture import write_fixture_evidence
 
 from factory import demo
+from factory.capacity import Capacity
 from factory.chat import ChatFactory
 from factory.engine import BUDGET_ERROR, Conflict, Controller
 from factory.gitops import WorkerFenceError, execute, git
@@ -196,6 +197,49 @@ class ParallelVerificationTests(TestCase):
         self.assertEqual(self.row(second)["state"], "queued")
         gate.release.set()
         self.assertTrue(dispatch.result(timeout=3))
+
+    def test_approved_send_off_waits_for_capacity_before_the_time_window_starts(self):
+        self.start(parallel=False)
+        available = 1000
+        self.live.capacity = Capacity({"headroom_mib": 400, "pool_mib": 1000,
+                                       "model_mib": 700, "verifier_mib": 500}, lambda: available)
+        self.live.local_slot = self.live.capacity.slot
+        run_id, = self.send(demo.TASKS[0])
+        before = self.controller.run_record(run_id)
+        self.assertEqual(before["project"]["status"], "queued")
+        self.assertIsNone(before["project"]["approved_at"])
+        self.assertTrue(before["run"]["capacity_wait"])
+        self.assertFalse(self.controller.step())
+
+        available = 2000
+        self.advance(run_id, "draft")
+        self.assertEqual(self.live.built, ["totals"])
+        self.assertFalse(self.row(run_id)["capacity_wait"])
+
+    def test_capacity_drop_queues_the_admitted_stage_and_retries_the_same_attempt(self):
+        self.start(parallel=False)
+        available = 2000
+        self.live.capacity = Capacity({"headroom_mib": 400, "pool_mib": 1000,
+                                       "model_mib": 700, "verifier_mib": 500}, lambda: available)
+        self.live.local_slot = self.live.capacity.slot
+        run_id, = self.send(demo.TASKS[0])
+        before = self.advance(run_id, "build")
+
+        available = 1000
+        self.assertTrue(self.controller.step())
+        waiting = self.row(run_id)
+        self.assertEqual((waiting["state"], waiting["attempt"], waiting["infra_retries"]),
+                         ("build", before["attempt"], 0))
+        self.assertTrue(waiting["capacity_wait"])
+        self.assertEqual(self.live.built, [])
+        self.assertFalse(self.controller.step())
+
+        available = 2000
+        with patch("factory.engine.time.time", return_value=waiting["retry_after"] + 1):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.live.built, ["totals"])
+        self.assertEqual(self.row(run_id)["state"], "verify")
+        self.assertFalse(self.row(run_id)["capacity_wait"])
 
     def test_parallel_startup_switches_old_sqlite_from_wal_without_losing_queued_work(self):
         self.start()

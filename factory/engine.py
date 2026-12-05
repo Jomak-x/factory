@@ -19,6 +19,7 @@ from weakref import WeakValueDictionary
 
 from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
+from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure
 from .policies import effective_policy, limits, policy_settings, saved_policy
@@ -34,6 +35,8 @@ TERMINAL = {"merged", "taken_over", "cancelled"}
 KEY = re.compile(r"[a-z][a-z0-9-]{0,31}")
 BUDGET_ERROR = "Project time budget exhausted"
 QUESTION_ERROR = "The worker is waiting for your answer"
+CAPACITY_ERROR = "Out of compute capacity. Queued until a worker is available."
+CAPACITY_RETRY_SECONDS = 15
 STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
 SEND_OFF_OPTIONS = ("send_off_account", "send_off_account_pool", "send_off_models", "neon_cap_cents")
 GITHUB_SYNC_INTERVAL = 60
@@ -256,6 +259,7 @@ class Controller:
                 ("budget_stage", "TEXT"),
                 ("infra_retries", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_after", "REAL"),
+                ("capacity_wait", "INTEGER NOT NULL DEFAULT 0"),
                 ("worker_fence", "TEXT"),
                 ("repair_round", "INTEGER"),
                 ("repair_attempt", "INTEGER"),
@@ -682,6 +686,9 @@ class Controller:
         definitions = [verifier, checks]
         if selection is not None:
             definitions.append(selection)
+        if remote := getattr(self.live, "remote_verifier", None):
+            if any(check["name"] in remote.check_names for check in checks):
+                definitions.append({"remote_verifier": remote.receipt()})
         signature = hashlib.sha256(json.dumps(
             definitions, sort_keys=True, ensure_ascii=False, separators=(",", ":")
         ).encode()).hexdigest()
@@ -755,6 +762,10 @@ class Controller:
             self.require_check_coverage(profile, [task["key"] for task in project["tasks"]])
         return signature, current["checks_sha256"] if self.live else None, rules
 
+    def model_capacity_ready(self):
+        capacity = getattr(self.live, "capacity", None)
+        return not capacity or capacity.model_ready()
+
     def start_queued_project(self, db, project):
         if project["approved_revision"] != project["revision"]:
             raise Conflict("Review the current plan revision before starting")
@@ -764,6 +775,7 @@ class Controller:
             raise Conflict("The approved checks or skill profile changed. Review a new plan before starting.")
         db.execute("""UPDATE projects SET status='active',approved_at=?,queue_error=NULL WHERE id=?""",
                    (time.time(), project["id"]))
+        db.execute("UPDATE runs SET capacity_wait=0 WHERE project_id=? AND state='queued'", (project["id"],))
 
     def project_action(self, project_id, action, revision=None, minutes=None, *, repeat=False, hold=False,
                        policy_scope=None, only_if_expired=False):
@@ -791,10 +803,16 @@ class Controller:
                     raise Conflict("Choose a run mode before queueing this plan")
                 if not hold:
                     self.check_issue_consumer(db, project)
+                capacity_wait = project["mode"] != "plan" and not hold and not self.model_capacity_ready()
                 if starting_queued:
-                    self.start_queued_project(db, project)
+                    if capacity_wait:
+                        if project["status"] == "queued":
+                            self.show_queued_capacity(db, project_id)
+                    else:
+                        self.start_queued_project(db, project)
                 else:
                     signature, checks, rules = self.validate_project_approval(db, project)
+                    hold = hold or capacity_wait
                     status = "planning" if project["mode"] == "plan" else "queued" if hold else "active"
                     now = time.time()
                     db.execute("""UPDATE projects SET approved_revision=?,approved_at=?,status=?,profile_signature=?,
@@ -805,6 +823,8 @@ class Controller:
                     if status != "planning":
                         for task in project["tasks"]:
                             self.queue(db, project_id, task)
+                        if capacity_wait:
+                            self.show_queued_capacity(db, project_id)
             elif action == "renew":
                 if project["status"] not in {"active", "paused"} or type(minutes) is not int or not 1 <= minutes <= 1440:
                     raise Conflict("Choose a 1–1440 minute window for an active or paused project")
@@ -1544,9 +1564,22 @@ class Controller:
                 return True
         return False
 
+    @staticmethod
+    def show_queued_capacity(db, project_id=None):
+        project_filter = " AND id=?" if project_id is not None else ""
+        ids = () if project_id is None else (project_id,)
+        queued = "SELECT id FROM projects WHERE status='queued'" + project_filter
+        db.execute(f"UPDATE projects SET queue_error=? WHERE queue_error IS NULL AND id IN ({queued})",
+                   (CAPACITY_ERROR, *ids))
+        db.execute(f"""UPDATE runs SET capacity_wait=1 WHERE state='queued' AND capacity_wait=0
+                   AND project_id IN ({queued})""", ids)
+
     def promote_queued(self, side):
         with self.connect(True) as db:
             if self.worker_fenced(db):
+                return False
+            if not self.model_capacity_ready():
+                self.show_queued_capacity(db)
                 return False
             side_chat = self.row(db, "projects", side.project_id)["source_session"] if side else None
             checked_chats = set()
@@ -1602,13 +1635,29 @@ class Controller:
                 return False
             if fields:
                 if fields.get("state", run["state"]) != run["state"]:
-                    fields = {"infra_retries": 0, "retry_after": None, **fields}
+                    fields = {"infra_retries": 0, "retry_after": None, "capacity_wait": 0, **fields}
                 clause = ",".join(f"{key}=?" for key in fields)
                 db.execute(f"UPDATE runs SET {clause} WHERE id=?", (*fields.values(), run["id"]))
             if release_takeover:
                 repository_writes.release(db, run, "takeover")
             self.event(db, run["id"], kind, message, **data)
             return True
+
+    def wait_for_capacity(self, run, project, reason):
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            if self.stage_obsolete(db, run, current, project):
+                return
+            db.execute("UPDATE runs SET capacity_wait=1,retry_after=? WHERE id=?",
+                       (time.time() + CAPACITY_RETRY_SECONDS, run["id"]))
+            if not current["capacity_wait"]:
+                self.event(db, run["id"], "capacity_wait", CAPACITY_ERROR, reason=str(reason)[:500], stage=run["state"])
+
+    def capacity_ready(self, run, project):
+        if run["capacity_wait"]:
+            if not self.update(run, "capacity_ready", "Worker capacity available",
+                               fields={"capacity_wait": 0, "retry_after": None}, stage_project=project):
+                raise Interrupted()
 
     def interrupted(self, run, *, stage_project=None):
         if self.halt.is_set():
@@ -1816,6 +1865,9 @@ class Controller:
                 except AccountPause as exc:
                     outcome = "account_paused"
                     self.pause_account(run, exc, stage_project=stage_project)
+                except CapacityWait as exc:
+                    outcome = "capacity_wait"
+                    self.wait_for_capacity(run, project, exc)
                 except WorkerFenceError as exc:
                     unconfirmed_cleanup = True
                     outcome = "quarantined"
@@ -1948,11 +2000,17 @@ class Controller:
             account = self.account_binding(run)
             if route is not None and (account is None or account.route != route):
                 raise Conflict("The model route no longer matches this project's approved builder")
-            return self.build(run, project, task, account, ci_repair_reservation=reservation_id)
+            slot = getattr(self.live, "local_slot", None)
+            with slot("model") if slot else nullcontext():
+                self.capacity_ready(run, project)
+                return self.build(run, project, task, account, ci_repair_reservation=reservation_id)
         elif stage == "verify":
             self.verify(run, project, task)
         elif stage == "review":
-            self.review(run, project, task, self.account_binding(run))
+            slot = getattr(self.live, "local_slot", None)
+            with slot("model") if slot else nullcontext():
+                self.capacity_ready(run, project)
+                self.review(run, project, task, self.account_binding(run))
         elif stage == "publish":
             with self.publish_guard:
                 if self.interrupted(run):
@@ -2414,15 +2472,22 @@ class Controller:
             checks.append({"name": name, "command": check, "code": code, "output": output})
         return checks
 
-    def verification_for(self, profile):
+    def verification_for(self, profile, worker=None):
         if not self.live:
             return self.demo_checks
         selection = self.profiles.require(profile)["checks"]
-        return self.live.verify if selection is None else partial(self.live.verify, check_names=selection)
+        options = {} if selection is None else {"check_names": selection}
+        if worker is not None:
+            options["worker"] = worker
+        return partial(self.live.verify, **options) if options else self.live.verify
 
     def verify(self, run, project, task):
-        check = self.verification_for(project["profile"])
-        with TemporaryDirectory(dir=self.root) as scratch:
+        slot = getattr(self.live, "verification_slot", None)
+        placement = slot(task, self.profiles.require(project["profile"])["checks"]) if slot else nullcontext()
+        with placement as worker, TemporaryDirectory(dir=self.root) as scratch:
+            check = self.verification_for(project["profile"], worker)
+            if worker != "oracle":
+                self.capacity_ready(run, project)
             path = Path(scratch)
             base, candidate = path / "base", path / "candidate"
             with self.git_guard:

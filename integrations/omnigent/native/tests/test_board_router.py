@@ -53,6 +53,55 @@ class RouterTests(unittest.TestCase):
             "/v1/extensions/factory-board", headers=self.headers, json={"operation": operation, **fields}
         )
 
+    def test_mayhem_start_requires_the_owner_and_the_agreed_chat_revision(self):
+        path = "/v1/extensions/factory-chat/conv_first"
+        chat_headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        tool_headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        draft_path = "/v1/extensions/factory-orbit/conv_first/draft"
+        plan = {"title": "Order milestones", "goal": "Handle totals then tags", "tasks": [
+            {"key": "totals", "title": "Totals", "description": "Handle missing totals"},
+            {"key": "tags", "title": "Tags", "description": "Handle tags", "depends": ["totals"]},
+        ]}
+
+        def action(kind, **fields):
+            return self.client.post(path, headers=chat_headers, json={"action": kind, **fields})
+
+        def stage(**fields):
+            return self.client.post(draft_path, headers=tool_headers, json={"mayhem": True, "plan": plan, **fields})
+
+        self.assertEqual(stage().status_code, 409)
+        self.assertTrue(action("orbit_mode", mode="mayhem").json()["mayhem_enabled"])
+        draft = stage().json()
+        updated = stage(project_id=draft["id"], revision=draft["revision"]).json()
+        start = {"project_id": draft["id"], "revision": updated["revision"]}
+        self.assertEqual(action("start_mayhem", **{**start, "revision": draft["revision"]}).status_code, 409)
+        self.assertEqual(self.client.post(draft_path, headers=tool_headers,
+                                          json={"action": "start_mayhem", **start}).status_code, 422)
+        self.client.cookies.set("actor", "second-user")
+        self.assertEqual(action("start_mayhem", **start).status_code, 403)
+        self.client.cookies.set("actor", OWNER)
+        self.assertEqual(self.client.post(path.replace("conv_first", "d" * 32), headers=chat_headers,
+                                          json={"action": "start_mayhem", **start}).status_code, 404)
+        self.assertEqual(action("send", **start).status_code, 409)
+        self.assertTrue(all(task["run"] is None for task in action("state").json()["projects"][0]["tasks"]))
+        approved = action("start_mayhem", **start)
+        self.assertTrue(approved.is_success, approved.text)
+        self.assertEqual(approved.json()["projects"][0]["approved_revision"], updated["revision"])
+
+        svc = self.factory.state.service
+        for _ in range(20):
+            if not svc.step():
+                break
+        root, child = [task["run"] for task in action("state").json()["projects"][0]["tasks"]]
+        self.assertEqual((root["state"], child["state"]), ("draft", "queued"))
+        svc.run_action(root["id"], "merge")
+        self.assertTrue(svc.step())
+        self.assertEqual(action("state").json()["projects"][0]["tasks"][1]["run"]["state"], "build")
+        exited = action("orbit_mode", mode="control").json()
+        self.assertFalse(exited["mayhem_enabled"])
+        self.assertEqual(exited["projects"][0]["tasks"][1]["run"]["state"], "cancelled")
+        self.assertFalse(svc.step())
+
     def test_authority_and_origin_gates(self):
         self.client.cookies.clear()
         self.assertEqual(self.call("state").status_code, 401)

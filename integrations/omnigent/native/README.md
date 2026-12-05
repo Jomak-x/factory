@@ -18,6 +18,12 @@ Use **Edit plan → Model account** to select a configured included Codex subscr
 
 Omnigent's web extension V1 supports sidebar pages. The chat add-on uses a small pinned React host overlay for the native placement, with Omnigent controls and its existing mobile drawer. Its authenticated bridge checks the configured Factory owner, browser origin and native chat owner grant before accessing chat work. The sidebar uses the existing opaque, network-disabled extension iframe. [Omnigent browser boundary](https://github.com/omnigent-ai/omnigent/blob/b4d8705dd968b128a50344d66ca866643fd9ef5b/docs/extending/browser_extensions.md)
 
+### Run milestones in Mayhem
+
+In an owned Orbit chat, select **Mayhem** above the composer and describe what you want to build. Agree on milestones with the agent, then open **Send offs** to review the saved goal, tasks, repository, and target branch. Select **Start Mayhem** to approve that revision. For a new project, a plan can group the scaffold and CI setup into one milestone and queue the first feature behind it. Material scope changes require another approved plan.
+
+Factory dispatches ready milestones within the existing limits. Dependent milestones wait for their prerequisites to merge into the target branch. Draft publication and merges use the saved Send off policies. Automatic merges require exact-commit verification, passing configured GitHub checks, and strict branch protection. Selecting **Plan** or **Control** cancels pending milestones and revokes automatic repairs and merges. Work already running can complete verification and leave a draft for review under the saved publication policy.
+
 ## Choose a chat mode
 
 The **Chat** menu appears on the new-session composer, including new sessions inside a project. **Chat** is the default. **Orbit** saves `factory_chat_mode=orbit` on the new session. Integrations can read this label to opt into their own workflow. Add additional choices in `web/src/shell/ChatModePicker.tsx` in the host overlay and handle their labels in the corresponding integration.
@@ -115,6 +121,8 @@ python3 integrations/omnigent/native/tests/smoke_chat_factory.py "$OMNI_CHECKOUT
 python3 integrations/omnigent/native/tests/smoke_chat_factory.py "$OMNI_CHECKOUT" \
   --orbit-only --output /tmp/factory-orbit-smoke
 ```
+
+Use `--mayhem-only` to exercise the Orbit selector and approval flow at 390 × 844 and 320 × 844. The fixture saves screenshots of the Plan and Mayhem states in the output directory.
 
 The checks create local fixture credentials and stop their own processes. The chat check exercises plan editing, exact-revision send-off, independent review history, mobile layout, all four plan choices, and board task replies. The Orbit check keeps questions and publishing in **Send offs** and verifies the handback against pending CI, a mismatched commit, a verified draft, and stale evidence. The sidebar check covers history, replay, health, and source-chat navigation. The profile check uses synthetic broker telemetry to verify the saved builder selection and independent approvals in two chats. The legacy `smoke_real_omnigent.py` expects the earlier iframe Board and is intended for builds that mount that interface.
 

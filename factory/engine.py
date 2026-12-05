@@ -2270,7 +2270,8 @@ class Controller:
                 except Interrupted:
                     outcome = "interrupted"
                 except AccountPause as exc:
-                    if self.parallel_workers and exc.reason == "account_busy" and exc.workspace_sha is None:
+                    if (self.parallel_workers and exc.reason == "account_busy"
+                            and exc.workspace_sha is None and exc.ci_repair_dispatch is None):
                         outcome = "account_wait"
                         self.wait_for_capacity(run, project, exc, delay=2,
                                                message="Waiting for the approved Codex account to become available")
@@ -2919,6 +2920,7 @@ class Controller:
                     if cancel():
                         retain_interrupted_work(work)
                         raise Interrupted() from None
+                    error.ci_repair_dispatch = ci_repair_dispatch
                     error.workspace_sha = self.save_checkpoint(work, run, "checkpoint")
                     if managed:
                         self.capture_takeover(work, run, checkpoint=error.workspace_sha)
@@ -3268,9 +3270,11 @@ class Controller:
             else:
                 fields = {"state": "needs_you", "error": finding["finding"]}
                 message += " and the review budget was exhausted"
-        self.update(run, "challenge" if blocked else "review", message, fields=fields,
-                    base_sha=run["base_sha"], candidate_sha=run["candidate_sha"],
-                    round=run["round"], attempt=run["attempt"], **finding)
+        if not self.update(run, "challenge" if blocked else "review", message, fields=fields,
+                           stage_project=project if self.parallel_workers else None,
+                           base_sha=run["base_sha"], candidate_sha=run["candidate_sha"],
+                           round=run["round"], attempt=run["attempt"], **finding):
+            raise Interrupted()
 
     def demo_publish(self, run, branch):
         url = f"{FACTORY_PROJECTS_PATH}&run={run['id']}"

@@ -60,6 +60,7 @@ class AccountPause(RuntimeError):
         self.reason = reason
         self.snapshot = snapshot
         self.workspace_sha = None
+        self.ci_repair_dispatch = None
 
 
 class CodexRpc:

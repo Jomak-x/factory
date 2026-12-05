@@ -550,6 +550,8 @@ class FactoryLive:
         self.parallel_verification = config.get("parallel_verification", self.parallel_builds)
         if type(self.parallel_verification) is not bool:
             raise ValueError("parallel_verification must be a boolean")
+        if "parallel_workers" in config and not self.parallel_builds:
+            raise ValueError("parallel_workers requires parallel_builds to be enabled")
         capacity_limit = max(2, self.capacity.pool // min(self.capacity.costs.values())) if self.capacity else 4
         self.parallel_workers = config.get("parallel_workers", capacity_limit)
         if type(self.parallel_workers) is not int or self.parallel_workers < 2:

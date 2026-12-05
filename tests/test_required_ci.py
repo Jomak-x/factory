@@ -1586,6 +1586,68 @@ class RequiredCILifecycleTests(TestCase):
                          ["test-builder", "test-reviewer", "test-builder", "test-reviewer"])
         self.assertEqual(sum(event["kind"] == "ci_model_repair" for event in events), 1)
 
+    def test_pooled_busy_ci_repair_uses_checkpoint_only_after_dispatch(self):
+        self.configure_independent_subscriptions(pin_roles=True)
+        chat = ChatFactory(self.controller, "conv_pool_ci_busy")
+        project = chat.stage({"title": "Fix orders", "goal": "Preserve totals", "mode": "pr", "max_rounds": 1,
+                              "tasks": demo.TASKS[:1]})
+        chat.action("send", project["id"], project["revision"])
+        self.advance("awaiting_ci")
+        self.fail_ci()
+        self.sync()
+        original = self.run_row()
+        self.assertEqual(original["state"], "build")
+
+        accounts = self.controller.accounts
+        self.live.parallel_builds = self.live.parallel_verification = True
+        self.live.parallel_workers = 3
+        self.controller.telemetry.close()
+        self.controller = Controller(self.controller.root, self.live)
+        self.addCleanup(self.controller.telemetry.close)
+        self.addCleanup(self.controller.close_verification)
+        self.controller.prepare_verification_storage()
+        self.controller.accounts = accounts
+
+        def run_stage():
+            self.assertTrue(self.controller.step())
+            for stage in self.controller.side_stages.copy().values():
+                stage.future.result(timeout=5)
+
+        busy = AccountPause("account_busy", {"id": "codex-backup"})
+        with patch.object(self.controller, "account_binding", side_effect=busy):
+            run_stage()
+        self.assertEqual(self.run_row()["state"], "build")
+        self.assertTrue(self.run_row()["capacity_wait"])
+        self.assertFalse(any(event["kind"] == "ci_repair_dispatched"
+                             for event in self.controller.detail(original["id"])["events"]))
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET retry_after=0 WHERE id=?", (original["id"],))
+
+        busy = AccountPause("account_busy", {"id": "codex-backup"})
+        with patch.object(self.live, "build", side_effect=busy):
+            run_stage()
+        paused = self.run_row()
+        self.assertEqual((paused["state"], paused["attempt"], paused["round"]),
+                         ("needs_you", original["attempt"], original["round"]))
+        events = self.controller.detail(original["id"])["events"]
+        checkpoint, = [event["data"] for event in events if event["kind"] == "account_pause"]
+        self.assertEqual(checkpoint["workspace_sha"], original["candidate_sha"])
+
+        self.controller.resume_account(original["id"])
+        for _ in range(8):
+            if self.run_row()["state"] == "awaiting_ci":
+                break
+            run_stage()
+        repaired = self.run_row()
+        self.assertEqual((repaired["state"], repaired["attempt"], repaired["round"]),
+                         ("awaiting_ci", original["attempt"], original["round"]))
+        self.assertEqual(repaired["pr"]["number"], original["pr"]["number"])
+        self.assertNotEqual(repaired["candidate_sha"], original["candidate_sha"])
+        events = self.controller.detail(original["id"])["events"]
+        dispatches = [event["data"] for event in events if event["kind"] == "ci_repair_dispatched"]
+        self.assertEqual(len(dispatches), 2)
+        self.assertEqual(len({event["reservation_id"] for event in dispatches}), 1)
+
     def test_explicit_quota_resume_and_answer_continue_the_same_dispatched_round(self):
         self.configure_independent_subscriptions(pin_roles=True)
         self.controller.accounts.role_routes["repair"] = {"route": "codex-primary", "model": "test-repair"}

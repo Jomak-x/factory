@@ -273,10 +273,13 @@ class LivePublishTest(TestCase):
             self.assertTrue(live.parallel_builds)
             self.assertTrue(live.parallel_verification)
             self.assertEqual(live.parallel_workers, 8)
-            serial = FactoryLive({**config, "parallel_builds": False, "parallel_workers": 5},
+            serial = FactoryLive({**config, "parallel_builds": False, "parallel_verification": True},
                                  self.root / "serial-mirror")
             self.assertFalse(serial.parallel_builds)
-            self.assertEqual(serial.parallel_workers, 5)
+            self.assertTrue(serial.parallel_verification)
+            with self.assertRaisesRegex(ValueError, "parallel_workers requires parallel_builds"):
+                FactoryLive({**config, "parallel_builds": False, "parallel_verification": True,
+                             "parallel_workers": 5}, self.root / "serial-mirror")
             for limit in (True, 1, 0, "4"):
                 with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "parallel_workers"):
                     FactoryLive({**config, "parallel_workers": limit}, self.root / "parallel-mirror")

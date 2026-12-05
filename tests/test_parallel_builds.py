@@ -239,6 +239,29 @@ class ParallelBuildTests(TestCase):
         self.assertEqual(self.row(paused)["state"], "build")
         self.assertEqual(self.row(paused)["attempt"], 0)
 
+    def test_pool_discards_a_review_verdict_after_the_operator_pauses(self):
+        self.start(reservations=True, workers=3)
+        run_id = self.approve(0, "primary", paths=["orders.py"])
+        entered, released = Event(), Event()
+        self.addCleanup(released.set)
+
+        def late_verdict(*args, **kwargs):
+            entered.set()
+            self.assertTrue(released.wait(5))
+            return {"verdict": "accept", "finding": "Completed just before cancellation"}
+
+        with patch.object(self.live, "critique", side_effect=late_verdict):
+            self.advance_until(entered.is_set)
+            admitted = self.row(run_id)
+            self.controller.project_action(admitted["project_id"], "pause")
+            released.set()
+            self.controller.side_stages[run_id].future.result(timeout=5)
+        self.assertEqual(self.row(run_id)["state"], "review")
+        self.assertFalse(any(event["kind"] == "review" for event in self.controller.detail(run_id)["events"]))
+        self.controller.project_action(admitted["project_id"], "resume")
+        self.advance_until(lambda: self.row(run_id)["state"] == "draft")
+        self.assertEqual(self.row(run_id)["pr"]["commit"], admitted["candidate_sha"])
+
     def started_side(self, *, error=None, paths=None):
         gate = self.live.gates["totals"] = BuilderGate(error)
         first = self.approve(0, "primary", paths=paths)

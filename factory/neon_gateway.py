@@ -125,14 +125,14 @@ async def send_neon_request(upstream, budget, request, lease_key, token, payload
     headers = {"Authorization": "Bearer " + token}
     response = await upstream.send(upstream.build_request("POST", url, headers=headers, json=payload), stream=True)
     started = time.monotonic()
+    deadline = started + RATE_LIMIT_WINDOW
     for backoff in RATE_LIMIT_BACKOFF:
         if response.status_code != 429:
             break
         provider_delay = retry_delay(response.headers.get("Retry-After"))
-        if provider_delay is None:
-            delay, deadline = backoff, started + RATE_LIMIT_WINDOW
-        else:
-            delay, deadline = provider_delay, started + RATE_LIMIT_HEADER_WINDOW
+        delay = backoff if provider_delay is None else provider_delay
+        if provider_delay is not None:
+            deadline = started + RATE_LIMIT_HEADER_WINDOW
         if delay >= deadline - time.monotonic() or not await may_retry_rate_limit(response, provider_delay, deadline):
             break
         if delay >= deadline - time.monotonic():

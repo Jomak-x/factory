@@ -128,12 +128,17 @@ class NeonGatewayTests(unittest.TestCase):
 
     def test_upstream_rate_limit_retries_same_request_on_one_reservation(self):
         responses = iter((
-            httpx.Response(429, headers={"Retry-After": "45"}, text="private provider detail"),
-            httpx.Response(429, headers={"Retry-After": "later"}, text="private provider detail"),
+            httpx.Response(429, headers={"Retry-After": "10"}, text="private provider detail"),
+            httpx.Response(429, text="private provider detail"),
             httpx.Response(200, headers={"Content-Type": "text/event-stream"},
                            content='data: {"usage":{"prompt_tokens":100,"completion_tokens":20}}\n\ndata: [DONE]\n\n'),
         ))
         requests = []
+        elapsed = 0
+
+        async def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
 
         def upstream(request):
             requests.append(request.content)
@@ -142,45 +147,55 @@ class NeonGatewayTests(unittest.TestCase):
             return next(responses)
 
         app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
-        with self.budget.lease("plan:1", "neon/fixture", 1, time.time() + 30) as lease, (
-            patch("factory.neon_gateway.sleep", new_callable=AsyncMock, create=True)
-        ) as sleep:
+        clock = SimpleNamespace(monotonic=lambda: elapsed, time=time.time)
+        with (
+            self.budget.lease("plan:1", "neon/fixture", 1, time.time() + 30) as lease,
+            patch("factory.neon_gateway.time", clock),
+            patch("factory.neon_gateway.sleep", side_effect=advance) as sleep,
+        ):
             response = asyncio.run(post_gateway(app, lease.key))
             self.assertEqual(response.status_code, 200)
             self.assertEqual(len(requests), 3)
             self.assertTrue(all(body == requests[0] for body in requests))
-            self.assertEqual(sleep.await_args_list, [call(45), call(2)])
+            self.assertEqual(sleep.await_args_list, [call(10), call(2)])
             self.assertEqual(self.budget.lease_usage(lease), {
                 "model_requests": 1, "usage_reports": 1, "input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
             })
             self.assertEqual(self.budget.remaining("plan:1", 1), 9380)
 
     def test_exhausted_or_long_retry_is_safe_and_keeps_the_full_reservation(self):
-        for header, expected_calls, delays in (
-            (None, 3, [call(1), call(2)]),
-            ("120", 1, []),
-            (formatdate(time.time() + 120, usegmt=True), 1, []),
+        for headers, delays in (
+            ((None, None, None), [call(1), call(2)]),
+            (("120",), []),
+            ((formatdate(time.time() + 120, usegmt=True),), []),
+            (("59", "2"), [call(59)]),
         ):
-            with self.subTest(header=header):
-                requests = []
+            with self.subTest(headers=headers):
+                elapsed = 0
 
-                def upstream(request):
-                    requests.append(request)
-                    return httpx.Response(429, headers={"Retry-After": header} if header else {},
-                                          text="private provider detail")
+                async def advance(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
 
-                scope = f"plan:{header}"
+                upstream = unittest.mock.Mock(side_effect=[
+                    httpx.Response(429, headers={"Retry-After": header} if header else {},
+                                   text="private provider detail") for header in headers
+                ])
+                scope = f"plan:{headers[0]}"
                 app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
-                with self.budget.lease(scope, "neon/fixture", 1, time.time() + 30) as lease, (
-                    patch("factory.neon_gateway.sleep", new_callable=AsyncMock, create=True)
-                ) as sleep:
+                clock = SimpleNamespace(monotonic=lambda: elapsed, time=time.time)
+                with (
+                    self.budget.lease(scope, "neon/fixture", 1, time.time() + 90) as lease,
+                    patch("factory.neon_gateway.time", clock),
+                    patch("factory.neon_gateway.sleep", side_effect=advance) as sleep,
+                ):
                     response = asyncio.run(post_gateway(app, lease.key))
                     self.assertEqual(response.status_code, 429)
                     self.assertEqual(response.headers.get("X-Should-Retry"), "false")
                     self.assertEqual(response.json(), {
                         "detail": "Neon temporarily rate limited this request. Try again shortly.",
                     })
-                    self.assertEqual(len(requests), expected_calls)
+                    self.assertEqual(upstream.call_count, len(headers))
                     self.assertEqual(sleep.await_args_list, delays)
                     self.assertEqual(self.budget.lease_usage(lease), {"model_requests": 1, "usage_reports": 0})
                     self.assertEqual(self.budget.remaining(scope, 1), 3728)

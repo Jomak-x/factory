@@ -92,6 +92,27 @@ class LearningTests(TestCase):
         catalog = self.service.policy_state()["skills"]
         self.assertFalse(any(skill["name"] == "claim-keyboard" for skill in catalog.values()))
 
+    def test_recovers_committed_learning_retry_before_reading_github_again(self):
+        paths = ["factory/ui/"]
+        receipt = self.chat.stage_learning(self.note, paths, self.request_id, self.source)
+        self.live.review_feedback.reset_mock()
+        self.live.review_feedback.side_effect = TransientFailure("GitHub unavailable")
+        self.live.prepare.reset_mock()
+        reopened = ChatFactory(Controller(self.root, self.live), "conv_learning", "native:orders")
+        self.assertEqual(reopened.stage_learning(self.note, ["factory/ui"], self.request_id, self.source), receipt)
+        for note, scope, source in (
+            ("Different correction", paths, self.source),
+            (self.note, ["tests"], self.source),
+            (self.note, paths, {**self.source, "feedback_digest": "a" * 64}),
+        ):
+            with self.assertRaisesRegex(Conflict, "request ID"):
+                reopened.stage_learning(note, scope, self.request_id, source)
+        reopened.svc.delete_chat_draft(reopened.chat_id, receipt["id"], receipt["revision"])
+        with self.assertRaisesRegex(Conflict, "deleted plan"):
+            reopened.stage_learning(self.note, paths, self.request_id, self.source)
+        self.live.review_feedback.assert_not_called()
+        self.live.prepare.assert_not_called()
+
     def test_rejects_edited_finding_even_on_the_same_commit_and_id(self):
         changed_text = "The reviewer edited this finding after the owner selected it."
         self.feedback["items"][0].update(text=changed_text, digest=sha256(changed_text.encode()).hexdigest())

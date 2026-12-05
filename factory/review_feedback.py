@@ -2,12 +2,17 @@
 
 from hashlib import sha256
 import re
+from time import monotonic
+from urllib.parse import parse_qs
+
+from .gitops import TransientFailure
 
 
 PAGE_SIZE = 30
 MAX_PAGES = 4
 MAX_ITEMS = 40
 MAX_TEXT_BYTES = 64 * 1024
+REVIEW_TIMEOUT = 35  # Leave time for the native chat bridge to return its 45-second response.
 CODERABBIT_ID = 136622811
 REVIEW_STATES = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
 RABBIT_PROMPT = re.compile(r"<!-- ai-agent-prompt:start -->.*?<!-- ai-agent-prompt:end -->", re.DOTALL)
@@ -17,6 +22,25 @@ HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 
 class StaleReviewFeedback(RuntimeError):
     """The selected pull request revision changed before the evidence could be read."""
+
+
+def github_timeout(deadline, maximum=20):
+    if deadline is None:
+        return maximum
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TransientFailure("The GitHub review feedback request exceeded its time budget")
+    return min(maximum, remaining)
+
+
+def last_page(link):
+    match = re.search(r'<([^>]+)>;\s*rel="last"', link)
+    if match:
+        # Use only the page number. Requests always target the configured repository.
+        pages = parse_qs(match[1].partition("?")[2]).get("page", [])
+        if len(pages) == 1 and re.fullmatch(r"[1-9][0-9]{0,8}", pages[0]):
+            return int(pages[0])
+    return None
 
 
 def valid_id(value):
@@ -66,13 +90,20 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
     if expected_commit is not None:
         validate_sha(expected_commit)
     github = live.github
-    token = github.token("status")
+    deadline = monotonic() + REVIEW_TIMEOUT
+    token = github.token("status", deadline=deadline)
     endpoint = f"{github.repo_api}/pulls/{number}"
     url = f"https://github.com/{live.repository}/pull/{number}"
     truncated = False
 
+    def request(path, *, include_link=False):
+        github_timeout(deadline)
+        response = github.request("GET", path, token, deadline=deadline, include_link=include_link)
+        github_timeout(deadline)
+        return response
+
     def observe(*, recheck=False):
-        raw = github.request("GET", endpoint, token)
+        raw = request(endpoint)
         base = object_field(raw, "base")
         repository = object_field(base, "repo")
         name, repo_id = repository.get("full_name"), repository.get("id")
@@ -90,16 +121,34 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
     def list_endpoint(suffix):
         nonlocal truncated
         entries = {}
-        for page in range(1, MAX_PAGES + 1):
-            batch = github.request("GET", f"{endpoint}/{suffix}?per_page={PAGE_SIZE}&page={page}", token)
+        prefix = f"{endpoint}/{suffix}?per_page={PAGE_SIZE}&page="
+        if suffix == "reviews":
+            first, link = request(prefix + "1", include_link=True)
+            total = last_page(link)
+            if total:
+                pages = range(total, max(0, total - MAX_PAGES), -1)
+                truncated |= total > MAX_PAGES
+            else:
+                pages = range(1, MAX_PAGES + 1)
+        else:
+            prefix = f"{endpoint}/{suffix}?sort=created&direction=desc&per_page={PAGE_SIZE}&page="
+            first, total = None, None
+            pages = range(1, MAX_PAGES + 1)
+        for page in pages:
+            batch = first if page == 1 and first is not None else request(prefix + str(page))
             if not isinstance(batch, list) or len(batch) > PAGE_SIZE:
                 raise RuntimeError("GitHub returned an invalid pull request review page")
-            entries.update((entry["id"], entry) for entry in batch
-                           if isinstance(entry, dict) and valid_id(entry.get("id")))
-            if len(batch) < PAGE_SIZE:
+            ordered = reversed(batch) if total is not None else batch
+            for entry in ordered:
+                if isinstance(entry, dict) and valid_id(entry.get("id")):
+                    if total is None:
+                        entries[entry["id"]] = entry
+                    else:
+                        entries.setdefault(entry["id"], entry)
+            if total is None and len(batch) < PAGE_SIZE:
                 break
         else:
-            truncated = True
+            truncated |= total is None
         return entries.values()
 
     pinned = observe()

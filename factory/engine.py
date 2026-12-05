@@ -566,8 +566,22 @@ class Controller:
             prepared["send_off_account_pool"] = sorted(prepared["send_off_account_pool"])
         return prepared
 
+    @staticmethod
+    def chat_request_receipt(db, source_session, request_id, intent):
+        previous = db.execute("""SELECT id,revision,chat_intent_sha FROM projects
+            WHERE source_session=? AND chat_request_id=?""", (source_session, request_id)).fetchone()
+        if previous:
+            if previous["chat_intent_sha"] != intent:
+                raise Conflict("This request ID already belongs to an existing plan. Reload or start a new draft.")
+            return {"id": previous["id"], "revision": previous["revision"],
+                    "url": f"{FACTORY_PROJECTS_PATH}&project={previous['id']}"}
+        if db.execute("""SELECT 1 FROM deleted_draft_requests WHERE source_session=? AND request_id=?""",
+                      (source_session, request_id)).fetchone():
+            raise Conflict("This request belonged to a deleted plan. Start a new draft.")
+        return None
+
     def create(self, payload, source_session=None, *, snapshot=None, parent_id=None, request_id=None,
-               policy_scope=None, staged_policy=None):
+               policy_scope=None, staged_policy=None, request_intent=None):
         project_id = uuid4().hex[:12]
         policy_scope = policy_scope or "plan:" + project_id
         payload, policy = self.prepare_policy_plan(payload, policy_scope)
@@ -575,26 +589,20 @@ class Controller:
             raise ValueError("Save the selected Send off routing in its source chat")
         if staged_policy is not None and policy != staged_policy:
             raise Conflict("The Send off policy changed. Save the plan again.")
-        intent = hashlib.sha256(json.dumps(
-            [parent_id, {key: value for key, value in payload.items()
-                         if key not in {"model_account", "model_accounts", *SEND_OFF_OPTIONS} or value is not None}],
-            sort_keys=True, ensure_ascii=False, separators=(",", ":"),
-        ).encode()).hexdigest() if request_id is not None else None
+        intent = request_intent
+        if request_id is not None and intent is None:
+            intent = hashlib.sha256(json.dumps(
+                [parent_id, {key: value for key, value in payload.items()
+                             if key not in {"model_account", "model_accounts", *SEND_OFF_OPTIONS} or value is not None}],
+                sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+            ).encode()).hexdigest()
         with self.connect(True) as db:
             if payload["mode"] == "mayhem":
                 if not snapshot or not self.mayhem_enabled(db, source_session):
                     raise Conflict("Stage Mayhem milestones in an owned chat with Mayhem selected")
             if request_id is not None:
-                previous = db.execute("""SELECT id,revision,chat_intent_sha FROM projects
-                    WHERE source_session=? AND chat_request_id=?""", (source_session, request_id)).fetchone()
-                if previous:
-                    if previous["chat_intent_sha"] != intent:
-                        raise Conflict("This request ID already belongs to an existing plan. Reload or start a new draft.")
-                    return {"id": previous["id"], "revision": previous["revision"],
-                            "url": f"{FACTORY_PROJECTS_PATH}&project={previous['id']}"}
-                if db.execute("""SELECT 1 FROM deleted_draft_requests WHERE source_session=? AND request_id=?""",
-                              (source_session, request_id)).fetchone():
-                    raise Conflict("This request belonged to a deleted plan. Start a new draft.")
+                if previous := self.chat_request_receipt(db, source_session, request_id, intent):
+                    return previous
             if effective_policy(db, policy_scope) != policy:
                 raise Conflict("The Send off policy changed. Save the plan again.")
             if snapshot is not None and policy:

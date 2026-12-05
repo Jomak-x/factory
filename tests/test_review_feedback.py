@@ -1,8 +1,9 @@
 from hashlib import sha256
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call, patch
 
+from factory.gitops import TransientFailure
 from factory.live import FactoryLive
 from factory.review_feedback import StaleReviewFeedback
 
@@ -50,11 +51,11 @@ class ReviewFeedbackTest(TestCase):
 <details><summary>Review info</summary>Extra metadata</details>"""
         self.live.github.request.side_effect = [
             pull(),
-            [review(10, body="  "), review(11, user=RABBIT, body=rabbit_body),
+            ([review(10, body="  "), review(11, user=RABBIT, body=rabbit_body),
              review(12, state="DISMISSED"), review(13, commit=OLD),
              review(14, user={**RABBIT, "id": 4}), review(15, body="Human review finding"),
              review(16, state="PENDING"), review(17, user={**RABBIT, "type": "User"}),
-             review(18), review(18, state="DISMISSED")],
+             review(18), review(18, state="DISMISSED")], ""),
             [inline(21), inline(22, original=OLD), inline(23, commit=OLD),
              inline(24, review_id=12), inline(25, reply_to=22), inline(26, reply_to=21),
              inline(27, reply_to=999), inline(21), inline(28, review_id=16),
@@ -82,12 +83,15 @@ class ReviewFeedbackTest(TestCase):
             "digest": sha256(b"Inline finding").hexdigest(),
             "url": result["url"] + "#discussion_r21", "path": "factory/example.py",
         })
-        self.live.github.token.assert_called_once_with("status")
+        self.live.github.token.assert_called_once_with("status", deadline=ANY)
+        deadline = self.live.github.token.call_args.kwargs["deadline"]
         self.assertEqual(self.live.github.request.call_args_list, [
-            call("GET", ENDPOINT, "test-read-token"),
-            call("GET", ENDPOINT + "/reviews?per_page=30&page=1", "test-read-token"),
-            call("GET", ENDPOINT + "/comments?per_page=30&page=1", "test-read-token"),
-            call("GET", ENDPOINT, "test-read-token"),
+            call("GET", ENDPOINT, "test-read-token", deadline=deadline, include_link=False),
+            call("GET", ENDPOINT + "/reviews?per_page=30&page=1", "test-read-token",
+                 deadline=deadline, include_link=True),
+            call("GET", ENDPOINT + "/comments?sort=created&direction=desc&per_page=30&page=1", "test-read-token",
+                 deadline=deadline, include_link=False),
+            call("GET", ENDPOINT, "test-read-token", deadline=deadline, include_link=False),
         ])
 
     def test_rejects_bad_scope_and_changes_during_read(self):
@@ -95,9 +99,9 @@ class ReviewFeedbackTest(TestCase):
             (StaleReviewFeedback, [pull(OLD)]),
             (RuntimeError, [pull(repository="other/sample")]),
             (RuntimeError, [pull(repository_id=10)]),
-            (StaleReviewFeedback, [pull(), [], [], pull(OLD)]),
-            (StaleReviewFeedback, [pull(), [], [], pull(branch="release")]),
-            (StaleReviewFeedback, [pull(), [], [], pull(repository_id=10)]),
+            (StaleReviewFeedback, [pull(), ([], ""), [], pull(OLD)]),
+            (StaleReviewFeedback, [pull(), ([], ""), [], pull(branch="release")]),
+            (StaleReviewFeedback, [pull(), ([], ""), [], pull(repository_id=10)]),
         ):
             with self.subTest(error=error, responses=responses):
                 self.live.github.request.reset_mock()
@@ -111,7 +115,7 @@ class ReviewFeedbackTest(TestCase):
         def responses():
             return [
                 pull(),
-                [review(10), review(11, user=RABBIT, commit=OLD), review(12, commit="invalid")],
+                ([review(10), review(11, user=RABBIT, commit=OLD), review(12, commit="invalid")], ""),
                 [inline(21), inline(22, review_id=11, original=OLD),
                  inline(23, review_id=10, original=OLD), inline(24, review_id=11, original=OLD, reply_to=21),
                  inline(25, review_id=10, commit=OLD)],
@@ -144,7 +148,7 @@ class ReviewFeedbackTest(TestCase):
             review(i, body="🧪" * 11_000) for i in range(2, 31)
         ]
         self.live.github.request.side_effect = [
-            pull(), first, [review(31)] * 30, [review(32)] * 30, [review(33)] * 30, [], pull(),
+            pull(), (first, ""), [review(31)] * 30, [review(32)] * 30, [review(33)] * 30, [], pull(),
         ]
         result = self.live.review_feedback(7)
         self.assertTrue(result["truncated"])
@@ -155,3 +159,32 @@ class ReviewFeedbackTest(TestCase):
         full = ("🧪" * 11_000).encode()
         self.assertLess(len(last["text"].encode()), len(full))
         self.assertEqual(last["digest"], sha256(full).hexdigest())
+
+    def test_old_pages_do_not_hide_new_exact_head_findings(self):
+        review_page = "/reviews?per_page=30&page="
+        comments_page = "/comments?sort=created&direction=desc&per_page=30&page=1"
+        older = [review(n, commit=OLD) for n in range(1, 31)]
+        responses = {
+            ENDPOINT: pull(),
+            ENDPOINT + review_page + "1": (older, '<https://example.invalid/reviews?page=8>; rel="last"'),
+            ENDPOINT + review_page + "8": [review(238, user=RABBIT, body="Recent review")],
+            ENDPOINT + review_page + "7": older,
+            ENDPOINT + review_page + "6": older,
+            ENDPOINT + review_page + "5": older,
+            ENDPOINT + comments_page: [inline(239, review_id=238, user=RABBIT)],
+        }
+        self.live.github.request.side_effect = lambda _method, path, _token, **_options: responses[path]
+        result = self.live.review_feedback(7)
+        self.assertTrue(result["truncated"])
+        self.assertEqual([item["id"] for item in result["items"]], ["review:238", "inline:239"])
+        self.assertEqual(self.live.github.request.call_count, 8)
+
+    def test_deadline_starts_before_auth_and_is_checked_between_reads(self):
+        with patch("factory.review_feedback.monotonic", side_effect=[10, 21, 44, 46]):
+            self.live.github.request.return_value = pull()
+            with self.assertRaisesRegex(TransientFailure, "time budget"):
+                self.live.review_feedback(7)
+        self.live.github.token.assert_called_once_with("status", deadline=45)
+        self.live.github.request.assert_called_once_with(
+            "GET", ENDPOINT, "test-read-token", deadline=45, include_link=False,
+        )

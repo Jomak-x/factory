@@ -1,4 +1,6 @@
 """Chat-scoped plan editing and structured run updates."""
+from hashlib import sha256
+import json
 import time
 
 from . import repository_writes
@@ -109,7 +111,7 @@ class ChatFactory:
                 raise KeyError("Run is not in this plan")
         return project
 
-    def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False):
+    def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False, request_intent=None):
         scope = self.policy_scope
         if project_id:
             project = self.project(project_id)
@@ -125,7 +127,8 @@ class ChatFactory:
             return self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot,
                                           policy_scope=scope, staged_policy=policy)
         return self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
-                               request_id=request_id, policy_scope=scope, staged_policy=policy)
+                               request_id=request_id, policy_scope=scope, staged_policy=policy,
+                               request_intent=request_intent)
 
     def collect_learning(self, pr_number, *, retrospective=False):
         return self.read_learning_feedback(pr_number, retrospective=retrospective)
@@ -175,6 +178,12 @@ class ChatFactory:
         paths = repository_writes.approved_paths(paths)
         if not paths or paths == repository_writes.ALL_PATHS:
             raise ValueError("Choose specific files or directories for the workflow improvement")
+        source = {**source, "retrospective": source.get("retrospective", False)} if source else None
+        intent = sha256(json.dumps(["learning", note, paths, source], sort_keys=True).encode()).hexdigest()
+        with self.svc.connect() as db:
+            previous = self.svc.chat_request_receipt(db, self.chat_id, request_id, intent)
+        if previous:
+            return pick(previous, ("id", "revision"))
         reference = self.learning_reference(source)
         description = (
             f"{note}\n\n"
@@ -208,7 +217,7 @@ class ChatFactory:
         }
         if pool := self.svc.accounts.default_account_pool(self.svc.profiles.require(plan["profile"]).get("builder")):
             plan["send_off_account_pool"] = pool
-        receipt = self.stage(plan, request_id=request_id)
+        receipt = self.stage(plan, request_id=request_id, request_intent=intent)
         return pick(receipt, ("id", "revision"))
 
     def save_learning(self, name, note, source=None):

@@ -24,27 +24,16 @@ The **Chat** menu appears on the new-session composer, including new sessions in
 
 ## Prepare an Omnigent instance
 
-Use a disposable Omnigent checkout pinned at `508ff283c2b45c501ea5875af1fdd4b9038afe8d`, Python 3.12, Node 22.13 or newer, and the upstream pnpm version. From the Factory root:
+Use Python 3.12, Node 22, and the uv version listed in [Factory CI](../../../.github/workflows/factory-ci.yml). Run these commands from the Factory root:
 
 ```sh
-OMNI_CHECKOUT=/absolute/path/to/omnigent
-FACTORY_CHECKOUT="$PWD"
-git -C "$OMNI_CHECKOUT" apply --check "$FACTORY_CHECKOUT/integrations/omnigent/native/upstream.patch"
-git -C "$OMNI_CHECKOUT" apply "$FACTORY_CHECKOUT/integrations/omnigent/native/upstream.patch"
-git -C "$OMNI_CHECKOUT" apply --check "$FACTORY_CHECKOUT/integrations/omnigent/native/chat-ui.patch"
-git -C "$OMNI_CHECKOUT" apply "$FACTORY_CHECKOUT/integrations/omnigent/native/chat-ui.patch"
-node integrations/omnigent/native/build.mjs "$OMNI_CHECKOUT"
-
-(
-  cd "$OMNI_CHECKOUT"
-  pnpm install --frozen-lockfile --filter web
-  pnpm --dir web run build
-  OMNIGENT_SKIP_WEB_UI=true uv sync --frozen --no-dev
-)
+OMNI_CHECKOUT="$(mktemp -d)/omnigent"
+bash deploy/release/prepare-host.sh "$OMNI_CHECKOUT"
+OMNIGENT_SKIP_WEB_UI=true uv sync --project "$OMNI_CHECKOUT" --python 3.12 --frozen --no-dev
 uv pip install --python "$OMNI_CHECKOUT/.venv/bin/python" integrations/omnigent/native
 ```
 
-The upstream web assets are built first and served from `$OMNI_CHECKOUT/omnigent/server/static/web-ui`. The environment variable on the Python install skips a duplicate web build. Use the same explicit checkout and `OMNIGENT_WEB_UI_DIST` when starting the service. For chat staging and optional managed runners, install [the Factory integration package](../README.md) too. Its existing sidebar entry focuses on recent sessions. **Factory board** is the project and evidence cockpit.
+The build fetches the [pinned Omnigent revision](../../../deploy/release/omnigent.ref), applies both Factory overlays, and uses the upstream pnpm lockfile. The web assets live at `$OMNI_CHECKOUT/omnigent/server/static/web-ui`. Use that path as `OMNIGENT_WEB_UI_DIST` when starting the service. For chat staging and optional managed runners, install [the Factory integration package](../README.md) too.
 
 Factory board and Policies render from the native Omnigent overlay. The board wheel packages the authenticated API bridge and the extension registration.
 
@@ -116,7 +105,7 @@ python3 integrations/omnigent/native/tests/smoke_chat_factory.py "$OMNI_CHECKOUT
   --orbit-only --output /tmp/factory-orbit-smoke
 ```
 
-The checks create local fixture credentials and stop their own processes. The chat check exercises plan editing, exact-revision send-off, independent review history, mobile layout, all four plan choices, and board task replies. The Orbit check keeps questions and publishing in **Send offs** and verifies the handback against pending CI, a mismatched commit, a verified draft, and stale evidence. The sidebar check covers history, replay, health, and source-chat navigation. The profile check uses synthetic broker telemetry to verify the saved builder selection and independent approvals in two chats. The legacy `smoke_real_omnigent.py` expects the earlier iframe Board and is intended for builds that mount that interface.
+The checks create local fixture credentials and stop their own processes. The chat check exercises plan editing, exact-revision send-off, independent review history, mobile layout, all four plan choices, and board task replies. The Orbit check rejects a stale Send off, approves the edited draft, and verifies the commit shown in **Send offs**. It also checks that pending CI, a mismatched commit, and stale evidence withhold the review handback. The sidebar check covers history, replay, health, and source-chat navigation. The profile check uses synthetic broker telemetry to verify the saved builder selection and independent approvals in two chats. The legacy `smoke_real_omnigent.py` expects the earlier iframe Board and is intended for builds that mount that interface.
 
 To check the packaged PR-review path, install Omnigent with `uv sync --frozen --no-dev --no-editable` after building its web assets. Install both Factory integration wheels in the same environment, then run:
 

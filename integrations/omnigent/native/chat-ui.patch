@@ -5496,10 +5496,10 @@ index 0000000..64fcf68
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..46769ec
+index 0000000..7fcb510
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,449 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5753,18 +5753,29 @@ index 0000000..46769ec
 +  commit: string;
 +  feedback_id: string;
 +  feedback_digest: string;
++  retrospective?: true;
 +}
 +
 +export interface LearningFeedback {
 +  number: number;
 +  commit: string;
 +  url: string;
-+  items: { id: string; digest: string; source: "github" | "coderabbit"; author: string; text: string; url: string; path?: string }[];
++  items: {
++    id: string;
++    digest: string;
++    source: "github" | "coderabbit";
++    author: string;
++    text: string;
++    url: string;
++    path?: string;
++    commit?: string;
++    historical?: boolean;
++  }[];
 +  truncated: boolean;
 +}
 +
 +export type FactoryLearningAction =
-+  | { action: "collect_learning"; pr_number: number }
++  | { action: "collect_learning"; pr_number: number; retrospective?: true }
 +  | { action: "stage_learning"; learning_note: string; write_paths: string[]; request_id: string; learning_source?: LearningSource }
 +  | { action: "save_learning"; learning_note: string; lesson_name: string; learning_source?: LearningSource };
 +
@@ -16019,10 +16030,10 @@ index f15a6c0..29cc31a 100644
      assert deployment.for_provider("factorycodex") is configs[0]
 diff --git a/web/src/components/factory/FactoryLearning.test.tsx b/web/src/components/factory/FactoryLearning.test.tsx
 new file mode 100644
-index 0000000..32d1242
+index 0000000..179e3c0
 --- /dev/null
 +++ b/web/src/components/factory/FactoryLearning.test.tsx
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,142 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -16130,12 +16141,47 @@ index 0000000..32d1242
 +  expect(request.mock.calls[1]).toEqual(request.mock.calls[0]);
 +  expect(screen.queryByRole("dialog", { name: "Factory Learning" })).toBeNull();
 +});
++
++it("loads earlier review feedback on request and pins the selection to its reviewed commit", async () => {
++  const current = "a".repeat(40);
++  const previous = "b".repeat(40);
++  const digest = "c".repeat(64);
++  const url = "https://github.com/example/factory/pull/19";
++  const request = vi.fn(async (action: FactoryLearningAction): Promise<FactoryChatState> => {
++    if (action.action === "collect_learning") return {
++      ...state,
++      learning_feedback: { number: 19, commit: current, url, truncated: false, items: [
++        { id: "review:1", digest, source: "coderabbit", author: "coderabbitai[bot]", text: "Check the older error path.",
++          url: url + "#review", commit: previous, historical: true },
++      ] },
++    };
++    return { ...state, lesson_receipt: { id: "lesson-v1", name: "older-check" } };
++  });
++  const { user } = openLearning(request, 19);
++  await user.click(screen.getByRole("button", { name: "Learning" }));
++  const dialog = within(screen.getByRole("dialog", { name: "Factory Learning" }));
++  await user.click(dialog.getByRole("checkbox", { name: "Include feedback from earlier commits" }));
++  expect(request).not.toHaveBeenCalled();
++  await user.click(dialog.getByRole("button", { name: "Load feedback" }));
++  expect(request).toHaveBeenCalledExactlyOnceWith({ action: "collect_learning", pr_number: 19, retrospective: true });
++  const finding = await dialog.findByRole("radio", { name: /CodeRabbit.*Earlier commit/ });
++  expect(dialog.getByText(current.slice(0, 12))).toBeVisible();
++  expect(dialog.getByText(previous.slice(0, 12))).toBeVisible();
++  await user.click(finding);
++  await user.type(dialog.getByRole("textbox", { name: "Your feedback" }), "Add a regression check for errors.");
++  await user.type(dialog.getByRole("textbox", { name: "Lesson name" }), "older-check");
++  await user.click(dialog.getByRole("button", { name: "Save lesson" }));
++  expect(request).toHaveBeenLastCalledWith({
++    action: "save_learning", learning_note: "Add a regression check for errors.", lesson_name: "older-check",
++    learning_source: { pr_number: 19, commit: previous, feedback_id: "review:1", feedback_digest: digest, retrospective: true },
++  });
++});
 diff --git a/web/src/components/factory/FactoryLearning.tsx b/web/src/components/factory/FactoryLearning.tsx
 new file mode 100644
-index 0000000..90b1b3b
+index 0000000..b4859f2
 --- /dev/null
 +++ b/web/src/components/factory/FactoryLearning.tsx
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,238 @@
 +import { useMutation } from "@tanstack/react-query";
 +import { useId, useRef, useState } from "react";
 +
@@ -16151,7 +16197,7 @@ index 0000000..90b1b3b
 +import { Input } from "@/components/ui/input";
 +import { Textarea } from "@/components/ui/textarea";
 +import { Link } from "@/lib/routing";
-+import type { FactoryChatState, FactoryLearningAction, LearningFeedback } from "./factoryChatApi";
++import type { FactoryChatState, FactoryLearningAction, LearningFeedback, LearningSource } from "./factoryChatApi";
 +
 +function githubPullUrl(value: string, number: number) {
 +  try {
@@ -16175,6 +16221,7 @@ index 0000000..90b1b3b
 +  const id = useId();
 +  const [open, setOpen] = useState(false);
 +  const [pr, setPr] = useState("");
++  const [includeEarlier, setIncludeEarlier] = useState(false);
 +  const [evidence, setEvidence] = useState<LearningFeedback>();
 +  const [finding, setFinding] = useState("");
 +  const [note, setNote] = useState("");
@@ -16208,11 +16255,22 @@ index 0000000..90b1b3b
 +  const writePaths = [...new Set(paths.split("\n").map((path) => path.trim()).filter(Boolean))];
 +  const validName = /^[a-z][a-z0-9-]{0,63}$/.test(name.trim());
 +  const selected = evidence?.items.find((item) => item.id === finding);
-+  const source = evidence && selected
-+    ? { pr_number: evidence.number, commit: evidence.commit, feedback_id: selected.id, feedback_digest: selected.digest }
++  const source: LearningSource | undefined = evidence && selected
++    ? {
++        pr_number: evidence.number,
++        commit: selected.commit ?? evidence.commit,
++        feedback_id: selected.id,
++        feedback_digest: selected.digest,
++        ...(selected.historical && { retrospective: true } as const),
++      }
 +    : undefined;
 +  const noteBody = { learning_note: note.trim(), learning_source: source };
 +  const pullUrl = evidence && githubPullUrl(evidence.url, evidence.number);
++
++  function clearFeedback() {
++    setEvidence(undefined);
++    setFinding("");
++  }
 +
 +  function stage() {
 +    const body = { ...noteBody, write_paths: writePaths };
@@ -16245,17 +16303,16 @@ index 0000000..90b1b3b
 +        <form className="space-y-1.5" onSubmit={(event) => {
 +          event.preventDefault();
 +          if (!number || !Number.isSafeInteger(number) || mutation.isPending) return;
-+          setEvidence(undefined);
-+          setFinding("");
-+          mutation.mutate({ action: "collect_learning", pr_number: number });
++          clearFeedback();
++          mutation.mutate({ action: "collect_learning", pr_number: number,
++            ...(includeEarlier && { retrospective: true }) });
 +        }}>
 +          <label htmlFor={id + "-pr"} className="font-medium">Pull request number <span className="font-normal text-muted-foreground">(optional)</span></label>
 +          <div className="flex items-center gap-2">
 +            <Input id={id + "-pr"} inputMode="numeric" maxLength={16} value={pr} disabled={mutation.isPending}
 +              onChange={(event) => {
 +                setPr(event.target.value);
-+                setEvidence(undefined);
-+                setFinding("");
++                clearFeedback();
 +              }} />
 +            <Button type="submit" variant="outline" disabled={!number || !Number.isSafeInteger(number) || mutation.isPending}
 +              loading={mutation.isPending && mutation.variables?.action === "collect_learning"}>
@@ -16263,13 +16320,21 @@ index 0000000..90b1b3b
 +            </Button>
 +          </div>
 +          <p className="text-sm text-muted-foreground">Uses Factory’s configured repository.</p>
++          <label className="flex items-center gap-2 text-sm">
++            <input type="checkbox" checked={includeEarlier} disabled={mutation.isPending}
++              onChange={(event) => {
++                setIncludeEarlier(event.target.checked);
++                clearFeedback();
++              }} />
++            Include feedback from earlier commits
++          </label>
 +        </form>
 +
 +        {evidence && (
 +          <fieldset disabled={mutation.isPending} className="min-w-0 space-y-2 rounded-lg border border-border p-3">
 +            <legend className="px-1 font-medium">PR #{evidence.number} feedback</legend>
 +            <div className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
-+              <span>Commit <code>{evidence.commit.slice(0, 12)}</code></span>
++              <span>Current commit <code>{evidence.commit.slice(0, 12)}</code></span>
 +              {pullUrl && <a className="underline underline-offset-4" href={pullUrl} target="_blank" rel="noreferrer">View pull request</a>}
 +            </div>
 +            {evidence.truncated && <p className="text-sm text-muted-foreground">Showing a limited set of findings. See GitHub for the full history.</p>}
@@ -16289,6 +16354,9 @@ index 0000000..90b1b3b
 +                          <span className="min-w-0 wrap-anywhere text-sm font-medium">
 +                            {item.source === "coderabbit" ? "CodeRabbit" : "GitHub"} · {item.author}
 +                            {item.path && <span className="font-normal text-muted-foreground"> · {item.path}</span>}
++                            {item.historical && item.commit && (
++                              <span className="font-normal text-muted-foreground"> · Earlier commit <code>{item.commit.slice(0, 12)}</code></span>
++                            )}
 +                          </span>
 +                        </label>
 +                        <p className="max-h-32 overflow-y-auto whitespace-pre-wrap wrap-anywhere pl-5 text-sm text-muted-foreground">{item.text}</p>

@@ -498,7 +498,22 @@ class TrustedProfileTest(TestCase):
         self.service.require_check_coverage("orders", ["names"])
         self.service.require_check_coverage("default", ["totals"])
 
-    def test_plain_check_publication_resumes_from_a_legacy_receipt(self):
+    def test_named_profile_cannot_omit_the_task_regression_check(self):
+        self.config["live"]["checks"][1]["task_keys"] = ["totals"]
+        self.config["profiles"]["orders"]["checks"] = ["Global"]
+        self.connect(self.config)
+        self.live.build = Mock()
+        self.chat.stage(self.plan())
+        project, = self.chat.state()["projects"]
+        with self.assertRaisesRegex(Conflict, "task regression checks: Regression"):
+            self.chat.action("send", project["id"], project["revision"])
+        self.assertIsNone(self.run_for(project["id"]))
+        self.assertFalse(self.service.step())
+        self.live.build.assert_not_called()
+        self.service.require_check_coverage("orders", ["names"])
+        self.service.require_check_coverage("default", ["totals"])
+
+    def test_plain_check_publication_requires_review_and_resumes_from_a_legacy_receipt(self):
         self.config["live"]["checks"] = self.config["live"]["checks"][:1]
         self.config["profiles"] = {}
         self.connect(self.config)
@@ -516,7 +531,22 @@ class TrustedProfileTest(TestCase):
         run = self.run_for(project_id)
         self.assertEqual(run["state"], "publish")
         current = self.service.run_record(run["id"])
+        self.live.publish = Mock(return_value={"commit": run["candidate_sha"], "number": 1})
         with self.service.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_set(data, '$.verdict', 'challenge')
+                          WHERE run_id=? AND kind='review'""", (run["id"],))
+        with self.assertRaisesRegex(Conflict, "accepted review"):
+            self.service.publish(current["run"], current["project"], demo.TASKS[0])
+        with self.service.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_set(data, '$.verdict', 'accept')
+                          WHERE run_id=? AND kind='review'""", (run["id"],))
+            self.service.event(db, run["id"], "verification_started", "Rechecking the same candidate")
+        with self.assertRaisesRegex(Conflict, "accepted review"):
+            self.service.publish(current["run"], current["project"], demo.TASKS[0])
+        self.live.publish.assert_not_called()
+        with self.service.connect(True) as db:
+            db.execute("DELETE FROM events WHERE run_id=? AND kind='verification_started' AND message=?",
+                       (run["id"], "Rechecking the same candidate"))
             db.execute("""UPDATE events SET data=json_set(data, '$.attempt', ?)
                           WHERE run_id=? AND kind='verification'""", (run["attempt"] + 1, run["id"]))
         with self.assertRaisesRegex(Conflict, "passing verification receipt"):

@@ -783,7 +783,12 @@ class Controller:
         if selection is not None:
             omitted = [check["name"] for check in self.acceptance_checks(task_keys) if check["name"] not in selection]
             if omitted:
-                raise Conflict("The profile needs these required acceptance checks: " + ", ".join(omitted))
+                raise CheckCoverageConflict("The profile needs these required acceptance checks: " + ", ".join(omitted))
+            regressions = [check["name"] for check in configured if check.get("task_keys")
+                           and check.get("base_failure_contains") and check["name"] not in selection
+                           and any(check_applies(check, key) for key in task_keys)]
+            if regressions:
+                raise CheckCoverageConflict("The profile needs these task regression checks: " + ", ".join(regressions))
 
     def queue(self, db, project_id, task):
         run_id = uuid4().hex[:12]
@@ -1240,27 +1245,36 @@ class Controller:
             **({"policy": project["policy_snapshot"]} if project.get("policy_snapshot") else {}),
         }
 
-    def accepted_exact_candidate(self, db, run, *, evidence=None):
-        rows = db.execute("""SELECT kind,data FROM events WHERE run_id=? AND kind IN ('review','challenge','verification')
-            AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
-            AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha')=?
-            ORDER BY idx DESC LIMIT 2""",
-            (run["id"], run["attempt"], run["round"], run["base_sha"], run["candidate_sha"])).fetchall()
+    def accepted_verification(self, db, run, *, evidence=None, allow_legacy=False):
+        rows = db.execute("""SELECT kind,data FROM events WHERE run_id=?
+            AND kind IN ('review','challenge','verification','candidate','verification_started')
+            ORDER BY idx DESC LIMIT 2""", (run["id"],)).fetchall()
         if [row["kind"] for row in rows] != ["review", "verification"]:
-            return False
+            return None
         review = json.loads(rows[0]["data"])
         verification = json.loads(rows[1]["data"])
+        for receipt in (review, verification):
+            if not all(receipt.get(key) == run[key] for key in ("base_sha", "candidate_sha")):
+                return None
+            # Early receipts pinned the commits before recording attempt and round.
+            if not all(receipt.get(key) == run[key] for key in ("attempt", "round")):
+                if not allow_legacy or "attempt" in receipt or "round" in receipt:
+                    return None
+        checks = verification.get("candidate") or []
         required = {check_identity(check) for check in self.acceptance_checks([run["task_key"]])}
-        proven = {check_identity(check) for check in verification.get("candidate", [])
+        proven = {check_identity(check) for check in checks
                   if check.get("process_exit_code") == 0 and check.get("missing_output_lines") == []}
-        return (
+        if (
             review.get("verdict") == "accept"
-            and verification.get("passed") is True and required <= proven
+            and verification.get("passed") is True and checks
+            and all(check.get("code") == 0 for check in checks) and required <= proven
             and (not evidence or (
                 not evidence["missing"] and review.get("delivery_evidence_checked") is True
                 and ("ui" not in evidence["kinds"] or review.get("ui_review_skill") == self.profiles.ui_review_skill["digest"])
             ))
-        )
+        ):
+            return verification
+        return None
 
     def user_publication_eligible(self, db, run, project):
         publisher = self.user_publisher()
@@ -1280,7 +1294,7 @@ class Controller:
             delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
         except RuntimeError:
             return False
-        return self.accepted_exact_candidate(db, run, evidence=delivery)
+        return self.accepted_verification(db, run, evidence=delivery) is not None
 
     def user_publication_preview(self, db, run, project):
         if not self.user_publication_eligible(db, run, project):
@@ -3048,26 +3062,20 @@ class Controller:
             raise Conflict("This candidate needs exact publication approval in its originating chat")
         delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
         scoped_review = delivery or self.acceptance_checks([run["task_key"]])
-        if scoped_review:
-            with self.connect() as db:
-                if not self.accepted_exact_candidate(db, run, evidence=delivery):
-                    message = "The approved candidate needs valid PR evidence and an accepted review" if delivery else (
-                        "The approved candidate needs complete acceptance checks and an accepted review"
-                    )
-                    raise Conflict(message)
+        with self.connect() as db:
+            proof = self.accepted_verification(db, run, evidence=delivery, allow_legacy=not scoped_review)
+            intent = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='publish_intent'
+                ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+        if proof is None:
+            if delivery:
+                raise Conflict("The approved candidate needs valid PR evidence and an accepted review")
+            if scoped_review:
+                raise Conflict("The approved candidate needs complete acceptance checks and an accepted review")
+            raise Conflict("The candidate needs a passing verification receipt and an accepted review for this publication")
         branch = f"factory/{project['id']}/{task['key']}"
         if self.live:
             body = f"Factory run: {run['id']}\n\nPlan revision {project['approved_revision']}\n\n"
             body += f"Verified candidate: `{run['candidate_sha']}`\n\n{task['description']}"
-            events = self.run_record(run["id"])["events"]
-            latest = next((e for e in reversed(events) if e["kind"] in {"candidate", "verification"}), None)
-            proof = latest["data"] if latest and latest["kind"] == "verification" else {}
-            fields = ("base_sha", "candidate_sha", "round", "attempt")
-            # Early verification receipts pinned both commits but did not record attempt or round.
-            if not scoped_review and "round" not in proof and "attempt" not in proof:
-                fields = ("base_sha", "candidate_sha")
-            if proof.get("passed") is not True or not all(proof.get(field) == run[field] for field in fields):
-                raise Conflict("The candidate needs a passing verification receipt for this publication")
             checks = proof["candidate"]
             check_summary = []
             for check in checks:
@@ -3078,7 +3086,7 @@ class Controller:
                 attachments = change_evidence.pr_evidence(delivery, self.live.repository, run["candidate_sha"])
                 if attachments:
                     body += "\n\n" + attachments
-            prior_intent = next((e["data"] for e in reversed(events) if e["kind"] == "publish_intent"), None)
+            prior_intent = json.loads(intent["data"]) if intent else None
 
             def record_intent(intent):
                 if not self.update(run, "publish_intent", "Recorded the verified draft publication intent", **intent):
@@ -3406,7 +3414,7 @@ class Controller:
                     raise Conflict("The run must be active under its approved policy and time limit")
                 if (run["state"] != "draft" or not run["pr"] or run["pr"].get("commit") != run["candidate_sha"]
                         or (not automatic and candidate != run["candidate_sha"])
-                        or not self.accepted_exact_candidate(db, run)):
+                        or self.accepted_verification(db, run) is None):
                     raise Conflict("Review the current verified draft before merging")
                 if automatic and db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='merge_blocked'
                     AND json_extract(data,'$.candidate_sha')=? LIMIT 1""",

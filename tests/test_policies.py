@@ -298,7 +298,7 @@ class PolicyTest(unittest.TestCase):
         self.assertIn("Tie each claim to the approved task", critique.call_args.args[2])
         self.assertIn("name: unslop-ui-review", critique.call_args.args[2])
         with self.service.connect() as db:
-            self.assertTrue(self.service.accepted_exact_candidate(db, run, evidence=evidence))
+            self.assertIsNotNone(self.service.accepted_verification(db, run, evidence=evidence))
         self.assertEqual(self.current_run()["state"], "ready_to_publish")
 
     def test_draft_and_merge_ask_modes_require_the_exact_candidate(self):

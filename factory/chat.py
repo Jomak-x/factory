@@ -19,6 +19,7 @@ EVENT_FIELDS = (
     "candidate_sha", "base_sha", "base_branch", "plan_revision", "round", "attempt", "passed", "url",
     "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "role", "model", "route_pinned", "resume",
     "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage",
+    "previous_paths", "kept_paths",
 )
 PROJECT_FIELDS = (
     "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
@@ -226,7 +227,7 @@ class ChatFactory:
 
     def run_receipt(self, db, row, project, writers):
         run = self.svc.run_with_duration(db, row)
-        output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(run, task_paths(project, run), writers)}
+        output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
         output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
         if run["pr"]:
             output["review_session_id"] = run["pr"].get("review_session_id")
@@ -236,7 +237,8 @@ class ChatFactory:
             SELECT idx FROM events WHERE run_id=? AND kind!='queued' ORDER BY idx DESC LIMIT 8
         ) OR idx IN (
             SELECT MAX(idx) FROM events WHERE run_id=? AND kind IN (
-                'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume'
+                'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume',
+                'repository_narrowed'
             ) GROUP BY kind
         ) OR idx IN (
             SELECT idx FROM events WHERE run_id=? AND kind='session' ORDER BY idx DESC LIMIT 16

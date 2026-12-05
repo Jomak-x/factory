@@ -74,7 +74,8 @@ def reserve(db, run, kind, paths):
     writers = current_writers(db)
     existing = next((entry for entry in writers if entry["run_id"] == run["id"]), None)
     if existing:
-        return existing["attempt"] == run["attempt"] and existing["kind"] == kind
+        return (existing["attempt"] == run["attempt"] and existing["kind"] == kind
+                and existing["paths"] == (paths or ALL_PATHS))
     if blocked_paths(paths, writers, run["id"]):
         return False
     db.execute("INSERT INTO repository_reservations(run_id,attempt,kind,paths) VALUES(?,?,?,?)",
@@ -87,10 +88,25 @@ def release(db, run, kind):
                       (run["id"], run["attempt"], kind)).rowcount == 1
 
 
+def smaller_scope(current, requested):
+    kept = approved_paths(requested)
+    if not kept:
+        raise ValueError("Keep at least one file or directory to continue the build")
+    current_keys = [path_key(path) for path in (current or ALL_PATHS)]
+    kept_keys = [path_key(path) for path in kept]
+    if any(not any(contains(parent, path) for parent in current_keys) for path in kept_keys):
+        raise ValueError("A worker can only release paths from its current claim")
+    if all(any(contains(parent, path) for parent in kept_keys) for path in current_keys):
+        raise ValueError("Choose a smaller set of edit paths before continuing")
+    return kept
+
+
 def run_status(run, paths, writers):
     result = {}
     if paths:
         result["write_paths"] = paths
+    if run["edit_paths"] is not None:
+        result["repository_narrowed"] = True
     if any(writer["run_id"] == run["id"] and writer["kind"] == "takeover" for writer in writers):
         result["repository_reserved"] = True
     if (run["state"] in {"queued", "build"} or

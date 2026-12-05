@@ -1461,10 +1461,10 @@ index 0000000..e8f4ee4
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..26b0508
+index 0000000..3f71311
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,617 @@
+@@ -0,0 +1,623 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1822,6 +1822,7 @@ index 0000000..26b0508
 +  )?.data?.route_id;
 +  const route = accounts?.accounts.find(({ id }) => id === routeId);
 +  const model = run.events?.findLast(({ kind }) => kind === "account_route")?.data?.model;
++  const narrowed = run.events?.findLast(({ kind }) => kind === "repository_narrowed");
 +  const reportedTokens = (
 +    [
 +      ["input", run.model_usage?.input_tokens],
@@ -1920,6 +1921,11 @@ index 0000000..26b0508
 +      {reportedTokens.length > 0 && (
 +        <p className="break-words text-sm text-muted-foreground">
 +          Reported tokens · {reportedTokens.join(" · ")}
++        </p>
++      )}
++      {!!narrowed?.data?.kept_paths?.length && (
++        <p className="break-words text-sm text-muted-foreground">
++          Released unused edit paths. Kept {narrowed.data.kept_paths.join(", ")}.
 +        </p>
 +      )}
 +      {workspace && (
@@ -4102,10 +4108,10 @@ index 0000000..28f4724
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..cdb482d
+index 0000000..2b4aab1
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,857 @@
+@@ -0,0 +1,860 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -4634,11 +4640,13 @@ index 0000000..cdb482d
 +                  <li key={writer.run_id ?? "board"} className="break-words text-muted-foreground">
 +                    {entry ? (
 +                      <Link className="underline" to={projectPath(entry.project, entry.run)}>
-+                        {entry.project.title} · {entry.run.title}
++                        {entry.project.title}
++                        {entry.project.title !== entry.run.title && " · " + entry.run.title}
 +                      </Link>
 +                    ) : "Board builder"}
 +                    {" · "}{writer.kind === "takeover" ? "Handed back" : "Editing"}
 +                    {" · "}{writer.paths.includes(".") ? "Whole repository" : writer.paths.join(", ")}
++                    {entry?.run.repository_narrowed && " · Narrowed claim"}
 +                  </li>
 +                );
 +              })}
@@ -4760,6 +4768,7 @@ index 0000000..cdb482d
 +                {enriched?.events.slice(-6).map((event, i) => (
 +                  <p className="text-sm text-muted-foreground" key={i}>
 +                    {event.message}
++                    {!!event.data?.kept_paths?.length && " · Kept " + event.data.kept_paths.join(", ")}
 +                  </p>
 +                ))}
 +              </div>
@@ -4965,10 +4974,10 @@ index 0000000..cdb482d
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..b6ba9e3
+index 0000000..d3d3a99
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,318 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5023,6 +5032,8 @@ index 0000000..b6ba9e3
 +    round?: number;
 +    attempt?: number;
 +    workspace_sha?: string | null;
++    previous_paths?: string[];
++    kept_paths?: string[];
 +    workspace?: string;
 +    question?: string;
 +    question_id?: string;
@@ -5057,6 +5068,7 @@ index 0000000..b6ba9e3
 +  worker_fence?: string | null;
 +  write_paths?: string[];
 +  repository_wait?: boolean;
++  repository_narrowed?: boolean;
 +  repository_blocked_paths?: string[];
 +  repository_reserved?: boolean;
 +  session_url?: string | null;

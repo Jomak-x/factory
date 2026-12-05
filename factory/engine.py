@@ -101,6 +101,8 @@ def plan_tasks(tasks, max_tasks):
 
 
 def task_paths(project, run):
+    if run["edit_paths"] is not None:
+        return json.loads(run["edit_paths"])
     return next(task.get("write_paths", []) for task in project["tasks"] if task["key"] == run["task_key"])
 
 
@@ -232,6 +234,7 @@ class Controller:
                 ("worker_fence", "TEXT"),
                 ("repair_round", "INTEGER"),
                 ("repair_attempt", "INTEGER"),
+                ("edit_paths", "TEXT"),
             ):
                 if field not in run_cols:
                     db.execute(f"ALTER TABLE runs ADD COLUMN {field} {declaration}")
@@ -752,6 +755,7 @@ class Controller:
 
     def run_with_duration(self, db, row):
         run = decode(row, "pr")
+        run.pop("edit_paths", None)
         run["processing_ms"] = db.execute(
             "SELECT SUM(elapsed_ms) FROM stage_samples WHERE run_id=?", (run["id"],)
         ).fetchone()[0]
@@ -763,6 +767,7 @@ class Controller:
             run = self.row(db, "runs", run_id)
             project = self.row(db, "projects", run["project_id"])
             run.update(repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db)))
+            run.pop("edit_paths", None)
             events = [self.run_event(run_id, row) for row in db.execute(
                 "SELECT kind,created_at,message,data FROM events WHERE run_id=? ORDER BY idx", (run_id,)
             )]
@@ -1330,7 +1335,8 @@ class Controller:
                                              (run["id"],)).fetchone()[0] or 0
                 transferred = db.execute("""SELECT idx,data FROM events WHERE run_id=?
                     AND json_extract(data,'$.attempt')=?
-                    AND (kind='takeover_saved' OR (kind='error' AND json_extract(data,'$.stage')='build'
+                    AND (kind='takeover_saved' OR (kind IN ('error','repository_narrowed')
+                        AND json_extract(data,'$.stage')='build'
                         AND json_extract(data,'$.workspace_sha') IS NOT NULL
                         AND json_extract(data,'$.round')=? AND json_extract(data,'$.base_sha')=?
                         AND json_extract(data,'$.candidate_sha') IS ?))
@@ -1474,13 +1480,13 @@ class Controller:
                         or any(current[key] != run[key] for key in (*STAGE_IDENTITY, "stop_action"))
                         or not repository_writes.reserve(db, run, "builder", task_paths(project, run))):
                     return
-        unconfirmed_cleanup = False
+        unconfirmed_cleanup = keep_claim = False
         stage_project = project if run["state"] == "verify" or self.parallel_builder_route(run, project) else None
         started = time.monotonic()
         try:
             with self.telemetry.stage(run, project) as span:
                 try:
-                    self.advance(run, project, task, dep)
+                    keep_claim = self.advance(run, project, task, dep) is True
                 except Interrupted:
                     outcome = "interrupted"
                 except AccountPause as exc:
@@ -1520,16 +1526,17 @@ class Controller:
                     self.telemetry.stage_result(span, current, project, outcome)
         finally:
             with self.connect(True) as db:
-                if reserve_writer and not unconfirmed_cleanup:
+                if self.repository_write_reservations and not unconfirmed_cleanup:
                     current = self.row(db, "runs", run["id"])
-                    if current["state"] == "taken_over":
+                    if reserve_writer and current["state"] == "taken_over":
                         db.execute("""UPDATE repository_reservations SET kind='takeover'
                             WHERE run_id=? AND attempt=? AND kind='builder'""", (run["id"], run["attempt"]))
-                    elif not (current["state"] == "stopping" and current["stop_action"] == "takeover"):
+                    elif not ((keep_claim and current["state"] == "build") or
+                              (current["state"] == "stopping" and current["stop_action"] == "takeover")):
                         repository_writes.release(db, run, "builder")
                 db.execute("INSERT INTO stage_samples(stage,elapsed_ms,run_id) VALUES(?,?,?)",
                            (run["state"], round((time.monotonic() - started) * 1000), run["id"]))
-            if reserve_writer:
+            if reserve_writer or run["state"] == "stopping":
                 self.wakeup.set()
 
     def quarantine_worker(self, run, error):
@@ -1617,7 +1624,7 @@ class Controller:
             account = self.account_binding(run)
             if route is not None and (account is None or account.route != route):
                 raise Conflict("The model route no longer matches this project's approved builder")
-            self.build(run, project, task, account, ci_repair_reservation=reservation_id)
+            return self.build(run, project, task, account, ci_repair_reservation=reservation_id)
         elif stage == "verify":
             self.verify(run, project, task)
         elif stage == "review":
@@ -1678,12 +1685,14 @@ class Controller:
                        base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
         self.wakeup.set()
 
-    def save_checkpoint(self, work, run, name):
+    def save_checkpoint(self, work, run, name, *, paths=None):
         git(work, "add", "--all")
         if self.repository_write_reservations:
-            with self.connect() as db:
-                project = self.row(db, "projects", run["project_id"])
-            repository_writes.check_changes(work, run["base_sha"], task_paths(project, run))
+            if paths is None:
+                with self.connect() as db:
+                    project = self.row(db, "projects", run["project_id"])
+                paths = task_paths(project, run)
+            repository_writes.check_changes(work, run["base_sha"], paths)
         if not git(work, "status", "--porcelain"):
             return None
         git(work, "commit", "-m", "Retain partial Factory workspace")
@@ -1711,11 +1720,33 @@ class Controller:
                     self.event(db, run["id"], "takeover_saved", "Retained the fenced worker workspace",
                                workspace_sha=checkpoint, attempt=run["attempt"])
 
+    def narrow_edit_claim(self, work, run, paths, requested, stage_project):
+        kept = repository_writes.smaller_scope(paths, requested)
+        checkpoint = self.save_checkpoint(work, run, "scope", paths=kept) or git(work, "rev-parse", "HEAD")
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            if (self.worker_fenced(db) or any(current[key] != run[key] for key in STAGE_IDENTITY)
+                    or (stage_project is not None and self.stage_obsolete(db, run, current, stage_project))):
+                return False
+            encoded = json_dump(kept)
+            if not db.execute("""UPDATE repository_reservations SET paths=?
+                WHERE run_id=? AND attempt=? AND kind='builder'""",
+                (encoded, run["id"], run["attempt"])).rowcount:
+                raise Conflict("This worker's edit claim is no longer active")
+            db.execute("UPDATE runs SET edit_paths=? WHERE id=?", (encoded, run["id"]))
+            self.event(db, run["id"], "repository_narrowed", "Worker released unused edit paths",
+                       previous_paths=paths or repository_writes.ALL_PATHS, kept_paths=kept,
+                       workspace_sha=checkpoint, attempt=run["attempt"], round=run["round"],
+                       stage="build", base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
+        self.wakeup.set()
+        return True
+
     def build(self, run, project, task, account=None, *, ci_repair_reservation=None):
         managed = getattr(self.live, "omnigent", None)
         stage_project = project if self.parallel_builder_route(run, project) else None
         cancel = partial(self.interrupted, run, stage_project=stage_project)
         ci_repair_dispatch = None
+        paths = task_paths(project, run) if self.repository_write_reservations else []
         with TemporaryDirectory(dir=self.root) as scratch:
             work = Path(scratch) / "builder"
             previous = run["candidate_sha"] if self.live else None
@@ -1724,13 +1755,20 @@ class Controller:
                 questions = self.question_events(db, run)
                 if account:
                     pause = self.account_history(db, run).get("account_pause", {})
-            checkpoint = self.build_checkpoint(run, pause)
+                narrowed = db.execute("""SELECT idx,data FROM events WHERE run_id=? AND kind='repository_narrowed'
+                    AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
+                    AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha') IS ?
+                    ORDER BY idx DESC LIMIT 1""",
+                    (run["id"], run["attempt"], run["round"], run["base_sha"], run["candidate_sha"])).fetchone()
+            saved = [(pause.get("event_id", 0), self.build_checkpoint(run, pause))]
+            if narrowed:
+                saved.append((narrowed["idx"], json.loads(narrowed["data"])["workspace_sha"]))
             if questions and questions[-1]["kind"] == "answer":
                 asked, answer = questions[-2:]
-                if not checkpoint or asked["idx"] > pause.get("event_id", 0):
-                    checkpoint = asked["data"]["workspace_sha"]
+                saved.append((asked["idx"], asked["data"]["workspace_sha"]))
             else:
                 asked = answer = None
+            checkpoint = max((item for item in saved if item[1]), default=(0, None))[1]
             with self.git_guard:
                 self.worktree(work, checkpoint or previous or run["base_sha"])
             if self.live:
@@ -1761,8 +1799,17 @@ class Controller:
                     instructions["operator_decision"] = {
                         "question": asked["data"]["question"], "answer": answer["data"]["answer"],
                     }
-                if self.repository_write_reservations and task.get("write_paths"):
-                    instructions["edit_scope"] = "Edit only the listed write_paths. Ask before expanding the scope."
+                if self.repository_write_reservations:
+                    instructions["task"] = {**task, "write_paths": paths or repository_writes.ALL_PATHS}
+                    instructions["edit_scope"] = "Read any repository files. Edit only write_paths."
+                    if ci_repair_reservation is None:
+                        instructions["release_unused_paths"] = (
+                            "After inspecting the repo, if you need fewer edit paths, end the turn with a single "
+                            'JSON object on the final line such as {"keep_write_paths":["src/file.py"]}. '
+                            "Keep every path you changed or still need. Factory will stop this workspace, "
+                            "release unused paths, and resume your run automatically with the smaller claim. "
+                            "Once released, a path cannot be reclaimed by this run."
+                        )
                 prompt = self.profiles.instructions(project["profile"], "builder") + "\n\n" + json_dump(instructions)
                 def on_session(url):
                     self.update(run, "session", "Opened a native Omnigent worker session",
@@ -1821,6 +1868,22 @@ class Controller:
                     self.capture_takeover(work, run)
                 raise Interrupted()
             reply = result.get("reply") or {}
+            if isinstance(reply, dict) and "keep_write_paths" in reply:
+                if not self.repository_write_reservations or ci_repair_dispatch is not None:
+                    raise ValueError("This build cannot release part of its edit claim")
+                try:
+                    narrowed = self.narrow_edit_claim(work, run, paths, reply["keep_write_paths"], stage_project)
+                except ValueError as error:
+                    checkpoint = self.save_checkpoint(work, run, "scope-rejected", paths=paths)
+                    message = str(error)
+                    self.update(run, "error", message, fields={"state": "needs_you", "error": message},
+                                workspace_sha=checkpoint, stage="build", attempt=run["attempt"],
+                                round=run["round"], base_sha=run["base_sha"], candidate_sha=previous,
+                                stage_project=stage_project)
+                    return
+                if not narrowed and managed:
+                    self.capture_takeover(work, run)
+                return narrowed
             question = reply.get("question") if isinstance(reply, dict) else None
             if project.get("source_session") and isinstance(question, str) and question.strip():
                 if len(questions) >= 6:
@@ -1848,7 +1911,7 @@ class Controller:
             git(work, "commit", "-m", run["title"])
             sha = git(work, "rev-parse", "HEAD")
             if self.repository_write_reservations:
-                repository_writes.check_changes(work, run["base_sha"], task.get("write_paths"), sha)
+                repository_writes.check_changes(work, run["base_sha"], paths, sha)
             # A killed worker may have pushed an object before recording the candidate.
             ref = f"refs/heads/evidence/{run['id']}/{run['attempt']}-{run['round']}-{sha[:12]}"
             with self.git_guard:

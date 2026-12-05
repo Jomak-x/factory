@@ -734,7 +734,7 @@ class TrustedProfileTest(TestCase):
             self.assertEqual(run["state"], expected, run["error"])
         self.live.build.assert_called_once()
         self.assertEqual([call.kwargs["executable"] for call in self.live.run_container.call_args_list],
-                         ["/trusted/names", "/trusted/names"])
+                         ["/trusted/names"])
         self.live.publish.assert_called_once()
         self.assertEqual(run["pr"]["commit"], run["candidate_sha"])
 

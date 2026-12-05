@@ -15,6 +15,7 @@ import uuid
 
 from .accounts import AccountPause, CODEX_QUOTA_ERROR, reported_usage
 from .gitops import Interrupted, WorkerFenceError
+from .neon_budget import BudgetDenied
 
 
 class OmnigentFenceError(WorkerFenceError):
@@ -306,8 +307,12 @@ class OmnigentRunner:
     def uses_split_codex(self, account):
         return bool(self.split_codex and account and account.route.kind == "subscription")
 
+    @staticmethod
+    def uses_neon(account):
+        return account is not None and getattr(account.route, "provider", None) == "neon"
+
     def subscription_marker(self, account):
-        if not self.subscription_split:
+        if not self.subscription_split or self.uses_neon(account):
             return None
         if not self.uses_split_codex(account) or not account.route.broker:
             raise ValueError("Select a verified broker subscription for the split Codex worker")
@@ -317,7 +322,7 @@ class OmnigentRunner:
             marker["model"] = account.model
         return marker
 
-    async def confirm_split_profile(self, session_id, agent_id, headers):
+    async def session_agent(self, session_id, headers):
         import httpx
 
         # The agent resource preserves the concrete profile that the session
@@ -328,6 +333,10 @@ class OmnigentRunner:
             response = await http.get(route)
             response.raise_for_status()
             profile = response.json()
+        return profile
+
+    async def confirm_split_profile(self, session_id, agent_id, headers):
+        profile = await self.session_agent(session_id, headers)
         if (not isinstance(profile, dict) or profile.get("id") != agent_id
                 or profile.get("harness") != "acp:factory-codex-split"):
             raise RuntimeError("Omnigent did not confirm the approved split Codex agent profile")
@@ -350,6 +359,7 @@ class OmnigentRunner:
             if not info.get("request_managed_sandbox_host_id"):
                 raise RuntimeError("This Omnigent server cannot choose an exact managed host ID")
             split = self.uses_split_codex(account)
+            neon = self.uses_neon(account)
             agent_id = account.route.agent_id if account else self.agent_id
             if interrupted():
                 raise Interrupted()
@@ -411,6 +421,11 @@ class OmnigentRunner:
                 raise RuntimeError("The trusted account runner did not attest this Codex job")
             if split:
                 await self.confirm_split_profile(session.id, agent_id, headers)
+            if neon:
+                profile = await self.session_agent(session.id, headers)
+                if (not isinstance(profile, dict) or profile.get("id") != agent_id or profile.get("harness") != "pi-native"
+                        or profile.get("mcp_servers") or state.get("neon", {}).get("model") != account.model[5:]):
+                    raise RuntimeError("The managed worker did not confirm the approved Pi and Neon profile")
             if interrupted():
                 raise Interrupted()
             if project_id:
@@ -478,15 +493,27 @@ class OmnigentRunner:
             binding["public_research"] = True
         lock = account.broker_turn_lock() if marker else nullcontext()
         with lock:
+            if self.uses_neon(account):
+                budget = account.policy.neon_budget
+                try:
+                    with budget.lease(account.budget_scope, account.model, account.neon_cap_cents,
+                                      time.time() + self.timeout) as lease:
+                        return self._build(host_id, workspace, instructions, interrupted, on_session, account,
+                                           role, read_only, capture_interrupted, binding, source_chat, task_title,
+                                           lease=lease)
+                except BudgetDenied:
+                    raise AccountPause("paid_cap", account.snapshot) from None
             return self._build(host_id, workspace, instructions, interrupted, on_session, account,
                                role, read_only, capture_interrupted, binding, source_chat, task_title)
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
-               role, read_only, capture_interrupted, binding, source_chat, task_title):
+               role, read_only, capture_interrupted, binding, source_chat, task_title, *, lease=None):
         from .live import copy_tree
 
         if interrupted():
             raise Interrupted()
+        if lease:
+            binding = {**binding, "neon": lease.worker_config()}
         job = self.control.create(host_id, expires=time.time() + self.timeout, read_only=read_only, **binding)
         pause = None
         failure = None
@@ -500,17 +527,22 @@ class OmnigentRunner:
                 if source_chat:
                     options.update(source_chat=source_chat, task_title=task_title)
                 result = asyncio.run(self.cancellable(host_id, instructions, interrupted, on_session, **options))
+                if lease and not account.policy.neon_budget.used(lease):
+                    raise RuntimeError("The Pi worker did not use its approved Neon gateway")
             except AccountPause as error:
                 pause = error
             except Interrupted:
                 stopped = True
             except Exception as error:
                 reason = None
-                if binding:
+                if binding.get("split_route"):
                     from omnigent_factory_extension.codex_split_pause import read_account_pause
 
                     reason = read_account_pause(job / "account", host_id)
-                if reason:
+                if lease and not account.policy.neon_budget.affords(account.budget_scope, account.model,
+                                                                   account.neon_cap_cents):
+                    pause = AccountPause("paid_cap", account.snapshot)
+                elif reason:
                     changes = {"authorization": {"status": "unexpected_account"},
                                "account_busy": {"status": "busy"},
                                "quota": {"limit_status": "low"}, "quota_unknown": {"limit_status": "unknown"}}

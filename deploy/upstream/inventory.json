@@ -80,12 +80,11 @@
           "pattern": "\"quota-axi\"\\s*:\\s*\"([^\"]+)\""
         }
       ],
-      "optional": true,
       "check": "Update the Quota Axi manifest, integrity lock and the Omnigent adapter’s QUOTA_AXI_VERSION together. Run the harness-account and profile browser checks."
     },
     {
       "id": "pi",
-      "label": "Pi connected-host harness",
+      "label": "Pi connected-host harness and managed worker",
       "upstream": {
         "kind": "npm",
         "name": "@earendil-works/pi-coding-agent"
@@ -97,7 +96,7 @@
           "pattern": "\"@earendil-works/pi-coding-agent\"\\s*:\\s*\"([^\"]+)\""
         }
       ],
-      "check": "Run Pi/Neon tests and verify the packaged Pi command and provider configuration."
+      "check": "Run Pi/Neon tests, rebuild the managed image, and verify the Pi command, the private gateway, and the capped deployment."
     },
     {
       "id": "neon",
@@ -449,7 +448,7 @@
           "pattern": "node-version:\\s*([\\d.]+)"
         }
       ],
-      "check": "Update the CI toolchain and verify the offline build. npm is bundled with Node."
+      "check": "Update the CI toolchain, verify the offline build, and review the digest of the official Node image configured for the managed Pi worker. npm is bundled with Node."
     },
     {
       "id": "pnpm",
@@ -983,6 +982,13 @@
       "worker-python-image",
       "omnigent-worker",
       "goose"
+    ],
+    "integrations/omnigent/worker/Dockerfile.pi": [
+      "node",
+      "omnigent-host",
+      "pi",
+      "tmux",
+      "libutempter"
     ],
     "integrations/omnigent/worker/Dockerfile.codex": [
       "omnigent-worker",

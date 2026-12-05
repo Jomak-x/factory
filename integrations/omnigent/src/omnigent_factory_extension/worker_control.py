@@ -81,7 +81,7 @@ class WorkerControl:
         return path
 
     def create(self, host_id, expires, *, read_only=False, split_route=None, prompt_sha256=None,
-               split_subscription=None, public_research=False):
+               split_subscription=None, public_research=False, neon=None):
         job = self.job(host_id)
         state = {"state": "prepared", "expires": expires, "read_only": read_only}
         if split_route is not None:
@@ -99,6 +99,12 @@ class WorkerControl:
             raise ValueError("Public search requires a read-only subscription job")
         if public_research:
             state["public_research"] = True
+        if neon is not None:
+            if split_route is not None or not isinstance(neon, dict) or set(neon) != {
+                "model", "worker_origin", "key", "context_tokens", "output_tokens",
+            }:
+                raise ValueError("A Pi job requires its approved model and gateway lease")
+            state["neon"] = neon
         job.mkdir(mode=0o700)
         self.record(job, state)
         return job
@@ -190,12 +196,14 @@ class WorkerControl:
             raise ValueError("The Codex credential directory must be an owned mode-0700 directory without symlinks")
         return directory
 
-    def launch(self, host_id, launch_args, env):
+    def launch(self, host_id, launch_args, env, *, prepare=None):
         job = self.job(host_id)
         if not job.is_dir():
             raise RuntimeError("No prepared Factory workspace matches this host")
         with self.gate(job):
             state, snapshot = self._claim(job, PROVIDER)
+            if prepare is not None:
+                launch_args = [*launch_args, *prepare(job, state)]
             result = self.call(
                 "run", "-d", "--name", self.name(host_id), "--label", f"{LABEL}={self.label}",
                 "--mount", self._workspace_mount(snapshot, state),

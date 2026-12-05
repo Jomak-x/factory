@@ -795,31 +795,8 @@ def check_quiet_orbit_handback(context, origin, output):
         page.close()
 
 
-def check_orbit(browser, context, origin, checkout, output):
-    page = context.new_page()
-    page.goto("/")
-    picker = page.get_by_role("button", name="Chat mode: Chat")
-    try:
-        picker.click(timeout=10_000)
-    except Exception:
-        screenshot(page, output / "orbit-selector-unavailable.png")
-        raise
-    page.get_by_role("menuitemradio", name="Orbit", exact=True).click()
-    expect(page.get_by_role("button", name="Chat mode: Orbit")).to_be_visible()
-    screenshot(page, output / "orbit-new-chat.png")
-
-    normal = chat(context.request, origin, "Regular chat")
-    source = chat(context.request, origin, "Orbit totals", labels={
-        "factory_chat_mode": "orbit", "omni_project": "Orbit sample",
-    })
-    page.goto(f"/c/{source}")
-    page.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
-    panel = page.get_by_test_id("factory-orbit-cockpit")
-    expect(panel.get_by_role("heading", name="No drafts yet")).to_be_visible()
-    expect(panel.get_by_role("button", name="Send off")).to_have_count(0)
-
-    def tool(session, payload):
-        script = """
+def call_orbit_tool(context, origin, checkout, session, payload):
+    script = """
 import asyncio
 import json
 import sys
@@ -843,13 +820,40 @@ async def main():
 
 asyncio.run(main())
 """
-        token = next(cookie["value"] for cookie in context.cookies(origin)
-                     if cookie["name"] in {"ap_session", "__Host-ap_session"})
-        data = {"origin": origin, "session": session, "payload": payload,
-                "token": token}
-        result = subprocess.run([str(checkout / ".venv/bin/python"), "-c", script], cwd=checkout,
-                                input=json.dumps(data), capture_output=True, text=True, check=True, timeout=25)
-        return json.loads(result.stdout)
+    token = next(cookie["value"] for cookie in context.cookies(origin)
+                 if cookie["name"] in {"ap_session", "__Host-ap_session"})
+    data = {"origin": origin, "session": session, "payload": payload, "token": token}
+    result = subprocess.run([str(checkout / ".venv/bin/python"), "-c", script], cwd=checkout,
+                            input=json.dumps(data), capture_output=True, text=True, check=True, timeout=25)
+    return json.loads(result.stdout)
+
+
+def check_orbit(browser, context, origin, checkout, output):
+    page = context.new_page()
+    page.goto("/")
+    picker = page.get_by_role("button", name="Chat mode: Chat")
+    try:
+        picker.click(timeout=10_000)
+    except Exception:
+        screenshot(page, output / "orbit-selector-unavailable.png")
+        raise
+    page.get_by_role("menuitemradio", name="Orbit", exact=True).click()
+    expect(page.get_by_role("button", name="Chat mode: Orbit")).to_be_visible()
+    screenshot(page, output / "orbit-new-chat.png")
+
+    normal = chat(context.request, origin, "Regular chat")
+    project = context.request.post("/v1/projects", headers={"Origin": origin}, data={"name": "Orbit sample"})
+    assert project.ok, (project.status, project.text())
+    source = chat(context.request, origin, "Orbit totals", project_id=project.json()["id"],
+                  labels={"factory_chat_mode": "orbit"})
+    page.goto(f"/c/{source}")
+    page.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
+    panel = page.get_by_test_id("factory-orbit-cockpit")
+    expect(panel.get_by_role("heading", name="No drafts yet")).to_be_visible()
+    expect(panel.get_by_role("button", name="Send off")).to_have_count(0)
+
+    def tool(session, payload):
+        return call_orbit_tool(context, origin, checkout, session, payload)
 
     regular = tool(normal, {})
     assert regular["schemas"] == [] and "error" in regular["result"]
@@ -988,7 +992,7 @@ asyncio.run(main())
 
 
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,
-          owner_publish_only=False, orbit_only=False):
+          owner_publish_only=False, orbit_only=False, orbit_routing_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -1021,8 +1025,9 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
         }
         omni_env.pop("OMNIGENT_OIDC_ISSUER", None)
         fixture_app = ["factory.app:app"]
-        if profile_routing_only:
-            fixture_app = ["--app-dir", str(Path(__file__).parent), "--factory", "smoke_profile_builder:fixture_app"]
+        if profile_routing_only or orbit_routing_only:
+            factory_fixture = "orbit_quota_fixture_app" if orbit_routing_only else "fixture_app"
+            fixture_app = ["--app-dir", str(Path(__file__).parent), "--factory", f"smoke_profile_builder:{factory_fixture}"]
         factory = stack.enter_context(service(
             [sys.executable, "-m", "uvicorn", *fixture_app, "--host", "127.0.0.1", "--port", str(demo_port)],
             cwd=FACTORY_ROOT, env=factory_env, log=output / "factory-chat.log",
@@ -1047,6 +1052,11 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
             if orbit_only:
                 check_quiet_orbit_handback(context, base, output)
                 check_orbit(browser, context, base, checkout, output)
+                browser.close()
+                return
+            if orbit_routing_only:
+                from smoke_profile_builder import check_orbit_routing
+                check_orbit_routing(browser, context, base, checkout, output)
                 browser.close()
                 return
             if profile_routing_only:
@@ -1217,7 +1227,8 @@ if __name__ == "__main__":
     filters.add_argument("--profile-routing-only", action="store_true")
     filters.add_argument("--owner-publish-only", action="store_true")
     filters.add_argument("--orbit-only", action="store_true")
+    filters.add_argument("--orbit-routing-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only,
           work_list_only=args.work_list_only, profile_routing_only=args.profile_routing_only,
-          owner_publish_only=args.owner_publish_only, orbit_only=args.orbit_only)
+          owner_publish_only=args.owner_publish_only, orbit_only=args.orbit_only, orbit_routing_only=args.orbit_routing_only)

@@ -3,7 +3,7 @@ import time
 
 from . import repository_writes
 from .accounts import reported_usage
-from .engine import Conflict, deadline, decode, task_paths
+from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, task_paths
 
 RUN_FIELDS = (
     "id", "task_key", "title", "state", "round", "base_sha", "candidate_sha", "base_branch",
@@ -20,6 +20,7 @@ EVENT_FIELDS = (
     "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "role", "model", "route_pinned", "resume",
     "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage", "research",
     "previous_paths", "kept_paths",
+    "helper_kind", "workload",
 )
 PROJECT_FIELDS = (
     "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
@@ -243,8 +244,12 @@ class ChatFactory:
                 'repository_narrowed'
             ) GROUP BY kind
         ) OR idx IN (
-            SELECT idx FROM events WHERE run_id=? AND kind='session' ORDER BY idx DESC LIMIT 16
-        ) ORDER BY idx""", (run["id"], run["id"], run["id"])).fetchall()
+            SELECT idx FROM events WHERE run_id=? AND kind IN ('session','helper_session') ORDER BY idx DESC LIMIT 16
+        ) OR idx IN (
+            SELECT MAX(idx) FROM events WHERE run_id=? AND kind='account_route'
+            AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.workload') IS NOT NULL
+            GROUP BY json_extract(data,'$.role')
+        ) ORDER BY idx""", (run["id"], run["id"], run["id"], run["id"], run["attempt"])).fetchall()
         output["events"] = [event_receipt(self.svc.run_event(run["id"], event)) for event in rows]
         totals = {}
         for row in db.execute("SELECT data FROM events WHERE run_id=? AND kind='model_usage'", (run["id"],)):
@@ -275,6 +280,13 @@ class ChatFactory:
                     "approved_profile": approved_profile_receipt(project),
                     "time_window_expired": expires is not None and expires <= now,
                 }
+                snapshot = project["chat_snapshot"] or {}
+                project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})
+                budget = self.svc.accounts.neon_budget
+                cap = (project["routing"] or {}).get("neon_cap_cents")
+                if budget and cap:
+                    scope = f"{project['id']}:{project['revision']}"
+                    project["neon_remaining_cents"] = budget.remaining(scope, cap) // 10_000
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
                 projects.append(project)
@@ -287,4 +299,13 @@ class ChatFactory:
             "repository": self.svc.repository_receipt(), "profiles": self.svc.public_profiles(),
             "accounts": self.svc.account_catalog(active_run_id),
             "model_accounts": self.svc.accounts.selectable_model_accounts(),
+            "send_off_accounts": {
+                "default_route": self.svc.accounts.default,
+                "builder_only": bool(self.svc.accounts.role_routes),
+                "routes": [route.id for route in self.svc.accounts.routes.values()
+                           if route.kind == "subscription" and (not self.svc.accounts.role_routes or route.broker)],
+            },
+            "send_off_account_pool": self.svc.accounts.public_account_pool(),
+            "send_off_neon_cap_cents": self.svc.accounts.neon_cap_cents,
+            "send_off_model_choices": self.svc.accounts.public_model_choices(),
         }

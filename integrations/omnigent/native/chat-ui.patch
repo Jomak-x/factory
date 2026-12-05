@@ -61,10 +61,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..143a849
+index 0000000..6bb93f7
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1421 @@
+@@ -0,0 +1,1437 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -111,6 +111,7 @@ index 0000000..143a849
 +  SelectValue,
 +} from "@/components/ui/select";
 +import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { useHosts } from "@/hooks/useHosts";
 +import { Link, useSearchParams } from "@/lib/routing";
 +import type { OrbitComposerContext, OrbitComposerMode } from "@/lib/messageQueue";
 +import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
@@ -121,6 +122,7 @@ index 0000000..143a849
 +import { FactoryMobileDrawer } from "./FactoryMobileDrawer";
 +
 +import { FactoryAccountInfo } from "./FactoryAccountInfo";
++import { FactoryRoutingReceipt } from "./FactoryAccountPool";
 +import { FactoryCollaborationPanel } from "./FactoryCollaborationPanel";
 +import { FactoryIntakeForm, type IntakeDraft } from "./FactoryIntakeForm";
 +import { runAttention } from "./FactoryRunAttention";
@@ -455,8 +457,8 @@ index 0000000..143a849
 +  );
 +}
 +
-+export function FactoryChatFrame({ chatId, orbit = false, children }: {
-+  chatId?: string; orbit?: boolean; children: ReactNode;
++export function FactoryChatFrame({ chatId, hostId, orbit = false, children }: {
++  chatId?: string; hostId?: string | undefined; orbit?: boolean; children: ReactNode;
 +}) {
 +  const mobile = useIsMobileViewport();
 +  const rail = useFactoryWorkspaceRail();
@@ -473,6 +475,9 @@ index 0000000..143a849
 +  const [previousRoute, setPreviousRoute] = useState(route);
 +  const [open, setOpen] = useState(explicit);
 +  const panelOpen = orbit && rail ? rail.active : open;
++  const hosts = useHosts({ enabled: orbit && panelOpen && !!chatId && !!hostId });
++  const claudeHost = hosts.data?.find((host) => host.host_id === hostId && host.harness_profiles_supported &&
++    host.harness_accounts?.claude?.kind === "subscription" && !host.gateway_inference?.["claude-native"]);
 +  const orbitOpener = useRef<string | undefined>(undefined);
 +  const waitingForOrbitFocus = useRef(false);
 +  const wasOrbitOpen = useRef(false);
@@ -796,6 +801,11 @@ index 0000000..143a849
 +        }))
 +      : undefined;
 +    const normalized: PlanDraft = { ...plan, tasks };
++    const defaultAccounts = supported?.send_off_account_pool?.default_accounts;
++    if (orbit && plan.mode !== "plan" && defaultAccounts?.length && plan.send_off_account_pool == null &&
++        !plan.model_account && !plan.model_accounts?.length && !plan.send_off_models) {
++      normalized.send_off_account_pool = defaultAccounts;
++    }
 +    if (!demo && !normalized.tasks && !plan.stack) {
 +      normalized.tasks = [
 +        {
@@ -1314,6 +1324,7 @@ index 0000000..143a849
 +                {orbitDetail.queue_error && <p role="alert" className="text-sm text-destructive">{orbitDetail.queue_error}</p>}
 +                {run ? <ul aria-label="Run details">{renderRun(orbitDetail, run)}</ul> :
 +                  unavailable && <p role="status" className="text-sm text-muted-foreground">{unavailable}</p>}
++                <FactoryRoutingReceipt project={orbitDetail} catalog={supported?.accounts} />
 +                {orbitDetail.time_window_expired && (
 +                  <div className="space-y-2 border-t border-border pt-3">
 +                    <p className="text-sm text-muted-foreground">This Send off reached its time limit.</p>
@@ -1329,11 +1340,16 @@ index 0000000..143a849
 +                <form id="factory-chat-plan-form" onSubmit={savePlan}>
 +                  <FactoryPlanEditor chatId={chatId} plan={editing.plan} demo={demo} orbit
 +                    modelAccounts={accounts} profiles={supported?.profiles ?? []} disabled={command.isPending}
++                    routingState={supported}
++                    claudeHostId={claudeHost?.host_id}
 +                    setPlan={(plan) => setEditing({ ...editing, plan, requestId: crypto.randomUUID() })} />
 +                </form>
 +              ) : orbitDraft ? (
-+                <OrbitPlanPreview project={orbitDraft} drafts={drafts} back={() => chooseOrbitTab("draft")}
-+                  onOpen={inspectDraft} />
++                <>
++                  <OrbitPlanPreview project={orbitDraft} drafts={drafts} back={() => chooseOrbitTab("draft")}
++                    onOpen={inspectDraft} />
++                  <FactoryRoutingReceipt project={orbitDraft} catalog={supported?.accounts} />
++                </>
 +              ) : (
 +                <OrbitDraftList drafts={drafts} onOpen={inspectDraft} onNew={() => {
 +                  setOrbitMode("plan");
@@ -3261,10 +3277,10 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..3544bd7
+index 0000000..5c45be1
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,724 @@
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -3279,11 +3295,14 @@ index 0000000..3544bd7
 +  SelectValue,
 +} from "@/components/ui/select";
 +import { Textarea } from "@/components/ui/textarea";
++import { ClaudeQuota } from "@/pages/settings/HarnessProfiles";
 +import { useChatStore } from "@/store/chatStore";
 +
++import { FactoryAccountPool } from "./FactoryAccountPool";
 +import type {
 +  ChatProject,
 +  FactoryAccount,
++  FactoryChatState,
 +  FactoryProfile,
 +  PlanDraft,
 +  PlanTask,
@@ -3319,6 +3338,9 @@ index 0000000..3544bd7
 +    ...(project.model_accounts?.length
 +      ? { model_accounts: project.model_accounts }
 +      : { model_account: project.model_account ?? null }),
++    ...(project.send_off_account_pool != null ? { send_off_account_pool: project.send_off_account_pool } : {}),
++    ...(project.send_off_models != null ? { send_off_models: project.send_off_models } : {}),
++    ...(project.neon_cap_cents != null ? { neon_cap_cents: project.neon_cap_cents } : {}),
 +    tasks: project.tasks.map(({ key, title, description, depends, write_paths }) => ({
 +      key,
 +      title,
@@ -3470,6 +3492,8 @@ index 0000000..3544bd7
 +  chatId,
 +  orbit = false,
 +  modelAccounts = [],
++  routingState,
++  claudeHostId,
 +}: {
 +  plan: EditorPlan;
 +  setPlan: (next: EditorPlan) => void;
@@ -3479,6 +3503,8 @@ index 0000000..3544bd7
 +  chatId: string;
 +  orbit?: boolean;
 +  modelAccounts?: FactoryAccount[];
++  routingState?: FactoryChatState | null | undefined;
++  claudeHostId?: string | undefined;
 +}) {
 +  const formId = useId();
 +  const [importMessage, setImportMessage] = useState<string | null>(null);
@@ -3488,6 +3514,7 @@ index 0000000..3544bd7
 +  const selectedProfile = profiles.find((entry) => entry.id === plan.profile);
 +  const mode = planMode(plan);
 +  const selectedAccounts = plan.model_accounts ?? (plan.model_account ? [plan.model_account] : []);
++  const showAccountPool = Boolean(routingState?.accounts && routingState.send_off_account_pool?.routes.length);
 +  const TaskSection = orbit ? "section" : "details";
 +  const singlePullRequest = orbit && mode === "pr";
 +  const singleTask = singlePullRequest && tasks.length === 1 ? tasks[0] : undefined;
@@ -3531,7 +3558,15 @@ index 0000000..3544bd7
 +  }
 +
 +  function updateMode(next: PlanMode) {
-+    setPlan({ ...plan, mode: next === "stack" ? "pr" : next, stack: next === "stack" });
++    setPlan({
++      ...plan,
++      mode: next === "stack" ? "pr" : next,
++      stack: next === "stack",
++      ...(next === "plan" && showAccountPool ? {
++        model_account: null, model_accounts: null,
++        send_off_account_pool: null, send_off_models: null, neon_cap_cents: null,
++      } : {}),
++    });
 +  }
 +
 +  function addTask() {
@@ -3687,7 +3722,7 @@ index 0000000..3544bd7
 +          <summary className="cursor-pointer text-sm font-medium">Run settings</summary>
 +          <div className="mt-3 space-y-4">
 +            {outputFields}
-+            {modelAccounts.length > 0 && accountFields}
++            {!showAccountPool && modelAccounts.length > 0 && accountFields}
 +          </div>
 +        </details>
 +      ) : (
@@ -3849,6 +3884,15 @@ index 0000000..3544bd7
 +            </Button>
 +          </div>
 +        </TaskSection>
++      )}
++      {orbit && mode !== "plan" && showAccountPool && routingState?.accounts && (
++        <FactoryAccountPool catalog={routingState.accounts} options={routingState} plan={plan}
++          disabled={disabled} onChange={(routing) => setPlan({ ...plan, ...routing })} />
++      )}
++      {orbit && mode !== "plan" && claudeHostId && (
++        <div className="border-t border-border pt-3 text-sm">
++          <ClaudeQuota hostId={claudeHostId} heading="Claude quota on this host" />
++        </div>
 +      )}
 +      {!orbit && (
 +        <details className="border-border border-t pt-3">
@@ -5072,10 +5116,10 @@ index 0000000..cca3915
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..9b83f72
+index 0000000..13646d2
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,350 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5097,6 +5141,17 @@ index 0000000..9b83f72
 +  duplicate: boolean;
 +}
 +
++export type SendOffRole = "builder" | "reviewer" | "repair";
++export type SendOffModel = { route: string; model: string };
++export type SendOffModels = Partial<Record<SendOffRole, SendOffModel>>;
++
++export interface FactoryPoolPolicy {
++  routes: string[];
++  default_accounts: string[];
++  unavailable: string[];
++  roles: Record<SendOffRole, string[]>;
++}
++
 +export interface PlanDraft {
 +  title: string;
 +  goal: string;
@@ -5108,6 +5163,9 @@ index 0000000..9b83f72
 +  profile: string;
 +  model_account?: string | null;
 +  model_accounts?: string[] | null;
++  send_off_account_pool?: string[] | null;
++  send_off_models?: SendOffModels | null;
++  neon_cap_cents?: number | null;
 +  tasks?: PlanTask[];
 +}
 +
@@ -5222,8 +5280,14 @@ index 0000000..9b83f72
 +  status: string;
 +  time_window_expired?: boolean;
 +  queue_error?: string | null;
++  neon_remaining_cents?: number;
 +  tasks: (PlanTask & { run?: FactoryRun | null })[];
-+  routing?: { roles: Record<string, { route: string; model: string }> } | null;
++  routing?: {
++    roles: Record<string, SendOffModel>;
++    account_pool?: string[];
++    model_overrides?: SendOffModels;
++    neon_cap_cents?: number;
++  } | null;
 +  chat_snapshot?: {
 +    label: string;
 +    base_branch?: string;
@@ -5239,9 +5303,10 @@ index 0000000..9b83f72
 +  id: string;
 +  label: string;
 +  kind: "fixture" | "subscription" | "paid";
++  provider?: string;
 +  status: string;
 +  limit_status: string;
-+  limits: { used_percent: number; resets_at: number | null; window_minutes: number | null }[];
++  limits: { name?: string; used_percent: number; resets_at: number | null; window_minutes: number | null }[];
 +  plan?: string | null;
 +  resets_at?: number | null;
 +  observed_at?: number | null;
@@ -5261,6 +5326,9 @@ index 0000000..9b83f72
 +  profiles?: FactoryProfile[];
 +  accounts?: FactoryAccounts;
 +  model_accounts?: string[];
++  send_off_account_pool?: FactoryPoolPolicy;
++  send_off_model_choices?: Partial<Record<SendOffRole, SendOffModel[]>>;
++  send_off_neon_cap_cents?: number | null;
 +  intake_receipt?: IntakeReceipt;
 +  draft_receipt?: { id: string; revision: number };
 +}
@@ -5628,7 +5696,7 @@ index 97581af..fda6d10 100644
                return;
              }
 diff --git a/web/src/pages/ChatPage.tsx b/web/src/pages/ChatPage.tsx
-index 42af180..698f2d5 100644
+index 42af180..8b508c6 100644
 --- a/web/src/pages/ChatPage.tsx
 +++ b/web/src/pages/ChatPage.tsx
 @@ -2,6 +2,8 @@ import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/l
@@ -5703,14 +5771,15 @@ index 42af180..698f2d5 100644
          onConversationCreated: (newId) => {
            // Eager URL update: the moment the server tells us this
            // conversation's id, promote `/` → `/c/:newId`. Replace (not
-@@ -1318,7 +1323,15 @@ export function ChatPage() {
- 
+@@ -1318,7 +1323,16 @@ export function ChatPage() {
+
    return (
      <SessionSharedContext.Provider value={isSessionShared}>
 -      <SessionLayout mainAgent={mainAgent} />
 +      <SessionLayout
 +        mainAgent={mainAgent}
 +        orbit={activeConv?.labels?.[CHAT_MODE_LABEL] === "orbit"}
++        factoryHostId={activeSession?.hostId ?? activeConv?.host_id ?? undefined}
 +        factoryChatId={
 +          !isTempConvId(effectiveConvId) && !permissionPending && isOwnerLevel(permissionLevel)
 +            ? effectiveConvId
@@ -5720,21 +5789,22 @@ index 42af180..698f2d5 100644
        <ReconnectSessionDialog
          open={dialogOpen}
          onOpenChange={setDialogOpen}
-@@ -1362,6 +1375,8 @@ export function ChatPage() {
- 
+@@ -1362,6 +1376,9 @@ export function ChatPage() {
+
  interface SessionLayoutProps {
    mainAgent: React.ReactNode;
 +  factoryChatId?: string;
++  factoryHostId?: string | undefined;
 +  orbit?: boolean;
  }
- 
+
  /**
-@@ -1373,15 +1388,18 @@ interface SessionLayoutProps {
+@@ -1373,15 +1390,18 @@ interface SessionLayoutProps {
   * tab inside the right Workspace rail (WorkspacePanel), so it never floats as a
   * mid-page column.
   */
 -function SessionLayout({ mainAgent }: SessionLayoutProps) {
-+function SessionLayout({ mainAgent, factoryChatId, orbit }: SessionLayoutProps) {
++function SessionLayout({ mainAgent, factoryChatId, factoryHostId, orbit }: SessionLayoutProps) {
 +  const chat = (
 +    <div data-chat-surface className="relative flex min-w-0 flex-1 flex-col">
 +      {mainAgent}
@@ -5748,11 +5818,11 @@ index 42af180..698f2d5 100644
 -      <div data-chat-surface className="relative flex min-w-0 flex-1 flex-col">
 -        {mainAgent}
 -      </div>
-+      <FactoryChatFrame chatId={factoryChatId} orbit={orbit}>{chat}</FactoryChatFrame>
++      <FactoryChatFrame chatId={factoryChatId} hostId={factoryHostId} orbit={orbit}>{chat}</FactoryChatFrame>
      </div>
    );
  }
-@@ -1760,12 +1778,13 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
+@@ -1760,12 +1780,13 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
      };
    }, [scroller]);
    const [sendScrollNonce, setSendScrollNonce] = useState(0);
@@ -5770,17 +5840,17 @@ index 42af180..698f2d5 100644
    );
    // Wrap the slash-command sender the same way (scroll to bottom on send).
    // Gated off for native-wrapper sessions (claude-native / codex-native):
-@@ -1980,6 +1999,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
+@@ -1980,6 +2001,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
              />
            )}
- 
+
 +          <FactoryChatActivity
 +            onDiscuss={(receipt) => composerRef.current?.insertDraftText(receipt) ?? false}
 +          />
            <Composer
              key={sessionUiKey}
              ref={composerRef}
-@@ -2131,6 +2153,8 @@ export function takeSpaceComposerQuote(
+@@ -2131,6 +2155,8 @@ export function takeSpaceComposerQuote(
  interface ComposerHandle {
    /** Whether the quote went in; a blocked composer refuses it. */
    appendReplyQuote: (text: string) => boolean;
@@ -5789,16 +5859,16 @@ index 42af180..698f2d5 100644
    /** Whether a quote added now stays: this session's saved draft has been restored. */
    canTakeQuote: () => boolean;
    /** Load a sent message into the composer, confirming before replacing a draft. */
-@@ -4307,7 +4331,7 @@ function ComposerImpl(
+@@ -4307,7 +4333,7 @@ function ComposerImpl(
      focusComposer: () => textareaRef.current?.focus(),
    });
- 
+
 -  const replyQuoteInsertedRef = useRef(false);
 +  const moveDraftCaretToEndRef = useRef(false);
    // A quote a space queued while this composer couldn't take one (its draft still
    // restoring, a Quick Answer open, the host unreachable) is tried again once it can.
    const canTakeQuoteNow = settledConversationId === conversationId && !inputDisabled;
-@@ -4335,13 +4359,33 @@ function ComposerImpl(
+@@ -4335,13 +4361,33 @@ function ComposerImpl(
        appendQuote(text);
        textareaRef.current = tailTextareaRef.current;
        dirtyRef.current = true;
@@ -5833,8 +5903,8 @@ index 42af180..698f2d5 100644
      editSentMessage(message) {
        editSentMessage(message);
      },
-@@ -4368,8 +4412,8 @@ function ComposerImpl(
- 
+@@ -4368,8 +4414,8 @@ function ComposerImpl(
+
    // Apply the caret after the updated draft has rendered and auto-grown.
    useLayoutEffect(() => {
 -    if (!replyQuoteInsertedRef.current) return;
@@ -10329,3 +10399,2279 @@ index 6118494..094452a 100644
        {createAction}
        {isMobile && <ProjectHomeActions projectName={projectName} />}
      </>
+diff --git a/omnigent/harness_accounts.py b/omnigent/harness_accounts.py
+index 40c3cc1..a89978a 100644
+--- a/omnigent/harness_accounts.py
++++ b/omnigent/harness_accounts.py
+@@ -2,6 +2,7 @@
+
+ from __future__ import annotations
+
++import re
+ from typing import Any, TypeAlias
+
+ HarnessAccount: TypeAlias = dict[str, Any]
+@@ -50,3 +51,81 @@ def normalize_harness_accounts(value: object) -> HarnessAccounts | None:
+             account["providers"] = providers
+         normalized[harness] = account
+     return normalized
++
++
++def normalize_harness_profiles(value: object) -> dict[str, Any] | None:
++    """Allowlist non-secret fields from an owner host's account catalog."""
++    if not isinstance(value, dict):
++        return None
++
++    def valid_id(key: object) -> bool:
++        return isinstance(key, str) and re.fullmatch(r"host-login|[0-9a-f]{32}", key) is not None
++
++    def positive(number: object) -> int | None:
++        return number if type(number) is int and 0 < number < 2**53 else None
++
++    def quota(raw: dict) -> dict:
++        limits = raw.get("limits")
++        result = []
++        for row in limits[:12] if isinstance(limits, list) else []:
++            if not isinstance(row, dict):
++                continue
++            label, used = row.get("name"), row.get("used_percent")
++            if (
++                not isinstance(label, str)
++                or not label
++                or len(label) > 60
++                or not label.isprintable()
++                or type(used) not in (int, float)
++                or not 0 <= used <= 100
++            ):
++                continue
++            result.append(
++                {
++                    "name": label,
++                    "used_percent": used,
++                    "resets_at": positive(row.get("resets_at")),
++                    "window_minutes": positive(row.get("window_minutes")),
++                }
++            )
++        return {
++            "limits": result,
++            "observed_at": positive(raw.get("observed_at")),
++            "stale": raw.get("stale") is True,
++        }
++
++    changed = value.get("changed_id")
++    if valid_id(changed):
++        return {"changed_id": changed}
++    default, codex, claude = value.get("default"), value.get("codex"), value.get("claude")
++    if not valid_id(default) or not isinstance(codex, list):
++        return None
++    accounts = []
++    for row in codex[:8]:
++        if not isinstance(row, dict):
++            continue
++        key, label, plan = row.get("id"), row.get("label"), row.get("plan")
++        if (
++            not valid_id(key)
++            or not isinstance(label, str)
++            or not label
++            or len(label) > 60
++            or not label.isprintable()
++        ):
++            continue
++        accounts.append(
++            {
++                "id": key,
++                "label": label,
++                "connected": row.get("connected") is True,
++                "plan": plan
++                if isinstance(plan, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", plan)
++                else None,
++                **quota(row),
++            }
++        )
++    return {
++        "default": default,
++        "codex": accounts,
++        "claude": quota(claude if isinstance(claude, dict) else {}),
++    }
+diff --git a/omnigent/host/codex_profiles.py b/omnigent/host/codex_profiles.py
+new file mode 100644
+index 0000000..1bf0d7d
+--- /dev/null
++++ b/omnigent/host/codex_profiles.py
+@@ -0,0 +1,445 @@
++"""Account profiles and read-only quota observations on the credential host."""
++
++from __future__ import annotations
++
++import asyncio
++import hashlib
++import json
++import os
++import re
++import shutil
++import sqlite3
++import tempfile
++import time
++from contextlib import closing, contextmanager, suppress
++from datetime import datetime
++from pathlib import Path
++from uuid import uuid4
++
++from omnigent.onboarding.harness_login import CodexLoginSession
++
++LEGACY_PROFILE = "host-login"
++QUOTA_AXI_VERSION = "0.1.70"
++QUOTA_MAX_AGE = 60
++MAX_PROFILES = 8
++
++
++def legacy_codex_home() -> Path:
++    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute()
++
++
++def profile_id(value: str | None) -> str:
++    if not isinstance(value, str) or not re.fullmatch(r"host-login|[0-9a-f]{32}", value):
++        raise ValueError("Choose a Codex account from this host")
++    return value
++
++
++def profile_label(value: str | None) -> str:
++    label = value.strip() if isinstance(value, str) else ""
++    if not label or len(label) > 60 or not label.isprintable():
++        raise ValueError("Enter an account name of 1–60 characters")
++    return label
++
++
++def account_identity(account: dict) -> str | None:
++    details = account.get("account")
++    if not isinstance(details, dict) or details.get("type") != "chatgpt":
++        return None
++    routing = account.get("workspaceRouting")
++    workspace = routing.get("chatgptAccountId") if isinstance(routing, dict) else None
++    user = account.get("userId")
++    if isinstance(workspace, str) and workspace and isinstance(user, str) and user:
++        return hashlib.sha256(json.dumps([workspace, user]).encode()).hexdigest()
++    return None
++
++
++def _positive(value):
++    return value if type(value) is int and 0 < value < 2**53 else None
++
++
++def codex_windows(report: dict) -> list[dict]:
++    buckets = report.get("rateLimitsByLimitId")
++    bucket = buckets.get("codex") if isinstance(buckets, dict) else None
++    if not isinstance(bucket, dict):
++        bucket = report.get("rateLimits")
++    if not isinstance(bucket, dict) or bucket.get("limitId") not in (None, "codex"):
++        return []
++    windows = []
++    for key in ("primary", "secondary"):
++        window = bucket.get(key)
++        used = window.get("usedPercent") if isinstance(window, dict) else None
++        if type(used) is int and used >= 0:
++            windows.append(
++                {
++                    "name": key,
++                    "used_percent": min(used, 100),
++                    "resets_at": _positive(window.get("resetsAt")),
++                    "window_minutes": _positive(window.get("windowDurationMins")),
++                }
++            )
++    return windows
++
++
++def claude_windows(report: object) -> list[dict]:
++    if not isinstance(report, dict) or report.get("schemaVersion") != 5:
++        return []
++    providers = report.get("providers")
++    if (
++        not isinstance(providers, list)
++        or len(providers) != 1
++        or not isinstance(providers[0], dict)
++    ):
++        return []
++    provider = providers[0]
++    if (
++        provider.get("provider") != "claude"
++        or (provider.get("state") or {}).get("status") != "fresh"
++    ):
++        return []
++    windows = []
++    for window in provider.get("windows") or []:
++        if len(windows) >= 12:
++            break
++        if not isinstance(window, dict):
++            continue
++        name, remaining = window.get("label"), window.get("percentRemaining")
++        if (
++            not isinstance(name, str)
++            or not name
++            or len(name) > 60
++            or not name.isprintable()
++            or type(remaining) not in (int, float)
++            or not 0 <= remaining <= 100
++        ):
++            continue
++        try:
++            reset = int(datetime.fromisoformat(window["resetsAt"]).timestamp())
++        except (KeyError, ValueError, TypeError, OverflowError, OSError):
++            reset = None
++        windows.append(
++            {
++                "name": name,
++                "used_percent": round(100 - remaining, 1),
++                "resets_at": _positive(reset),
++            }
++        )
++    return windows
++
++
++async def _quota_axi_output(executable: str, args: list[str], env: dict[str, str]) -> bytes:
++    proc = await asyncio.create_subprocess_exec(
++        executable,
++        *args,
++        env=env,
++        stdout=asyncio.subprocess.PIPE,
++        stderr=asyncio.subprocess.DEVNULL,
++    )
++    try:
++        assert proc.stdout is not None
++        await proc.stdout.readexactly(128 * 1024 + 1)
++        raise ValueError("Quota report exceeded its size limit")
++    except asyncio.IncompleteReadError as exc:
++        if await proc.wait():
++            raise ValueError("Quota report was unavailable") from None
++        return exc.partial
++    finally:
++        if proc.returncode is None:
++            with suppress(ProcessLookupError):
++                proc.kill()
++            await proc.wait()
++
++
++def _quota(windows: list[dict]) -> dict:
++    return {"limits": windows, "observed_at": int(time.time()) if windows else None}
++
++
++async def read_claude_quota() -> dict:
++    home = (
++        Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
++        .expanduser()
++        .absolute()
++    )
++    executable = os.environ.get("OMNIGENT_QUOTA_AXI") or shutil.which("quota-axi")
++    # An explicit OAuth token takes precedence in Claude Code; a file-based
++    # report would describe a different credential in that case.
++    if (
++        not executable
++        or not Path(executable).is_absolute()
++        or os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
++        or os.environ.get("ANTHROPIC_API_KEY")
++        or not (home / ".credentials.json").is_file()
++    ):
++        return _quota([])
++    env = {
++        key: value
++        for key, value in os.environ.items()
++        if key in {"HOME", "PATH", "LANG", "LC_ALL", "TZ"}
++    }
++    env["CLAUDE_CONFIG_DIR"] = str(home)
++    try:
++        async with asyncio.timeout(8):
++            version = (await _quota_axi_output(executable, ["--version"], env)).decode().strip()
++            if version not in {QUOTA_AXI_VERSION, f"quota-axi {QUOTA_AXI_VERSION}"}:
++                return _quota([])
++            raw = await _quota_axi_output(
++                executable,
++                [
++                    "--provider",
++                    "claude",
++                    "--profile-only",
++                    "--no-credential-refresh",
++                    "--json",
++                ],
++                env,
++            )
++            return _quota(claude_windows(json.loads(raw)))
++    except (OSError, ValueError, AttributeError, TypeError, TimeoutError):
++        return _quota([])
++
++
++class CodexProfiles:
++    """Persistent, host-owned profiles and immutable session assignments."""
++
++    def __init__(self, root: Path):
++        self.root = root
++        self._observations: dict[str, tuple[float, tuple, dict]] = {}
++        self._probe_locks: dict[str, asyncio.Lock] = {}
++
++    @contextmanager
++    def database(self):
++        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
++        with closing(sqlite3.connect(self.root / "profiles.sqlite3")) as db, db:
++            db.row_factory = sqlite3.Row
++            db.execute("BEGIN IMMEDIATE")
++            db.execute(
++                "CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, label TEXT NOT NULL, "
++                "identity TEXT, removed INTEGER NOT NULL DEFAULT 0)"
++            )
++            db.execute(
++                "INSERT OR IGNORE INTO profiles(id,label) VALUES (?,?)",
++                (LEGACY_PROFILE, "Existing host login"),
++            )
++            db.execute(
++                "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
++            )
++            db.execute(
++                "CREATE TABLE IF NOT EXISTS bindings "
++                "(session TEXT PRIMARY KEY, profile TEXT NOT NULL)"
++            )
++            yield db
++
++    @staticmethod
++    def _default(db):
++        row = db.execute("SELECT value FROM settings WHERE key='default'").fetchone()
++        return row["value"] if row else LEGACY_PROFILE
++
++    @staticmethod
++    def _profile(db, key):
++        row = db.execute(
++            "SELECT * FROM profiles WHERE id=? AND removed=0", (profile_id(key),)
++        ).fetchone()
++        if row is None:
++            raise ValueError("This Codex account was removed from the host")
++        return row
++
++    def home(self, key):
++        return (
++            legacy_codex_home() if profile_id(key) == LEGACY_PROFILE else self.root / "homes" / key
++        )
++
++    def change(self, action, key=None, label=None):
++        with self.database() as db:
++            if action == "add":
++                label = profile_label(label)
++                if (
++                    db.execute("SELECT count(*) FROM profiles WHERE removed=0").fetchone()[0]
++                    >= MAX_PROFILES
++                ):
++                    raise ValueError(f"Connect up to {MAX_PROFILES} Codex accounts on this host")
++                key = uuid4().hex
++                db.execute("INSERT INTO profiles(id,label) VALUES (?,?)", (key, label))
++            else:
++                row = self._profile(db, key)
++                if action == "rename":
++                    db.execute(
++                        "UPDATE profiles SET label=? WHERE id=?", (profile_label(label), key)
++                    )
++                elif action == "default":
++                    if key != LEGACY_PROFILE and not (
++                        row["identity"] and (self.home(key) / "auth.json").is_file()
++                    ):
++                        raise ValueError("Sign in before using this account for new chats")
++                    db.execute("INSERT OR REPLACE INTO settings VALUES ('default',?)", (key,))
++                elif action == "remove":
++                    if key == LEGACY_PROFILE:
++                        raise ValueError("The existing host login is managed by the Codex CLI")
++                    (self.home(key) / "auth.json").unlink(missing_ok=True)
++                    db.execute("UPDATE profiles SET removed=1,identity=NULL WHERE id=?", (key,))
++                    db.execute("DELETE FROM settings WHERE key='default' AND value=?", (key,))
++                else:
++                    raise ValueError("Unknown Codex account action")
++        if action == "remove":
++            self._observations.pop(key, None)
++        return key
++
++    def login_home(self, key):
++        with self.database() as db:
++            self._profile(db, key)
++        if key == LEGACY_PROFILE:
++            raise ValueError("Use the Codex CLI to reconnect the existing host login")
++        return tempfile.TemporaryDirectory(prefix="login-", dir=self.root)
++
++    def finish_login(self, key, staging: Path, identity: str | None):
++        source = staging / "auth.json"
++        if not identity or not source.is_file() or source.is_symlink():
++            raise ValueError("Codex did not confirm the signed-in account")
++        with self.database() as db:
++            row = self._profile(db, key)
++            if row["identity"] and row["identity"] != identity:
++                raise ValueError(
++                    "Sign in to this profile's original Codex account, or add a new profile"
++                )
++            if db.execute(
++                "SELECT 1 FROM profiles WHERE id!=? AND identity=? AND removed=0", (key, identity)
++            ).fetchone():
++                raise ValueError("This Codex account is already connected on the host")
++            home = self.home(key)
++            home.mkdir(mode=0o700, parents=True, exist_ok=True)
++            source.chmod(0o600)
++            os.replace(source, home / "auth.json")
++            db.execute("UPDATE profiles SET identity=? WHERE id=?", (identity, key))
++        self._observations.pop(key, None)
++
++    def bound_home(self, session_id, *, new_session):
++        if not session_id or (not new_session and not self.root.is_dir()):
++            return None
++        with self.database() as db:
++            row = db.execute(
++                "SELECT profile FROM bindings WHERE session=?", (session_id,)
++            ).fetchone()
++            if row:
++                key = row["profile"]
++            else:
++                key = self._default(db) if new_session else LEGACY_PROFILE
++                db.execute("INSERT INTO bindings VALUES (?,?)", (session_id, key))
++            profile = self._profile(db, key)
++        if key == LEGACY_PROFILE:
++            return None
++        home = self.home(key)
++        if not profile["identity"] or not (home / "auth.json").is_file():
++            raise ValueError("Reconnect the Codex account assigned to this chat")
++        return home
++
++    def managed_default_is_ready(self):
++        if not self.root.is_dir():
++            return False
++        with self.database() as db:
++            key = self._default(db)
++            if key == LEGACY_PROFILE:
++                return False
++            profile = self._profile(db, key)
++        return bool(profile["identity"] and (self.home(key) / "auth.json").is_file())
++
++    @staticmethod
++    def _stamp(path: Path) -> tuple:
++        try:
++            stat = path.stat()
++            return stat.st_ino, stat.st_size, stat.st_mtime_ns
++        except OSError:
++            return ()
++
++    async def read_codex(self, key, identity) -> dict:
++        home = self.home(key)
++        managed = key != LEGACY_PROFILE
++        empty = {"connected": False, "plan": None, **_quota([])}
++        if managed and (not identity or not (home / "auth.json").is_file()):
++            return empty
++        client = CodexLoginSession(home, file_store=managed)
++        try:
++            async with asyncio.timeout(8):
++                await client.start_app_server()
++                account = await client.request("account/read", {"refreshToken": False})
++                details = account.get("account")
++                if (
++                    not isinstance(details, dict)
++                    or details.get("type") != "chatgpt"
++                    or (managed and account_identity(account) != identity)
++                ):
++                    return empty
++                plan = details.get("planType")
++                result = {
++                    "connected": True,
++                    "plan": plan if isinstance(plan, str) and len(plan) <= 32 else None,
++                    **_quota([]),
++                }
++                try:
++                    usage = await client.request(
++                        "account/rateLimits/read", {"excludeResetCreditDetails": True}
++                    )
++                    result.update(_quota(codex_windows(usage)))
++                except (OSError, RuntimeError):
++                    pass
++                return result
++        except (OSError, RuntimeError, TimeoutError):
++            return empty
++        finally:
++            await client.close()
++
++    async def observe(self, key, stamp, read):
++        async with self._probe_locks.setdefault(key, asyncio.Lock()):
++            now = time.time()
++            prior = self._observations.get(key)
++            same_window = (
++                prior
++                and prior[1] == stamp
++                and all(
++                    not row["resets_at"] or row["resets_at"] > now for row in prior[2]["limits"]
++                )
++            )
++            if same_window and now - prior[0] < QUOTA_MAX_AGE:
++                return prior[2]
++            current = await read()
++            if (
++                same_window
++                and prior[2]["limits"]
++                and not current["limits"]
++                and current.get("connected", True)
++            ):
++                current = {
++                    **current,
++                    "limits": prior[2]["limits"],
++                    "observed_at": prior[2]["observed_at"],
++                    "stale": True,
++                }
++            self._observations[key] = (now, stamp, current)
++            return current
++
++    async def catalog(self):
++        with self.database() as db:
++            default = self._default(db)
++            profiles = db.execute(
++                "SELECT id,label,identity FROM profiles WHERE removed=0 ORDER BY rowid"
++            ).fetchall()
++
++        async def codex(row):
++            key = row["id"]
++            stamp = (row["identity"], *self._stamp(self.home(key) / "auth.json"))
++            observed = await self.observe(
++                key, stamp, lambda: self.read_codex(key, row["identity"])
++            )
++            return {"id": key, "label": row["label"], **observed}
++
++        claude_home = Path(
++            os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
++        ).expanduser()
++        claude_stamp = (
++            str(claude_home),
++            bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")),
++            bool(os.environ.get("ANTHROPIC_API_KEY")),
++            *self._stamp(claude_home / ".credentials.json"),
++        )
++        claude, *accounts = await asyncio.gather(
++            self.observe("claude", claude_stamp, read_claude_quota),
++            *(codex(row) for row in profiles),
++        )
++        return {"default": default, "codex": accounts, "claude": claude}
+diff --git a/omnigent/host/connect.py b/omnigent/host/connect.py
+index 7d440f8..7560c7c 100644
+--- a/omnigent/host/connect.py
++++ b/omnigent/host/connect.py
+@@ -14,12 +14,14 @@ import binascii
+ import contextlib
+ import errno
+ import functools
++import hashlib
+ import json
+ import logging
+ import os
+ import re
+ import subprocess
+ import sys
++import tempfile
+ import threading
+ import time
+ import uuid
+@@ -68,6 +70,7 @@ from omnigent.harness_aliases import (
+ )
+ from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
+ from omnigent.host import HOST_FATAL_EXIT_CODE
++from omnigent.host.codex_profiles import CodexProfiles, account_identity
+ from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
+ from omnigent.host.frames import (
+     HARNESS_NOT_CONFIGURED_ERROR_CODE,
+@@ -195,6 +198,7 @@ from omnigent.process_logging import (
+     PROCESS_LOG_FILE_ENV_VAR,
+     child_logging_popen_kwargs,
+     configure_process_logging,
++    data_dir,
+     display_log_path,
+     env_truthy,
+     nonblocking_terminal_stdio,
+@@ -1342,6 +1346,10 @@ class HostProcess:
+         """
+         self._identity = identity
+         self._server_url = server_url.rstrip("/")
++        profile_scope = hashlib.sha256(
++            f"{self._server_url}\n{identity.host_id}".encode()
++        ).hexdigest()[:24]
++        self._codex_profiles = CodexProfiles(data_dir() / "codex-profiles" / profile_scope)
+         self._server_still_ours = server_still_ours
+         # One reader per workspace, so its registry keeps state between
+         # requests (the changed-files snapshot search reuses for untracked
+@@ -2120,7 +2128,19 @@ class HostProcess:
+             and frame.inference_config is not None
+             and (binding_for_harness(frame.inference_config, frame.harness) is not None)
+         )
+-        if has_binding:
++        codex_home = None
++        if not has_binding and harness_account_key(frame.harness) == "codex":
++            try:
++                codex_home = await asyncio.to_thread(
++                    self._codex_profiles.bound_home,
++                    frame.session_id,
++                    new_session=frame.new_session,
++                )
++            except (OSError, ValueError) as exc:
++                return self._launch_failed(
++                    frame, str(exc), error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE
++                )
++        if has_binding or codex_home is not None:
+             from omnigent.onboarding.harness_install import (
+                 READINESS_CLI_PROBE_TIMEOUT_S,
+                 missing_harness_cli,
+@@ -2241,6 +2261,10 @@ class HostProcess:
+             inference_config=frame.inference_config,
+             session_env=session_env,
+         )
++        if codex_home is not None:
++            env["CODEX_HOME"] = str(codex_home)
++            for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
++                env.pop(key, None)
+         if frame.inference_config is not None:
+             try:
+                 inference_path = await asyncio.to_thread(
+@@ -3563,6 +3587,8 @@ class HostProcess:
+         self, frame: HostProbeAccountsFrame
+     ) -> HostProbeAccountsResultFrame:
+         """Run one server-requested account probe without touching readiness."""
++        if frame.profile_action:
++            return await self._handle_harness_profiles(frame)
+         generation = self._account_generation
+         try:
+             accounts = await self._probe_harness_accounts(explicit_refresh=frame.refresh_codex)
+@@ -3581,6 +3607,39 @@ class HostProcess:
+             harness_accounts=self._harness_accounts,
+         )
+
++    async def _handle_harness_profiles(
++        self, frame: HostProbeAccountsFrame
++    ) -> HostProbeAccountsResultFrame:
++        try:
++            if frame.profile_action == "list":
++                profiles = await self._codex_profiles.catalog()
++            else:
++                if frame.profile_action == "remove" and "codex" in self._active_harness_logins:
++                    raise ValueError(
++                        "Finish or cancel the current Codex sign-in before removing an account"
++                    )
++                changed = await asyncio.to_thread(
++                    self._codex_profiles.change,
++                    frame.profile_action,
++                    frame.profile_id,
++                    frame.profile_label,
++                )
++                profiles = {"changed_id": changed}
++            return HostProbeAccountsResultFrame(
++                request_id=frame.request_id, status="ok", profiles=profiles
++            )
++        except ValueError as exc:
++            return HostProbeAccountsResultFrame(
++                request_id=frame.request_id, status="invalid", error=str(exc)
++            )
++        except Exception:
++            _logger.exception("Host Codex profile operation failed")
++            return HostProbeAccountsResultFrame(
++                request_id=frame.request_id,
++                status="failed",
++                error="Host account management is unavailable",
++            )
++
+     async def _handle_harness_login(
+         self,
+         ws: websockets.asyncio.client.ClientConnection,
+@@ -3602,7 +3661,19 @@ class HostProcess:
+                 login_id=active.login_id,
+                 error="a codex login is already active",
+             )
+-        session = CodexLoginSession()
++        staging = None
++        if frame.profile_id is not None:
++            try:
++                staging = self._codex_profiles.login_home(frame.profile_id)
++            except (OSError, ValueError) as exc:
++                return HostHarnessLoginResultFrame(
++                    request_id=frame.request_id, status="failed", error=str(exc)
++                )
++        session = (
++            CodexLoginSession(Path(staging.name), file_store=True)
++            if staging
++            else CodexLoginSession()
++        )
+         task = cast("asyncio.Task[object]", asyncio.current_task())
+         active = _ActiveHarnessLogin(
+             login_id=frame.login_id,
+@@ -3661,6 +3732,8 @@ class HostProcess:
+                 if current is active:
+                     self._active_harness_logins.pop(harness, None)
+                 await session.close()
++                if staging:
++                    staging.cleanup()
+                 active.teardown_complete.set()
+         expires_at = int(time.time() + HARNESS_LOGIN_COMPLETION_TIMEOUT_S)
+         watcher = asyncio.create_task(
+@@ -3670,6 +3743,8 @@ class HostProcess:
+                 frame.login_id,
+                 login.login_id,
+                 session,
++                frame.profile_id,
++                staging,
+             ),
+             name="host-codex-login",
+         )
+@@ -3690,6 +3765,8 @@ class HostProcess:
+         login_id: str,
+         vendor_login_id: str,
+         session: CodexLoginSession,
++        profile_id: str | None = None,
++        staging: tempfile.TemporaryDirectory | None = None,
+     ) -> None:
+         """Publish the terminal outcome and clean up the login subprocess."""
+         try:
+@@ -3704,6 +3781,16 @@ class HostProcess:
+                 success, error = False, "login expired"
+                 with contextlib.suppress(Exception):
+                     await session.cancel(vendor_login_id)
++            if success and staging is not None:
++                try:
++                    account = await session.request("account/read", {"refreshToken": False})
++                    self._codex_profiles.finish_login(
++                        profile_id, Path(staging.name), account_identity(account)
++                    )
++                except ValueError as exc:
++                    success, error = False, str(exc)
++                except (OSError, RuntimeError, TimeoutError):
++                    success, error = False, "Could not verify the signed-in Codex account"
+             configured = await self._probe_configured_harnesses(startup=False)
+             accounts = await self._probe_harness_accounts(explicit_refresh=False)
+             self._replace_capabilities(configured, self._gateway_inference, accounts)
+@@ -3740,6 +3827,8 @@ class HostProcess:
+             if active is not None and active.login_id == login_id:
+                 self._active_harness_logins.pop(harness, None)
+             await session.close()
++            if staging:
++                staging.cleanup()
+             if active is not None and active.login_id == login_id:
+                 active.teardown_complete.set()
+
+@@ -4994,7 +5083,12 @@ class HostProcess:
+     ) -> dict[str, HarnessAvailability] | None:
+         """Collect harness readiness without letting a probe break the channel."""
+         try:
+-            return await self._run_host_subprocess_in_thread(configured_harness_map)
++            configured = await self._run_host_subprocess_in_thread(configured_harness_map)
++            if await asyncio.to_thread(self._codex_profiles.managed_default_is_ready):
++                for harness in ("codex", "codex-native"):
++                    if harness in configured and configured[harness] != HARNESS_BINARY_MISSING:
++                        configured[harness] = True
++            return configured
+         except Exception as exc:
+             _logger.exception("Host harness readiness probe failed")
+             if startup:
+diff --git a/omnigent/host/frames.py b/omnigent/host/frames.py
+index b1d1f2c..a0275b0 100644
+--- a/omnigent/host/frames.py
++++ b/omnigent/host/frames.py
+@@ -33,7 +33,11 @@ from urllib.parse import urlsplit
+ from pydantic import ValidationError
+
+ from omnigent.entities.scheduled_task import ScheduledRunLogContext
+-from omnigent.harness_accounts import HarnessAccounts, normalize_harness_accounts
++from omnigent.harness_accounts import (
++    HarnessAccounts,
++    normalize_harness_accounts,
++    normalize_harness_profiles,
++)
+ from omnigent.harness_availability import (
+     HARNESS_CLI_UNRESPONSIVE,
+     HARNESS_TMUX_UNAVAILABLE,
+@@ -93,6 +97,7 @@ CAP_MCP_SERVER_ENABLED = "mcp_server_enabled"
+ CAP_REFRESH_HARNESSES = "refresh_harnesses"
+ CAP_HARNESS_ACCOUNTS = "harness_accounts"
+ CAP_HARNESS_LOGIN = "harness_login"
++CAP_HARNESS_PROFILES = "harness_profiles"
+ CAP_MCP_REGISTRY = "mcp_registry"
+ CAP_TCP_EGRESS = "tcp_egress"
+ # The host bounds a whole worktree create by ``HostCreateWorktreeFrame.timeout_s``:
+@@ -128,6 +133,7 @@ HOST_CAPABILITIES: list[str] = [
+     CAP_WORKTREE_CREATE_BUDGET,
+     CAP_HARNESS_ACCOUNTS,
+     CAP_HARNESS_LOGIN,
++    CAP_HARNESS_PROFILES,
+     CAP_CLONE_REPOSITORY,
+     CAP_LONG_SESSION_MESSAGES,
+     CAP_MEMORY_IMPORT_SKILL,
+@@ -458,6 +464,7 @@ class HostLaunchRunnerFrame:
+     mcp_disabled_servers_active_harnesses: list[str] | None = None
+     session_env_handoff_id: str | None = None
+     recovery: bool = False
++    new_session: bool = False
+
+
+ @dataclass
+@@ -1053,6 +1060,9 @@ class HostProbeAccountsFrame:
+
+     request_id: str
+     refresh_codex: bool = False
++    profile_action: str | None = None
++    profile_id: str | None = None
++    profile_label: str | None = None
+
+
+ @dataclass
+@@ -1063,6 +1073,7 @@ class HostProbeAccountsResultFrame:
+     status: str
+     harness_accounts: HarnessAccounts | None = None
+     error: str | None = None
++    profiles: dict[str, Any] | None = None
+
+
+ @dataclass
+@@ -1072,6 +1083,7 @@ class HostHarnessLoginFrame:
+     request_id: str
+     harness: str
+     login_id: str
++    profile_id: str | None = None
+
+
+ @dataclass
+@@ -1904,6 +1916,8 @@ def encode_host_frame(frame: HostFrame) -> str:
+             payload["scheduled_run"] = frame.scheduled_run.model_dump()
+         if frame.recovery:
+             payload["recovery"] = True
++        if frame.new_session:
++            payload["new_session"] = True
+         if frame.superseded_runner_ids is not None:
+             payload["superseded_runner_ids"] = list(frame.superseded_runner_ids)
+         return _encode_payload(payload)
+@@ -2159,6 +2173,15 @@ def encode_host_frame(frame: HostFrame) -> str:
+                 "kind": HostFrameKind.PROBE_HARNESS_ACCOUNTS.value,
+                 "request_id": frame.request_id,
+                 "refresh_codex": frame.refresh_codex,
++                **(
++                    {
++                        "profile_action": frame.profile_action,
++                        "profile_id": frame.profile_id,
++                        "profile_label": frame.profile_label,
++                    }
++                    if frame.profile_action
++                    else {}
++                ),
+             }
+         )
+     if isinstance(frame, HostProbeAccountsResultFrame):
+@@ -2169,6 +2192,7 @@ def encode_host_frame(frame: HostFrame) -> str:
+                 "status": frame.status,
+                 "harness_accounts": frame.harness_accounts,
+                 "error": frame.error,
++                **({"profiles": frame.profiles} if frame.profiles is not None else {}),
+             }
+         )
+     if isinstance(frame, HostHarnessLoginFrame):
+@@ -2178,6 +2202,7 @@ def encode_host_frame(frame: HostFrame) -> str:
+                 "request_id": frame.request_id,
+                 "harness": frame.harness,
+                 "login_id": frame.login_id,
++                **({"profile_id": frame.profile_id} if frame.profile_id else {}),
+             }
+         )
+     if isinstance(frame, HostHarnessLoginResultFrame):
+@@ -2863,6 +2888,9 @@ def _decode_known_host_frame(
+                 refresh_codex=(
+                     _required_bool(msg, "refresh_codex") if "refresh_codex" in msg else False
+                 ),
++                profile_action=_optional_nullable_str(msg, "profile_action"),
++                profile_id=_optional_nullable_str(msg, "profile_id"),
++                profile_label=_optional_nullable_str(msg, "profile_label"),
+             )
+         case HostFrameKind.PROBE_HARNESS_ACCOUNTS_RESULT:
+             return HostProbeAccountsResultFrame(
+@@ -2870,12 +2898,14 @@ def _decode_known_host_frame(
+                 status=_required_str(msg, "status"),
+                 harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
+                 error=_optional_nullable_str(msg, "error"),
++                profiles=normalize_harness_profiles(msg.get("profiles")),
+             )
+         case HostFrameKind.HARNESS_LOGIN:
+             return HostHarnessLoginFrame(
+                 request_id=_required_str(msg, "request_id"),
+                 harness=_required_str(msg, "harness"),
+                 login_id=_required_str(msg, "login_id"),
++                profile_id=_optional_nullable_str(msg, "profile_id"),
+             )
+         case HostFrameKind.HARNESS_LOGIN_RESULT:
+             return HostHarnessLoginResultFrame(
+@@ -3116,6 +3146,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
+     return HostLaunchRunnerFrame(
+         request_id=_required_str(msg, "request_id"),
+         recovery=_optional_bool(msg, "recovery"),
++        new_session=_optional_bool(msg, "new_session"),
+         binding_token=_required_str(msg, "binding_token"),
+         workspace=_required_str(msg, "workspace"),
+         session_id=_optional_nullable_str(msg, "session_id"),
+diff --git a/omnigent/onboarding/harness_login.py b/omnigent/onboarding/harness_login.py
+index 67731f2..3212b39 100644
+--- a/omnigent/onboarding/harness_login.py
++++ b/omnigent/onboarding/harness_login.py
+@@ -5,8 +5,10 @@ from __future__ import annotations
+ import asyncio
+ import contextlib
+ import json
++import os
+ import shutil
+ from dataclasses import dataclass
++from pathlib import Path
+ from typing import Any, cast
+ from urllib.parse import urlparse
+
+@@ -25,7 +27,9 @@ class CodexDeviceLogin:
+ class CodexLoginSession:
+     """One persistent Codex app-server used for a device login."""
+
+-    def __init__(self) -> None:
++    def __init__(self, home: Path | None = None, *, file_store: bool = False) -> None:
++        self._home = home
++        self._file_store = file_store
+         self._process: asyncio.subprocess.Process | None = None
+         self._reader: asyncio.Task[None] | None = None
+         self._stderr: asyncio.Task[None] | None = None
+@@ -64,9 +68,19 @@ class CodexLoginSession:
+         codex = shutil.which("codex")
+         if codex is None:
+             raise RuntimeError("codex is not installed")
++        command = [codex]
++        env = None
++        if self._home is not None:
++            env = {**os.environ, "CODEX_HOME": str(self._home)}
++        if self._file_store:
++            command.extend(["-c", 'cli_auth_credentials_store="file"'])
++            assert env is not None
++            for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
++                env.pop(key, None)
+         self._process = await asyncio.create_subprocess_exec(
+-            codex,
++            *command,
+             "app-server",
++            env=env,
+             stdin=asyncio.subprocess.PIPE,
+             stdout=asyncio.subprocess.PIPE,
+             stderr=asyncio.subprocess.PIPE,
+diff --git a/omnigent/server/routes/host_tunnel.py b/omnigent/server/routes/host_tunnel.py
+index 3c5e0b1..6845585 100644
+--- a/omnigent/server/routes/host_tunnel.py
++++ b/omnigent/server/routes/host_tunnel.py
+@@ -1177,6 +1177,7 @@ async def _receive_loop(
+                         "status": frame.status,
+                         "harness_accounts": frame.harness_accounts,
+                         "error": frame.error,
++                        "profiles": frame.profiles,
+                     }
+                 )
+             continue
+diff --git a/omnigent/server/routes/hosts.py b/omnigent/server/routes/hosts.py
+index 825a291..02e3c72 100644
+--- a/omnigent/server/routes/hosts.py
++++ b/omnigent/server/routes/hosts.py
+@@ -23,10 +23,10 @@ import secrets
+ import time
+ import weakref
+ from dataclasses import replace
+-from typing import Any, cast
++from typing import Any, Literal, cast
+ from urllib.parse import urlparse
+
+-from fastapi import APIRouter, HTTPException, Query, Request
++from fastapi import APIRouter, Depends, HTTPException, Query, Request
+ from fastapi.responses import JSONResponse
+ from packaging.version import InvalidVersion, Version
+ from pydantic import BaseModel, Field
+@@ -45,6 +45,7 @@ from omnigent.host.frames import (
+     CAP_CLONE_REPOSITORY,
+     CAP_HARNESS_ACCOUNTS,
+     CAP_HARNESS_LOGIN,
++    CAP_HARNESS_PROFILES,
+     CAP_LONG_SESSION_MESSAGES,
+     CAP_REFRESH_HARNESSES,
+     HARNESS_NOT_CONFIGURED_ERROR_CODE,
+@@ -58,6 +59,7 @@ from omnigent.host.frames import (
+     HostInstallHarnessFrame,
+     HostLaunchRunnerFrame,
+     HostListDirFrame,
++    HostProbeAccountsFrame,
+     HostRefreshHarnessesFrame,
+     HostStoreSecretFrame,
+     classify_launch_refusal,
+@@ -90,12 +92,14 @@ from omnigent.server.host_registry import (
+ )
+ from omnigent.server.managed_hosts import parse_project_repository
+ from omnigent.server.routes._auth_helpers import require_user
++from omnigent.server.routes._content_type import require_json_content_type
+ from omnigent.server.routes._host_launch import (
+     LAUNCH_TIMEOUT_ENV_VAR,
+     host_absent_error,
+     resolve_host_launch,
+     resolve_launch_timeout_s,
+ )
++from omnigent.server.routes._origin import require_trusted_origin
+ from omnigent.server.routes._workspace_validation import (
+     _is_windows_absolute_path,
+     restore_host_filesystem_url_path,
+@@ -600,6 +604,7 @@ async def _proxy_harness_login_start(
+     host_conn: HostConnection,
+     harness: str,
+     login_id: str,
++    profile_id: str | None = None,
+ ) -> dict[str, Any]:
+     """Start a host-owned device login and await its public device fields."""
+     request_id = secrets.token_hex(8)
+@@ -613,6 +618,7 @@ async def _proxy_harness_login_start(
+                 request_id=request_id,
+                 harness=harness,
+                 login_id=login_id,
++                profile_id=profile_id,
+             ),
+             timeout_s=_HARNESS_LOGIN_START_TIMEOUT_S,
+             action="start harness login",
+@@ -782,6 +788,12 @@ class CloneRepositoryRequest(BaseModel):
+     path: str
+
+
++class HarnessProfileChange(BaseModel):
++    action: Literal["add", "rename", "default", "remove"]
++    profile_id: str | None = Field(None, pattern=r"^(?:host-login|[0-9a-f]{32})$")
++    label: str | None = Field(None, min_length=1, max_length=60)
++
++
+ class StoreHarnessCredentialRequest(BaseModel):
+     """Request body for ``POST /v1/hosts/{id}/harnesses/{harness}/credential``.
+
+@@ -1057,6 +1069,9 @@ def create_hosts_router(
+                 item["harness_login_supported"] = bool(
+                     conn is not None and CAP_HARNESS_LOGIN in conn.hello.capabilities
+                 )
++                item["harness_profiles_supported"] = bool(
++                    conn is not None and CAP_HARNESS_PROFILES in conn.hello.capabilities
++                )
+             result.append(item)
+         return {"hosts": result}
+
+@@ -1122,6 +1137,9 @@ def create_hosts_router(
+             result["harness_login_supported"] = bool(
+                 conn is not None and CAP_HARNESS_LOGIN in conn.hello.capabilities
+             )
++            result["harness_profiles_supported"] = bool(
++                conn is not None and CAP_HARNESS_PROFILES in conn.hello.capabilities
++            )
+         catalog = getattr(request.app.state, "sandbox_profiles", None)
+         if include == "sandbox_profile" and catalog is not None:
+             try:
+@@ -1627,6 +1645,15 @@ def create_hosts_router(
+                     else ()
+                 ),
+                 session_env_handoff_id=body.session_env_handoff_id,
++                # Connected-host bundled chats may bind after creation. Treat
++                # a pristine unbound chat like the atomic create path.
++                new_session=(
++                    target.conv.host_id is None
++                    and target.conv.runner_id is None
++                    and target.conv.parent_conversation_id is None
++                    and target.conv.external_session_id is None
++                    and target.conv.next_position == 0
++                ),
+             )
+         )
+         try:
+@@ -2093,12 +2120,73 @@ def create_hosts_router(
+             )
+         return {"harness_accounts": conn.hello.harness_accounts}
+
++    async def host_harness_profiles(
++        request: Request,
++        host_id: str,
++        change: HarnessProfileChange | None = None,
++    ) -> dict[str, Any]:
++        require_harness_install()
++        _host, conn = await _connected_owned_host(
++            request=request,
++            host_id=host_id,
++            auth_provider=auth_provider,
++            host_registry=host_registry,
++            host_store=host_store,
++        )
++        if CAP_HARNESS_PROFILES not in conn.hello.capabilities:
++            raise HTTPException(
++                status_code=404, detail="This host does not support harness accounts and quota"
++            )
++        request_id = secrets.token_hex(8)
++        result = await _proxy_rpc(
++            host_registry=host_registry,
++            host_conn=conn,
++            request_id=request_id,
++            pending=conn.pending_harness_account_probes,
++            frame=HostProbeAccountsFrame(
++                request_id=request_id,
++                profile_action=change.action if change else "list",
++                profile_id=change.profile_id if change else None,
++                profile_label=change.label if change else None,
++            ),
++            timeout_s=25,
++            action="read or update harness accounts",
++        )
++        if result.get("status") == "invalid":
++            raise HTTPException(
++                status_code=400, detail=result.get("error") or "Invalid account operation"
++            )
++        if result.get("status") != "ok" or not isinstance(result.get("profiles"), dict):
++            raise HTTPException(status_code=502, detail="Host account management is unavailable")
++        return result["profiles"]
++
++    @router.get("/hosts/{host_id}/harness-profiles")
++    async def list_host_harness_profiles(request: Request, host_id: str) -> dict[str, Any]:
++        return await host_harness_profiles(request, host_id)
++
++    @router.post(
++        "/hosts/{host_id}/harness-profiles",
++        dependencies=[Depends(require_trusted_origin), Depends(require_json_content_type)],
++    )
++    async def change_host_harness_profiles(
++        request: Request,
++        host_id: str,
++        change: HarnessProfileChange,
++    ) -> dict[str, Any]:
++        return await host_harness_profiles(request, host_id, change)
++
+     @router.post("/hosts/{host_id}/harnesses/{harness}/login")
+     async def start_host_harness_login(
+-        request: Request, host_id: str, harness: str
++        request: Request,
++        host_id: str,
++        harness: str,
++        profile_id: str | None = Query(None, pattern=r"^[0-9a-f]{32}$"),
+     ) -> dict[str, Any]:
+         """Start a Codex device-code login on a connected host."""
+         require_harness_install()
++        if profile_id is not None:
++            require_trusted_origin(request)
++            require_json_content_type(request)
+         harness_key = harness_account_key(harness)
+         if harness_key != "codex":
+             raise HTTPException(status_code=400, detail="device login is supported only for codex")
+@@ -2115,6 +2203,10 @@ def create_hosts_router(
+                 "this host does not support harness login",
+                 code=ErrorCode.LOGIN_UNSUPPORTED,
+             )
++        if profile_id is not None and CAP_HARNESS_PROFILES not in conn.hello.capabilities:
++            raise HTTPException(
++                status_code=404, detail="This host does not support named Codex sign-ins"
++            )
+         prune_terminal_harness_logins(conn)
+         if harness in conn.active_harness_logins:
+             return cast(
+@@ -2144,6 +2236,7 @@ def create_hosts_router(
+                 host_conn=conn,
+                 harness=harness,
+                 login_id=login_id,
++                profile_id=profile_id,
+             )
+             if result.get("status") == "busy":
+                 busy_id = result.get("login_id")
+diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
+index 2542946..105dfbc 100644
+--- a/omnigent/server/routes/sessions/routes_core.py
++++ b/omnigent/server/routes/sessions/routes_core.py
+@@ -1656,6 +1656,7 @@ def register_core_routes(
+                 ),
+                 # The session had no runner bound, so nothing is superseded.
+                 superseded_runner_ids=(),
++                new_session=True,
+             )
+         )
+         launch_timeout_s = resolve_launch_timeout_s()
+diff --git a/tests/server/integration/test_hosts_install_harness.py b/tests/server/integration/test_hosts_install_harness.py
+index 5be9dc1..5f5ccbd 100644
+--- a/tests/server/integration/test_hosts_install_harness.py
++++ b/tests/server/integration/test_hosts_install_harness.py
+@@ -33,6 +33,7 @@ from omnigent.errors import OmnigentError
+ from omnigent.host.frames import (
+     CAP_HARNESS_ACCOUNTS,
+     CAP_HARNESS_LOGIN,
++    CAP_HARNESS_PROFILES,
+     CAP_REFRESH_HARNESSES,
+     HostHarnessLoginCancelFrame,
+     HostHarnessLoginCancelResultFrame,
+@@ -106,6 +107,7 @@ def _hello_text(name: str = _HOST_NAME) -> str:
+                 CAP_REFRESH_HARNESSES,
+                 CAP_HARNESS_ACCOUNTS,
+                 CAP_HARNESS_LOGIN,
++                CAP_HARNESS_PROFILES,
+             ],
+         )
+     )
+@@ -992,6 +994,7 @@ async def test_refresh_harnesses_non_owner_returns_403(
+         pytest.param("GET", "login/login-1", id="status"),
+         pytest.param("DELETE", "login/login-1", id="cancel"),
+         pytest.param("POST", "logout", id="logout"),
++        pytest.param("GET", "/harness-profiles", id="list-profiles"),
+     ],
+ )
+ async def test_harness_account_routes_non_owner_return_403(
+@@ -1027,13 +1030,69 @@ async def test_harness_account_routes_non_owner_return_403(
+     ) as client:
+         response = await client.request(
+             method,
+-            f"/v1/hosts/{_HOST_ID}/harnesses/codex/{path}",
++            f"/v1/hosts/{_HOST_ID}{path}"
++            if path.startswith("/")
++            else f"/v1/hosts/{_HOST_ID}/harnesses/codex/{path}",
+             headers={"X-Test-User": "bob@example.com"},
+         )
+
+     assert response.status_code == 403
+
+
++@pytest.mark.parametrize("path", ["harness-profiles", "harnesses/codex/login?profile_id=" + "a" * 32])
++async def test_harness_profile_mutations_require_json(install_app, path):
++    app, _registry, _host_store, _conversation_store = install_app
++    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
++        response = await client.post(
++            f"/v1/hosts/{_HOST_ID}/{path}", content="{}", headers={"Content-Type": "text/plain"}
++        )
++    assert response.status_code == 415
++
++
++async def test_harness_profile_catalog_over_the_host_tunnel(install_app):
++    app, registry, _host_store, _conversation_store = install_app
++    comm = await _connect_mock_host(app, registry)
++    try:
++        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
++            response_task = asyncio.create_task(
++                client.get(f"/v1/hosts/{_HOST_ID}/harness-profiles")
++            )
++            outgoing = await comm.receive_output(timeout=2)
++            frame = decode_host_frame(outgoing["text"])
++            assert isinstance(frame, HostProbeAccountsFrame)
++            assert frame.profile_action == "list"
++            await comm.send_input(
++                {
++                    "type": "websocket.receive",
++                    "text": encode_host_frame(
++                        HostProbeAccountsResultFrame(
++                            frame.request_id,
++                            "ok",
++                            profiles={
++                                "default": "host-login",
++                                "codex": [
++                                    {
++                                        "id": "host-login",
++                                        "label": "Fixture",
++                                        "connected": True,
++                                        "limits": [{"name": "primary", "used_percent": 20}],
++                                        "secret": "ignored",
++                                    }
++                                ],
++                            },
++                        ),
++                    ),
++                }
++            )
++            response = await response_task
++            assert response.status_code == 200
++            assert response.json()["codex"][0]["limits"][0]["used_percent"] == 20
++            assert "secret" not in response.text
++    finally:
++        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
++        await comm.wait(timeout=2)
++
++
+ async def test_codex_login_start_status_completion_and_logout(
+     install_setup: tuple[
+         FastAPI,
+diff --git a/tests/test_factory_harness_profiles.py b/tests/test_factory_harness_profiles.py
+new file mode 100644
+index 0000000..6829b82
+--- /dev/null
++++ b/tests/test_factory_harness_profiles.py
+@@ -0,0 +1,173 @@
++"""Local two-account staging fixtures using the real host registry and RPC client."""
++
++import json
++import os
++import sys
++import unittest
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from unittest.mock import patch
++
++from omnigent.harness_accounts import normalize_harness_profiles
++from omnigent.host.codex_profiles import CodexProfiles, account_identity, claude_windows
++from omnigent.host.frames import (
++    HostHarnessLoginFrame,
++    HostLaunchRunnerFrame,
++    HostProbeAccountsResultFrame,
++    decode_host_frame,
++    encode_host_frame,
++)
++from omnigent.onboarding.harness_login import CodexLoginSession
++
++FAKE_CODEX = """
++import json, os, sys
++from pathlib import Path
++
++home = Path(os.environ["CODEX_HOME"])
++record = home / "auth.json"
++for line in sys.stdin:
++    request = json.loads(line)
++    if "id" not in request:
++        continue
++    method = request["method"]
++    result = {}
++    if method == "account/login/start":
++        account = os.environ["FIXTURE_CODEX_ACCOUNT"]
++        record.write_text(json.dumps({"account": account}))
++        result = {"loginId": "fixture", "userCode": "ABC123", "verificationUrl": "https://example.invalid/login"}
++    elif method == "account/read" and record.exists():
++        account = json.loads(record.read_text())["account"]
++        result = {"account": {"type": "chatgpt", "planType": "plus"}, "userId": account,
++                  "workspaceRouting": {"chatgptAccountId": f"workspace-{account}"}}
++    elif method == "account/rateLimits/read":
++        account = json.loads(record.read_text())["account"]
++        weekly = {"usedPercent": 65, "windowDurationMins": 10080, "resetsAt": 4_000_000_000}
++        result = {"rateLimits": {"limitId": "codex", "primary": None, "secondary": weekly}}
++        if account == "first":
++            result["rateLimits"]["primary"] = {"usedPercent": 20, "windowDurationMins": 300,
++                                               "resetsAt": 3_999_000_000}
++    elif method != "initialize":
++        raise SystemExit(f"unexpected RPC: {method}")
++    print(json.dumps({"id": request["id"], "result": result}), flush=True)
++    if method == "account/login/start":
++        print(json.dumps({"method": "account/login/completed", "params": {
++            "loginId": "fixture", "success": True,
++        }}), flush=True)
++"""
++
++
++async def connect_profile(profiles, key):
++    with profiles.login_home(key) as staging:
++        path = Path(staging)
++        session = CodexLoginSession(path, file_store=True)
++        try:
++            login = await session.start()
++            assert (await session.wait_completed(login.login_id))[0]
++            account = await session.request("account/read", {"refreshToken": False})
++            profiles.finish_login(key, path, account_identity(account))
++        finally:
++            await session.close()
++
++
++class HarnessProfileTests(unittest.IsolatedAsyncioTestCase):
++    async def test_two_device_logins_and_sessions_keep_separate_credentials(self):
++        directory = TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        tmp_path = Path(directory.name)
++        self.enterContext(patch.dict(os.environ))
++        os.environ["CLAUDE_CONFIG_DIR"] = str(tmp_path / "claude")
++        os.environ.pop("OMNIGENT_QUOTA_AXI", None)
++        bin_dir = tmp_path / "bin"
++        bin_dir.mkdir()
++        executable = bin_dir / "codex"
++        executable.write_text(f"#!{sys.executable}\n{FAKE_CODEX}")
++        executable.chmod(0o700)
++        os.environ["PATH"] = str(bin_dir)
++        legacy_home = tmp_path / "legacy-codex"
++        os.environ["CODEX_HOME"] = str(legacy_home)
++        legacy_home.mkdir()
++        (legacy_home / "auth.json").write_text(json.dumps({"account": "first"}))
++        root = tmp_path / "registry"
++        profiles = CodexProfiles(root)
++        assert profiles.bound_home("legacy-chat", new_session=True) is None
++        first = profiles.change("add", label="Personal")
++        second = profiles.change("add", label="Backup")
++        os.environ["FIXTURE_CODEX_ACCOUNT"] = "first"
++        await connect_profile(profiles, first)
++        os.environ["FIXTURE_CODEX_ACCOUNT"] = "second"
++        await connect_profile(profiles, second)
++        catalog = await profiles.catalog()
++        named = {row["id"]: row for row in catalog["codex"]}
++        assert [row["window_minutes"] for row in named[first]["limits"]] == [300, 10080]
++        assert named[second]["limits"] == [
++            {
++                "name": "secondary",
++                "used_percent": 65,
++                "window_minutes": 10080,
++                "resets_at": 4_000_000_000,
++            }
++        ]
++        assert catalog["default"] == "host-login"
++        profiles.change("default", first)
++        assert profiles.bound_home("first-chat", new_session=True) == profiles.home(first)
++        profiles.change("default", second)
++        profiles = CodexProfiles(root)  # host restart
++        assert profiles.bound_home("legacy-chat", new_session=False) is None
++        assert profiles.bound_home("first-chat", new_session=False) == profiles.home(first)
++        assert profiles.bound_home("second-chat", new_session=True) == profiles.home(second)
++        with self.assertRaisesRegex(ValueError, "original Codex account"):
++            await connect_profile(profiles, first)
++        assert json.loads((profiles.home(first) / "auth.json").read_bytes()) == {
++            "account": "first"
++        }
++        profiles.change("remove", first)
++        assert not (profiles.home(first) / "auth.json").exists()
++        assert json.loads((profiles.home(second) / "auth.json").read_bytes()) == {
++            "account": "second"
++        }
++        with self.assertRaisesRegex(ValueError, "removed"):
++            profiles.bound_home("first-chat", new_session=False)
++
++    def test_wire_contract_omits_credentials_and_keeps_selection(self):
++        login = HostHarnessLoginFrame("request", "codex", "device", profile_id="a" * 32)
++        assert decode_host_frame(encode_host_frame(login)) == login
++        launch = HostLaunchRunnerFrame("request", "binding", "/workspace", new_session=True)
++        assert decode_host_frame(encode_host_frame(launch)) == launch
++        raw = {
++            "default": "host-login",
++            "codex": [
++                {
++                    "id": "host-login",
++                    "label": "Default",
++                    "connected": True,
++                    "refresh_token": "private",
++                    "limits": [{"name": "primary", "used_percent": 12, "secret": "private"}],
++                }
++            ],
++        }
++        frame = HostProbeAccountsResultFrame("request", "ok", profiles=raw)
++        expected = normalize_harness_profiles(raw)
++        assert decode_host_frame(encode_host_frame(frame)).profiles == expected
++        assert "private" not in json.dumps(expected)
++
++    def test_claude_adapter_accepts_only_the_pinned_schema_and_measured_windows(self):
++        report = {
++            "schemaVersion": 5,
++            "providers": [
++                {
++                    "provider": "claude",
++                    "state": {"status": "fresh"},
++                    "windows": [
++                        {
++                            "label": "Weekly",
++                            "percentRemaining": 68,
++                            "resetsAt": "2035-01-01T00:00:00Z",
++                        }
++                    ],
++                }
++            ],
++        }
++        assert claude_windows(report)[0]["used_percent"] == 32
++        assert claude_windows({**report, "schemaVersion": 6}) == []
++        report["providers"][0]["state"]["status"] = "stale"
++        assert claude_windows(report) == []
+diff --git a/web/src/components/QuotaWindows.tsx b/web/src/components/QuotaWindows.tsx
+new file mode 100644
+index 0000000..6c73c10
+--- /dev/null
++++ b/web/src/components/QuotaWindows.tsx
+@@ -0,0 +1,108 @@
++import { cn } from "@/lib/utils";
++
++export interface QuotaWindow {
++  name?: string;
++  used_percent: number;
++  resets_at?: number | null;
++  window_minutes?: number | null;
++}
++
++export interface QuotaObservation {
++  limits: QuotaWindow[];
++  observed_at?: number | null;
++  stale?: boolean;
++}
++
++function windowName(window: QuotaWindow) {
++  const minutes = window.window_minutes;
++  if (minutes === 1440) return "Daily";
++  if (minutes === 10080) return "Weekly";
++  if (minutes != null && Number.isInteger(minutes) && minutes > 0) {
++    return minutes % 60 === 0 ? `${minutes / 60}-hour window` : `${minutes}-minute window`;
++  }
++  // Codex's slots do not imply a duration. Keep provider labels from other sources.
++  if (window.name === "primary" || window.name === "secondary") return "Usage window";
++  return window.name || "Usage window";
++}
++
++function displayTime(seconds: number) {
++  const date = new Date(seconds * 1000);
++  if (!Number.isFinite(date.valueOf())) return null;
++  const time = date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
++  if (date.toDateString() === new Date().toDateString()) return time;
++  return `${date.toLocaleDateString(undefined, { month: "short", day: "numeric" })}, ${time}`;
++}
++
++export function QuotaWindows({
++  quota,
++  highlighted = false,
++  compact = false,
++}: {
++  quota: QuotaObservation;
++  highlighted?: boolean;
++  compact?: boolean;
++}) {
++  const windows = quota.limits.filter(
++    (window) =>
++      Number.isFinite(window.used_percent) &&
++      window.used_percent >= 0 &&
++      window.used_percent <= 100,
++  );
++  if (windows.length === 0)
++    return <p className="text-sm text-muted-foreground">Quota unavailable</p>;
++  const now = Date.now() / 1000;
++  const stale = quota.stale || !quota.observed_at || now - quota.observed_at > 60;
++  const observedAt = quota.observed_at ? displayTime(quota.observed_at) : null;
++  return (
++    <div className={cn("@container", compact ? "space-y-2" : "space-y-3")}>
++      <ul className={cn("grid", compact ? "gap-2" : "gap-3 @sm:grid-cols-2")}>
++        {windows.map((window) => {
++          const expired = !!window.resets_at && window.resets_at <= now;
++          const resetTime = window.resets_at ? displayTime(window.resets_at) : null;
++          const remaining = Math.max(0, Math.round((100 - window.used_percent) * 10) / 10);
++          const label = expired ? "Waiting for refresh" : `${remaining}% remaining`;
++          const meter = (
++            <div className="h-1 overflow-hidden rounded-sm bg-muted" aria-hidden="true">
++              {!expired && (
++                <div
++                  className={cn(
++                    "h-full rounded-sm",
++                    highlighted && !stale ? "bg-primary" : "bg-foreground/40",
++                  )}
++                  style={{ width: `${remaining}%` }}
++                />
++              )}
++            </div>
++          );
++          return (
++            <li
++              key={`${window.name}-${window.window_minutes}-${window.resets_at}`}
++              className="min-w-0 space-y-1"
++            >
++              <div
++                className={cn(
++                  compact
++                    ? "grid grid-cols-[minmax(0,1fr)_minmax(1rem,0.6fr)_auto] items-center gap-2 text-xs"
++                    : "flex flex-wrap items-baseline justify-between gap-x-2 text-sm",
++                )}
++              >
++                <span className="text-muted-foreground">{windowName(window)}</span>
++                {compact && meter}
++                <span className="text-right font-medium tabular-nums text-foreground">{label}</span>
++              </div>
++              {!compact && meter}
++              {resetTime && !expired && (
++                <p className="text-xs tabular-nums text-muted-foreground">Resets {resetTime}</p>
++              )}
++            </li>
++          );
++        })}
++      </ul>
++      {observedAt && (!compact || stale) && (
++        <p className="text-xs tabular-nums text-muted-foreground">
++          {stale ? "Last known reading" : "Last checked"} · {observedAt}
++        </p>
++      )}
++    </div>
++  );
++}
+diff --git a/web/src/components/factory/FactoryAccountPool.tsx b/web/src/components/factory/FactoryAccountPool.tsx
+new file mode 100644
+index 0000000..ebb7049
+--- /dev/null
++++ b/web/src/components/factory/FactoryAccountPool.tsx
+@@ -0,0 +1,199 @@
++import { useId } from "react";
++
++import { QuotaWindows } from "@/components/QuotaWindows";
++import { Checkbox } from "@/components/ui/checkbox";
++import { Input } from "@/components/ui/input";
++import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
++
++import type {
++  ChatProject, FactoryAccounts, FactoryChatState, PlanDraft, SendOffModel, SendOffModels,
++} from "./factoryChatApi";
++
++const ROLES = [
++  { key: "builder", label: "Build model", stage: "build" },
++  { key: "reviewer", label: "Review model", stage: "review" },
++  { key: "repair", label: "Repair model", stage: "repair" },
++] as const;
++
++type RoutingOptions = Pick<FactoryChatState, "send_off_account_pool" | "send_off_model_choices" | "send_off_neon_cap_cents">;
++type RoutingSelection = Pick<PlanDraft,
++  "model_account" | "model_accounts" | "send_off_account_pool" | "send_off_models" | "neon_cap_cents">;
++
++function formatCents(cents: number) {
++  return new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format(cents / 100);
++}
++
++function choiceValue({ route, model }: SendOffModel) {
++  return JSON.stringify([route, model]);
++}
++
++export function FactoryAccountPool({ catalog, options, plan, onChange, disabled }: {
++  catalog: FactoryAccounts;
++  options: RoutingOptions;
++  plan: PlanDraft;
++  onChange: (routing: RoutingSelection) => void;
++  disabled: boolean;
++}) {
++  const policy = options.send_off_account_pool;
++  const sectionId = useId();
++  if (!policy?.routes.length) return null;
++
++  const catalogById = new Map(catalog.accounts.map((account) => [account.id, account]));
++  const selected = plan.send_off_account_pool ?? plan.model_accounts ??
++    (plan.model_account ? [plan.model_account] : policy.default_accounts);
++  const accountIds = [...new Set([...policy.routes, ...selected])];
++  const hasNeon = (ids: string[]) => ids.some((id) => catalogById.get(id)?.provider === "neon");
++  const maximum = options.send_off_neon_cap_cents;
++  const uncovered = ROLES.filter(({ key }) => !policy.roles[key].some((id) => selected.includes(id)));
++
++  function updateRouting(accounts: string[], models: SendOffModels) {
++    onChange({
++      model_account: null,
++      model_accounts: null,
++      send_off_account_pool: accounts,
++      send_off_models: Object.keys(models).length ? models : null,
++      neon_cap_cents: hasNeon(accounts) ? plan.neon_cap_cents : null,
++    });
++  }
++
++  return (
++    <section aria-labelledby={sectionId} className="space-y-3 border-t border-border pt-4">
++      <div className="flex items-baseline justify-between gap-3">
++        <h3 id={sectionId} className="text-sm font-medium">Accounts and models</h3>
++        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{selected.length} selected</span>
++      </div>
++      <div role="group" aria-label="Allowed accounts" className="divide-y divide-border rounded-lg border border-border">
++        {accountIds.map((id) => {
++          const account = catalogById.get(id);
++          const label = account?.label ?? id;
++          const checked = selected.includes(id);
++          const unavailable = !policy.routes.includes(id) || policy.unavailable.includes(id);
++          return (
++            <div key={id} className="px-3 py-2.5">
++              <label className="flex min-h-6 items-center gap-2 text-sm">
++                <Checkbox checked={checked} aria-label={label} disabled={disabled || (unavailable && !checked)}
++                  onCheckedChange={(nextChecked) => {
++                    const next = nextChecked ? [...selected, id] : selected.filter((entry) => entry !== id);
++                    const models = { ...plan.send_off_models };
++                    for (const { key } of ROLES) {
++                      if (models[key] && !next.includes(models[key].route)) delete models[key];
++                    }
++                    updateRouting(next, models);
++                  }} />
++                <span className="min-w-0 flex-1 break-words font-medium">{label}</span>
++                {unavailable && <span className="shrink-0 text-xs text-muted-foreground">Unavailable</span>}
++                {!unavailable && account?.provider === "neon" && (
++                  <span className="shrink-0 text-xs text-muted-foreground">Metered</span>
++                )}
++              </label>
++              {account && (
++                <div className="mt-2 pl-6">
++                  {account.provider === "neon" ? (
++                    <p className="text-xs tabular-nums text-muted-foreground">
++                      {catalog.neon?.reported_credits == null ? "Credit balance unavailable" :
++                        `${catalog.neon.reported_credits.toLocaleString()} credits remaining`}
++                    </p>
++                  ) : <QuotaWindows quota={{ ...account, stale: account.status !== "connected" }} compact />}
++                </div>
++              )}
++            </div>
++          );
++        })}
++      </div>
++      {uncovered.length > 0 && (
++        <p role="status" className="text-xs text-muted-foreground">
++          Select an account for {uncovered.map(({ stage }) => stage).join(", ")}
++        </p>
++      )}
++      {hasNeon(selected) && maximum != null && (
++        <label className="grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-3 text-sm">
++          <span>
++            <span className="block font-medium">Neon spend cap</span>
++            <span className="block text-xs text-muted-foreground">Up to {formatCents(maximum)}</span>
++          </span>
++          <Input type="number" aria-label="Neon spend cap (USD)" min={0.01} max={maximum / 100} step={0.01}
++            value={plan.neon_cap_cents == null ? "" : plan.neon_cap_cents / 100}
++            className="text-right tabular-nums max-md:h-10" required disabled={disabled}
++            onChange={(event) => onChange({ neon_cap_cents: event.target.value ?
++              Math.round(event.target.valueAsNumber * 100) : null })} />
++        </label>
++      )}
++      <div className="space-y-2">
++        {ROLES.map(({ key, label }) => {
++          const model = plan.send_off_models?.[key];
++          const choices = (options.send_off_model_choices?.[key] ?? []).filter(({ route }) => selected.includes(route));
++          const value = model ? choiceValue(model) : "auto";
++          return (
++            <label key={key} className="grid grid-cols-[6rem_minmax(0,1fr)] items-center gap-2 text-sm">
++              <span>{label}</span>
++              <Select value={value} disabled={disabled || (!model && !choices.length)} onValueChange={(next) => {
++                const models = { ...plan.send_off_models };
++                const choice = choices.find((option) => choiceValue(option) === next);
++                if (choice) models[key] = choice;
++                else delete models[key];
++                updateRouting(selected, models);
++              }}>
++                <SelectTrigger aria-label={label}
++                  className="w-full min-w-0 data-[size=default]:h-auto data-[size=default]:min-h-8 max-md:data-[size=default]:min-h-10">
++                  <SelectValue>
++                    <span className="min-w-0 text-left break-words whitespace-normal">
++                      {model ? `${model.model} · ${catalogById.get(model.route)?.label ?? model.route}` : "Automatic"}
++                    </span>
++                  </SelectValue>
++                </SelectTrigger>
++                <SelectContent align="end" position="popper">
++                  <SelectItem value="auto">Automatic</SelectItem>
++                  {model && !choices.some((option) => choiceValue(option) === value) && (
++                    <SelectItem value={value} disabled>{model.model} · Unavailable</SelectItem>
++                  )}
++                  {choices.map((option) => (
++                    <SelectItem key={choiceValue(option)} value={choiceValue(option)}>
++                      {option.model} · {catalogById.get(option.route)?.label ?? option.route}
++                    </SelectItem>
++                  ))}
++                </SelectContent>
++              </Select>
++            </label>
++          );
++        })}
++      </div>
++    </section>
++  );
++}
++
++export function FactoryRoutingReceipt({ project, catalog }: {
++  project: ChatProject;
++  catalog?: FactoryAccounts | undefined;
++}) {
++  const accountIds = project.routing?.account_pool ?? project.send_off_account_pool ??
++    project.model_accounts ?? (project.model_account ? [project.model_account] : []);
++  const models = project.routing?.model_overrides ?? project.send_off_models;
++  const cap = project.routing?.neon_cap_cents ?? project.neon_cap_cents;
++  if (project.mode === "plan" || (!accountIds.length && !models && cap == null)) return null;
++
++  const accountName = (id: string) => catalog?.accounts.find(({ id: route }) => route === id)?.label ?? id;
++  const rows = [
++    ...(accountIds.length ? [{ label: "Accounts", value: accountIds.map(accountName).join(", ") }] : []),
++    ...ROLES.flatMap(({ key, label }) => {
++      const model = models?.[key];
++      return model ? [{ label, value: `${model.model} · ${accountName(model.route)}` }] : [];
++    }),
++    ...(cap == null ? [] : [{ label: "Neon cap", value: formatCents(cap) }]),
++    ...(project.approved_revision === null || project.neon_remaining_cents == null ? [] : [
++      { label: "Neon remaining", value: formatCents(project.neon_remaining_cents) },
++    ]),
++  ];
++  return (
++    <section aria-label="Accounts and models" className="space-y-2 border-t border-border pt-3">
++      <h4 className="text-sm font-medium">Accounts and models</h4>
++      <dl className="space-y-1.5 text-sm">
++        {rows.map(({ label, value }) => (
++          <div key={label} className="grid grid-cols-[6rem_minmax(0,1fr)] gap-2">
++            <dt className="text-muted-foreground">{label}</dt>
++            <dd className="min-w-0 break-words tabular-nums">{value}</dd>
++          </div>
++        ))}
++      </dl>
++    </section>
++  );
++}
+diff --git a/web/src/hooks/useHosts.ts b/web/src/hooks/useHosts.ts
+index 6ba3575..f2c777b 100644
+--- a/web/src/hooks/useHosts.ts
++++ b/web/src/hooks/useHosts.ts
+@@ -36,6 +36,7 @@ export interface Host {
+   harness_accounts_supported?: boolean;
+   /** Whether this connected host supports the interactive login/logout routes. */
+   harness_login_supported?: boolean;
++  harness_profiles_supported?: boolean;
+   /**
+    * Whether this host's runners accept session messages over 8,000 characters.
+    * False when the server can't confirm it; absent from older servers.
+@@ -515,10 +516,16 @@ interface HarnessLoginErrorBody {
+ export async function startHarnessLogin(
+   hostId: string,
+   harness: string,
++  profileId?: string,
+ ): Promise<HarnessLoginStartResult> {
+-  const res = await authenticatedFetch(harnessAccountUrl(hostId, harness, "login"), {
+-    method: "POST",
+-  });
++  const endpoint = harnessAccountUrl(hostId, harness, "login");
++  const res = await authenticatedFetch(
++    profileId ? `${endpoint}?profile_id=${encodeURIComponent(profileId)}` : endpoint,
++    {
++      method: "POST",
++      ...(profileId ? { headers: { "Content-Type": "application/json" }, body: "{}" } : {}),
++    },
++  );
+   if (!res.ok) {
+     const errorResponse = res.clone();
+     let body: HarnessLoginErrorBody = {};
+diff --git a/web/src/pages/settings/HarnessProfiles.tsx b/web/src/pages/settings/HarnessProfiles.tsx
+new file mode 100644
+index 0000000..07ab3a4
+--- /dev/null
++++ b/web/src/pages/settings/HarnessProfiles.tsx
+@@ -0,0 +1,381 @@
++import { useEffect, useId, useState, type FormEvent } from "react";
++import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { QuotaWindows, type QuotaObservation } from "@/components/QuotaWindows";
++import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
++import {
++  cancelHarnessLogin,
++  fetchHarnessLogin,
++  refreshHarnessesOnHost,
++  startHarnessLogin,
++  type HarnessLoginStart,
++} from "@/hooks/useHosts";
++import { copyText } from "@/lib/clipboard";
++import { authenticatedFetch } from "@/lib/identity";
++import { apiErrorFromResponse } from "@/lib/sessionsApi";
++
++interface CodexProfile extends QuotaObservation {
++  id: string;
++  label: string;
++  connected: boolean;
++  plan?: string | null;
++}
++
++interface Catalog {
++  default: string;
++  codex: CodexProfile[];
++  claude: QuotaObservation;
++}
++
++type ProfileChange =
++  | { action: "add"; label: string }
++  | { action: "rename"; profile_id: string; label: string }
++  | { action: "default" | "remove"; profile_id: string };
++
++function endpoint(hostId: string) {
++  return `/v1/hosts/${encodeURIComponent(hostId)}/harness-profiles`;
++}
++
++function useHarnessProfiles(hostId: string) {
++  return useQuery({
++    queryKey: ["harness-profiles", hostId],
++    queryFn: async ({ signal }): Promise<Catalog> => {
++      const response = await authenticatedFetch(endpoint(hostId), { signal });
++      if (!response.ok) throw await apiErrorFromResponse(response);
++      return response.json();
++    },
++    staleTime: 30_000,
++    refetchInterval: 60_000,
++    retry: false,
++  });
++}
++
++export function ClaudeQuota({
++  hostId,
++  heading = "Subscription limits",
++}: {
++  hostId: string;
++  heading?: string;
++}) {
++  const catalog = useHarnessProfiles(hostId);
++  return (
++    <section aria-label="Claude subscription limits" className="space-y-2">
++      <h2 className="font-medium">{heading}</h2>
++      {catalog.isPending ? (
++        <p role="status" className="text-sm text-muted-foreground">
++          Checking limits…
++        </p>
++      ) : catalog.isError ? (
++        <div className="flex flex-wrap items-center gap-2">
++          <p role="alert" className="text-sm text-muted-foreground">
++            Couldn’t check limits on this host.
++          </p>
++          <Button type="button" variant="ghost" size="sm" onClick={() => void catalog.refetch()}>
++            Retry
++          </Button>
++        </div>
++      ) : (
++        <QuotaWindows quota={catalog.data?.claude ?? { limits: [] }} />
++      )}
++    </section>
++  );
++}
++
++export function CodexProfiles({ hostId }: { hostId: string }) {
++  const queryClient = useQueryClient();
++  const catalog = useHarnessProfiles(hostId);
++  const [login, setLogin] = useState<HarnessLoginStart | null>(null);
++  const [message, setMessage] = useState("");
++  const [error, setError] = useState("");
++  const [edit, setEdit] = useState<{ id?: string; label: string } | null>(null);
++  const [removing, setRemoving] = useState<CodexProfile | null>(null);
++  const fieldId = useId();
++
++  function refresh() {
++    void queryClient.invalidateQueries({ queryKey: ["harness-profiles", hostId] });
++    void queryClient.invalidateQueries({ queryKey: ["hosts"] });
++  }
++
++  const signIn = useMutation({
++    mutationFn: async (profileId: string) => {
++      const result = await startHarnessLogin(hostId, "codex", profileId);
++      if (result.kind === "busy")
++        throw new Error("A Codex sign-in is already in progress on this host.");
++      return result;
++    },
++    onSuccess: setLogin,
++    onError: (err) => setError(err.message),
++  });
++
++  const update = useMutation({
++    mutationFn: async (change: ProfileChange): Promise<{ changed_id: string }> => {
++      const response = await authenticatedFetch(endpoint(hostId), {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify(change),
++      });
++      if (!response.ok) throw await apiErrorFromResponse(response);
++      return response.json();
++    },
++    onSuccess: ({ changed_id }, change) => {
++      refresh();
++      setEdit(null);
++      setRemoving(null);
++      if (change.action === "add") signIn.mutate(changed_id);
++      if (change.action === "default" || change.action === "remove") {
++        void refreshHarnessesOnHost(hostId)
++          .then(() => queryClient.invalidateQueries({ queryKey: ["hosts"] }))
++          .catch(() => {});
++      }
++    },
++    onError: (err) => setError(err.message),
++  });
++
++  const loginStatus = useQuery({
++    queryKey: ["codex-profile-login", hostId, login?.login_id],
++    queryFn: ({ signal }) => fetchHarnessLogin(hostId, "codex", login!.login_id, signal),
++    enabled: !!login,
++    refetchInterval: (query) =>
++      !query.state.data || query.state.data.status === "pending" ? 1_500 : false,
++    refetchIntervalInBackground: true,
++  });
++
++  const outcome = loginStatus.data;
++  useEffect(() => {
++    if (!login || !outcome || outcome.status === "pending") return;
++    setLogin(null);
++    if (outcome.status === "succeeded") {
++      setMessage("Codex account connected.");
++      void queryClient.invalidateQueries({ queryKey: ["harness-profiles", hostId] });
++      void queryClient.invalidateQueries({ queryKey: ["hosts"] });
++    } else if (outcome.status !== "cancelled") {
++      setError(outcome.error || "Codex sign-in did not complete.");
++    }
++  }, [hostId, login, outcome, queryClient]);
++
++  const cancel = useMutation({
++    mutationFn: (loginId: string) => cancelHarnessLogin(hostId, "codex", loginId),
++    onSuccess: () => setLogin(null),
++    onError: (err) => setError(err.message),
++  });
++
++  function saveName(event: FormEvent) {
++    event.preventDefault();
++    if (!edit?.label.trim()) return;
++    setError("");
++    update.mutate(
++      edit.id
++        ? { action: "rename", profile_id: edit.id, label: edit.label }
++        : { action: "add", label: edit.label },
++    );
++  }
++
++  const busy = update.isPending || signIn.isPending || !!login;
++  return (
++    <section aria-label="Codex accounts" className="space-y-4">
++      <div className="flex flex-wrap items-center justify-between gap-2">
++        <h2 className="text-base font-medium">Codex accounts</h2>
++        <Button
++          type="button"
++          size="sm"
++          variant="outline"
++          disabled={busy || !catalog.data}
++          onClick={() => {
++            setError("");
++            setEdit({ label: "" });
++          }}
++        >
++          Add account
++        </Button>
++      </div>
++      {catalog.isPending && (
++        <p role="status" className="text-sm text-muted-foreground">
++          Checking accounts…
++        </p>
++      )}
++      {catalog.isError && (
++        <div className="flex flex-wrap items-center gap-2">
++          <p role="alert" className="text-sm text-muted-foreground">
++            Couldn’t load accounts on this host.
++          </p>
++          <Button type="button" variant="ghost" size="sm" onClick={() => void catalog.refetch()}>
++            Retry
++          </Button>
++        </div>
++      )}
++      {catalog.data?.codex.length ? (
++        <div className="divide-y divide-border rounded-xl border border-border">
++          {catalog.data.codex.map((profile) => (
++            <div key={profile.id} className="space-y-3 p-4">
++              <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
++                <p className="break-words text-sm font-medium">{profile.label}</p>
++                {catalog.data?.default === profile.id && (
++                  <span className="text-xs text-muted-foreground">Default for new chats</span>
++                )}
++              </div>
++              <p className="text-xs text-muted-foreground">
++                {profile.connected
++                  ? "Connected"
++                  : profile.id === "host-login"
++                    ? "Subscription unavailable"
++                    : "Sign-in required"}
++                {profile.plan && ` · ${profile.plan}`}
++              </p>
++              <QuotaWindows quota={profile} highlighted={catalog.data?.default === profile.id} />
++              <div className="flex flex-wrap gap-1">
++                {catalog.data?.default !== profile.id && (
++                  <Button
++                    type="button"
++                    size="sm"
++                    variant="outline"
++                    disabled={busy || !profile.connected}
++                    onClick={() => {
++                      setError("");
++                      update.mutate({ action: "default", profile_id: profile.id });
++                    }}
++                  >
++                    Make default
++                  </Button>
++                )}
++                <Button
++                  type="button"
++                  size="sm"
++                  variant="ghost"
++                  disabled={busy}
++                  onClick={() => {
++                    setError("");
++                    setEdit({ id: profile.id, label: profile.label });
++                  }}
++                >
++                  Rename
++                </Button>
++                {profile.id !== "host-login" && (
++                  <>
++                    <Button
++                      type="button"
++                      size="sm"
++                      variant="ghost"
++                      disabled={busy}
++                      onClick={() => {
++                        setError("");
++                        setMessage("");
++                        signIn.mutate(profile.id);
++                      }}
++                    >
++                      {profile.connected ? "Reconnect" : "Sign in"}
++                    </Button>
++                    <Button
++                      type="button"
++                      size="sm"
++                      variant="ghost"
++                      disabled={busy}
++                      onClick={() => setRemoving(profile)}
++                    >
++                      Remove
++                    </Button>
++                  </>
++                )}
++              </div>
++            </div>
++          ))}
++        </div>
++      ) : null}
++      {edit && (
++        <form onSubmit={saveName} className="space-y-2 rounded-lg border border-border p-3">
++          <label htmlFor={fieldId} className="block text-sm">
++            Account name
++          </label>
++          <Input
++            id={fieldId}
++            maxLength={60}
++            required
++            value={edit.label}
++            onChange={(event) => setEdit({ ...edit, label: event.target.value })}
++          />
++          <div className="flex gap-2">
++            <Button type="submit" size="sm" disabled={busy}>
++              {edit.id ? "Save name" : "Continue to sign in"}
++            </Button>
++            <Button type="button" size="sm" variant="ghost" onClick={() => setEdit(null)}>
++              Cancel
++            </Button>
++          </div>
++        </form>
++      )}
++      {removing && (
++        <div className="space-y-2 rounded-lg border border-border p-3">
++          <p className="text-sm">
++            Remove {removing.label}? Chats assigned to this account will be unable to reconnect.
++          </p>
++          <div className="flex gap-2">
++            <Button
++              type="button"
++              size="sm"
++              variant="destructive"
++              disabled={busy}
++              onClick={() => {
++                setError("");
++                update.mutate({ action: "remove", profile_id: removing.id });
++              }}
++            >
++              Remove account
++            </Button>
++            <Button type="button" size="sm" variant="ghost" onClick={() => setRemoving(null)}>
++              Cancel
++            </Button>
++          </div>
++        </div>
++      )}
++      {login && (
++        <div className="space-y-2 rounded-lg border border-border p-3">
++          <p className="text-sm">Open Codex device sign-in and enter this code.</p>
++          <p>
++            <code>{login.user_code}</code>{" "}
++            <Button
++              type="button"
++              size="sm"
++              variant="ghost"
++              onClick={() =>
++                void copyText(login.user_code).catch(() =>
++                  setError("Select and copy the device code."),
++                )
++              }
++            >
++              Copy code
++            </Button>
++          </p>
++          <div className="flex flex-wrap items-center gap-2">
++            <a
++              href={login.verification_url}
++              target="_blank"
++              rel="noopener noreferrer"
++              className="text-sm underline"
++            >
++              Open Codex sign-in
++            </a>
++            <Button
++              type="button"
++              size="sm"
++              variant="ghost"
++              disabled={cancel.isPending}
++              onClick={() => cancel.mutate(login.login_id)}
++            >
++              Cancel sign-in
++            </Button>
++          </div>
++          {loginStatus.isError && <p role="status">Waiting to reconnect to the host…</p>}
++        </div>
++      )}
++      {message && (
++        <p role="status" className="text-sm">
++          {message}
++        </p>
++      )}
++      {error && (
++        <p role="alert" className="text-sm text-destructive">
++          {error}
++        </p>
++      )}
++    </section>
++  );
++}
+diff --git a/web/src/pages/settings/SettingsHarnessesSection.tsx b/web/src/pages/settings/SettingsHarnessesSection.tsx
+index eb446ac..07b9a6d 100644
+--- a/web/src/pages/settings/SettingsHarnessesSection.tsx
++++ b/web/src/pages/settings/SettingsHarnessesSection.tsx
+@@ -45,6 +45,7 @@ import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
+ import { harnessAccountKey } from "@/lib/nativeHarnessModes";
+ import { BackButton, HarnessCatalog } from "./HarnessCatalog";
+ import { HarnessFixDialog } from "./HarnessFixDialog";
++import { ClaudeQuota, CodexProfiles } from "./HarnessProfiles";
+ import {
+   applyHarnessFixResult,
+   harnessFixMode,
+@@ -753,10 +754,15 @@ function HarnessDetail({
+ }) {
+   const status = harnessStatus(entry.harness, host);
+   const credentialProblem = isCredentialProblem(status.reason);
++  const accountFamily = harnessAccountKey(entry.harness);
++  const namedCodex =
++    accountFamily === "codex" && !!host?.harness_profiles_supported && !host.sandbox_provider;
+   const mode = harnessFixMode(status.reason);
+   const canFix = canSetup && !!host && !host.sandbox_provider;
+   const gateway = host?.gateway_inference?.[entry.harness] === true;
+   const account = host?.harness_accounts?.[harnessAccountKey(entry.harness)];
++  const showCredential =
++    !namedCodex || !status.ready || gateway || (account && account.kind !== "subscription");
+   const presentedCredential = canSetup
+     ? credentialPresentation(host, entry.harness, credentialKind)
+     : gateway
+@@ -838,7 +844,7 @@ function HarnessDetail({
+               : "Needs reconfiguration"
+         }
+         action={
+-          status.ready && canFix && canSwitchHarnessAccount(host, entry.harness)
++          status.ready && canFix && !namedCodex && canSwitchHarnessAccount(host, entry.harness)
+             ? { ...credentialAction("switch"), onClick: () => onFix("switch", "credentialAction") }
+             : status.reason === "needs-auth" && account?.expired && canFix
+               ? {
+@@ -852,6 +858,16 @@ function HarnessDetail({
+       />
+     </SettingsItem>
+   );
++  const accountLimits = !host ? null : namedCodex ? (
++    <CodexProfiles key={host.host_id} hostId={host.host_id} />
++  ) : accountFamily === "claude" &&
++    host.harness_profiles_supported &&
++    account?.kind === "subscription" &&
++    !host.gateway_inference?.[entry.harness] ? (
++    <ClaudeQuota key={host.host_id} hostId={host.host_id} />
++  ) : status.ready && (accountFamily === "codex" || accountFamily === "claude") ? (
++    <p className="text-sm text-muted-foreground">Quota unavailable</p>
++  ) : null;
+   const settings = host ? (
+     <div className="flex flex-col gap-6">
+       {readyNotice && (
+@@ -872,7 +888,8 @@ function HarnessDetail({
+           onFix={(fixMode) => onFix(fixMode, "fixAction")}
+         />
+       )}
+-      {credentialCard}
++      {showCredential && credentialCard}
++      {accountLimits}
+       <StartupSettings host={host} harness={entry.harness} />
+     </div>
+   ) : null;
+@@ -910,7 +927,7 @@ function HarnessDetail({
+                 account={readyNotice.account}
+               />
+             )}
+-            {credentialCard}
++            {showCredential && credentialCard}
+           </>
+         ) : canFix ? (
+           <>
+@@ -932,6 +949,7 @@ function HarnessDetail({
+             Set up {entry.name} on {host.name} to manage its MCP servers, skills, and plugins.
+           </p>
+         )}
++        {accountLimits}
+       </div>
+     </SettingsItem>
+   );

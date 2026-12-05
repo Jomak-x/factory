@@ -21,7 +21,7 @@ from .accounts import AccountRoutes
 from .board_workflow import BoardWorkflow
 from .chat import ChatFactory
 from .collaboration import Collaboration
-from .engine import Conflict, Controller, plan_tasks
+from .engine import SEND_OFF_OPTIONS, Conflict, Controller, plan_tasks
 from .profiles import Profiles
 
 WEB = Path(__file__).parent / "web"
@@ -94,6 +94,19 @@ class OrbitDraft(BaseModel):
         return self
 
 
+class SendOffModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    route: Key
+    model: str = Field(min_length=1, max_length=124)
+
+
+class ChatPlan(Project):
+    send_off_account: Key | None = None
+    send_off_account_pool: list[Key] | None = Field(None, min_length=1, max_length=8)
+    send_off_models: dict[Literal["builder", "reviewer", "repair"], SendOffModel] | None = None
+    neon_cap_cents: int | None = Field(None, ge=1, strict=True)
+
+
 class ProjectAction(BaseModel):
     action: Literal["approve", "pause", "resume", "renew", "stop"]
     revision: int | None = Field(None, ge=1)
@@ -126,7 +139,7 @@ class ChatAction(BaseModel):
     action: Literal["state", "stage", "delete_draft", "queue", "send", "follow_up", "pause", "resume",
                     "takeover", "sync", "reverify", "release", "stop", "cancel_queue", "renew",
                     "account_resume", "answer", "intake", "publish_as_user"]
-    plan: Project | None = None
+    plan: ChatPlan | None = None
     intake: Intake | None = None
     project_id: RecordId | None = None
     run_id: RecordId | None = None
@@ -233,6 +246,13 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 if not live or not live.omnigent:
                     raise ValueError("Named account routes require a managed Omnigent deployment")
                 service.accounts = AccountRoutes(config["accounts"], broker_probe=broker_probe)
+                if "send_off_neon_gateway" in config["accounts"]:
+                    from .neon_budget import NeonBudget
+
+                    budget = NeonBudget(root, config["accounts"]["send_off_neon_gateway"])
+                    if not budget.config.socket_path:
+                        raise ValueError("Configure the private Neon gateway socket path")
+                    service.accounts.neon_budget = budget
                 if getattr(live, "owner_publish_login", None):
                     for route in service.accounts.routes.values():
                         if route.broker:
@@ -384,7 +404,9 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service):
         chat = ChatFactory(svc, chat_id)
         if body.action in {"stage", "follow_up"}:
-            receipt = chat.stage(body.plan.model_dump(), body.project_id, body.revision, body.request_id,
+            plan = body.plan.model_dump(exclude={key for key in SEND_OFF_OPTIONS
+                                                 if getattr(body.plan, key) is None})
+            receipt = chat.stage(plan, body.project_id, body.revision, body.request_id,
                                  follow_up=body.action == "follow_up")
             return {**chat.state(), "draft_receipt": {"id": receipt["id"], "revision": receipt["revision"]}}
         elif body.action == "intake":
@@ -411,6 +433,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 "mode", "stack", "issue_intake", "profile", "model_account", "model_accounts",
                 "max_tasks", "max_rounds", "max_minutes",
             )}
+            snapshot = existing["chat_snapshot"] or {}
+            plan.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})
         else:
             plan = Project(**fields, mode="pr", stack=body.stack).model_dump()
         receipt = chat.stage({**plan, **fields}, body.project_id, body.revision, body.request_id)

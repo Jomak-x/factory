@@ -19,6 +19,10 @@ AGENT_ID = re.compile(r"[A-Za-z0-9_-]{1,150}")
 ACCOUNT_ID = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
 CODEX_QUOTA_ERROR = {"usage_limit_exceeded", "usage_limit_reached", "insufficient_quota",
                      "usageLimitExceeded"}
+COMPLEX_WORK = re.compile(
+    r"\b(?:migrat\w*|concurren\w*|refactor\w*|architect\w*|authenticat\w*|authorizat\w*|"
+    r"race conditions?|data loss|breaking changes?|cross-service|distributed transactions?)\b", re.I,
+)
 FIXTURE = {"selected_route": "fixture", "accounts": [
     {"id": "fixture", "label": "Simulated model", "kind": "fixture", "status": "connected",
      "limit_status": "not_applicable", "limits": [], "ordinary_usage_allowed": None}]}
@@ -34,6 +38,7 @@ class Route:
     workspace_id: str | None = None
     user_id: str | None = None
     broker: BrokerRoute | None = None
+    provider: str = "codex"
 
     @property
     def broker_identity(self):
@@ -204,6 +209,7 @@ class AccountRoutes:
         self.catalog_jobs = {}
         self.catalog_closed = False
         self.paid_permit = paid_permit
+        self.neon_budget = None
         self.now = now
         self.snapshots = {}
         self.neon = {"status": "unknown", "reported_credits": None}
@@ -253,7 +259,10 @@ class AccountRoutes:
                 for item in self.routes.values()
             ):
                 raise ValueError("Use separate credential directories and distinct native account bindings")
-            self.routes[route_id] = Route(route_id, label, kind, agent_id, socket, workspace_id, user_id, broker)
+            provider = raw.get("provider", "codex" if kind == "subscription" else "paid")
+            if provider not in ({"codex"} if kind == "subscription" else {"neon", "paid"}):
+                raise ValueError("Choose a supported provider for the account route")
+            self.routes[route_id] = Route(route_id, label, kind, agent_id, socket, workspace_id, user_id, broker, provider)
             if broker:
                 self.broker_locks.setdefault(self.routes[route_id].broker_identity, Lock())
         if not self.fixture and (not isinstance(self.default, str) or self.default not in self.routes
@@ -271,14 +280,48 @@ class AccountRoutes:
             if roles["builder"]["model"] == roles["repair"]["model"]:
                 raise ValueError("Select a distinct operator-approved repair model")
 
-    def validate_role_choice(self, choice):
+        self.model_choices = {}
+        self.neon_cap_cents = config.get("send_off_neon_cap_cents")
+        if self.neon_cap_cents is not None and (type(self.neon_cap_cents) is not int
+                                               or not 0 < self.neon_cap_cents * 10_000 < 2**63):
+            raise ValueError("Set a positive, whole-cent Send off Neon cap")
+        allowed = config.get("send_off_model_choices", {})
+        if not isinstance(allowed, dict) or (allowed and not self.role_routes):
+            raise ValueError("Send off model choices require named role defaults")
+        for role, choices in allowed.items():
+            if role not in {"builder", "reviewer", "repair"} or not isinstance(choices, list) or not 1 <= len(choices) <= 24:
+                raise ValueError("Configure up to 24 allowed choices for each runtime role")
+            for choice in choices:
+                self.validate_role_choice(choice, selectable=True)
+            unique = {(choice["route"], choice["model"]) for choice in choices}
+            if len(unique) != len(choices) or self.role_routes[role] not in choices:
+                raise ValueError("Allow each choice once and include the role default")
+            self.model_choices[role] = [dict(choice) for choice in choices]
+        tiers = config.get("send_off_model_tiers", {})
+        configured_models = {choice["model"] for choices in self.model_choices.values() for choice in choices}
+        configured_models.update(choice["model"] for choice in self.role_routes.values())
+        if not isinstance(tiers, dict) or any(
+            model not in configured_models or tier not in ("routine", "complex") for model, tier in tiers.items()
+        ):
+            raise ValueError("Assign routine or complex tiers to configured Send off models")
+        self.model_tiers = dict(tiers)
+        helpers = config.get("send_off_helpers", {})
+        if not isinstance(helpers, dict) or set(helpers) - {"inspect", "verify"} or (helpers and not self.role_routes):
+            raise ValueError("Configure inspector and verification helper routes with the role policy")
+        for choice in helpers.values():
+            self.validate_role_choice(choice)
+        self.helpers = {kind: dict(choice) for kind, choice in helpers.items()}
+
+    def validate_role_choice(self, choice, *, selectable=False):
         if not isinstance(choice, dict) or set(choice) != {"route", "model"}:
-            raise ValueError("Each Send off role needs an exact subscription route and model")
+            raise ValueError("Each Send off role needs an exact route and model")
         route = self.routes.get(choice["route"]) if isinstance(choice["route"], str) else None
-        if not route or not route.broker or route.kind != "subscription":
+        neon = bool(selectable and route and route.provider == "neon" and self.neon_cap_cents)
+        if not neon and (not route or not route.broker or route.kind != "subscription"):
             raise ValueError("Send off routing requires a configured included Codex broker subscription")
-        if not isinstance(choice["model"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", choice["model"]):
-            raise ValueError("Pin an exact Codex model identifier for each role")
+        pattern = r"neon/[A-Za-z0-9][A-Za-z0-9._:-]{0,118}" if neon else r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}"
+        if not isinstance(choice["model"], str) or not re.fullmatch(pattern, choice["model"]):
+            raise ValueError("Pin an exact model identifier for each role")
 
     def selectable_model_accounts(self):
         return [route.id for route in self.routes.values()
@@ -329,21 +372,215 @@ class AccountRoutes:
         for profile in profiles.items.values():
             self.roles_for(profile.get("builder"))
 
-    def routing_receipt(self, profile_digest, endpoint, *, builder=None, model_account=None, model_accounts=None):
+    def send_off_route(self, route_id):
+        route = self.routes.get(route_id) if isinstance(route_id, str) else None
+        if not route or route.kind != "subscription" or (self.role_routes and not route.broker):
+            raise ValueError("Choose a configured Codex subscription for Send off")
+        return route
+
+    def routing_receipt(self, profile_digest, endpoint, *, builder=None, model_account=None,
+                        model_accounts=None, selected=None, selections=None, neon_cap=None, account_pool=None):
         roles = self.roles_for(builder, model_account, model_accounts=model_accounts)
+        if any(option is not None for option in (selected, selections, neon_cap, account_pool)):
+            if model_account is not None or model_accounts is not None:
+                raise ValueError("Choose either the saved model accounts or the Send off routing policy")
+            if account_pool is not None:
+                if selected is not None:
+                    raise ValueError("Choose the accounts Factory can use for this plan")
+                return self.smart_receipt(profile_digest, endpoint, roles, account_pool, neon_cap, selections)
+            return self.fixed_receipt(profile_digest, endpoint, roles, selected, selections, neon_cap)
         if not roles:
             return None
-        selected = {choice["route"] for choice in roles.values()} | set(model_accounts or [])
-        bindings = [asdict(self.routes[key]) for key in sorted(selected)]
+        selected_routes = {choice["route"] for choice in roles.values()} | set(model_accounts or [])
+        bindings = [self.receipt_binding(self.routes[key]) for key in sorted(selected_routes)]
         approval = [roles, bindings, self.low_percent, profile_digest, endpoint]
         if model_accounts is not None:
             approval.append(model_accounts)
+        return {"roles": {role: dict(choice) for role, choice in roles.items()},
+                "provider": "openai", "billing": "included",
+                "sha256": hashlib.sha256(json.dumps(approval, sort_keys=True, default=str).encode()).hexdigest()}
+
+    def fixed_receipt(self, profile_digest, endpoint, roles, selected, selections, neon_cap):
+        if selected is not None:
+            if selections or neon_cap is not None:
+                raise ValueError("Choose role models or the legacy Send off account")
+            route = self.send_off_route(selected)
+            if not roles:
+                approval = [self.receipt_binding(route), self.low_percent, profile_digest, endpoint]
+                digest = hashlib.sha256(json.dumps(approval, sort_keys=True, default=str).encode()).hexdigest()
+                return {"account": selected, "roles": {}, "provider": "openai", "billing": "included", "sha256": digest}
+            roles = {**roles, "builder": {**roles["builder"], "route": selected}}
+        candidates = self.smart_candidates(roles)
+        self.validate_model_overrides(candidates, selections)
+        roles = {**roles, **(selections or {})}
+        if not roles:
+            raise ValueError("Configure Send off role defaults before selecting models")
+        if roles["builder"]["model"] == roles["repair"]["model"]:
+            raise ValueError("Select a distinct operator-approved repair model")
+        paid = any(self.routes[choice["route"]].provider == "neon" for choice in roles.values())
+        gateway = self.cap_signature(roles, paid, neon_cap)
+        route_ids = {choice["route"] for choice in (*roles.values(), *self.helpers.values())}
+        bindings = [self.receipt_binding(self.routes[key]) for key in sorted(route_ids)]
+        approval = [roles, bindings, self.low_percent, profile_digest, endpoint]
+        if self.model_choices:
+            approval.extend((self.model_choices, self.neon_cap_cents))
+        if self.helpers:
+            approval.append(self.helpers)
+        if paid:
+            approval.extend((neon_cap, gateway))
+
         digest = hashlib.sha256(json.dumps(approval, sort_keys=True, default=str).encode()).hexdigest()
         return {"roles": {role: dict(choice) for role, choice in roles.items()},
-                "provider": "openai", "billing": "included", "sha256": digest}
+                "provider": "mixed" if paid else "openai", "billing": "capped" if paid else "included",
+                **({"model_overrides": selections} if selections else {}),
+                **({"helpers": self.helpers} if self.helpers else {}),
+                **({"neon_cap_cents": neon_cap} if paid else {}), "sha256": digest}
+
+
+    @staticmethod
+    def receipt_binding(route):
+        data = asdict(route)
+        if route.provider == "codex":
+            data.pop("provider")
+        return data
+
+    def smart_candidates(self, roles):
+        candidates = {}
+        for role, choice in roles.items():
+            if role == "planner":
+                continue
+            choices = self.model_choices.get(role, [])
+            candidates[role] = choices if choice in choices else [choice, *choices]
+        return candidates
+
+    def public_model_choices(self):
+        return self.smart_candidates(self.role_routes)
+
+    def validate_model_overrides(self, candidates, selections):
+        for role, choice in (selections or {}).items():
+            if choice not in candidates.get(role, ()):
+                raise ValueError(f"The selected {role} route and model are outside the Send off policy")
+
+    def cap_signature(self, roles, paid, neon_cap):
+        if not paid:
+            if neon_cap is not None:
+                raise ValueError("Set a Neon spend cap only when allowing Neon")
+            return None
+        if (not self.neon_budget or self.neon_cap_cents is None or type(neon_cap) is not int
+                or not 1 <= neon_cap <= self.neon_cap_cents):
+            raise ValueError("Approve a Neon spend cap within policy and configure the capped gateway")
+        return self.neon_budget.signature(roles, self.routes)
+
+    def default_account_pool(self):
+        return list(dict.fromkeys(choice["route"] for role, choice in self.role_routes.items() if role != "planner"))
+
+    def public_account_pool(self):
+        candidates = self.smart_candidates(self.role_routes)
+        ids = {item["route"] for choices in candidates.values() for item in choices}
+        if not ids:
+            return None
+        neon_ready = self.neon_budget and self.neon_budget.ready()
+        return {"routes": [route.id for route in self.routes.values() if route.id in ids],
+                "default_accounts": self.default_account_pool(),
+                "unavailable": [route.id for route in self.routes.values() if route.id in ids and
+                                route.provider == "neon" and not neon_ready],
+                "roles": {role: list(dict.fromkeys(choice["route"] for choice in choices))
+                          for role, choices in candidates.items()}}
+
+    def smart_receipt(self, profile_digest, endpoint, roles, account_pool, neon_cap, selections=None):
+        if (not roles or not isinstance(account_pool, list) or not account_pool
+                or any(not isinstance(key, str) for key in account_pool) or len(set(account_pool)) != len(account_pool)):
+            raise ValueError("Select at least one distinct Send off account")
+        candidates = {role: [dict(choice) for choice in choices if choice["route"] in account_pool]
+                      for role, choices in self.smart_candidates(roles).items()}
+        if any(not choices for choices in candidates.values()):
+            raise ValueError("Select accounts that cover build, review, and repair under the routing policy")
+        pairs = [choice for choices in candidates.values() for choice in choices]
+        if {choice["route"] for choice in pairs} != set(account_pool):
+            raise ValueError("Select only accounts allowed by the Send off policy")
+        paid = any(self.routes[choice["route"]].provider == "neon" for choice in pairs)
+        gateway = self.cap_signature(dict(enumerate(pairs)), paid, neon_cap)
+        self.validate_model_overrides(candidates, selections)
+        for role, choice in (selections or {}).items():
+            candidates[role] = [dict(choice)]
+        if any(all(choice["model"] == repair["model"] for repair in candidates["repair"])
+               for choice in candidates["builder"]):
+            raise ValueError("Select a distinct operator-approved repair model")
+        helpers = {kind: choice for kind, choice in self.helpers.items() if choice["route"] in account_pool}
+        tiers = {choice["model"]: self.model_tiers[choice["model"]] for choice in pairs
+                 if choice["model"] in self.model_tiers}
+        bindings = [self.receipt_binding(self.routes[key]) for key in sorted(account_pool)]
+        data = {"smart": 1, "account_pool": sorted(account_pool), "candidates": candidates, "model_tiers": tiers,
+                "roles": {}, "provider": "mixed" if paid else "openai", "billing": "capped" if paid else "included",
+                **({"model_overrides": selections} if selections else {}),
+                **({"helpers": helpers} if helpers else {}), **({"neon_cap_cents": neon_cap} if paid else {})}
+        approval = [data, bindings, self.low_percent, profile_digest, endpoint, gateway, self.neon_cap_cents]
+        return {**data, "sha256": hashlib.sha256(json.dumps(approval, sort_keys=True, default=str).encode()).hexdigest()}
+
+        account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
+        return replace(account, model=choice["model"])
 
     def bind_role(self, role, *, run_id=None, builder=None, model_account=None, model_accounts=None):
         choice = self.roles_for(builder, model_account, model_accounts=model_accounts)[role]
+        account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
+        return replace(account, model=choice["model"])
+
+    def bind_approved_role(self, receipt, role, *, project_id, revision, run_id):
+        return self.bind_choice(receipt, receipt["roles"][role], project_id=project_id, revision=revision, run_id=run_id)
+
+    def bind_choice(self, receipt, choice, *, project_id, revision, run_id):
+        route = self.routes[choice["route"]]
+        if route.provider == "neon":
+            budget_scope = f"{project_id}:{revision}"
+            snapshot = self.snapshot(route)
+            if (not self.neon_budget or not self.neon_budget.ready()
+                    or not self.neon_budget.affords(budget_scope, choice["model"], receipt["neon_cap_cents"])):
+                raise AccountPause("paid_cap", snapshot)
+            return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, receipt["neon_cap_cents"])
+        account = self.bind(route.id, run_id=run_id, require_recovered=True)
+        return replace(account, model=choice["model"])
+
+    def bind_smart_role(self, receipt, role, task, *, pinned=None, builder_route=None, repair_exclude=None, **scope):
+        complex_work = bool(COMPLEX_WORK.search(f"{task['title']} {task.get('description', '')}"))
+        tier = "complex" if complex_work or role == "repair" else "routine"
+        tiers = receipt["model_tiers"]
+        candidates = [choice for choice in receipt["candidates"][role] if choice["model"] != repair_exclude]
+        builder = self.routes.get(builder_route)
+
+        def priority(choice):
+            route = self.routes[choice["route"]]
+            capability = tiers.get(choice["model"])
+            fit = 0 if capability == tier else 1 if capability is None else 2
+            paid = route.provider == "neon"
+            price = 0
+            if paid:
+                model = self.neon_budget.config.models[choice["model"][5:]]
+                price = model.price(model.context_tokens, model.output_tokens)
+            shared_account = builder is not None and (route.id == builder.id or (
+                route.broker_identity is not None and route.broker_identity == builder.broker_identity
+            ))
+            return fit, paid, shared_account, price
+
+        if pinned:
+            if pinned not in candidates:
+                raise ValueError("The retained worker route no longer matches the approved Send off")
+            return self.bind_choice(receipt, pinned, **scope), tier
+        first_pause = None
+        unavailable = set()
+        for choice in sorted(candidates, key=priority):
+            if choice["route"] in unavailable:
+                continue
+            try:
+                return self.bind_choice(receipt, choice, **scope), tier
+            except AccountPause as pause:
+                first_pause = first_pause or pause
+                if pause.reason != "paid_cap":
+                    unavailable.add(choice["route"])
+        if first_pause is not None:
+            raise first_pause
+        raise ValueError("No eligible model for this Send off stage")
+
+    def bind_helper(self, choice, run_id):
         account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
         return replace(account, model=choice["model"])
 
@@ -351,7 +588,8 @@ class AccountRoutes:
     def unknown_snapshot(route):
         return {"id": route.id, "label": route.label, "kind": route.kind, "status": "unknown",
                 "limit_status": "unknown", "limits": [], "ordinary_usage_allowed": None,
-                "plan": None, "observed_at": None}
+                "plan": None, "observed_at": None,
+                **({"provider": "neon"} if route.provider == "neon" else {})}
 
     def broker_snapshot(self, route, result):
         try:
@@ -548,6 +786,8 @@ class BoundAccount:
     snapshot: dict
     options: dict
     model: str | None = None
+    budget_scope: str | None = None
+    neon_cap_cents: int | None = None
 
     def check(self):
         """Recheck the same route while its worker is active."""

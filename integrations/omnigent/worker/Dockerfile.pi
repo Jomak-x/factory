@@ -1,0 +1,19 @@
+ARG NODE_IMAGE
+ARG OMNIGENT_WORKER
+ARG TMUX_WORKER
+
+FROM ${NODE_IMAGE} AS pi
+WORKDIR /opt/factory-pi
+COPY deploy/omnigent/pi-neon/package*.json ./
+RUN npm ci --omit=dev --ignore-scripts
+
+FROM ${OMNIGENT_WORKER} AS omnigent
+
+FROM ${TMUX_WORKER}
+RUN rm -rf /opt/omnigent /opt/factory-codex
+COPY --from=omnigent /opt/omnigent /opt/omnigent
+COPY --from=pi /usr/local/bin/node /usr/local/bin/node
+COPY --from=pi /opt/factory-pi /opt/factory-pi
+ENV PATH="/opt/omnigent/bin:/opt/factory-pi/node_modules/.bin:/usr/local/bin:/usr/bin:/bin" \
+    PI_SKIP_VERSION_CHECK=1
+ENTRYPOINT ["omnigent"]

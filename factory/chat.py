@@ -370,7 +370,7 @@ class ChatFactory:
             output["model_usage"] = {name: count for name, count in totals.items() if count < 2**53}
         if run["state"] == "ready_to_publish":
             output["publish_review"] = self.svc.user_publication_preview(db, run, project)
-        if (run["state"] == "draft" and self.svc.policy_choice(project, "merge") == "ask"
+        if (project["status"] == "active" and run["state"] == "draft" and self.svc.policy_choice(project, "merge") == "ask"
                 and run["pr"] and run["candidate_sha"] == run["pr"].get("commit")
                 and (not self.svc.live or (project["required_ci"] and run["pr"].get("ci") == "passed"))
                 and not project["stack"] and self.svc.policy_current(db, project)):
@@ -395,6 +395,7 @@ class ChatFactory:
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],
                     "approved_profile": approved_profile_receipt(project),
                     "time_window_expired": expires is not None and expires <= now,
+                    "mayhem_draining": any(self.svc.mayhem_work_may_finish(project, run) for run in runs.values()),
                 }
                 snapshot = project["chat_snapshot"] or {}
                 project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})

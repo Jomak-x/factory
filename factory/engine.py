@@ -136,7 +136,7 @@ class Controller:
         self.execution_guard = threading.Lock()
         self.publish_guard = threading.RLock()
         self.mayhem_builds = set()
-        self.mayhem_merge_guard = threading.Lock()
+        self.mayhem_merge_locks = WeakValueDictionary()
         self.sync_locks_guard = threading.Lock()
         self.sync_locks = WeakValueDictionary()
         self.github_requests_guard = threading.Lock()
@@ -826,7 +826,7 @@ class Controller:
 
     def set_mayhem(self, chat_id, enabled):
         # An exit can revoke a merge during GitHub preflight, before the next write.
-        with self.mayhem_merge_guard, self.connect(True) as db:
+        with self.mayhem_merge_lock(chat_id), self.connect(True) as db:
             if enabled:
                 db.execute("INSERT OR IGNORE INTO mayhem_chats VALUES (?)", (chat_id,))
             else:
@@ -843,6 +843,15 @@ class Controller:
                             db.execute("UPDATE runs SET state=? WHERE id=?", (state, run["id"]))
                             self.event(db, run["id"], "mayhem_exit", "Mayhem exited before dispatch")
         self.wakeup.set()
+        if not enabled:
+            self.github_wakeup.set()
+
+    def mayhem_merge_lock(self, chat_id):
+        with self.sync_locks_guard:
+            guard = self.mayhem_merge_locks.get(chat_id)
+            if guard is None:
+                guard = self.mayhem_merge_locks[chat_id] = threading.Lock()
+            return guard
 
     def mayhem_work_may_finish(self, project, run):
         return project["mayhem_exited"] and (
@@ -937,10 +946,13 @@ class Controller:
             project = self.row(db, "projects", project_id)
             if queued_only and project["status"] not in {"queued", "queue_blocked"}:
                 raise Conflict("This Send off is no longer queued")
-            if project["status"] not in {"queued", "queue_blocked", "active", "paused"}:
+            runs = db.execute("SELECT id,state FROM runs WHERE project_id=?", (project_id,)).fetchall()
+            if project["status"] not in {"queued", "queue_blocked", "active", "paused"} and not any(
+                self.mayhem_work_may_finish(project, run) for run in runs
+            ):
                 raise Conflict("Only queued, active or paused projects may be stopped")
             db.execute("UPDATE projects SET status='complete',queue_error=NULL WHERE id=?", (project_id,))
-            for entry in db.execute("SELECT id,state FROM runs WHERE project_id=?", (project_id,)):
+            for entry in runs:
                 if entry["state"] in {"queued", "ready_to_publish"}:
                     db.execute("UPDATE runs SET state='cancelled' WHERE id=?", (entry["id"],))
                     self.event(db, entry["id"], "cancelled", "Operator stopped the project before dispatch")
@@ -994,6 +1006,7 @@ class Controller:
                                       **repository_writes.run_status(row, task_paths(project, row), writers)}
                     for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],))
                 }
+                project["mayhem_draining"] = any(self.mayhem_work_may_finish(project, run) for run in runs.values())
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
             replays = [decode(row, "baseline", "proposed", "control", "provenance") for row in db.execute(
@@ -1194,6 +1207,7 @@ class Controller:
         publisher = self.user_publisher()
         eligible = (
             self.approval_needed_to_publish(project) and run["state"] == "ready_to_publish" and run["candidate_sha"] and run["base_sha"]
+            and (project["status"] == "active" or self.mayhem_work_may_finish(project, run))
             and not run["worker_fence"] and project["approved_revision"] == project["revision"]
             and project["approved_revision"] is not None and (not publisher or project["source_session"])
             and publisher == (project["chat_snapshot"] or {}).get("user_publisher")
@@ -3106,18 +3120,22 @@ class Controller:
                 raise Conflict("Factory-managed merges require configured, passing GitHub checks")
             if self.live and (project["stack"] or run["base_branch"] != self.live.base_branch):
                 raise Conflict("Merge stacked drafts in GitHub")
-            def still_authorized():
-                with self.connect() as db:
+            def still_authorized(*, record_intent=False):
+                with self.connect(record_intent) as db:
                     current = self.row(db, "projects", project["id"])
                     if (self.halt.is_set() or current["status"] != "active" or self.worker_fenced(db)
                             or time.time() >= deadline(current) or not self.policy_current(db, current)):
                         raise Conflict("The approved work window ended or the project is no longer active")
-            write_guard = self.mayhem_merge_guard if project["mode"] == "mayhem" else nullcontext()
+                    if record_intent:
+                        self.event(db, run_id, "mayhem_merge_intent", "Requested merge of the approved draft",
+                                   candidate_sha=run["candidate_sha"], attempt=run["attempt"])
+            mayhem = project["mode"] == "mayhem"
+            write_guard = self.mayhem_merge_lock(project["source_session"]) if mayhem else nullcontext()
             if not self.live:
                 with write_guard:
                     still_authorized()
                     return self.reconcile_draft(run_id, "merge", policy_merge=True)
-            options = {"write_guard": write_guard} if project["mode"] == "mayhem" else {}
+            options = {"write_guard": write_guard, "before_merge": lambda: still_authorized(record_intent=True)} if mayhem else {}
             try:
                 merged = self.live.merge_policy_draft(run["pr"], run_id, project["required_ci"],
                                                       still_authorized, **options)
@@ -3170,7 +3188,8 @@ class Controller:
                 return {"id": run_id}
             result = self.reconcile_draft(run_id, action, observation=(run, project, receipt),
                                           active_only=active_only)
-            if active_only and self.policy_choice(project, "merge") == "auto" and receipt.get("ci") == "passed":
+            if (active_only and project["status"] == "active" and self.policy_choice(project, "merge") == "auto"
+                    and receipt.get("ci") == "passed"):
                 self.try_policy_merge(run_id)
             return result
         finally:
@@ -3503,7 +3522,11 @@ class Controller:
                             drafts = db.execute("""SELECT runs.id,runs.project_id FROM runs
                                 JOIN projects ON projects.id=runs.project_id
                                 WHERE runs.state IN ('draft','awaiting_ci') AND (projects.status='active'
-                                    OR (projects.mayhem_exited=1 AND runs.state='awaiting_ci'))
+                                    OR (projects.mayhem_exited=1 AND (runs.state='awaiting_ci' OR EXISTS (
+                                        SELECT 1 FROM events WHERE events.run_id=runs.id AND kind='mayhem_merge_intent'
+                                        AND json_extract(data,'$.candidate_sha')=runs.candidate_sha
+                                        AND json_extract(data,'$.attempt')=runs.attempt
+                                    ))))
                                 ORDER BY (runs.state='awaiting_ci') DESC, runs.rowid""").fetchall()
                         with self.github_requests_guard:
                             requests, self.github_requests = self.github_requests, set()

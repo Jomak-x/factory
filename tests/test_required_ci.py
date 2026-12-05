@@ -374,6 +374,110 @@ class RequiredCILifecycleTests(TestCase):
         self.assertTrue(self.forge.pull["draft"])
         self.assertEqual(chat.state()["projects"][0]["tasks"][0]["run"]["state"], "draft")
 
+    def test_mayhem_mode_change_waits_only_for_its_own_merge(self):
+        self.controller.set_mayhem("first", True)
+        with ThreadPoolExecutor(2) as pool:
+            with self.controller.mayhem_merge_lock("first"):
+                started = threading.Event()
+
+                def exit_first():
+                    started.set()
+                    self.controller.set_mayhem("first", False)
+
+                same = pool.submit(exit_first)
+                self.assertTrue(started.wait(3))
+                other = pool.submit(self.controller.set_mayhem, "second", False)
+                self.assertIsNone(other.result(timeout=3))
+                self.assertFalse(same.done())
+            self.assertIsNone(same.result(timeout=3))
+
+    def test_mayhem_exit_allows_exact_publication_or_project_stop(self):
+        self.controller.save_policy("global", 0, {"publish": "ask", "merge": "manual"})
+        for action in ("publish_as_user", "stop"):
+            with self.subTest(action=action):
+                source = f"conv_mayhem_{action}"
+                self.controller.set_mayhem(source, True)
+                chat = ChatFactory(self.controller, source)
+                staged = chat.stage({"title": "Order totals", "goal": "Verify empty orders",
+                                     "mode": "mayhem", "tasks": demo.TASKS[:1]})
+                chat.action("start_mayhem", staged["id"], staged["revision"])
+                for _ in range(4):
+                    self.assertTrue(self.controller.step())
+                self.controller.set_mayhem(source, False)
+                project, = chat.state()["projects"]
+                run = project["tasks"][0]["run"]
+                self.assertEqual(project["status"], "complete")
+                self.assertTrue(project["mayhem_draining"])
+                self.assertEqual(run["state"], "ready_to_publish")
+                self.assertEqual(run["publish_review"]["candidate_sha"], run["candidate_sha"])
+                with self.assertRaises(Conflict):
+                    chat.action("publish_as_user", staged["id"], run_id=run["id"], candidate_sha="a" * 40)
+                with self.assertRaises(KeyError):
+                    ChatFactory(self.controller, "unrelated").action(
+                        "publish_as_user", staged["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
+                if action == "publish_as_user":
+                    chat.action(action, staged["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
+                    self.assertTrue(self.controller.step())
+                    published = chat.state()["projects"][0]["tasks"][0]["run"]
+                    self.assertEqual(published["pr"]["commit"], run["candidate_sha"])
+                else:
+                    chat.action(action, staged["id"])
+                    stopped, = chat.state()["projects"]
+                    self.assertFalse(stopped["mayhem_draining"])
+                    self.assertEqual(stopped["tasks"][0]["run"]["state"], "cancelled")
+                    with self.assertRaises(Conflict):
+                        chat.action("publish_as_user", staged["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
+
+    def test_github_worker_recovers_an_outstanding_mayhem_merge_after_exit(self):
+        self.controller.save_policy("global", 0, {"publish": "auto", "merge": "auto"})
+        source = "conv_mayhem_lost_receipt"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order totals", "goal": "Verify empty orders",
+                             "mode": "mayhem", "tasks": demo.TASKS[:1]})
+        chat.action("start_mayhem", staged["id"], staged["revision"])
+        for _ in range(5):
+            self.assertTrue(self.controller.step())
+        run = chat.state()["projects"][0]["tasks"][0]["run"]
+        chat.action("sync", staged["id"], run_id=run["id"])
+        self.forge.pull["draft"] = False
+        forge_request = self.forge.request
+        attempts = []
+
+        def request(method, url, token, data=None):
+            if url == self.forge.repo_api + "/branches/main/protection":
+                return {"enforce_admins": {"enabled": True}, "required_status_checks": {
+                    "strict": True, "checks": [{"context": RULE["name"], "app_id": RULE["app_id"]}],
+                }}
+            if url == self.forge.repo_api:
+                return {"allow_squash_merge": True}
+            if method == "PUT":
+                attempts.append(data["sha"])
+                self.forge.pull.update(state="closed", merged=True, merge_commit_sha=data["sha"])
+                raise RuntimeError("Lost merge response after remote success")
+            return forge_request(method, url, token, data)
+
+        with patch.object(self.forge, "request", side_effect=request):
+            with self.assertRaisesRegex(Conflict, "Lost merge response"):
+                self.controller.merge_with_policy(run["id"], automatic=True)
+            self.controller.set_mayhem(source, False)
+            self.assertEqual(chat.state()["projects"][0]["tasks"][0]["run"]["state"], "draft")
+            with ThreadPoolExecutor(1) as pool:
+                worker = pool.submit(self.controller.github_loop)
+                try:
+                    timeout = time.monotonic() + 5
+                    while time.monotonic() < timeout:
+                        observed = chat.state()["projects"][0]["tasks"][0]["run"]
+                        if observed["state"] == "merged":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(observed["state"], "merged")
+                    self.assertEqual(attempts, [run["candidate_sha"]])
+                finally:
+                    self.controller.halt.set()
+                    self.controller.github_wakeup.set()
+                worker.result(timeout=3)
+
     def test_first_draft_proof_refreshes_during_another_projects_build(self):
         self.approve()
         first = self.run_row()

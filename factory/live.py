@@ -1124,7 +1124,7 @@ class FactoryLive:
             current.update(checks)
         return current
 
-    def merge_policy_draft(self, pr, run_id, required, authorize, *, write_guard=None):
+    def merge_policy_draft(self, pr, run_id, required, authorize, *, write_guard=None, before_merge=None):
         """Merge one verified PR using strict branch protection and a head precondition."""
         guard = write_guard if write_guard is not None else nullcontext()
         publish = self.github.token("publish")
@@ -1180,7 +1180,7 @@ class FactoryLive:
                     or data.get("baseRefOid") != pr["base_sha"] or data.get("baseRefName") != branch):
                 raise RuntimeError("GitHub did not mark the exact draft ready for review")
         with guard:
-            authorize()
+            (before_merge or authorize)()
             result = self.github.request("PUT", endpoint + "/merge", publish, {"sha": commit, "merge_method": method})
         if result.get("merged") is not True:
             raise RuntimeError("GitHub did not merge the verified draft")

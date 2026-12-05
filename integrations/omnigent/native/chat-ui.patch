@@ -66,10 +66,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..1d844eb
+index 0000000..09773f0
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1474 @@
+@@ -0,0 +1,1475 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -159,6 +159,7 @@ index 0000000..1d844eb
 +  hasVerifiedDraft,
 +  needsRunDecision,
 +  nativeSessionPath,
++  projectAllowsPublication,
 +  publicationForCandidate,
 +  verificationForCandidate,
 +  type ChatProject,
@@ -826,7 +827,7 @@ index 0000000..1d844eb
 +    const currentRun = currentProject?.tasks.find((task) => task.run?.id === displayed.id)?.run;
 +    const currentReview = currentRun && publicationForCandidate(currentRun);
 +    if (activeRoute.current.route !== route || snapshot?.status !== "success" || snapshot.fetchFailureCount ||
-+        currentProject?.status !== "active" || currentProject.time_window_expired ||
++        !projectAllowsPublication(currentProject) ||
 +        !displayedReview || !currentReview || currentReview.login !== displayedReview.login ||
 +        currentReview.base_sha !== displayedReview.base_sha ||
 +        currentReview.candidate_sha !== displayedReview.candidate_sha) {
@@ -948,7 +949,7 @@ index 0000000..1d844eb
 +        chatId={chatId}
 +        demo={demo}
 +        busy={command.isPending || answeringRuns.includes(run.id)}
-+        publishDisabled={current.status !== "active" || !!current.time_window_expired}
++        publishDisabled={!projectAllowsPublication(current)}
 +        onPublish={() => publishCandidate(current.id, run)}
 +        onApproveMerge={run.merge_approval ? () => act({
 +          action: "approve_merge", project_id: current.id, run_id: run.id,
@@ -5211,10 +5212,10 @@ index 0000000..dd88744
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..5c4bbf2
+index 0000000..534aa0d
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,373 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5387,6 +5388,7 @@ index 0000000..5c4bbf2
 +  policy_snapshot?: { publish?: "ask" | "auto"; merge?: "manual" | "ask" | "auto" };
 +  status: string;
 +  time_window_expired?: boolean;
++  mayhem_draining?: boolean;
 +  queue_error?: string | null;
 +  neon_remaining_cents?: number;
 +  tasks: (PlanTask & { run?: FactoryRun | null })[];
@@ -5523,6 +5525,10 @@ index 0000000..5c4bbf2
 +
 +export function needsRunDecision(run: FactoryRun) {
 +  return ["needs_you", "quota_paused", "ready_to_publish", "stale"].includes(run.state);
++}
++
++export function projectAllowsPublication(project?: ChatProject) {
++  return (project?.status === "active" || project?.mayhem_draining === true) && !project.time_window_expired;
 +}
 +
 +export function publicationForCandidate(run: FactoryRun) {
@@ -6233,7 +6239,7 @@ index 0000000..0af758b
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..c15abfc
+index 0000000..6b97453
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
 @@ -0,0 +1,346 @@
@@ -6365,8 +6371,8 @@ index 0000000..c15abfc
 +  if (["active", "paused"].includes(project.status)) {
 +    projectActions.push(project.status === "active" ? "pause" : "resume");
 +    if (project.max_minutes) projectActions.push("renew");
-+    projectActions.push("stop");
 +  }
++  if (["active", "paused"].includes(project.status) || project.mayhem_draining) projectActions.push("stop");
 +  const actions = run
 +    ? runActions(project, run, demo, workspace ?? undefined)
 +    : projectActions;
@@ -8924,10 +8930,10 @@ index 30b3c2e..541aee2 100644
 +    assert observed.model_override == "requested-model"
 diff --git a/web/src/components/factory/FactoryChatRuns.test.tsx b/web/src/components/factory/FactoryChatRuns.test.tsx
 new file mode 100644
-index 0000000..2b44a9a
+index 0000000..8ad67ff
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.test.tsx
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,264 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 +import type { ReactNode } from "react";
@@ -8938,6 +8944,7 @@ index 0000000..2b44a9a
 +import { useChatStore } from "@/store/chatStore";
 +
 +import { FactoryChatRun, FactoryReviewLink } from "./FactoryChatRuns";
++import { projectAllowsPublication } from "./factoryChatApi";
 +import type { ChatProject, FactoryChatState, FactoryRun } from "./factoryChatApi";
 +
 +const mocks = vi.hoisted(() => ({
@@ -8969,6 +8976,15 @@ index 0000000..2b44a9a
 +  workspaceRoot: null,
 +  workspaceHome: null,
 +};
++
++it("allows exact publication after Mayhem exit only while admitted work can finish", () => {
++  const complete = snapshot(runFor()).projects[0];
++  expect(projectAllowsPublication({ ...complete, status: "complete" })).toBe(false);
++  expect(projectAllowsPublication({ ...complete, status: "complete", mayhem_draining: true })).toBe(true);
++  expect(projectAllowsPublication({
++    ...complete, status: "complete", mayhem_draining: true, time_window_expired: true,
++  })).toBe(false);
++});
 +
 +function runFor(state: "draft" | "merged" = "draft"): FactoryRun {
 +  return {

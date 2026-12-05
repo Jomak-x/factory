@@ -570,9 +570,10 @@ class AccountRoutes:
             if paid:
                 model = self.neon_budget.config.models[choice["model"][5:]]
                 price = model.price(model.context_tokens, model.output_tokens)
-            shared_account = builder is not None and (route.id == builder.id or (
-                route.broker_identity is not None and route.broker_identity == builder.broker_identity
-            ))
+            # Neon route aliases use the same gateway and plan budget.
+            shared_account = builder is not None and route.broker_identity is not None and (
+                route.broker_identity == builder.broker_identity
+            )
             # Prefer an independent model when the operator rated both models
             # for this workload. A budget alone is not a capability rating.
             same_rated_model = builder_model is not None and tiers.get(builder_model) == tier and (

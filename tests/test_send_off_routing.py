@@ -304,6 +304,28 @@ class RoutingTests(unittest.TestCase):
                 )
                 self.assertEqual((account.route.id, workload), (expected_route, "routine"))
 
+    def test_neon_review_routes_on_one_gateway_do_not_outweigh_price(self):
+        self.configure_account_pool()
+        self.config["routes"].append({**self.config["routes"][1], "id": "paid-alternate", "agent_id": "other-pi"})
+        cheaper = {"route": "paid", "model": "neon/cheaper"}
+        expensive = {"route": "paid-alternate", "model": "neon/expensive"}
+        self.config["send_off_model_choices"]["reviewer"].extend((expensive, cheaper))
+        self.config["send_off_model_tiers"].update({choice["model"]: "complex" for choice in (cheaper, expensive)})
+        gateway = self.engine.accounts.neon_budget.config.model_dump()
+        spec = gateway["models"]["fixture"]
+        gateway["models"].update(cheaper=spec, expensive={**spec, "input_microdollars_per_million": 2_000_000})
+        self.configure()
+        self.engine.accounts.neon_budget = NeonBudget(self.root, gateway)
+        receipt = self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "paid", "paid-alternate"]})
+        task = {"title": "Migrate the orders schema"}
+        context = {"project_id": "plan", "revision": 1, "run_id": "run",
+                   "builder_route": "paid", "builder_model": "neon/fixture"}
+
+        account, _ = self.engine.accounts.bind_smart_role(receipt, "reviewer", task, **context)
+        self.assertEqual((account.route.id, account.model), (cheaper["route"], cheaper["model"]))
+        account, _ = self.engine.accounts.bind_smart_role(receipt, "reviewer", task, pinned=expensive, **context)
+        self.assertEqual((account.route.id, account.model), (expensive["route"], expensive["model"]))
+
     def test_orbit_tool_keeps_the_approved_pool_model_overrides_and_cap(self):
         self.configure_account_pool()
         choice = {"route": "paid", "model": "neon/fixture"}

@@ -2,6 +2,23 @@
 
 Run Omnigent and Factory as separate user services under the same dedicated VPS account. Omnigent listens on `127.0.0.1:3010`. Factory's authenticated board API stays on `127.0.0.1:3000`. Private HTTPS serves the Omnigent UI to your phone. Split Codex uses a private account network, an independent chat host, and a repository executor with networking disabled.
 
+## Harness accounts and limits
+
+On an owner-connected host with harness setup enabled, open **Settings → Harnesses → Codex** to add and name accounts through Codex device sign-in. The existing CLI sign-in is the initial default. A new default applies when a new chat starts on this host. Existing chats keep their account. Removing a named account removes its local credential and prevents new launches for chats assigned to it. The existing CLI sign-in is managed through the Codex CLI.
+
+Omnigent keeps named account credentials and host-local session bindings under its private data directory. Factory's separate [broker enrollment](../../docs/accounts.md#connect-a-split-codex-subscription) makes an account available in **Send off**.
+
+For Claude usage on the credential host, install the locked [Quota Axi package](quota-axi/package.json) with Node 22.19 or later. Run these commands from the Factory checkout as the Omnigent host owner.
+
+```sh
+quota_dir="$HOME/.local/share/omnigent-quota-axi"
+install -d -m 700 "$quota_dir"
+cp deploy/omnigent/quota-axi/package*.json "$quota_dir"
+npm ci --ignore-scripts --prefix "$quota_dir"
+```
+
+Set `OMNIGENT_QUOTA_AXI` in the Omnigent **host daemon** environment to the absolute path of `$quota_dir/node_modules/.bin/quota-axi`, and put Node on that daemon's `PATH`. The adapter uses the selected Claude profile's credential file with the upstream read-only profile selector. Accounts without a supported reading show **Quota unavailable**. [Quota Axi profile-only reads](https://github.com/kunchenguid/quota-axi#profile-only-quota-reads)
+
 ```mermaid
 flowchart LR
     Browser[Phone or browser] --> HTTPS[Private HTTPS]

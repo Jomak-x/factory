@@ -81,7 +81,7 @@ class WorkerControl:
         return path
 
     def create(self, host_id, expires, *, read_only=False, split_route=None, prompt_sha256=None,
-               split_subscription=None):
+               split_subscription=None, neon=None):
         job = self.job(host_id)
         state = {"state": "prepared", "expires": expires, "read_only": read_only}
         if split_route is not None:
@@ -95,6 +95,12 @@ class WorkerControl:
                 state["subscription"] = dict(split_subscription)
         elif prompt_sha256 is not None or split_subscription is not None:
             raise ValueError("The prompt digest and subscription binding belong to a split Codex job")
+        if neon is not None:
+            if split_route is not None or not isinstance(neon, dict) or set(neon) != {
+                "model", "worker_origin", "key", "context_tokens", "output_tokens",
+            }:
+                raise ValueError("A Pi job requires its approved model and gateway lease")
+            state["neon"] = neon
         job.mkdir(mode=0o700)
         self.record(job, state)
         return job

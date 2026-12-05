@@ -8,8 +8,10 @@ from unittest.mock import Mock, patch
 
 from factory import demo
 from factory.accounts import AccountRoutes
+from factory.app import ChatPlan
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
+from factory.neon_budget import NeonBudget
 from factory.omnigent_runner import OmnigentRunner
 from factory.profiles import Profiles
 
@@ -103,6 +105,209 @@ class RoutingTests(unittest.TestCase):
             (event["data"]["route_id"], event["data"]["model"])
             for event in self.engine.detail(alternate_run)["events"] if event["kind"] == "account_route"
         ], [("alternate", "fixture-alternate")])
+
+    def test_send_off_account_is_saved_per_revision_and_probed_before_build(self):
+        self.add_alternate_profile()
+        chat, original = self.stage()
+        plan = ChatPlan(
+            title="Totals", goal="Fix missing orders", mode="pr", send_off_account="alternate",
+        ).model_dump()
+        chat.stage(plan, original["id"], original["revision"])
+        project = chat.state()["projects"][0]
+        self.assertEqual(project["chat_snapshot"]["send_off_account"], "alternate")
+        self.assertEqual(project["routing"]["roles"]["builder"], {"route": "alternate", "model": "fixture-builder"})
+        self.assertEqual(project["routing"]["roles"]["reviewer"]["route"], "codex")
+        with self.assertRaisesRegex(Conflict, "current plan revision"):
+            chat.action("send", project["id"], original["revision"])
+        chat.action("send", project["id"], project["revision"])
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        self.assertTrue(self.engine.step())
+        probes = []
+
+        def exhausted(route, _):
+            probes.append(route.id)
+            return {**self.report, "ordinary_usage_allowed": False, "limit_status": "low"}
+
+        self.engine.accounts.broker_probe = exhausted
+        self.assertTrue(self.engine.step())
+        self.assert_state(run_id, "needs_you")
+        self.assertIn("alternate", probes)
+        with self.assertRaisesRegex(Conflict, "pins"):
+            self.engine.resume_account(run_id, "codex")
+
+    def test_send_off_pins_a_named_account_without_role_routing(self):
+        self.add_alternate_profile()
+        self.config.pop("send_off_routing")
+        self.engine.profiles = Profiles()
+        self.configure()
+        chat = ChatFactory(self.engine, "conv_test")
+        chat.stage(ChatPlan(
+            title="Totals", goal="Fix missing orders", mode="pr", send_off_account="alternate",
+        ).model_dump())
+        project = chat.state()["projects"][0]
+        self.assertEqual(project["routing"]["account"], "alternate")
+        chat.action("send", project["id"], project["revision"])
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        for _ in range(12):
+            if not self.engine.step():
+                break
+        events = self.engine.detail(run_id)["events"]
+        routes = [event["data"]["route_id"] for event in events if event["kind"] == "account_route"]
+        self.assertGreaterEqual(len(routes), 2)
+        self.assertEqual(set(routes), {"alternate"})
+
+    def test_send_off_rejects_an_unconfigured_or_paid_account(self):
+        chat = ChatFactory(self.engine, "conv_test")
+        for route in ("missing", "paid"):
+            with self.subTest(route=route), self.assertRaisesRegex(ValueError, "configured Codex"):
+                chat.stage({"title": "Totals", "goal": "Fix totals", "mode": "pr", "send_off_account": route})
+
+    def test_neon_choice_is_capped_and_reviewer_uses_the_saved_codex_model(self):
+        neon = {"route": "paid", "model": "neon/fixture"}
+        reviewer = {"route": "codex", "model": "second-look"}
+        self.config["routes"][1]["provider"] = "neon"
+        self.config["send_off_neon_cap_cents"] = 5
+        defaults = self.config["send_off_routing"]
+        self.config["send_off_model_choices"] = {"builder": [defaults["builder"], neon],
+                                                 "reviewer": [defaults["reviewer"], reviewer]}
+        self.configure()
+        budget = NeonBudget(self.root, {
+            "worker_origin": "http://10.55.1.2:8783",
+            "upstream_origin": "https://br-fixture-api.ai.us-east-2.neon.tech",
+            "models": {"fixture": {"context_tokens": 1024, "output_tokens": 128,
+                                   "input_microdollars_per_million": 1_000_000,
+                                   "output_microdollars_per_million": 1_000_000}},
+        })
+        chat = ChatFactory(self.engine, "conv_test")
+        plan = {"title": "Totals", "goal": "Fix totals", "mode": "pr",
+                "send_off_models": {"builder": neon, "reviewer": reviewer}}
+        with self.assertRaisesRegex(ValueError, "configure the capped gateway"):
+            chat.stage({**plan, "neon_cap_cents": 5})
+        self.engine.accounts.neon_budget = budget
+        with self.assertRaisesRegex(ValueError, "Approve a Neon spend cap"):
+            chat.stage({**plan, "neon_cap_cents": 6})
+        with self.assertRaisesRegex(ValueError, "outside the Send off policy"):
+            chat.stage({**plan, "send_off_models": {"reviewer": neon}, "neon_cap_cents": 5})
+        chat.stage({**plan, "neon_cap_cents": 5})
+        saved = chat.state()["projects"][0]
+        self.assertEqual(saved["routing"]["neon_cap_cents"], 5)
+        self.assertEqual(saved["neon_remaining_cents"], 5)
+        self.assertEqual(saved["routing"]["roles"]["reviewer"], reviewer)
+        chat.action("send", saved["id"], saved["revision"])
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        for _ in range(4):
+            self.assertTrue(self.engine.step())
+        self.assertEqual([(event["data"]["route_id"], event["data"]["model"])
+                          for event in self.engine.detail(run_id)["events"] if event["kind"] == "account_route"],
+                         [("paid", "neon/fixture"), ("codex", "second-look")])
+
+    def configure_account_pool(self):
+        self.add_alternate_profile()
+        self.config["routes"][1]["provider"] = "neon"
+        self.config["send_off_neon_cap_cents"] = 5
+        defaults = self.config["send_off_routing"]
+        self.config["send_off_model_choices"] = {
+            role: [choice, {**choice, "route": "alternate"}]
+            for role, choice in defaults.items() if role != "planner"
+        }
+        self.config["send_off_model_choices"]["builder"].append({"route": "paid", "model": "neon/fixture"})
+        self.config["send_off_model_tiers"] = {"fixture-builder": "routine", "neon/fixture": "complex"}
+        self.config["send_off_helpers"] = {"inspect": {"route": "codex", "model": "fast-inspector"}}
+        self.configure()
+        self.engine.accounts.neon_budget = NeonBudget(self.root, {
+            "worker_origin": "http://10.55.1.2:8783",
+            "upstream_origin": "https://br-fixture-api.ai.us-east-2.neon.tech",
+            "models": {"fixture": {"context_tokens": 1024, "output_tokens": 128,
+                                   "input_microdollars_per_million": 1_000_000,
+                                   "output_microdollars_per_million": 1_000_000}},
+        })
+
+    def test_workloads_choose_different_models_from_the_same_approved_account_pool(self):
+        self.configure_account_pool()
+        for chat_id, title, expected in (
+            ("conv_routine", "Fix an empty order label", ("codex", "fixture-builder", "routine", "alternate")),
+            ("conv_complex", "Migrate the orders schema", ("paid", "neon/fixture", "complex", "codex")),
+        ):
+            with self.subTest(title=title):
+                chat = ChatFactory(self.engine, chat_id)
+                chat.stage({"title": title, "goal": "Preserve correct totals", "mode": "pr", "neon_cap_cents": 5,
+                            "send_off_account_pool": ["paid", "codex", "alternate"],
+                            "tasks": [{"key": "totals", "title": title, "description": title, "depends": []}]})
+                draft = chat.state()["projects"][0]
+                self.assertEqual(draft["routing"]["account_pool"], ["alternate", "codex", "paid"])
+                self.assertFalse(draft["routing"]["roles"])
+                chat.action("send", draft["id"], draft["revision"])
+                run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+                routed = []
+                for _ in range(8):
+                    self.assertTrue(self.engine.step())
+                    detail = self.engine.detail(run_id)
+                    routed = [event["data"] for event in detail["events"] if event["kind"] == "account_route"]
+                    if len(routed) == 2:
+                        break
+                self.assertEqual(len(routed), 2, detail["run"])
+                builder, reviewer = routed
+                self.assertEqual((builder["route_id"], builder["model"], builder["workload"], reviewer["route_id"]), expected)
+                self.engine.project_action(draft["id"], "stop")
+
+    def test_account_pool_limits_spend_fallbacks_and_helpers(self):
+        self.configure_account_pool()
+        with self.assertRaisesRegex(ValueError, "spend cap"):
+            self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "paid"]})
+        with self.assertRaisesRegex(ValueError, "build, review, and repair"):
+            self.engine.plan_routing("default", {"send_off_account_pool": ["paid"], "neon_cap_cents": 5})
+        with self.assertRaisesRegex(ValueError, "outside|only accounts"):
+            self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "other"]})
+        without_first = self.engine.plan_routing("default", {"send_off_account_pool": ["alternate"]})
+        self.assertNotIn("helpers", without_first)
+        self.assertEqual({choice["route"] for choices in without_first["candidates"].values() for choice in choices}, {"alternate"})
+
+        self.engine.accounts.broker_probe = lambda route, _: {
+            **self.report, "ordinary_usage_allowed": route.id != "codex",
+        }
+        receipt = self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "alternate"]})
+        context = {"project_id": "plan", "revision": 1, "run_id": "run"}
+        account, tier = self.engine.accounts.bind_smart_role(receipt, "builder", {"title": "Fix label"}, **context)
+        self.assertEqual((account.route.id, tier), ("alternate", "routine"))
+        self.engine.accounts.broker_probe = lambda route, _: self.report
+        account, _ = self.engine.accounts.bind_smart_role(receipt, "builder", {"title": "Fix label"},
+            pinned={"route": "alternate", "model": "fixture-builder"}, **context)
+        self.assertEqual(account.route.id, "alternate")
+
+    def test_helper_routes_one_read_only_lookup_then_returns_to_the_same_build(self):
+        self.config["send_off_helpers"] = {"inspect": {"route": "codex", "model": "fast-inspector"},
+                                          "verify": {"route": "codex", "model": "independent-review"}}
+        self.configure()
+        run_id = self.send()
+        self.assertTrue(self.engine.step())
+        with self.engine.connect() as db:
+            run = self.engine.row(db, "runs", run_id)
+            project = self.engine.row(db, "projects", run["project_id"])
+        task = project["tasks"][0]
+        def requested(work, *_args, **_kwargs):
+            (work / "retained.txt").write_text("builder progress")
+            return {"reply": {"helper": {"kind": "verify", "question": "Which check covers empty orders?"}}}
+
+        def child(work, _prompt, _cancel, account, role, **_kwargs):
+            self.assertEqual((account.model, role), ("independent-review", "helper"))
+            self.assertEqual((work / "retained.txt").read_text(), "builder progress")
+            return {"findings": "Run the existing empty orders check."}, None
+
+        def finish(work, _task, prompt, *_args, **_kwargs):
+            self.assertIn("Run the existing empty orders check.", prompt)
+            self.assertNotIn("optional_helper", prompt)
+            self.assertEqual((work / "retained.txt").read_text(), "builder progress")
+            return {"reply": {"helper": {"kind": "inspect", "question": "Try a second helper?"}}}
+
+        with patch.object(self.engine, "live", Mock(omnigent=None)) as live:
+            live.build.side_effect = requested
+            live.read_only_model.side_effect = child
+            self.engine.build(run, project, task)
+            self.engine.build(run, project, task)
+            live.build.side_effect = finish
+            self.engine.build(run, project, task)
+            live.read_only_model.assert_called_once()
+        self.assert_state(run_id, "verify")
 
     def test_profile_builder_model_change_requires_fresh_approval(self):
         self.add_alternate_profile()

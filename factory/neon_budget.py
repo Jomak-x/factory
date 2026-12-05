@@ -1,0 +1,181 @@
+"""Reserve Neon spend before forwarding requests from disposable Pi workers."""
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import secrets
+import socket
+import sqlite3
+import time
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    context_tokens: int = Field(ge=1024, le=2_000_000)
+    output_tokens: int = Field(ge=128, le=32768)
+    input_microdollars_per_million: int = Field(gt=0, le=1_000_000_000)
+    output_microdollars_per_million: int = Field(gt=0, le=1_000_000_000)
+
+    def price(self, input_tokens, output_tokens):
+        total = (input_tokens * self.input_microdollars_per_million
+                 + output_tokens * self.output_microdollars_per_million)
+        return (total + 999_999) // 1_000_000
+
+
+class GatewayConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    worker_origin: str
+    upstream_origin: str
+    socket_path: str | None = None
+    models: dict[str, Model] = Field(min_length=1, max_length=24)
+
+
+class BudgetDenied(ValueError):
+    """No model request was admitted."""
+
+
+@dataclass(frozen=True)
+class Lease:
+    model: str
+    worker_origin: str
+    key: str
+    context_tokens: int
+    output_tokens: int
+
+    def worker_config(self):
+        return asdict(self)
+
+
+class NeonBudget:
+    def __init__(self, root, config):
+        self.config = GatewayConfig.model_validate(config)
+        worker = urlsplit(self.config.worker_origin)
+        if (worker.scheme != "http" or not re.fullmatch(r"[0-9.]+:[1-9][0-9]{0,4}", worker.netloc)
+                or worker.port > 65535 or worker.path or worker.query or worker.fragment):
+            raise ValueError("Configure a private HTTP worker gateway origin with an explicit port")
+        if not re.fullmatch(r"https://br-[a-z0-9-]+-api\.ai\.[a-z0-9.-]+\.neon\.tech", self.config.upstream_origin):
+            raise ValueError("Configure the approved Neon branch gateway HTTPS origin")
+        path = self.config.socket_path
+        if path and (not Path(path).is_absolute() or len(path.encode()) > 100 or any(char in path for char in "\0\n\r")):
+            raise ValueError("Set an absolute private Neon gateway socket path")
+        if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,118}", key) for key in self.config.models):
+            raise ValueError("Configure exact Neon chat completions model IDs")
+        self.path = Path(root) / "neon-spend.sqlite3"
+        self.config_digest = sha256(json.dumps(self.config.model_dump(mode="json"), sort_keys=True).encode()).hexdigest()
+        with self.write() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS budget(scope TEXT PRIMARY KEY, cap INTEGER, reserved INTEGER DEFAULT 0)")
+            db.execute("""CREATE TABLE IF NOT EXISTS leases(
+                token TEXT PRIMARY KEY, scope TEXT, model TEXT, expires REAL, config_digest TEXT,
+                requests INTEGER DEFAULT 0)""")
+
+    @contextmanager
+    def write(self):
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def has_model(self, model):
+        return model.startswith("neon/") and model[5:] in self.config.models
+
+    def ready(self):
+        if not self.config.socket_path:
+            return True   # In-process fixtures use the same ledger and ASGI app.
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(0.5)
+                connection.connect(self.config.socket_path)
+                connection.sendall(b"GET /healthz HTTP/1.0\r\nHost: factory-neon\r\n\r\n")
+                with connection.makefile("rb") as response:
+                    status = response.readline(128).split()
+                    if len(status) < 2 or status[1] != b"204":
+                        return False
+                    expected = self.config_digest.encode()
+                    for _ in range(16):
+                        line = response.readline(512).lower()
+                        if line in (b"", b"\r\n"):
+                            break
+                        if line.rstrip() == b"x-factory-neon-config: " + expected:
+                            return True
+                    return False
+        except OSError:
+            return False
+
+    def signature(self, roles, routes):
+        if any(not self.has_model(item["model"]) for item in roles.values() if routes[item["route"]].provider == "neon"):
+            raise ValueError("The selected Neon model is outside the gateway allowlist")
+        return self.config_digest
+
+    def affords(self, scope, model, cents):
+        spec = self.config.models[model[5:]]
+        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+            budget = db.execute("SELECT cap,reserved FROM budget WHERE scope=?", (scope,)).fetchone()
+        cap = cents * 10_000
+        minimum = spec.price(spec.context_tokens, spec.output_tokens)
+        return (budget is None and minimum <= cap) or (budget is not None and budget[0] == cap and budget[1] + minimum <= cap)
+
+    @contextmanager
+    def lease(self, scope, model, cents, expires):
+        if not self.ready() or not self.affords(scope, model, cents):
+            raise BudgetDenied("The approved Neon budget cannot cover another model request")
+        raw_key = secrets.token_urlsafe(32)
+        digest = sha256(raw_key.encode()).hexdigest()
+        model_id = model[5:]
+        spec = self.config.models[model_id]
+        with self.write() as db:
+            db.execute("DELETE FROM leases WHERE expires<=?", (time.time(),))
+            db.execute("INSERT OR IGNORE INTO budget(scope,cap) VALUES (?,?)", (scope, cents * 10_000))
+            db.execute("INSERT INTO leases(token,scope,model,expires,config_digest) VALUES (?,?,?,?,?)",
+                       (digest, scope, model_id, expires, self.config_digest))
+        try:
+            yield Lease(model_id, self.config.worker_origin, raw_key, spec.context_tokens, spec.output_tokens)
+        finally:
+            with self.write() as db:
+                db.execute("DELETE FROM leases WHERE token=?", (digest,))
+
+    def reserve(self, key, model, requested_output):
+        digest = sha256(key.encode()).hexdigest()
+        spec = self.config.models.get(model)
+        if spec is None:
+            raise BudgetDenied("This model is outside the Neon gateway policy")
+        maximum = min(spec.output_tokens, requested_output)
+        charge = spec.price(spec.context_tokens, maximum)
+        with self.write() as db:
+            lease = db.execute("""SELECT scope FROM leases WHERE token=? AND model=? AND expires>?
+                                  AND config_digest=?""", (digest, model, time.time(), self.config_digest)).fetchone()
+            if not lease:
+                raise BudgetDenied("This Neon worker lease is missing, expired or for a different model")
+            scope = lease[0]
+            updated = db.execute("UPDATE budget SET reserved=reserved+? WHERE scope=? AND reserved+?<=cap",
+                                 (charge, scope, charge))
+            if not updated.rowcount:
+                raise BudgetDenied("The approved Neon budget cannot cover this request")
+            db.execute("UPDATE leases SET requests=requests+1 WHERE token=?", (digest,))
+        return scope, charge, maximum
+
+    def used(self, lease):
+        digest = sha256(lease.key.encode()).hexdigest()
+        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+            row = db.execute("SELECT requests FROM leases WHERE token=?", (digest,)).fetchone()
+        return bool(row and row[0])
+
+    def settle(self, scope, charge, model, maximum, usage):
+        if not isinstance(usage, dict):
+            return
+        input_tokens, output_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        spec = self.config.models[model]
+        if (type(input_tokens) is int and 0 <= input_tokens <= spec.context_tokens
+                and type(output_tokens) is int and 0 <= output_tokens <= maximum and input_tokens + output_tokens > 0):
+            refund = charge - spec.price(input_tokens, output_tokens)
+            if refund:
+                with self.write() as db:
+                    db.execute("UPDATE budget SET reserved=reserved-? WHERE scope=?", (refund, scope))
+
+    def remaining(self, scope, cents):
+        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+            row = db.execute("SELECT cap-reserved FROM budget WHERE scope=?", (scope,)).fetchone()
+        return row[0] if row else cents * 10_000

@@ -2,6 +2,8 @@
 
 A managed split Codex deployment can pin a planner, builder, reviewer, and repair model to included ChatGPT subscription routes. The planner selection applies to Factory's **Suggest** action. The interactive Omnigent chat keeps its own agent configuration.
 
+See [Send off models and Neon](send-off-neon.md) for choosing allowed accounts, workload-based model routing, and the paid Pi route.
+
 Configure two trusted settings before enabling routing. Each model name below is a placeholder. Choose exact model IDs visible to the approved ChatGPT account, and choose the more capable repair model yourself.
 
 1. In the Omnigent `factorycodex.subscriptions` entry for each selected route, set `model` to its normal default and add the other permitted model IDs to `allowed_models`. The trusted provider accepts the configured default and the explicit list. A single registered split agent and one credential directory can serve all roles.
@@ -18,9 +20,9 @@ Configure two trusted settings before enabling routing. Each model name below is
 }
 ```
 
-Update the controller, native panel, Omnigent provider extension and pinned split broker worker image together. Omitting `send_off_routing` preserves the existing account selection for newly staged work. Enabling, changing or disabling the policy requires saving a fresh draft revision for pending work. Already-sent work with a changed approval requires a new plan. The approval records the role map, subscription bindings, provider endpoint, quota threshold and selected skill profile digest. Only the route/model names and approval hash appear in public routing receipts.
+Update the controller, native panel, Omnigent provider extension and pinned split broker worker image together. Omitting `send_off_routing` preserves the single-account flow. With role routing, new chat approvals record the allowed account pool, eligible role models, subscription bindings, provider endpoint, quota threshold, and selected skill profile digest. Changing the policy requires a fresh draft revision. Already-sent work with a changed approval requires a new plan. Public receipts omit credentials and account bindings.
 
-With that policy enabled, an operator can add a builder choice to a Factory profile. Select the profile in the chat plan editor and save the revision to see the resolved route and model at approval. The three other roles inherit the deployment settings.
+A previously pinned Factory profile can specify a builder choice. New account-pool plans use the deployment's eligible models and the profile's approved skills and checks.
 
 ```json
 {
@@ -35,7 +37,7 @@ With that policy enabled, an operator can add a builder choice to a Factory prof
 
 Register the alternate included broker route and allow its model in the split provider before using the profile. Changing the selection or its broker binding invalidates receipts that used it. Quota recovery stays on the account and model recorded in the plan. Route aliases for the same pinned workspace and user share one broker lease.
 
-The approval screen shows all four choices. Before each model session, Factory checks the pinned account’s authorization and reported included-use limits. The provider checks the model allowlist and writes an isolated job config with OpenAI and ChatGPT sign-in. The broker checks the actual user, workspace and included allowance, looks up the exact visible model in the account’s Codex catalog, and requires the thread to confirm that model and the OpenAI provider before sending the task. Low quota or unknown usage pauses the run. Resume uses the same account and model. A missing model or incompatible worker stops dispatch for operator attention.
+The approval screen shows the accounts Factory can use. Before each model session, Factory checks the chosen account’s authorization and reported included-use limits. When a stage has yet to be dispatched, it can try another approved account with an eligible model. The provider checks the model allowlist and writes an isolated job config with OpenAI and ChatGPT sign-in. The broker checks the actual user, workspace and included allowance, looks up the exact visible model in the account’s Codex catalog, and requires the thread to confirm that model and the OpenAI provider before sending the task. A dispatched stage resumes on the same account and model. A missing model or incompatible worker stops dispatch for operator attention.
 
 A challenged candidate may receive **one repair round per task**, within its existing review and time budgets. For a failing check, the reviewer reruns the same command on a fresh checkout of the exact candidate. A matching check and failure exit code qualify for repair. A failed replication pauses the run. A reviewer challenge on passing checks can also request repair. The selection survives checkpoints, controller restarts and retries. A second challenge after the repair round needs the operator. Separate tasks each have their own limit.
 

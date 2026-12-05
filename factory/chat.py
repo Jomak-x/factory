@@ -4,6 +4,7 @@ import time
 from . import repository_writes
 from .accounts import reported_usage
 from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links, sendoff_can_delete, task_paths
+from .gitops import TransientFailure
 from .live import GitHubError
 from .policies import SkillRegistration, effective_policy, policy_settings
 from .review_feedback import StaleReviewFeedback
@@ -136,6 +137,8 @@ class ChatFactory:
             return self.svc.live.review_feedback(pr_number, expected_commit=expected_commit)
         except StaleReviewFeedback as exc:
             raise Conflict("The pull request changed. Reload its review feedback.") from exc
+        except TransientFailure as exc:
+            raise Conflict("GitHub review feedback is temporarily unavailable. Try again later.") from exc
         except GitHubError as exc:
             if exc.status == 404:
                 if expected_commit is None:

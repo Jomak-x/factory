@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from factory.app import make_app
+from factory.gitops import git
 from omnigent_factory_board.routes import Settings, create_board_router
 
 
@@ -61,6 +62,72 @@ class RouterTests(unittest.TestCase):
             headers={"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1", **(headers or {})},
             json={"action": action, **fields},
         )
+
+    def test_learning_requires_an_owned_orbit_and_draft_tool_cannot_save_lessons(self):
+        path = "/v1/extensions/factory-chat/conv_first"
+        browser = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        runner = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        save = {"action": "save_learning", "lesson_name": "check-the-base", "learning_note": "Reproduce on main first."}
+        self.assertEqual(self.client.post(path, headers={**browser, "Origin": RUNNER_ORIGIN}, json=save).status_code, 403)
+        self.assertEqual(self.client.post(path.replace("conv_first", "d" * 32), headers=browser, json=save).status_code, 404)
+        self.assertEqual(self.client.post(
+            "/v1/extensions/factory-orbit/conv_first/draft", headers=runner, json=save,
+        ).status_code, 422)
+        self.assertEqual(self.client.post(path, headers=browser, json={
+            "action": "collect_learning", "pr_number": True,
+        }).status_code, 422)
+        self.assertEqual(self.call("getPolicies").json()["global"]["settings"], {})
+
+    def test_orbit_stages_feedback_without_approving_it(self):
+        svc = self.factory.state.service
+        base = git(svc.repo, "rev-parse", "HEAD")
+        svc.live = SimpleNamespace(
+            repository="example/orders", base_branch="main", verifier_image="fixture",
+            verify_checks=[{"name": "Regression", "command": ["/fixture/check"]}],
+            prepare=lambda: base,
+        )
+        path = "/v1/extensions/factory-orbit/conv_first/draft"
+        runner = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        draft = {
+            "request_id": "b15faefa48f74424bdcd583dbe62b678",
+            "learning": {"note": "Reproduce the keyboard focus issue.", "write_paths": ["ui", "tests"]},
+        }
+        staged = self.client.post(path, headers=runner, json=draft)
+        self.assertEqual(staged.status_code, 200, staged.text)
+        self.assertEqual(staged.json()["state"], "planning")
+        self.assertEqual(self.client.post(path, headers=runner, json=draft).json(), staged.json())
+        self.assertEqual(self.client.post(path, headers=runner, json={**draft, "mayhem": True}).status_code, 422)
+        with svc.connect() as db:
+            project = svc.row(db, "projects", staged.json()["id"])
+            self.assertIsNone(project["approved_revision"])
+            self.assertEqual(project["tasks"][0]["write_paths"], ["ui", "tests"])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 0)
+
+    def test_saved_owner_lesson_reaches_workers_only_after_policy_selection_and_approval(self):
+        path = "/v1/extensions/factory-chat/conv_first"
+        headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+
+        def chat(action, **fields):
+            response = self.client.post(path, headers=headers, json={"action": action, **fields})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        lesson = "Reproduce the failing behavior on the approved base before editing."
+        saved = chat("save_learning", lesson_name="reproduce-on-base", learning_note=lesson)["lesson_receipt"]
+        catalog = self.call("getPolicies").json()
+        self.assertEqual(catalog["global"]["settings"], {})
+        self.assertIn(saved["id"], catalog["skills"])
+        settings = {"scope": "global", "revision": catalog["global"]["revision"], "settings": {"skills": [saved["id"]]}}
+        self.assertEqual(self.call("savePolicy", body=settings).status_code, 200)
+        staged = chat("stage", plan={"title": "Totals", "goal": "Fix empty orders", "mode": "pr"})["draft_receipt"]
+        project = chat("send", project_id=staged["id"], revision=staged["revision"])["projects"][0]
+        self.assertEqual(project["approved_revision"], staged["revision"])
+        svc = self.factory.state.service
+        with svc.connect() as db:
+            approved = svc.row(db, "projects", staged["id"])
+        instructions, selected = svc.worker_instructions(approved, "builder")
+        self.assertIn(lesson, instructions)
+        self.assertIn(saved["name"], {skill["name"] for skill in selected})
 
     def test_mayhem_start_requires_the_owner_and_the_agreed_chat_revision(self):
         path = "/v1/extensions/factory-chat/conv_first"

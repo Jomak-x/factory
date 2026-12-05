@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
-from factory.gitops import git
+from factory.gitops import TransientFailure, git
 from factory.live import GitHubError, GitHubRateLimited
 from factory.review_feedback import StaleReviewFeedback
 
@@ -121,8 +121,9 @@ class LearningTests(TestCase):
             (GitHubError("GET", "/private/route", 403), "Check the Factory GitHub connection"),
             (GitHubRateLimited("GET", "/private/route", 403, 5), "temporarily unavailable"),
             (GitHubError("GET", "/private/route", 503), "temporarily unavailable"),
+            (TransientFailure("Could not reach /private/route"), "temporarily unavailable"),
         ):
-            with self.subTest(status=failure.status), self.assertRaisesRegex(Conflict, message) as raised:
+            with self.subTest(failure=type(failure).__name__), self.assertRaisesRegex(Conflict, message) as raised:
                 self.live.review_feedback.side_effect = failure
                 self.chat.collect_learning(12)
             self.assertNotIn("/private/route", str(raised.exception))

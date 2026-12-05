@@ -61,6 +61,8 @@ Run events and command receipts are stored alongside the verified base and candi
 
 Use **Replay candidates** on a settled run with multiple verified candidates to rerun checks on those exact commits. Turn a replay into a reviewable improvement plan. Run and project IDs correlate spans with Factory evidence. Harbor is a reference for expanding the replay suite. [Industry sources and acceptance checks](docs/industry-research.md)
 
+Open **Learning** in an Orbit chat to turn your correction or a current GitHub or CodeRabbit review into an approval-ready follow-up. Save reusable procedures as private skills and choose where to apply them in **Policies**. [Learn from feedback](docs/observability.md#learn-from-feedback)
+
 ## Required GitHub checks
 
 To wait for GitHub before handing back a live draft, add an operator-owned list to the live configuration. Each entry identifies a GitHub check run by exact name and publishing GitHub App ID.

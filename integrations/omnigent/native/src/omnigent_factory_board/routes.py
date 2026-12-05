@@ -253,12 +253,13 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
             raise HTTPException(422, "Invalid Factory chat request") from exc
         if not isinstance(body, dict):
             raise HTTPException(422, "Invalid Factory chat request")
-        if body.get("action") in ("delete_draft", "orbit_mode", "start_mayhem") and (
+        action = body.get("action")
+        if action in ("delete_draft", "orbit_mode", "start_mayhem", "collect_learning", "stage_learning", "save_learning") and (
             board or owns_orbit is None or not await asyncio.to_thread(owns_orbit, actor, chat_id)
         ):
             raise HTTPException(404, "This session is not an owned Orbit chat")
         suffix = "/board" if board else ""
-        timeout = 45 if body.get("action") in ("stage", "follow_up", "stage_task") else 12
+        timeout = 45 if action in ("stage", "follow_up", "stage_task", "collect_learning", "stage_learning", "save_learning") else 12
         if body.get("action") == "account_resume":
             timeout = 150
         if body.get("action") == "approve_merge":

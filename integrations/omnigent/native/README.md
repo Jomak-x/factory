@@ -20,7 +20,7 @@ Each worker shows cumulative model usage, its latest context estimate when avail
 
 Use **Send answer** for a worker question or **Retry from saved candidate** when a repair's edit claim was rejected and its candidate is recoverable. Renew the time window if the run asks for more time. The Claims board shows a waiting path while another worker owns it. Workers can request additional paths within the approved plan. Approve a follow-up plan to edit files outside that scope.
 
-Choose **Stop Sendoff** in the selected Sendoff to stop its work. Once workers have stopped, choose **Delete Sendoff** and confirm to remove the Sendoff and its managed chats. The original Orbit chat and any published PR remain available.
+Choose **Stop Sendoff** in the selected Sendoff to stop its work. Once workers have stopped, choose **Delete Sendoff** and confirm to permanently remove its Factory run and verification history and managed worker chats. The original chat and any published PR remain available.
 
 Use **Edit plan → Model account** to select a configured included Codex subscription for the build, review, and repair stages. The selection is recorded in the plan revision. Project defaults can use separate routes by role. Account enrollment and execution profiles remain in operator configuration. [Account setup](../../../docs/accounts.md)
 

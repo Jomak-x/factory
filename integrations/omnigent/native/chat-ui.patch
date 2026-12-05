@@ -66,10 +66,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..0514f8f
+index 0000000..86ac792
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,77 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -130,7 +130,8 @@ index 0000000..0514f8f
 +  await user.click(await screen.findByRole("button", { name: "Stop Sendoff" }));
 +  const trigger = await screen.findByRole("button", { name: "Delete Sendoff" });
 +  await user.click(trigger);
-+  await screen.findByRole("dialog", { name: "Delete Sendoff?" });
++  const dialog = await screen.findByRole("dialog", { name: "Delete Sendoff?" });
++  expect(dialog).toHaveAccessibleDescription(/run and verification history, and its worker chats\. Pull requests stay on GitHub\./);
 +  await user.keyboard("{Escape}");
 +  await waitFor(() => expect(trigger).toHaveFocus());
 +  expect(factoryChatRequest).not.toHaveBeenCalledWith("ordinary", expect.objectContaining({ action: "delete_sendoff" }));
@@ -148,7 +149,7 @@ index 0000000..0514f8f
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..74a9dce
+index 0000000..e7b0099
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
 @@ -0,0 +1,1522 @@
@@ -1169,7 +1170,7 @@ index 0000000..74a9dce
 +          <DialogTitle>{deletingProject?.action === "delete_sendoff" ? "Delete Sendoff?" : "Delete draft?"}</DialogTitle>
 +          <DialogDescription className="wrap-anywhere">
 +            {deletingProject?.action === "delete_sendoff"
-+              ? `“${deletingProject.title}” and its worker chats will be permanently deleted. Open pull requests stay on GitHub.`
++              ? `This permanently deletes “${deletingProject.title}”, its Factory run and verification history, and its worker chats. Pull requests stay on GitHub.`
 +              : `“${deletingProject?.title}” will be permanently deleted.`}
 +          </DialogDescription>
 +        </DialogHeader>

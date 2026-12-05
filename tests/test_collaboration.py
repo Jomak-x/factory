@@ -344,6 +344,29 @@ class CollaborationTest(unittest.TestCase):
                          ("completed", thread["task"]["candidate"]))
         self.assertEqual(detached["notes"], thread["notes"])
 
+    def test_deleted_sendoff_projects_unread_draft_receipt_before_detaching(self):
+        task = self.create()
+        workflow = BoardWorkflow(self.board)
+        staged = workflow.stage_task(self.owner, self.scope, "operator", task["id"])
+        project_id = staged["project_id"]
+        chat = ChatFactory(self.controller, self.scope)
+        chat.action("send", project_id, 1)
+        for _ in range(32):
+            if not self.controller.step():
+                break
+        run = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(run["state"], "draft")
+        self.assertNotEqual(self.board.state(self.owner, self.scope, task["id"])["thread"]["task"]["state"],
+                            "completed")
+        chat.action("stop", project_id)
+        chat.action("delete_sendoff", project_id, 1)
+        thread = self.board.state(self.owner, self.scope, task["id"])["thread"]
+        self.assertFalse(thread["task"]["linked"])
+        self.assertEqual(thread["task"]["state"], "completed")
+        self.assertEqual(thread["task"]["candidate"], run["pr"]["commit"])
+        self.assertTrue(any(note["kind"] == "handoff" and note["data"]["outcome"] == "accepted"
+                            for note in thread["notes"]))
+
     def test_deleted_sendoff_releases_board_task_and_allows_a_fresh_plan(self):
         task = self.create()
         workflow = BoardWorkflow(self.board)

@@ -500,7 +500,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         else:
             plan = Project(**fields, mode="pr", stack=body.stack,
                            profile="ponytail-pstack" if svc.live else "default").model_dump()
-            if svc.live and (pool := svc.accounts.default_account_pool()):
+            if svc.live and (pool := svc.accounts.default_account_pool(svc.profiles.require(plan["profile"]).get("builder"))):
                 plan["send_off_account_pool"] = pool
             if body.mayhem:
                 plan["mode"] = "mayhem"

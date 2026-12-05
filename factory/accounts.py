@@ -479,8 +479,9 @@ class AccountRoutes:
             raise ValueError("Approve a Neon spend cap within policy and configure the capped gateway")
         return self.neon_budget.signature(roles, self.routes)
 
-    def default_account_pool(self):
-        return list(dict.fromkeys(choice["route"] for role, choice in self.role_routes.items() if role != "planner"))
+    def default_account_pool(self, builder=None):
+        return list(dict.fromkeys(choice["route"] for role, choice in self.roles_for(builder).items()
+                                  if role != "planner"))
 
     def public_account_pool(self):
         candidates = self.smart_candidates(self.role_routes)

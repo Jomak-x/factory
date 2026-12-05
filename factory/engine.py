@@ -132,6 +132,7 @@ class Controller:
         self.database = self.root / "factory.sqlite3"
         self.repo = self.root / "repository"
         self.live = live
+        self.board_workflow = None
         if isinstance(runner := getattr(live, "omnigent", None), OmnigentRunner):
             runner.record_sendoff_launch = self.record_sendoff_launch
         if worker_runtime is not _UNCHECKED_RUNTIME:
@@ -1083,6 +1084,8 @@ class Controller:
         with self.publish_guard, self.connect(True) as db:
             db.execute("UPDATE projects SET parent_project_id=NULL WHERE parent_project_id=?", (project_id,))
             if db.execute("SELECT 1 FROM sqlite_schema WHERE name='collaboration_links'").fetchone():
+                if self.board_workflow is not None:
+                    self.board_workflow.reconcile_project(db, project_id)
                 db.execute("""UPDATE collaboration_tasks SET holder=NULL,expires=NULL,updated_at=? WHERE id IN (
                     SELECT link.task_id FROM collaboration_links link JOIN runs ON runs.project_id=link.project_id
                     AND runs.task_key=link.task_key WHERE link.project_id=? AND collaboration_tasks.holder IN (
@@ -2609,6 +2612,7 @@ class Controller:
             # still belong to the run even when the repair touches fewer files.
             inherited = repository_writes.changed_paths(work, run["base_sha"], run["candidate_sha"])
             needed = repository_writes.outside_paths(inherited, kept, change_evidence.attachment_paths(run["id"]).values())
+            needed = [repository_writes.claim_entry(path, paths) for path in needed]
             combined = list(dict.fromkeys([*kept, *needed]))
             kept = repository_writes.approved_paths(combined) if len(combined) <= repository_writes.MAX_PATHS else (
                 paths or repository_writes.ALL_PATHS
@@ -2622,7 +2626,7 @@ class Controller:
             current = self.row(db, "runs", run["id"])
             if (self.worker_fenced(db) or any(current[key] != run[key] for key in STAGE_IDENTITY)
                     or (stage_project is not None and self.stage_obsolete(db, run, current, stage_project))):
-                return False
+                return False, checkpoint
             encoded = json_dump(kept)
             if expand:
                 # The scheduler reacquires the whole claim atomically before the
@@ -2646,7 +2650,7 @@ class Controller:
                        workspace_sha=checkpoint, attempt=run["attempt"], round=run["round"],
                        stage="build", base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
         self.wakeup.set()
-        return True
+        return True, checkpoint
 
     def expand_edit_claim(self, work, run, project, paths, requested, stage_project):
         extra = repository_writes.approved_paths(requested)
@@ -2941,11 +2945,13 @@ class Controller:
                     raise ValueError("This build cannot change its edit claim")
                 try:
                     if "request_write_paths" in reply:
-                        changed_claim = self.expand_edit_claim(
+                        changed_claim, scope_checkpoint = self.expand_edit_claim(
                             work, run, project, paths, reply["request_write_paths"], stage_project,
                         )
                     else:
-                        changed_claim = self.narrow_edit_claim(work, run, paths, reply["keep_write_paths"], stage_project)
+                        changed_claim, scope_checkpoint = self.narrow_edit_claim(
+                            work, run, paths, reply["keep_write_paths"], stage_project,
+                        )
                 except ValueError as error:
                     rejection = error
                     try:
@@ -2958,7 +2964,7 @@ class Controller:
                         self.capture_takeover(work, run, checkpoint=checkpoint or previous or run["base_sha"])
                     return
                 if not changed_claim and managed:
-                    self.capture_takeover(work, run)
+                    self.capture_takeover(work, run, checkpoint=scope_checkpoint)
                 return changed_claim
             requested = reply.get("helper") if isinstance(reply, dict) else None
             if helper_choices and not helper and ci_repair_reservation is None and isinstance(requested, dict):
@@ -3050,8 +3056,9 @@ class Controller:
                 self.capacity_ready(run, project)
             path = Path(scratch)
             base, candidate = path / "base", path / "candidate"
-            baseline_names = getattr(self.live, "baseline_check_names", None)
-            names = baseline_names(task, selection) if baseline_names else None
+            baseline_checks = (getattr(self.live, "baseline_check_ids", None)
+                               or getattr(self.live, "baseline_check_names", None))
+            names = baseline_checks(task, selection) if baseline_checks else None
             if not self.update(run, "verification_started", "Running independent checks on the candidate",
                                stage_project=project, attempt=run["attempt"], round=run["round"],
                                candidate_sha=run["candidate_sha"]):
@@ -3070,7 +3077,7 @@ class Controller:
         approved_checks = getattr(self.live, "verifier_checks_for", None)
         if names is not None and approved_checks:
             approved = approved_checks(task, selection)
-            expected_base = [check for check in approved if check["name"] in names]
+            expected_base = [check for check in approved if check_identity(check) in names or check["name"] in names]
             if ([check_identity(check) for check in observed] != [check_identity(check) for check in approved]
                     or [check_identity(check) for check in baseline] != [check_identity(check) for check in expected_base]):
                 raise RuntimeError("Verifier returned checks that differ from the approved check set")

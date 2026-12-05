@@ -239,7 +239,9 @@ def read_run(path, run_id):
                          if same(entry.get("candidate_sha"), draft.get("commit")) is True), None)
         draft["head_has_passing_verification"] = verified.get("passed") if verified else None
         draft["base_matches_verification"] = same(draft.get("base_sha"), (verified or {}).get("base_sha"))
-        ci_head = draft.get("commit") if checks and draft.get("ci") != "stale" else None
+        ci_head = draft.get("commit") if draft.get("ci") != "stale" and any(
+            type(check.get("run_id")) is int and check["run_id"] > 0 for check in checks
+        ) else None
         draft["recorded_ci_head_sha"] = ci_head
         draft["ci_head_matches_candidate"] = same(ci_head, run.get("candidate_sha"))
 

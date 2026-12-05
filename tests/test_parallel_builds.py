@@ -450,7 +450,9 @@ class ParallelBuildTests(TestCase):
             work = Path(scratch) / "repair"
             self.controller.worktree(work, run["base_sha"])
             (work / "orders.py").write_text("# Existing candidate implementation\n")
-            git(work, "add", "orders.py")
+            (work / "web").mkdir(exist_ok=True)
+            (work / "web" / "[id].tsx").write_text("// Existing route parameter\n")
+            git(work, "add", "orders.py", "web/[id].tsx")
             git(work, "commit", "-m", "First candidate")
             previous = git(work, "rev-parse", "HEAD")
             with self.controller.connect(True) as db:
@@ -461,7 +463,37 @@ class ParallelBuildTests(TestCase):
             self.assertTrue(self.controller.narrow_edit_claim(
                 work, run, ["orders.py", "tests", "web"], ["tests"], None,
             ))
-        self.assertEqual(self.row(run_id)["write_paths"], ["tests", "orders.py"])
+        self.assertEqual(self.row(run_id)["write_paths"], ["tests", "orders.py", "web"])
+
+    def test_takeover_keeps_checkpoint_when_it_wins_a_claim_change(self):
+        self.start(reservations=True)
+        self.live.omnigent = SimpleNamespace()
+
+        def request(work):
+            (work / "orders.py").write_text("# User needs this saved edit\n")
+            return {"reply": {"keep_write_paths": ["orders.py"]}}
+
+        self.live.scope_replies["totals"] = request
+        save = self.controller.save_checkpoint
+
+        def take_over_after_checkpoint(work, run, name, **options):
+            checkpoint = save(work, run, name, **options)
+            if name == "scope":
+                self.controller.run_action(run["id"], "takeover")
+            return checkpoint
+
+        with patch.object(self.controller, "save_checkpoint", side_effect=take_over_after_checkpoint):
+            run_id, gate, future = self.started_side(paths=["orders.py", "web"])
+            gate.release.set()
+            future.result(timeout=5)
+        events = self.controller.detail(run_id)["events"]
+        saved = next(event for event in events if event["kind"] == "takeover_saved")
+        self.assertNotIn("repository_narrowed", [event["kind"] for event in events])
+        self.assertEqual(git(self.controller.repo, "show", f"{saved['data']['workspace_sha']}:orders.py"),
+                         "# User needs this saved edit")
+        self.assertTrue(self.controller.step())
+        self.assertEqual((self.controller.takeover_path(run_id) / "orders.py").read_text(),
+                         "# User needs this saved edit\n")
 
     def test_worker_can_request_a_released_path_within_the_approved_plan(self):
         self.start(reservations=True)

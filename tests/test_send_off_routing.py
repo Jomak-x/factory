@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -354,6 +355,30 @@ class RoutingTests(unittest.TestCase):
             saved, = approved.json()["projects"]
             self.assertEqual({key: saved[key] for key in options}, options)
             self.assertEqual(saved["routing"], draft["routing"])
+
+    def test_orbit_default_pool_includes_profile_override_and_review_routes(self):
+        self.add_alternate_profile()
+        with patch.dict("os.environ", {"FACTORY_PASSWORD": ""}):
+            app = make_app(self.root / "profile-pool", config={}, worker=False)
+        with TestClient(app) as client:
+            service = app.state.service
+            service.live = SimpleNamespace(
+                verify_checks=[], repository="fixture/orders", base_branch="demo-base",
+                verifier_image="fixture", prepare=lambda: git(service.repo, "rev-parse", "HEAD"),
+            )
+            service.accounts = self.engine.accounts
+            service.profiles.require("ponytail-pstack")["builder"] = {"route": "alternate", "model": "fixture-alternate"}
+            route = "/api/factory-chat/conv_profile_pool"
+            response = client.post(f"{route}/orbit-draft", json={
+                "plan": {"title": "Fix totals", "goal": "Preserve valid totals", "tasks": [demo.TASKS[0]]},
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            draft, = client.post(route, json={"action": "state"}).json()["projects"]
+            self.assertCountEqual(draft["send_off_account_pool"], ["codex", "alternate"])
+            self.assertEqual(draft["routing"]["candidates"]["builder"], [
+                {"route": "alternate", "model": "fixture-alternate"},
+            ])
+            self.assertTrue(draft["routing"]["candidates"]["reviewer"])
 
     def test_neon_default_and_maximum_are_saved_with_the_send_off(self):
         self.configure_account_pool(maximum=10_000)

@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 import time
 
 from .capacity import CapacityWait, available_memory
-from .gitops import Interrupted
+from .gitops import Interrupted, RequiredOutputLines
 
 
 ARCHIVE_LIMIT = 192 * 1024 * 1024
@@ -55,7 +55,7 @@ class RemoteVerifier:
     def receipt(self):
         return [self.image, sorted(self.check_names)]
 
-    def check(self, snapshot, commit, check, timeout, pids_limit, interrupted):
+    def check(self, snapshot, commit, check, timeout, pids_limit, interrupted, *, output_lines=None):
         if check["name"] not in self.check_names:
             raise ValueError("Check is not approved for the remote verifier")
         with TemporaryFile(dir=snapshot.parent, buffering=0) as payload:
@@ -70,6 +70,8 @@ class RemoteVerifier:
             fingerprint = hashlib.file_digest(payload, "sha256").hexdigest()
             request = {"commit": commit, "fingerprint": fingerprint, "image": self.image, "command": check["command"],
                        "size": size, "memory": self.memory, "timeout": timeout, "pids_limit": pids_limit}
+            if output_lines is not None:
+                request["required_output_lines"] = list(output_lines.lines.values())
             header = json.dumps(request).encode() + b"\n"
             if len(header) > HEADER_LIMIT:
                 raise CapacityWait("The approved check exceeds the overflow worker's request header limit")
@@ -89,10 +91,15 @@ class RemoteVerifier:
             raise RuntimeError("Oracle verifier returned a mismatched receipt")
         if answer["status"] == "memory_limit":
             raise RuntimeError("Oracle verifier reached its configured memory limit")
+        if output_lines is not None and "matched_output_lines" in answer:
+            matched = answer["matched_output_lines"]
+            if not isinstance(matched, list) or any(line not in output_lines.lines.values() for line in matched):
+                raise RuntimeError("Oracle verifier returned a mismatched output receipt")
+            output_lines.observed = set(matched)
         return answer["code"], answer["output"]
 
 
-def capture(command, seconds, interrupted, stdin=None, *, verifier=False):
+def capture(command, seconds, interrupted, stdin=None, *, verifier=False, output_lines=None):
     """Keep output bounded, kill disconnected clients, and time out idle workers."""
     if interrupted():
         raise Interrupted()
@@ -109,6 +116,8 @@ def capture(command, seconds, interrupted, stdin=None, *, verifier=False):
                 if not selector.select(0.2):
                     continue
                 chunk = os.read(proc.stdout.fileno(), 8192)
+                if output_lines is not None:
+                    output_lines.feed(chunk)
                 if not chunk:
                     code = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
                     return (code, output[-16000:].decode(errors="replace")) if verifier else (
@@ -152,6 +161,7 @@ def verify_request(stream, runtime, pinned_image, state):
         raise ValueError("Invalid verification request header")
     request = json.loads(line)
     command = request["command"]
+    matcher = RequiredOutputLines(request["required_output_lines"]) if "required_output_lines" in request else None
     if (request["image"] != pinned_image or not re.fullmatch(r"[0-9a-f]{40}", request["commit"])
             or not HASH.fullmatch(request["fingerprint"]) or not isinstance(command, list)
             or not 0 < len(command) <= 128 or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in command)):
@@ -193,7 +203,8 @@ def verify_request(stream, runtime, pinned_image, state):
                 "--env", "XDG_CACHE_HOME=/tmp/cache", "--entrypoint", json.dumps(command[:1]), pinned_image, *command[1:]]
         exhausted = False
         try:
-            code, output = capture(args, request["timeout"], lambda: False, subprocess.DEVNULL, verifier=True)
+            options = {"output_lines": matcher} if matcher else {}
+            code, output = capture(args, request["timeout"], lambda: False, subprocess.DEVNULL, verifier=True, **options)
             if code == 137:
                 oom = subprocess.run([runtime, "inspect", "--format", "{{.State.OOMKilled}}", label],
                                      capture_output=True, timeout=8)
@@ -205,7 +216,8 @@ def verify_request(stream, runtime, pinned_image, state):
             return {"status": "unavailable"}
     return {"status": "memory_limit" if exhausted else "finished",
             "commit": request["commit"], "fingerprint": request["fingerprint"],
-            "code": code, "output": output}
+            "code": code, "output": output,
+            **({"matched_output_lines": sorted(matcher.observed or ())} if matcher else {})}
 
 
 def worker():

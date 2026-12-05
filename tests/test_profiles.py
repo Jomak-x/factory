@@ -1,6 +1,7 @@
 from copy import deepcopy
 import hashlib
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -12,7 +13,7 @@ from factory import demo
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, git
-from factory.live import FactoryLive
+from factory.live import FactoryLive, bounded_runner
 from factory.profiles import Profiles
 from factory.research import research_receipt
 
@@ -95,6 +96,59 @@ class TrustedProfileTest(TestCase):
         self.chat.action("send", plan["id"], plan["revision"])
         self.assertEqual(self.chat.project(plan["id"])["approved_revision"], plan["revision"])
         self.assertIsNone(self.run_for(plan["id"]))
+
+    def test_scoped_duplicate_check_names_keep_the_baseline_definition(self):
+        config = deepcopy(self.config)
+        config["profiles"] = {}
+        config["live"]["checks"] = [
+            {"name": "Regression", "task_keys": ["names"], "command": ["/trusted/names"],
+             "base_failure_contains": "wrong name"},
+            {"name": "Regression", "task_keys": ["totals"], "command": ["/trusted/totals"],
+             "base_failure_contains": "wrong totals"},
+        ]
+        self.connect(config)
+
+        def build(work, *_args, **_options):
+            (work / "generation").touch()
+            return {}
+
+        checks = []
+
+        def run_container(work, _image, _args, *, executable, interrupted):
+            self.assertEqual(executable, "/trusted/totals")
+            candidate = (work / "generation").exists()
+            checks.append(candidate)
+            return (0, "fixed") if candidate else (1, "wrong totals")
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(side_effect=run_container)
+        project = self.direct_approval("default")
+        for _ in range(3):
+            self.assertTrue(self.service.step())
+        self.assertEqual(checks, [False, True])
+        self.assertEqual(self.run_for(project)["state"], "review")
+
+    def test_intake_skips_issue_with_omitted_required_output_check(self):
+        config = deepcopy(self.config)
+        config["profiles"]["orders"]["checks"] = ["Scoped check"]
+        config["live"]["github_issue_label"] = "factory-ready"
+        config["live"]["checks"] = [
+            {"name": "Scoped check", "command": ["/trusted/scoped"],
+             "task_keys": ["totals", "issue-24", "issue-25"]},
+            {"name": "Required output", "task_keys": ["issue-24"],
+             "command": ["/trusted/output"], "required_output_lines": ["Accepted"]},
+        ]
+        self.connect(config)
+        self.live.intake_issues = Mock(return_value=[
+            {"number": number, "title": f"Issue {number}", "body": "Approved GitHub task",
+             "url": f"https://github.com/example/orders/issues/{number}"}
+            for number in (24, 25)
+        ])
+        project = self.service.create({**self.plan(), "mode": "auto", "issue_intake": True})
+        self.service.project_action(project["id"], "approve", project["revision"])
+        self.service.poll_issues()
+        with self.service.connect() as db:
+            self.assertEqual([row["source"] for row in db.execute("SELECT source FROM intake")], ["github:25"])
 
     def test_auto_intake_skips_uncovered_issue_and_dispatches_covered_issue(self):
         self.use_scoped_defaults("totals", "issue-25")
@@ -516,13 +570,14 @@ class TrustedProfileTest(TestCase):
             (work / "generation").write_text(str(self.live.build.call_count))
             return {}
 
-        def run_container(work, image, args, *, executable, interrupted):
+        def run_container(work, image, args, *, executable, interrupted, output_lines=None):
             self.assertEqual((executable, args), ("/trusted/browser", []))
             self.assertIn("skip-browser", (work / "TEST.md").read_text())
             output = required.copy()
             if (work / "generation").read_text() == "1":
                 output[1] = "SKIPPED: " + output[1]
-            return 0, "\n".join(output)
+            script = "import sys; print(*sys.argv[1:], sep='\\n'); print('x' * 20_000)"
+            return bounded_runner([sys.executable, "-c", script, *output], 5, interrupted, output_lines)
 
         def publish(repo, branch, base_branch, commit, title, body, run_id, **options):
             self.assertEqual(commit, self.run_for(staged["id"])["candidate_sha"])

@@ -8,6 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from factory.capacity import Capacity, CapacityWait
+from factory.gitops import RequiredOutputLines
 from factory.live import FactoryLive
 from factory.remote_verifier import RemoteVerifier, capture, verify_request
 
@@ -46,13 +47,16 @@ class RemoteVerifierTests(TestCase):
                                      "known_hosts": "/private/hosts", "image": image,
                                      "check_names": [check["name"]], "memory_mib": 1024}, lambda pin: pin)
 
-            def exchange(command, seconds, interrupted, stdin=None, *, verifier=False):
+            def exchange(command, seconds, interrupted, stdin=None, *, verifier=False, output_lines=None):
                 if verifier:
                     self.assertEqual(command[:2], ["fixture-podman", "run"])
                     self.assertIn("--network=none", command)
                     self.assertIn("--read-only", command)
                     mount = command[command.index("--mount") + 1].split(",")[1].split("=", 1)[1]
                     self.assertEqual((Path(mount) / "orders.py").read_text(), "TOTAL = 42\n")
+                    if output_lines:
+                        return capture([sys.executable, "-c", "print('Verified'); print('x' * 20_000)"],
+                                       seconds, interrupted, verifier=True, output_lines=output_lines)
                     return 0, "tests passed"
                 self.assertIn("-oStrictHostKeyChecking=yes", command)
                 self.assertEqual(list(source.iterdir()), [snapshot])
@@ -65,6 +69,12 @@ class RemoteVerifierTests(TestCase):
             ), patch("factory.remote_verifier.available_memory", return_value=4096):
                 self.assertEqual(remote.check(snapshot, "b" * 40, check, 10, 128, lambda: False),
                                  (0, "tests passed"))
+                matcher = RequiredOutputLines(["Verified", "Not reported"])
+                code, output = remote.check(snapshot, "b" * 40, check, 10, 128, lambda: False,
+                                            output_lines=matcher)
+                self.assertEqual(code, 0)
+                self.assertNotIn("Verified", output)
+                self.assertEqual(matcher.observed, {"Verified"})
                 with patch("factory.remote_verifier.available_memory", return_value=1024):
                     with self.assertRaises(CapacityWait):
                         remote.check(snapshot, "b" * 40, check, 10, 128, lambda: False)

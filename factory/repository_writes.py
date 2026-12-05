@@ -118,6 +118,19 @@ def smaller_scope(current, requested):
     return kept
 
 
+def claim_entry(path, held_paths):
+    """Use an approved ancestor if the actual Git name is ineligible as a claim."""
+    try:
+        if approved_paths([path]) == [path]:
+            return path
+    except ValueError:
+        pass
+    for held in held_paths or ALL_PATHS:
+        if contains(path_key(held), path_key(path)):
+            return held
+    raise EditScopeError([path])
+
+
 def run_status(run, paths, writers, *, include_blockers=False):
     result = {}
     if paths:

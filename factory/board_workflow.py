@@ -15,6 +15,7 @@ class BoardWorkflow:
         self.board = collaboration
         self.controller = collaboration.controller
         self.connect = collaboration.connect
+        self.controller.board_workflow = self
 
     def stage_task(self, owner, scope, actor, task_id, *, policy_scope=None):
         owner, scope = identifier(owner, "owner"), identifier(scope, "board scope")
@@ -132,6 +133,21 @@ class BoardWorkflow:
             for link in links:
                 self._reconcile_link(db, link)
         return bool(links)
+
+    def reconcile_project(self, db, project_id):
+        links = db.execute("""
+            SELECT link.*, task.owner, task.scope, run.id AS run_id, run.state, project.status AS project_status
+            FROM collaboration_links link
+            JOIN collaboration_tasks task ON task.id=link.task_id
+            JOIN projects project ON project.id=link.project_id
+            JOIN runs run ON run.project_id=project.id AND run.task_key=link.task_key
+            WHERE project.id=? AND EXISTS (
+                SELECT 1 FROM events WHERE run_id=run.id AND idx>link.seen_event
+            )
+            ORDER BY link.rowid
+        """, (project_id,)).fetchall()
+        for link in links:
+            self._reconcile_link(db, link)
 
     def _reconcile_link(self, db, link):
         events = db.execute("SELECT * FROM events WHERE run_id=? AND idx>? ORDER BY idx",

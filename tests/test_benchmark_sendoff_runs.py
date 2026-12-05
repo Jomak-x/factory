@@ -1,3 +1,4 @@
+import json
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
@@ -120,6 +121,23 @@ class SendoffRunBenchmarkTests(TestCase):
         after = {**before, "usage_tokens": {"input_tokens": 40},
                  "workers_with_complete_usage": {"input_tokens": 0}}
         self.assertEqual(comparison(before, after)["reported_token_delta"], {})
+
+    def test_missing_ci_check_does_not_claim_an_observed_head(self):
+        with TemporaryDirectory() as scratch:
+            controller = Controller(scratch)
+            self.addCleanup(controller.telemetry.close)
+            project = controller.create({"title": "Fix orders", "goal": "Support empty orders", "mode": "pr"})
+            controller.project_action(project["id"], "approve", 1)
+            run_id = controller.state()["projects"][0]["tasks"][0]["run"]["id"]
+            receipt = {"name": "Checks", "app_id": 1, "state": "missing"}
+            for ci, run_check, expected in (("missing", receipt, None),
+                                            ("passed", {**receipt, "state": "passed", "run_id": 42}, "a" * 40)):
+                draft = {"commit": "a" * 40, "ci": ci, "ci_checks": [run_check]}
+                with controller.connect(True) as db:
+                    db.execute("UPDATE runs SET candidate_sha=?,pr=? WHERE id=?",
+                               (draft["commit"], json.dumps(draft), run_id))
+                report = read_run(controller.database, run_id)
+                self.assertEqual(report["draft"]["recorded_ci_head_sha"], expected)
 
     def test_delivered_head_has_separate_handoff_and_ci_timings(self):
         run = {"created_at": event("queued", 0)[1], "candidate_sha": "new"}

@@ -4,7 +4,9 @@ import time
 from . import repository_writes
 from .accounts import reported_usage
 from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links, sendoff_can_delete, task_paths
+from .live import GitHubError
 from .policies import SkillRegistration, effective_policy, policy_settings
+from .review_feedback import StaleReviewFeedback
 
 RUN_FIELDS = (
     "id", "task_key", "title", "state", "round", "base_sha", "candidate_sha", "base_branch",
@@ -125,21 +127,36 @@ class ChatFactory:
                                request_id=request_id, policy_scope=scope, staged_policy=policy)
 
     def collect_learning(self, pr_number):
+        return self.read_learning_feedback(pr_number)
+
+    def read_learning_feedback(self, pr_number, *, expected_commit=None):
         if not self.svc.live:
             raise Conflict("Connect a live GitHub repository to collect review feedback")
-        return self.svc.live.review_feedback(pr_number, expected_commit=None)
+        try:
+            return self.svc.live.review_feedback(pr_number, expected_commit=expected_commit)
+        except StaleReviewFeedback as exc:
+            raise Conflict("The pull request changed. Reload its review feedback.") from exc
+        except GitHubError as exc:
+            if exc.status == 404:
+                if expected_commit is None:
+                    raise KeyError("Pull request not found or inaccessible in the configured repository") from exc
+                raise Conflict("The selected pull request is unavailable. Reload its review feedback.") from exc
+            if exc.retryable:
+                raise Conflict("GitHub review feedback is temporarily unavailable. Try again later.") from exc
+            if exc.status in (401, 403):
+                raise Conflict("Check the Factory GitHub connection and its pull request read access.") from exc
+            raise Conflict("GitHub could not return review feedback. Try again.") from exc
 
     def learning_reference(self, source):
         if source is None:
             return None
-        if not self.svc.live:
-            raise Conflict("Connect a live GitHub repository to verify review feedback")
-        number, commit, feedback_id = (source[key] for key in ("pr_number", "commit", "feedback_id"))
-        review = self.svc.live.review_feedback(number, expected_commit=commit)
+        number, commit = source["pr_number"], source["commit"]
+        feedback_id, digest = source["feedback_id"], source["feedback_digest"]
+        review = self.read_learning_feedback(number, expected_commit=commit)
         if review["number"] != number or review["commit"] != commit or not any(
-                item["id"] == feedback_id for item in review["items"]):
-            raise Conflict("This feedback is no longer available on the reviewed commit")
-        return f"GitHub PR #{number}, commit {commit}, feedback {feedback_id}"
+                item["id"] == feedback_id and item["digest"] == digest for item in review["items"]):
+            raise Conflict("This finding changed or is no longer available. Reload the review feedback.")
+        return f"GitHub PR #{number}, commit {commit}, feedback {feedback_id}, digest {digest}"
 
     def stage_learning(self, note, paths, request_id, source=None):
         if not self.svc.live:
@@ -159,7 +176,12 @@ class ChatFactory:
             "verification evidence in the PR."
         )
         if reference:
-            description += f"\n\nSource for the PR summary: {reference}."
+            description += (
+                "\n\nCheck whether the pinned base contains the behavior reported in the source review. "
+                "If it only occurs in the unmerged source pull request, report where it occurs and what you "
+                "could verify on the pinned base. "
+                f"Include the source reference in the PR summary. {reference}."
+            )
         plan = {
             "title": "Evaluate workflow feedback",
             "goal": "Verify a workflow improvement and document the evidence in a pull request.",

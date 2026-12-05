@@ -320,7 +320,10 @@ class TrustedProfileTest(TestCase):
         self.chat.action("send", staged["id"], staged["revision"])
 
         lint_output = "Loaded a known source file.\n" * 40
-        failure_output = "Compared candidate with expected orders.\n" * 20 + "broken candidate"
+        progress = "Compared candidate with expected orders.\n" * 20
+        base_output = progress + "missing totals"
+        failure_output = progress + "broken candidate"
+        reproduction_output = progress + "broken candidate, reproduced"
 
         def build(work, task, prompt, interrupted, **options):
             (work / "profiles.json").write_text(json.dumps({"profiles": {"orders": {"checks": ["Global"]}}}))
@@ -332,9 +335,12 @@ class TrustedProfileTest(TestCase):
         def run_container(work, image, args, *, executable, interrupted):
             candidate = work / "generation"
             generation = int(candidate.read_text()) if candidate.exists() else 0
-            invocations.append((generation, executable, args))
+            invocation = generation, executable, args
+            invocations.append(invocation)
             if executable == "/trusted/regression":
-                return [(1, "missing totals"), (1, failure_output), (0, "fixed")][generation]
+                if generation == 1 and invocations.count(invocation) == 2:
+                    return 1, reproduction_output
+                return [(1, base_output), (1, failure_output), (0, "fixed")][generation]
             self.assertEqual(executable, "/trusted/lint")
             return 0, lint_output
 
@@ -352,19 +358,21 @@ class TrustedProfileTest(TestCase):
         verifications = [e["data"] for e in details["events"] if e["kind"] == "verification"]
         self.assertEqual([receipt["passed"] for receipt in verifications], [False, True])
         self.assertEqual([(check["name"], check["output"]) for check in verifications[0]["base"]],
-                         [("Regression", "missing totals")])
+                         [("Regression", base_output)])
         self.assertEqual(verifications[0]["candidate"][0]["output"], lint_output)
         challenge = next(e["data"] for e in details["events"] if e["kind"] == "challenge")
         self.assertEqual(challenge["reproduction"]["name"], "Regression")
-        self.assertEqual(challenge["reproduction"]["output"], failure_output)
+        self.assertEqual(challenge["reproduction"]["output"], reproduction_output)
         reviewer = json.loads(self.live.critique.call_args_list[0].args[2].split("\n\n")[-1])
-        self.assertEqual(reviewer["base"][0]["output"], "missing totals")
+        self.assertEqual(reviewer["shared_check_outputs"], [progress])
+        self.assertEqual(reviewer["base"][0]["output"], {"parts": [{"index": 0}, "missing totals"]})
         self.assertEqual(reviewer["candidate"][0]["output"], lint_output)
-        self.assertEqual(reviewer["candidate"][1]["output"], failure_output)
+        self.assertEqual(reviewer["candidate"][1]["output"], {"parts": [{"index": 0}, "broken candidate"]})
         repair = json.loads(self.live.build.call_args_list[1].args[2].split("\n\n")[-1])
-        self.assertEqual(repair["shared_check_outputs"], [failure_output])
-        self.assertEqual(repair["feedback"][0]["candidate"][1]["output"], {"index": 0})
-        self.assertEqual(repair["feedback"][1]["reproduction"]["output"], {"index": 0})
+        self.assertEqual(repair["shared_check_outputs"], [progress])
+        self.assertEqual(repair["feedback"][0]["candidate"][1]["output"], reviewer["candidate"][1]["output"])
+        self.assertEqual(repair["feedback"][1]["reproduction"]["output"],
+                         {"parts": [{"index": 0}, "broken candidate, reproduced"]})
         check_pair = [("/trusted/lint", []), ("/trusted/regression", ["--orders"])]
         self.assertEqual(invocations, [
             (0, *check_pair[1]), (1, *check_pair[0]), (1, *check_pair[1]), (1, *check_pair[1]),

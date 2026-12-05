@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
-from deploy.upstream import publish, stage, upkeep
+from deploy.upstream import publish, repair, stage, upkeep
 from factory.app import make_app
 
 
@@ -68,6 +68,54 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(json.loads(report.read_text())["entries"][0]["status"], expected)
             self.assertEqual(bool(candidate.read_bytes()), passed)
         self.assertIn("+example==1.3.0", candidate.read_text())
+
+    def test_verified_repair_is_bound_to_pins_and_cannot_change_other_paths(self):
+        self.git('init', '--quiet')
+        overlay = self.root / 'integrations/omnigent/native/upstream.patch'
+        overlay.parent.mkdir(parents=True)
+        upstream_diff = 'diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n@@ -1 +1 @@\n-{1}\n+factory\n'
+        original = upstream_diff.format('upstream.py', 'release 1')
+        updated = upstream_diff.format('upstream.py', 'release 2')
+        overlay.write_text(original)
+        pin = self.root / 'omnigent.ref'
+        old, new = '1' * 40, '2' * 40
+        pin.write_text(f'{old}\n')
+
+        def commit(message):
+            self.git('add', '--', str(overlay.relative_to(self.root)), pin.name)
+            self.git('-c', 'user.name=Test', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', message)
+            return self.git('rev-parse', 'HEAD')
+
+        base = commit('Base')
+        marker = repair.metadata(base, old, new)
+        overlay.write_text(updated)
+        proposal = commit(marker)
+        self.git('checkout', '--quiet', '--detach', base)
+        entry = {'id': 'omnigent-host', 'mode': 'overlay',
+                 'pins': [{'file': pin.name, 'pattern': r'^([0-9a-f]{40})$'}]}
+        result = {'id': entry['id'], 'current': old, 'candidate': new}
+        self.assertIsNone(repair.proposal(self.root, proposal, base, {**result, 'candidate': '3' * 40}))
+
+        with patch.object(upkeep, 'check_overlay', side_effect=ValueError('Preflight failed')):
+            self.assertFalse(repair.apply_proposal(self.root, proposal, base, entry, result, upkeep.apply))
+        self.assertEqual(overlay.read_text(), original)
+        self.assertEqual(pin.read_text(), f'{old}\n')
+
+        with patch.object(upkeep, 'check_overlay'):
+            self.assertTrue(repair.apply_proposal(self.root, proposal, base, entry, result, upkeep.apply))
+        self.assertEqual(pin.read_text(), f'{new}\n')
+        self.assertEqual(overlay.read_text(), updated)
+        report = self.root / 'report.json'
+        output = self.root / 'updates.patch'
+        upkeep.write_report(report, {'base': base, 'entries': [{**result, 'status': 'prepared', 'repair': proposal}]})
+        upkeep.finalize(self.root, {'components': [entry]}, report, output, True)
+        self.assertIn('upstream.patch', output.read_text())
+
+        self.git('checkout', '--quiet', '--detach', '-f', base)
+        overlay.write_text(upstream_diff.format('unrelated.py', 'release 2'))
+        other_files = commit(marker)
+        with self.assertRaisesRegex(ValueError, 'files or modes'):
+            repair.proposal(self.root, other_files, base, result)
 
     def test_vps_artifact_requires_exact_run_and_checksum(self):
         output = io.BytesIO()

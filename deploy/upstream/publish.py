@@ -9,7 +9,7 @@ import subprocess
 import sys
 from urllib.parse import urlencode
 
-from .upkeep import ENTRY_ID, SHA, SKILL_PATH, VALUE, edit_paths, inventory
+from .upkeep import ENTRY_ID, SHA, SKILL_PATH, VALUE, edit_paths, inventory, result_paths
 
 
 BRANCH = "factory/upstream-maintenance"
@@ -17,7 +17,7 @@ MARKER = "Factory-Upstream-Run"
 STATES = {"passed", "blocked", "candidate", "current", "error", "observed", "pending"}
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 SCAN_INPUTS = {".github/workflows/factory-upstream.yml", "deploy/upstream/inventory.json",
-               "deploy/upstream/upkeep.py"}
+               "deploy/upstream/upkeep.py", "deploy/upstream/repair.py", "deploy/upstream/publish.py"}
 OMNIGENT_OVERLAY = {f"integrations/omnigent/native/{name}"
                     for name in ("upstream.patch", "chat-ui.patch", "check_upgrade.py")}
 
@@ -52,6 +52,9 @@ def report_data(report, entries):
             value = item.get(field)
             if value is not None and (not isinstance(value, str) or not VALUE.fullmatch(value)):
                 raise ValueError("Invalid maintenance pin")
+        if 'repair' in item and (key != 'omnigent-host' or not isinstance(item['repair'], str)
+                                 or not SHA.fullmatch(item['repair'])):
+            raise ValueError('Invalid Omnigent overlay repair receipt')
         by_id[key] = item
     if by_id.keys() != entries.keys():
         raise ValueError("Maintenance report does not cover the inventory")
@@ -140,7 +143,7 @@ def publish(report, results, entries, patch):
             raise ValueError("The maintenance branch contains changes outside the updater")
     if not patch.is_file() or not 0 < patch.stat().st_size <= 8 * 1024 * 1024:
         raise ValueError("Missing or oversized verified update patch")
-    approved = set().union(*(edit_paths(entry) for entry in passing))
+    approved = set().union(*(result_paths(entry, results[entry['id']]) for entry in passing))
     capture("git", "apply", "--index", "--", str(patch.resolve()))
     changes = set(capture("git", "diff", "--cached", "--name-only", "-z").split("\0")) - {""}
     if not changes or changes - approved:
@@ -148,7 +151,9 @@ def publish(report, results, entries, patch):
     summary_flags = capture("git", "diff", "--cached", "--summary")
     if summary_flags.strip():
         raise ValueError("Maintenance patches must preserve tracked file types and modes")
-    capture("git", "diff", "--cached", "--check")
+    # A patch file can contain lines made entirely of a unified diff context prefix.
+    capture('git', 'diff', '--cached', '--check', '--', '.',
+            *(f':(exclude){path}' for path in sorted(changes & OMNIGENT_OVERLAY)))
     unchanged = (previous and capture("git", "rev-parse", "FETCH_HEAD^").strip() == base
                  and capture("git", "rev-parse", "FETCH_HEAD^{tree}").strip() == capture("git", "write-tree").strip())
     if not unchanged:

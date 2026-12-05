@@ -4,7 +4,7 @@ The [maintenance workflow](../../.github/workflows/factory-upstream.yml) runs Mo
 
 The check reads the applicable upstream releases, registries, and file revisions. Repository-authored skills are covered by registration and digest checks. The manifest also identifies dependencies refreshed through their upstream lockfiles and tools installed by the operator. Providers such as Neon are observed through their public catalog. This workflow keeps model selections and subscription configuration with the operator.
 
-The workflow can prepare compatible package and lock changes, refresh the pinned Firstmate skill and attribution, and test Omnigent tag candidates against both patches. Coupled pins, major upgrades, and failed checks produce review tasks. Factory accepts the combined patch only after the unit suites, installed Firstmate checks, and packaged browser smoke pass. The publishing job handles GitHub writes separately and opens or updates the one `factory/upstream-maintenance` PR. Each run publishes a coverage report, including blocked and unavailable sources.
+The workflow can prepare compatible package and lock changes, refresh the pinned Firstmate skill and attribution, and test Omnigent tag candidates against both patches. Factory accepts the combined patch after the unit suites, installed Firstmate checks, and packaged browser smoke pass. The publishing job handles GitHub writes separately and opens or updates the one `factory/upstream-maintenance` PR for owner review. Each run reports coupled pins, major upgrades, blocked candidates, and unavailable sources.
 
 ## Enable PR publishing
 
@@ -34,6 +34,12 @@ Use a repo-scoped GitHub App installation token or a fine-grained token for `FAC
    ```
 
 The relay fetches a bounded GitHub artifact through the existing read-only release reader and verifies its checksum, workflow, repository, and scan commit. The publisher and relay compare that commit to main. Unrelated commits may land while checks run. An update whose pins or patches changed needs a fresh scan. The relay saves plans against current main with one draft per blocked component and target. Open the maintenance chat and use **Send off** on the draft you want Factory to implement.
+
+## Repair an Omnigent overlay conflict
+
+The **Factory weekly upgrade repairs** Automation runs on the VPS when the weekly scan reports an Omnigent overlay application failure on the current `main`. It gets a clean Factory checkout and local copies of the two exact upstream revisions. The agent can repair the two Factory overlay files and run their preflight. The dispatcher validates the proposal, sends it to the fixed repair input branch, and requests the full weekly GitHub checks. The weekly publisher adds the repair to the same PR only after those checks pass. The Automation publishes no GitHub reviews and performs no merges.
+
+Set the native Automation to use Codex on the connected VPS with **Ask for approval**, a new session per run, and the absolute workspace `~/.local/share/factory-upstream-repair/work`. Keep its schedule paused so the dispatcher can use **Run now** only when a verified scan finds work. Have the prompt read `repair-request.json`, edit only `factory/integrations/omnigent/native/upstream.patch` and `chat-ui.patch`, use `factory/integrations/omnigent/native/check_upgrade.py` against `upstream.git`, and write the request's `key` to `repair-ready.txt` after preflight passes. Keep all GitHub authentication in the dispatcher. Enable `factory-upstream-repair.timer` after adding the task ID and ISO timestamp of enrollment to private `~/.config/factory/upstream-repair.json` as `task_id` and `enabled_since`.
 
 ## Run locally
 

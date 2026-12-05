@@ -1,0 +1,10 @@
+[Unit]
+Description=Look for a verified Factory upgrade that needs an Omnigent overlay repair
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=true
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -16,6 +16,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from .repair import BLOCKED_OVERLAY, OVERLAYS, apply_proposal
+
 
 INVENTORY = Path("deploy/upstream/inventory.json")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -384,7 +386,11 @@ def write_report(path, report):
     path.write_text(json.dumps(report, indent=2) + "\n")
 
 
-def scan(root, data, report_path, report_only=False):
+def result_paths(entry, result):
+    return edit_paths(entry) | (OVERLAYS if entry['mode'] == 'overlay' and result.get('repair') else set())
+
+
+def scan(root, data, report_path, report_only=False, repair_commit=None):
     if not report_only and run("git", "status", "--porcelain", cwd=root).strip():
         raise ValueError("Apply updates in a clean disposable checkout")
     entries = data["components"]
@@ -400,9 +406,11 @@ def scan(root, data, report_path, report_only=False):
                 try:
                     apply(root, entry, result, vendored)
                 except (ValueError, OSError, subprocess.SubprocessError):
-                    detail = ("Omnigent overlay preflight failed. Reapply the current overlay to the candidate."
-                              if entry["mode"] == "overlay" else "Automatic pin preparation failed.")
-                    result.update(status="blocked", detail=detail)
+                    if entry['id'] == 'omnigent-host' and apply_proposal(root, repair_commit, base, entry, result, apply):
+                        result.update(status='prepared', repair=repair_commit, detail='Omnigent repaired the Factory overlay.')
+                    else:
+                        detail = BLOCKED_OVERLAY if entry['mode'] == 'overlay' else 'Automatic pin preparation failed.'
+                        result.update(status='blocked', detail=detail)
                 else:
                     result["status"] = "prepared"
             results.append(result)
@@ -419,7 +427,7 @@ def finalize(root, data, report_path, patch, passed):
             continue
         if passed:
             item["status"] = "passed"
-            expected.update(edit_paths(entries[item["id"]]))
+            expected.update(result_paths(entries[item['id']], item))
         else:
             item.update(status="blocked", detail="The combined update failed Factory acceptance or packaged verification.")
     base = report["base"]
@@ -439,6 +447,7 @@ def main():
     parser.add_argument("--patch", type=Path)
     parser.add_argument("--passed", action="store_true")
     parser.add_argument("--report-only", action="store_true")
+    parser.add_argument("--repair-commit")
     args = parser.parse_args()
     root = Path.cwd()
     try:
@@ -448,7 +457,7 @@ def main():
             print("Upstream inventory covers the tracked skill registrations and dependency manifests.")
         elif args.action == "scan":
             check_coverage(root, data)
-            scan(root, data, args.report, args.report_only)
+            scan(root, data, args.report, args.report_only, args.repair_commit)
         else:
             finalize(root, data, args.report, args.patch, args.passed)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:

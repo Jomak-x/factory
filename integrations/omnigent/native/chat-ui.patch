@@ -61,10 +61,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..491e8a1
+index 0000000..fe612bc
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1385 @@
+@@ -0,0 +1,1455 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -73,6 +73,7 @@ index 0000000..491e8a1
 +  MessageSquareIcon,
 +  PanelRightCloseIcon,
 +  SendIcon,
++  Trash2Icon,
 +  WorkflowIcon,
 +} from "lucide-react";
 +import {
@@ -93,6 +94,15 @@ index 0000000..491e8a1
 +import { toast } from "sonner";
 +
 +import { Button } from "@/components/ui/button";
++import {
++  Dialog,
++  DialogClose,
++  DialogContent,
++  DialogDescription,
++  DialogFooter,
++  DialogHeader,
++  DialogTitle,
++} from "@/components/ui/dialog";
 +import {
 +  Select,
 +  SelectContent,
@@ -527,8 +537,11 @@ index 0000000..491e8a1
 +  const [orbitMode, setOrbitMode] = useState<OrbitComposerMode>("plan");
 +  const [orbitTab, setOrbitTab] = useState<OrbitTab>(explicit ? "flight" : "draft");
 +  const [inspecting, setInspecting] = useState(explicit);
++  const [deletingDraft, setDeletingDraft] = useState<Pick<ChatProject, "id" | "title" | "revision"> | null>(null);
++  const deleteDraftButton = useRef<HTMLButtonElement>(null);
 +  if (previousRoute !== route) {
 +    setPreviousRoute(route);
++    setDeletingDraft(null);
 +    // Explicit selection follows the router. Preserve the existing drawer and
 +    // opener for an intentional selection, including a close during navigation.
 +    setSelected(target);
@@ -876,6 +889,29 @@ index 0000000..491e8a1
 +        },
 +      },
 +    );
++  }
++
++  function deleteDraft() {
++    if (!deletingDraft || command.isPending) return;
++    const { id, revision } = deletingDraft;
++    const started = interaction.current;
++    command.mutate({ action: "delete_draft", project_id: id, revision }, {
++      onError: () => void queryClient.invalidateQueries({ queryKey, exact: true }),
++      onSuccess: () => {
++        setDeletingDraft((current) => current?.id === id ? null : current);
++        if (!sameInteraction(started)) return;
++        chooseOrbitTab("draft");
++        setSelected(undefined);
++        setRunId(undefined);
++        if (target === id) {
++          intendedRoute.current = JSON.stringify([chatId, undefined, undefined]);
++          const next = new URLSearchParams(params);
++          next.delete("project");
++          next.delete("run");
++          setParams(next, { replace: true });
++        }
++      },
++    });
 +  }
 +
 +  function selectSection(next: "plan" | "board") {
@@ -1342,7 +1378,7 @@ index 0000000..491e8a1
 +              <OrbitWorkList projects={sendOffs} tab={visibleTab} onOpen={inspectOrbit} chatId={demo ? undefined : chatId} />
 +            )}
 +          </FactoryChatEditorBody>
-+          {error && <p role="alert" className="border-t border-border px-4 py-2 text-sm text-destructive wrap-anywhere">{error.message}</p>}
++          {error && !deletingDraft && <p role="alert" className="border-t border-border px-4 py-2 text-sm text-destructive wrap-anywhere">{error.message}</p>}
 +          {orbitDetail ? (
 +            (["queued", "queue_blocked", "paused"].includes(orbitDetail.status) ||
 +              (orbitDetail.status === "active" && runs.some(isActiveRun))) && (
@@ -1382,12 +1418,46 @@ index 0000000..491e8a1
 +                    title="Start after the current Send offs finish" onClick={() => sendPlan(orbitDraft, "queue")}>Queue</Button>}
 +                  <Button type="button" size="sm" variant="ghost" disabled={command.isPending}
 +                    onClick={() => editProject(orbitDraft)}>Edit draft</Button>
++                  <Button ref={deleteDraftButton} type="button" size="icon" variant="ghost"
++                    className="ml-auto hover:text-destructive" aria-label="Delete draft" title="Delete draft"
++                    disabled={command.isPending} onClick={() => {
++                      command.reset();
++                      setDeletingDraft(orbitDraft);
++                    }}>
++                    <Trash2Icon className="size-4" strokeWidth={1.6} aria-hidden />
++                  </Button>
 +                </>
 +              )}
 +            </footer>
 +          )}
 +        </>
 +      )}
++      <Dialog open={!!deletingDraft} onOpenChange={(next) => {
++        if (!next && !command.isPending) {
++          setDeletingDraft(null);
++          command.reset();
++        }
++      }}>
++        <DialogContent showCloseButton={false} onCloseAutoFocus={(event) => {
++          event.preventDefault();
++          const fallback = formSurface.current?.querySelector<HTMLButtonElement>('nav[aria-label="Send offs"] button[aria-pressed="true"]');
++          (deleteDraftButton.current ?? fallback)?.focus();
++        }}>
++          <DialogHeader>
++            <DialogTitle>Delete draft?</DialogTitle>
++            <DialogDescription className="wrap-anywhere">
++              “{deletingDraft?.title}” will be permanently deleted.
++            </DialogDescription>
++          </DialogHeader>
++          {command.error && <p role="alert" className="text-sm text-destructive">{command.error.message}</p>}
++          <DialogFooter>
++            <DialogClose asChild>
++              <Button type="button" variant="ghost" disabled={command.isPending}>Cancel</Button>
++            </DialogClose>
++            <Button type="button" variant="destructive" loading={command.isPending} onClick={deleteDraft}>Delete draft</Button>
++          </DialogFooter>
++        </DialogContent>
++      </Dialog>
 +    </section>
 +  );
 +
@@ -4863,7 +4933,7 @@ index 0000000..136fbc1
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..b4da814
+index 0000000..fadca73
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
 @@ -0,0 +1,309 @@
@@ -5049,7 +5119,7 @@ index 0000000..b4da814
 +      revision?: number;
 +      request_id?: string;
 +    }
-+  | { action: "send" | "queue"; project_id: string; revision: number }
++  | { action: "send" | "queue" | "delete_draft"; project_id: string; revision: number }
 +  | { action: "follow_up"; project_id: string; plan: PlanDraft; request_id?: string }
 +  | { action: "intake"; project_id: string; intake: TaskIntake }
 +  | { action: "pause" | "resume" | "cancel_queue"; project_id: string }
@@ -9336,7 +9406,7 @@ index 396b3a9..ea6a18f 100644
        if (conv?.inferenceConfigured) return "configured";
 diff --git a/web/src/components/factory/OrbitCockpit.tsx b/web/src/components/factory/OrbitCockpit.tsx
 new file mode 100644
-index 0000000..67a10e9
+index 0000000..9339395
 --- /dev/null
 +++ b/web/src/components/factory/OrbitCockpit.tsx
 @@ -0,0 +1,501 @@
@@ -9807,7 +9877,7 @@ index 0000000..67a10e9
 +      <header className="space-y-2">
 +        <h3 className="break-words text-xl font-medium leading-tight">{project.title}</h3>
 +        {output && <p className="text-xs text-muted-foreground">{output}</p>}
-+        <ProseMarkdown className="min-w-0 break-words text-sm leading-6 text-foreground">
++        <ProseMarkdown key={`${project.id}:${project.revision}`} className="min-w-0 break-words text-sm leading-6 text-foreground">
 +          {project.goal}
 +        </ProseMarkdown>
 +      </header>
@@ -9821,7 +9891,7 @@ index 0000000..67a10e9
 +              <li key={task.key} className="min-w-0 space-y-1 px-3 py-3">
 +                <p className="break-words text-sm font-medium">{task.title}</p>
 +                {task.description.trim() !== goal && (
-+                  <ProseMarkdown className="min-w-0 break-words text-sm leading-6 text-muted-foreground">
++                  <ProseMarkdown key={`${project.id}:${project.revision}`} className="min-w-0 break-words text-sm leading-6 text-muted-foreground">
 +                    {task.description}
 +                  </ProseMarkdown>
 +                )}

@@ -236,6 +236,30 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(agent({"plan": plan, "request_id": request_id}).json()["state"], "active")
         self.assertEqual({draft["id"] for draft in agent({}).json()["drafts"]}, {second, third})
 
+    def test_delete_draft_requires_owned_orbit_and_same_origin(self):
+        chat = "/v1/extensions/factory-chat/conv_first"
+        agent = self.client.post(
+            "/v1/extensions/factory-orbit/conv_first/draft",
+            headers={"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"},
+            json={"plan": {
+                "title": "Delete this plan", "goal": "Verify the expected draft is removed.",
+                "tasks": [{"key": "totals", "title": "Check totals", "description": "Check the draft list."}],
+            }},
+        )
+        self.assertEqual(agent.status_code, 200, agent.text)
+        draft = agent.json()
+        body = {"action": "delete_draft", "project_id": draft["id"], "revision": draft["revision"]}
+        headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        self.assertEqual(self.client.post(
+            chat, headers={**headers, "Origin": RUNNER_ORIGIN}, json=body
+        ).status_code, 403)
+        self.assertEqual(self.client.post(
+            "/v1/extensions/factory-chat/" + "d" * 32, headers=headers, json=body
+        ).status_code, 404)
+        deleted = self.client.post(chat, headers=headers, json=body)
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(deleted.json()["projects"], [])
+
     def test_orbit_tool_defaults_to_one_pr_and_uses_deliberate_stacks(self):
         orbit = "/v1/extensions/factory-orbit/conv_first/draft"
         headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}

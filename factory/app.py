@@ -113,9 +113,9 @@ class Replay(BaseModel):
 class ChatAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["state", "stage", "queue", "send", "follow_up", "pause", "resume", "takeover",
-                    "sync", "reverify", "stop", "cancel_queue", "renew", "account_resume", "answer",
-                    "intake", "publish_as_user"]
+    action: Literal["state", "stage", "delete_draft", "queue", "send", "follow_up", "pause", "resume",
+                    "takeover", "sync", "reverify", "stop", "cancel_queue", "renew", "account_resume",
+                    "answer", "intake", "publish_as_user"]
     plan: Project | None = None
     intake: Intake | None = None
     project_id: RecordId | None = None
@@ -134,6 +134,7 @@ class ChatAction(BaseModel):
         required = {
             "state": set(),
             "stage": {"plan", "project_id", "revision"} if self.project_id else {"plan"},
+            "delete_draft": {"project_id", "revision"},
             "follow_up": {"plan", "project_id"},
             "intake": {"project_id", "intake"},
             "queue": {"project_id", "revision"},

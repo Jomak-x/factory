@@ -299,6 +299,19 @@ class CollaborationTest(unittest.TestCase):
         self.assertFalse(link.reconcile())
         self.assertEqual(self.board.state(self.owner, self.scope, task["id"])["thread"], thread)
 
+    def test_deleting_an_orbit_draft_preserves_an_existing_board_link(self):
+        task = self.create()
+        workflow = BoardWorkflow(self.board)
+        staged = workflow.stage_task(self.owner, self.scope, "operator", task["id"])
+        chat = ChatFactory(self.controller, self.scope)
+        project_id = staged["project_id"]
+
+        with self.assertRaisesRegex(Conflict, "linked to other Factory work"):
+            chat.action("delete_draft", project_id, 1)
+
+        self.assertEqual(workflow.stage_task(self.owner, self.scope, "operator", task["id"]), staged)
+        self.assertEqual(chat.editable_drafts()[0]["id"], project_id)
+
     def test_staging_and_a_worker_claim_cannot_both_own_an_investigation(self):
         task = self.create()
         workflow = BoardWorkflow(self.board)

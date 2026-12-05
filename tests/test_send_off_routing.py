@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -14,6 +15,7 @@ from factory.accounts import AccountRoutes
 from factory.app import Project, make_app
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
+from factory.gitops import git
 from factory.omnigent_runner import OmnigentRunner
 from factory.profiles import Profiles
 
@@ -359,6 +361,96 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(chat.editable_drafts(first["id"])[0]["revision"], 2)
         self.assertEqual(chat.editable_drafts(second["id"])[0]["goal"], "Cover positive totals")
         self.assertEqual(chat.editable_drafts(others[1]["id"])[0]["revision"], 1)
+
+    def test_delete_draft_is_chat_scoped_and_cannot_be_recreated_by_a_stage_retry(self):
+        root = self.root / "delete-draft"
+        with patch.dict("os.environ", {"FACTORY_PASSWORD": ""}):
+            app = make_app(root, config={}, worker=False)
+        chat_path = "/api/factory-chat/conv_delete_draft"
+        plan = {"title": "Totals", "goal": "Fix missing totals", "mode": "pr"}
+        stage = {"action": "stage", "plan": plan, "request_id": "a" * 16}
+        with TestClient(app) as client:
+            draft = client.post(chat_path, json=stage).json()["draft_receipt"]
+            second = client.post(chat_path, json={**stage, "request_id": "b" * 16}).json()["draft_receipt"]
+            project_id = draft["id"]
+            target = {"project_id": project_id, "revision": 1}
+            deletion = {"action": "delete_draft", **target}
+            updated = client.post(chat_path, json={"action": "stage", "plan": {**plan, "goal": "Check totals"}, **target})
+            self.assertEqual(updated.json()["draft_receipt"]["revision"], 2)
+            self.assertEqual(client.post(chat_path, json=deletion).status_code, 409)
+            self.assertEqual(client.post("/api/factory-chat/conv_other", json={**deletion, "revision": 2}).status_code, 404)
+            self.assertEqual(client.post(f"{chat_path}/orbit-draft", json=deletion).status_code, 422)
+            ref = f"refs/factory/plans/{project_id}/"
+            self.assertEqual(len(git(app.state.service.repo, "for-each-ref", ref).splitlines()), 2)
+
+            removed = client.post(chat_path, json={**deletion, "revision": 2})
+            self.assertEqual(removed.status_code, 200, removed.text)
+            self.assertEqual([project["id"] for project in removed.json()["projects"]], [second["id"]])
+            self.assertEqual(git(app.state.service.repo, "for-each-ref", ref), "")
+            self.assertTrue(git(app.state.service.repo, "for-each-ref", f"refs/factory/plans/{second['id']}/"))
+            with app.state.service.connect() as db:
+                self.assertIsNone(db.execute("SELECT id FROM projects WHERE id=?", (project_id,)).fetchone())
+                request, = db.execute("SELECT source_session,request_id FROM deleted_draft_requests")
+                self.assertEqual(tuple(request), ("conv_delete_draft", stage["request_id"]))
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(client.post(chat_path, json=stage).status_code, 409)
+            self.assertEqual(client.post(chat_path, json={**deletion, "revision": 2}).status_code, 404)
+
+        with TestClient(app) as client:
+            self.assertEqual(client.post(chat_path, json=stage).status_code, 409)
+            replacement = client.post(chat_path, json={**stage, "request_id": "c" * 16})
+            self.assertEqual(replacement.status_code, 200, replacement.text)
+            self.assertNotEqual(replacement.json()["draft_receipt"]["id"], project_id)
+
+    def test_delete_draft_preserves_queued_running_review_and_plan_only_approvals(self):
+        self.engine.accounts = AccountRoutes()
+        chat = ChatFactory(self.engine, "conv_protected_drafts")
+        plan = {"title": "Totals", "goal": "Fix missing totals", "mode": "pr"}
+        project = chat.stage(plan)["id"]
+        chat.action("queue", project, 1)
+        with self.assertRaisesRegex(Conflict, "Only unsent"):
+            chat.action("delete_draft", project, 1)
+        chat.action("send", project, 1)
+        self.assertTrue(self.engine.step())
+        with self.assertRaisesRegex(Conflict, "Only unsent"):
+            chat.action("delete_draft", project, 1)
+        for _ in range(20):
+            if not self.engine.step():
+                break
+        published, = chat.state()["projects"]
+        self.assertEqual(published["tasks"][0]["run"]["state"], "draft")
+        with self.assertRaisesRegex(Conflict, "Only unsent"):
+            chat.action("delete_draft", project, 1)
+        approved_plan = chat.stage({**plan, "mode": "plan"})["id"]
+        chat.action("send", approved_plan, 1)
+        self.assertEqual(chat.project(approved_plan)["status"], "planning")
+        with self.assertRaisesRegex(Conflict, "Only unsent"):
+            chat.action("delete_draft", approved_plan, 1)
+
+    def test_delete_and_send_of_one_draft_cannot_both_succeed(self):
+        chat = ChatFactory(self.engine, "conv_racing_draft")
+        plan = {"title": "Totals", "goal": "Fix missing totals", "mode": "pr"}
+        project = chat.stage(plan)["id"]
+        start = Barrier(2)
+
+        def submit(action):
+            start.wait(timeout=5)
+            try:
+                chat.action(action, project, 1)
+            except (KeyError, Conflict):
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as requests:
+            sent, deleted = requests.map(submit, ("send", "delete_draft"))
+        self.assertNotEqual(sent, deleted)
+        state = chat.state()["projects"]
+        if sent:
+            self.assertEqual(state[0]["approved_revision"], 1)
+            self.assertIsNotNone(state[0]["tasks"][0]["run"])
+        else:
+            self.assertEqual(state, [])
+            self.assertIsNone(self.engine.next_run())
 
     def test_model_choice_is_exact_and_rejects_paid_and_unknown_routes(self):
         for route in ("paid", "missing"):

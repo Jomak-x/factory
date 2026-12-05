@@ -807,6 +807,13 @@ asyncio.run(main())
     drawer = phone.get_by_test_id("factory-orbit-cockpit")
     drawer.get_by_role("button", name="Fix order totals", exact=True).click()
     expect(drawer.get_by_role("button", name="Send off", exact=True)).to_be_visible()
+    delete_button = drawer.get_by_role("button", name="Delete draft", exact=True)
+    delete_button.click()
+    confirmation = phone.get_by_role("dialog", name="Delete draft?")
+    expect(confirmation).to_contain_text(plan["title"])
+    confirmation.get_by_role("button", name="Cancel", exact=True).click()
+    expect(confirmation).to_be_hidden()
+    expect(delete_button).to_be_focused()
     screenshot(phone, output / "orbit-mobile-plan.png")
     phone_context.close()
 
@@ -845,8 +852,25 @@ asyncio.run(main())
     expect(panel.get_by_text("Output", exact=True)).to_be_hidden()
     panel.get_by_role("button", name="Save draft", exact=True).click()
     expect(panel.get_by_role("heading", name="Manual shipping draft")).to_be_visible()
-    panel.get_by_role("button", name="All drafts", exact=True).click()
-    expect(panel.get_by_role("button", name="Manual shipping draft", exact=True)).to_be_visible()
+    manual = next(item for item in tool(source, {})["result"]["drafts"]
+                  if item["title"] == "Manual shipping draft")
+    delete_button = panel.get_by_role("button", name="Delete draft", exact=True)
+    delete_button.click()
+    confirmation = page.get_by_role("dialog", name="Delete draft?")
+    expect(confirmation).to_contain_text("Manual shipping draft")
+    edited = tool(source, {"project_id": manual["id"], "revision": manual["revision"], "plan": {
+        **plan, "title": manual["title"], "goal": "Cover longer shipping labels."
+    }})["result"]
+    assert edited["revision"] == manual["revision"] + 1, edited
+    confirmation.get_by_role("button", name="Delete draft", exact=True).click()
+    expect(confirmation.get_by_role("alert")).to_be_visible()
+    confirmation.get_by_role("button", name="Cancel", exact=True).click()
+    expect(panel.get_by_text("Cover longer shipping labels.", exact=True)).to_be_visible()
+    delete_button.click()
+    confirmation.get_by_role("button", name="Delete draft", exact=True).click()
+    expect(confirmation).to_be_hidden()
+    expect(panel.get_by_role("button", name="Manual shipping draft", exact=True)).to_have_count(0)
+    assert {item["id"] for item in tool(source, {})["result"]["drafts"]} == {follow_up["id"]}
     panel.get_by_role("button", name="Check order formatting", exact=True).click()
     expect(panel.get_by_role("heading", name="Check order formatting")).to_be_visible()
     panel.get_by_role("button", name="Queue", exact=True).click()
@@ -867,7 +891,7 @@ asyncio.run(main())
     expect(board.get_by_role("heading", name="Orbit sample", exact=True)).to_be_visible()
     expect(board.get_by_role("link", name=plan["title"], exact=True)).to_be_visible()
     screenshot(page, output / "orbit-factory-board.png")
-    print("Orbit selector, two isolated drafts, manual draft creation, mobile draft selection, Control, and automatic queue passed.")
+    print("Orbit selector, isolated drafts, draft deletion, mobile cancel, Control, and automatic queue passed.")
 
 
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,

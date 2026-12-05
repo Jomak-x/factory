@@ -1,5 +1,7 @@
 import json
+from io import BytesIO
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
@@ -7,7 +9,7 @@ from unittest.mock import patch
 
 from factory.capacity import Capacity, CapacityWait
 from factory.live import FactoryLive
-from factory.remote_verifier import RemoteVerifier, verify_request
+from factory.remote_verifier import RemoteVerifier, capture, verify_request
 
 
 class RemoteVerifierTests(TestCase):
@@ -53,7 +55,10 @@ class RemoteVerifierTests(TestCase):
                     self.assertEqual((Path(mount) / "orders.py").read_text(), "TOTAL = 42\n")
                     return 0, "tests passed"
                 self.assertIn("-oStrictHostKeyChecking=yes", command)
-                return json.dumps(verify_request(stdin, "fixture-podman", image, state))
+                self.assertEqual(list(source.iterdir()), [snapshot])
+                wire = capture([sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+                               seconds, interrupted, stdin)
+                return json.dumps(verify_request(BytesIO(wire), "fixture-podman", image, state))
 
             with patch("factory.remote_verifier.capture", side_effect=exchange), patch(
                 "factory.remote_verifier.subprocess.run", return_value=SimpleNamespace(returncode=0)

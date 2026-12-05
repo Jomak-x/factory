@@ -7,12 +7,11 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import selectors
-import shutil
 import signal
 import subprocess
 import sys
 import tarfile
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
 
 from .capacity import CapacityWait, available_memory
@@ -20,6 +19,7 @@ from .gitops import Interrupted
 
 
 ARCHIVE_LIMIT = 192 * 1024 * 1024
+HEADER_LIMIT = 24_576
 FILE_LIMIT = 20_001
 OUTPUT_LIMIT = 131_072
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -58,22 +58,26 @@ class RemoteVerifier:
     def check(self, snapshot, commit, check, timeout, pids_limit, interrupted):
         if check["name"] not in self.check_names:
             raise ValueError("Check is not approved for the remote verifier")
-        archive_path = snapshot.parent / "overflow.tar"
-        with tarfile.open(archive_path, "w") as archive:
-            archive.add(snapshot, arcname=".")
-        if archive_path.stat().st_size > ARCHIVE_LIMIT:
-            raise CapacityWait("The approved snapshot exceeds the overflow worker's size limit")
-        with archive_path.open("rb") as archive:
-            fingerprint = hashlib.file_digest(archive, "sha256").hexdigest()
-            archive.seek(0)
+        with TemporaryFile(dir=snapshot.parent, buffering=0) as payload:
+            # Leave space for the header so we can pass one file directly to SSH.
+            payload.seek(HEADER_LIMIT)
+            with tarfile.open(fileobj=payload, mode="w|") as archive:
+                archive.add(snapshot, arcname=".")
+            size = payload.tell() - HEADER_LIMIT
+            if size > ARCHIVE_LIMIT:
+                raise CapacityWait("The approved snapshot exceeds the overflow worker's size limit")
+            payload.seek(HEADER_LIMIT)
+            fingerprint = hashlib.file_digest(payload, "sha256").hexdigest()
             request = {"commit": commit, "fingerprint": fingerprint, "image": self.image, "command": check["command"],
-                       "size": archive_path.stat().st_size, "memory": self.memory, "timeout": timeout,
-                       "pids_limit": pids_limit}
-            with (snapshot.parent / "overflow.request").open("w+b") as payload:
-                payload.write(json.dumps(request).encode() + b"\n")
-                shutil.copyfileobj(archive, payload)
-                payload.seek(0)
-                raw = capture(self.ssh, timeout + 35, interrupted, payload)
+                       "size": size, "memory": self.memory, "timeout": timeout, "pids_limit": pids_limit}
+            header = json.dumps(request).encode() + b"\n"
+            if len(header) > HEADER_LIMIT:
+                raise CapacityWait("The approved check exceeds the overflow worker's request header limit")
+            start = HEADER_LIMIT - len(header)
+            payload.seek(start)
+            payload.write(header)
+            payload.seek(start)
+            raw = capture(self.ssh, timeout + 35, interrupted, payload)
         try:
             answer = json.loads(raw)
         except (TypeError, ValueError) as exc:
@@ -143,8 +147,8 @@ def unpack(source, dest):
 
 
 def verify_request(stream, runtime, pinned_image, state):
-    line = stream.readline(24_577)
-    if not line.endswith(b"\n") or len(line) > 24_576:
+    line = stream.readline(HEADER_LIMIT + 1)
+    if not line.endswith(b"\n") or len(line) > HEADER_LIMIT:
         raise ValueError("Invalid verification request header")
     request = json.loads(line)
     command = request["command"]

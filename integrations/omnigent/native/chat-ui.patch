@@ -1513,7 +1513,7 @@ new file mode 100644
 index 0000000..0f39639
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,650 @@
+@@ -0,0 +1,651 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1590,6 +1590,7 @@ index 0000000..0f39639
 +
 +export function factoryRunLabel(run: FactoryRun, issue: DraftIssue) {
 +  if (run.state === "needs_you" && run.budget_stage) return "Waiting for more time";
++  if (run.capacity_wait && isActiveRun(run) && run.state !== "stopping") return "Out of capacity · queued";
 +  if (run.repository_wait) {
 +    const paths = run.repository_blocked_paths?.filter((path) => path !== ".");
 +    return paths?.length ? "Waiting for " + paths.join(", ") : "Waiting for editing access";
@@ -5139,7 +5140,7 @@ new file mode 100644
 index 0000000..5c4bbf2
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,353 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5249,6 +5250,7 @@ index 0000000..5c4bbf2
 +  candidate_sha?: string | null;
 +  error?: string | null;
 +  budget_stage?: string | null;
++  capacity_wait?: boolean | number;
 +  worker_fence?: string | null;
 +  write_paths?: string[];
 +  repository_wait?: boolean;

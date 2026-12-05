@@ -29,6 +29,9 @@ def get_manifest() -> ExtensionManifest:
             PageContribution(
                 id="jomak.factory-board.policies", title="Policies", route="policies", view="policies"
             ),
+            PageContribution(
+                id="jomak.factory-board.cockpit", title="Cockpit", route="cockpit", view="cockpit"
+            ),
         ),
         primary_navigation=(
             PrimaryNavigationContribution(
@@ -36,6 +39,12 @@ def get_manifest() -> ExtensionManifest:
                 label="Factory board",
                 page="jomak.factory-board.home",
                 icon="puzzle",
+            ),
+            PrimaryNavigationContribution(
+                id="jomak.factory-board.cockpit-nav",
+                label="Cockpit",
+                page="jomak.factory-board.cockpit",
+                icon="dashboard",
             ),
         ),
     )

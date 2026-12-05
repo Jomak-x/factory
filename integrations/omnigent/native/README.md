@@ -2,6 +2,12 @@
 
 Start from an owned Omnigent chat. Select **Plan work** above the composer. Save the plan next to the chat, inspect its exact revision and repository receipt, and select **Send off**. The **Factory board** sidebar is available to inspect projects and replay.
 
+## Review the workspace in Cockpit
+
+Open **Cockpit** in the sidebar to see open tickets, Factory runs, and active chats grouped by project. **Needs you** shows work waiting for review or a decision. Follow a row to its source, or open **Factory board** for the queue, Claims, Policies, and run evidence.
+
+Choose **Start workspace chat**, keep the session in Orbit without a project, and select an agent and workspace to send your first message. Cockpit reopens that private chat when you return. Messages sent from Cockpit include a short, linked snapshot across your projects. The project filter changes the visible work list. For a prompt that stays within a single project, open that project's Orbit chat.
+
 ## Work in Orbit
 
 In the new-session composer, including the one inside a project, choose **Orbit** from the **Chat** menu. Ask your agent to write or revise the plan as you discuss the work. The agent has a session-scoped plan tool in Orbit and each save creates a new draft revision. Open **Review plan**, inspect the tasks and repository, and select **Send off** to approve that revision. **Chat** starts an ordinary session.

@@ -20,6 +20,7 @@ import httpx
 from playwright.sync_api import expect, sync_playwright
 
 from smoke_mobile_errors import check_source_errors
+from smoke_workspace_cockpit import check_workspace_cockpit
 from smoke_pr_observations import check_pr_observations
 from smoke_real_omnigent import free_port, readiness, service
 
@@ -104,6 +105,18 @@ def factory_fixture(owner, password):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
+
+        def do_GET(self):
+            if (self.path != "/api/state" or self.headers.get("Authorization") != authorization
+                    or self.headers.get("X-Factory-Actor") != owner):
+                self.send_error(403)
+                return
+            data = json.dumps({"projects": [row for rows in projects.values() for row in rows]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
         def do_POST(self):
             match = re.fullmatch(r"/api/factory-chat/([0-9a-f]{32})", self.path)
@@ -354,7 +367,7 @@ def installed_assets(python):
     return Path(subprocess.check_output([str(python), "-I", "-c", inspect], text=True).strip())
 
 
-def smoke(checkout, output, *, installed_host=False, factory_release=None):
+def smoke(checkout, output, *, installed_host=False, factory_release=None, cockpit_only=False):
     if factory_release is None:
         omnigent_revision = subprocess.check_output(
             ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True,
@@ -420,8 +433,10 @@ def smoke(checkout, output, *, installed_host=False, factory_release=None):
         if installed_host:
             env.pop("PYTHONPATH", None)
         else:
-            env["PYTHONPATH"] = str(ROOT / "integrations/omnigent/native/src")
-        command = [*python_args, "-m", "omnigent.cli", "server", "--host", "127.0.0.1",
+            env["PYTHONPATH"] = os.pathsep.join((str(checkout), str(ROOT / "integrations/omnigent/native/src")))
+        fixture_only = "from omnigent.onboarding import ambient; ambient._ollama_reachable = lambda: False; "
+        server_code = fixture_only + "import runpy; runpy.run_module('omnigent.cli', run_name='__main__')"
+        command = [*python_args, "-c", server_code, "server", "--host", "127.0.0.1",
                    "--port", origin.rsplit(":", 1)[1], "--database-uri", f"sqlite:///{data / 'chat.db'}",
                    "--artifact-location", str(data / "artifacts"), "--no-open"]
         with contextlib.ExitStack() as stack:
@@ -432,10 +447,28 @@ def smoke(checkout, output, *, installed_host=False, factory_release=None):
             client = stack.enter_context(httpx.Client(base_url=origin, trust_env=False, timeout=20))
             login = client.post("/auth/login", json={"username": owner, "password": password})
             assert login.is_success, f"Login returned {login.status_code}"
+            if cockpit_only:
+                agent_id = client.get("/v1/agents").json()["data"][0]["id"]
+
+                def create_cockpit_chat(title, **fields):
+                    created = client.post("/v1/sessions", headers={"Origin": origin}, json={
+                        "agent_id": agent_id, "title": title, **fields,
+                    })
+                    assert created.is_success, created.status_code
+                    return created.json()["id"]
+
+                with sync_playwright() as playwright:
+                    with playwright.chromium.launch(executable_path=os.environ.get("FACTORY_CHROMIUM"),
+                                                    args=["--no-sandbox"]) as browser:
+                        context = browser.new_context(viewport={"width": 1500, "height": 1000}, base_url=origin)
+                        login = context.request.post("/auth/login", data={"username": owner, "password": password})
+                        assert login.ok, login.status
+                        check_workspace_cockpit(browser, context, origin, create_cockpit_chat, projects, output)
+                return
             token = login.json()["token"]
             host_env = {**env, "OMNIGENT_DATA_DIR": str(data / "host"), "OMNIGENT_CONFIG_HOME": str(data / "host-config"),
                         "FACTORY_SMOKE_ACTOR": owner, "FACTORY_SMOKE_TOKEN": token, "FACTORY_SMOKE_URL": origin}
-            host_code = (
+            host_code = (fixture_only +
                 "from omnigent.cli_auth import store_token\n"
                 "from omnigent.host.connect import run_host_process\n"
                 "import os, time\n"
@@ -450,10 +483,10 @@ def smoke(checkout, output, *, installed_host=False, factory_release=None):
             agents = client.get("/v1/agents").json()["data"]
             agent_id = next((agent["id"] for agent in agents if agent["name"] == "polly"), agents[0]["id"])
 
-            def create_chat(title):
+            def create_chat(title, **fields):
                 created = client.post("/v1/sessions", headers={"Origin": origin}, json={
                     "agent_id": agent_id, "title": title, "host_type": "external",
-                    "host_id": host_id, "workspace": str(work),
+                    "host_id": host_id, "workspace": str(work), **fields,
                 })
                 assert created.is_success, f"Review session create returned {created.status_code}"
                 return created.json()["id"]
@@ -613,6 +646,7 @@ def smoke(checkout, output, *, installed_host=False, factory_release=None):
                     work_source = create_chat("Choose a draft from the source work list")
                     projects[work_source] = [source_receipt(session_id)]
                     check_work_list_route(page, work_source, projects, session_id, output)
+                    check_workspace_cockpit(browser, context, origin, create_chat, projects, output)
                 finally:
                     browser.close()
             (output / "same-chat-native-pr-review.json").write_text(json.dumps({
@@ -641,7 +675,8 @@ if __name__ == "__main__":
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--installed-host", action="store_true", help="run against the installed host and browser assets")
     parser.add_argument("--factory-release", help="expected Factory SHA for an installed release with its manifest")
+    parser.add_argument("--cockpit-only", action="store_true", help="run the workspace Cockpit browser check")
     parser.add_argument("--output", type=Path, default=Path("/tmp/factory-native-pr-smoke"))
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(), installed_host=args.installed_host,
-          factory_release=args.factory_release)
+          factory_release=args.factory_release, cockpit_only=args.cockpit_only)

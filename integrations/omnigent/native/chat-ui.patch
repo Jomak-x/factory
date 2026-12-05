@@ -16606,7 +16606,7 @@ index 0000000..8dddd4d
 +  );
 +}
 diff --git a/omnigent/server/auth.py b/omnigent/server/auth.py
-index 1c76286..c2b8e57 100644
+index 1c76286..d6a92cc 100644
 --- a/omnigent/server/auth.py
 +++ b/omnigent/server/auth.py
 @@ -656,4 +656,5 @@ class UnifiedAuthProvider(AuthProvider):
@@ -16615,37 +16615,54 @@ index 1c76286..c2b8e57 100644
 +            managed_runner=True,
          )
  
-@@ -696,7 +697,11 @@ class UnifiedAuthProvider(AuthProvider):
+@@ -696,7 +697,22 @@ class UnifiedAuthProvider(AuthProvider):
              return None
  
 +        path = request.scope.get("path", "")
 +        factory_controls = path == "/v1/extensions/factory-board" or path.startswith((
 +            "/v1/extensions/factory-board/", "/v1/extensions/factory-chat/",
 +        ))
++        # Account admins can grant or replace credentials, including the Factory owner's.
++        account_admin_change = self._source == "accounts" and (
++            path == "/auth/invite" or (
++                path.startswith("/auth/users/")
++                and (path.endswith("/reset") or request.scope.get("method") == "DELETE")
++            )
++        )
++        requires_login = factory_controls or account_admin_change
          cache_key = hmac_digest(token, cookie_config.cookie_secret)
          cached = self._cookie_cache.get(cache_key)
 -        if self._account_check is None and cached is not None and cached[1] > time.monotonic():
-+        if not factory_controls and self._account_check is None and cached is not None and cached[1] > time.monotonic():
++        if (
++            not requires_login and self._account_check is None
++            and cached is not None and cached[1] > time.monotonic()
++        ):
              return cached[0]
  
-@@ -714,4 +719,6 @@ class UnifiedAuthProvider(AuthProvider):
+@@ -714,4 +730,6 @@ class UnifiedAuthProvider(AuthProvider):
              return None
  
 +        managed_runner = payload.get("managed_runner") is True
 +
          # Machine-issued tokens carry ``grant_id`` (store-backed grant),
          # ``scope`` (restricted authority), or both. Each claim gets its own
-@@ -721,4 +728,9 @@ class UnifiedAuthProvider(AuthProvider):
+@@ -721,4 +739,15 @@ class UnifiedAuthProvider(AuthProvider):
          grant_id = payload.get("grant_id")
          scope = payload.get("scope")
-+        if factory_controls:
-+            # Legacy runner JWTs have no provenance marker and may be sent as cookies.
-+            login_grant = isinstance(grant_id, str) and bool(grant_id) and scope is None
-+            if managed_runner or (payload.get("browser_session") is not True and not login_grant):
++        if requires_login:
++            from omnigent.server.routes.device_auth import LOGIN_GRANT_CLIENT_ID
++
++            actor = payload.get("act")
++            login_grant = (
++                isinstance(grant_id, str) and bool(grant_id) and scope is None
++                and isinstance(actor, dict) and actor.get("client_id") == LOGIN_GRANT_CLIENT_ID
++            )
++            # Runner and exchange credentials can carry the owner identity without a verified login.
++            if managed_runner or (payload.get("verified_login") is not True and not login_grant):
 +                return None
          # Only client-credentials tokens (scope without a grant) are machine
          # principals. Every user-backed credential carries the account generation.
-@@ -752,5 +764,6 @@ class UnifiedAuthProvider(AuthProvider):
+@@ -752,5 +781,6 @@ class UnifiedAuthProvider(AuthProvider):
              return user_id
  
 -        if self._account_check is None:
@@ -16654,20 +16671,20 @@ index 1c76286..c2b8e57 100644
              remaining = payload.get("exp", 0) - time.time()
              if remaining > 0:
 diff --git a/omnigent/server/oidc.py b/omnigent/server/oidc.py
-index 0753dee..7db0559 100644
+index 0753dee..11c709e 100644
 --- a/omnigent/server/oidc.py
 +++ b/omnigent/server/oidc.py
 @@ -101,4 +101,6 @@ def mint_session_token(
      account_generation: str | None = None,
      cli_login_ticket: str | None = None,
 +    managed_runner: bool = False,
-+    browser_session: bool = False,
++    verified_login: bool = False,
  ) -> str:
      """
 @@ -119,4 +121,5 @@ def mint_session_token(
      :param cli_login_ticket: Ticket authenticated by the browser callback,
          never included in runner, refresh, or CLI-issued credentials.
-+    :param browser_session: Mark an authenticated login issued by the cookie helper.
++    :param verified_login: Set only after verifying a first-party sign-in.
      :returns: An HS256-signed JWT string.
      """
 @@ -132,4 +135,8 @@ def mint_session_token(
@@ -16675,18 +16692,30 @@ index 0753dee..7db0559 100644
          payload["cli_login_ticket"] = cli_login_ticket
 +    if managed_runner:
 +        payload["managed_runner"] = True
-+    if browser_session:
-+        payload["browser_session"] = True
++    if verified_login:
++        payload["verified_login"] = True
      return jwt.encode(payload, cookie_secret, algorithm="HS256")
  
-@@ -162,4 +169,5 @@ def mint_session_cookie(
+@@ -143,4 +150,5 @@ def mint_session_cookie(
+     account_generation: str | None = None,
+     cli_login_ticket: str | None = None,
++    verified_login: bool = False,
+ ) -> str:
+     """Mint a signed session cookie JWT.
+@@ -153,4 +161,5 @@ def mint_session_cookie(
+         or ``"github"``. Stored as an informational claim.
+     :param cli_login_ticket: Ticket authenticated by the browser callback.
++    :param verified_login: Set only after verifying a first-party sign-in.
+     :returns: An HS256-signed JWT string.
+     """
+@@ -162,4 +171,5 @@ def mint_session_cookie(
          account_generation=account_generation,
          cli_login_ticket=cli_login_ticket,
-+        browser_session=True,
++        verified_login=verified_login,
      )
  
 diff --git a/tests/server/test_accounts.py b/tests/server/test_accounts.py
-index 7921b73..4486a88 100644
+index 7921b73..6611822 100644
 --- a/tests/server/test_accounts.py
 +++ b/tests/server/test_accounts.py
 @@ -30,4 +30,5 @@ from pathlib import Path
@@ -16701,12 +16730,14 @@ index 7921b73..4486a88 100644
 +    AccountAuthenticationMiddleware,
      AuthProvider,
      UnifiedAuthProvider,
-@@ -393,4 +395,46 @@ def test_mint_runner_token_rejects_empty_and_reserved_owner() -> None:
+@@ -393,4 +395,52 @@ def test_mint_runner_token_rejects_empty_and_reserved_owner() -> None:
  
  
 +@pytest.mark.parametrize("use_cookie", [False, True])
-+@pytest.mark.parametrize("legacy", [False, True])
-+def test_runner_token_cannot_access_factory_browser_routes(use_cookie: bool, legacy: bool) -> None:
++@pytest.mark.parametrize("credential", ["runner", "legacy-runner", "legacy-exchange"])
++def test_runner_token_cannot_access_factory_browser_routes(use_cookie: bool, credential: str) -> None:
++    import jwt
++
 +    from omnigent.server.oidc import mint_session_cookie, mint_session_token
 +    from omnigent.server.routes.device_auth import LOGIN_GRANT_CLIENT_ID, mint_delegated_token
 +
@@ -16720,12 +16751,16 @@ index 7921b73..4486a88 100644
 +        return provider.get_user_id(request)
 +
 +    owner = "alice@example.com"
-+    runner_token = (
-+        mint_session_token(owner, _TEST_COOKIE_SECRET, 1800, "accounts")
-+        if legacy else provider.mint_runner_token(owner, 1800)
-+    )
++    if credential == "runner":
++        runner_token = provider.mint_runner_token(owner, 1800)
++    else:
++        runner_token = mint_session_token(owner, _TEST_COOKIE_SECRET, 1800, "accounts")
++        if credential == "legacy-exchange":
++            payload = jwt.decode(runner_token, _TEST_COOKIE_SECRET, algorithms=["HS256"])
++            payload["browser_session"] = True
++            runner_token = jwt.encode(payload, _TEST_COOKIE_SECRET, algorithm="HS256")
 +    browser_token = mint_session_cookie(
-+        owner, _TEST_COOKIE_SECRET, ttl_hours=8, provider="accounts"
++        owner, _TEST_COOKIE_SECRET, ttl_hours=8, provider="accounts", verified_login=True
 +    )
 +    cli_token = mint_delegated_token(
 +        owner, _TEST_COOKIE_SECRET, 1800, "accounts", grant_id="login-grant",
@@ -16748,3 +16783,133 @@ index 7921b73..4486a88 100644
 +
  def test_mint_runner_token_returns_none_for_header_source() -> None:
      """Header/proxy auth can't be minted server-side, so it returns None.
+@@ -1387,4 +1437,62 @@ def test_magic_link_authenticates_in_fresh_client(
+ 
+ 
++@pytest.mark.parametrize("legacy", [False, True])
++def test_runner_magic_link_cannot_mint_factory_login(
++    fresh_store: SqlAlchemyAccountStore, tmp_path: Path, legacy: bool
++) -> None:
++    from urllib.parse import urlsplit
++
++    from omnigent.db.account_authority import account_authority_scope
++    from omnigent.server.admin_list import AdminList
++    from omnigent.server.oidc import mint_session_token
++    from omnigent.server.routes.accounts_auth import create_accounts_auth_router
++
++    owner = fresh_store.create_user_with_password(
++        "owner", hash_password("test-owner-password"), is_admin=True
++    )
++    cfg = _make_accounts_config()
++    provider = UnifiedAuthProvider(source="accounts", accounts_config=cfg)
++    provider.set_account_check(fresh_store.accepts_generation)
++    app = FastAPI()
++    app.add_middleware(AccountAuthenticationMiddleware, auth_provider=provider)
++    app.include_router(
++        create_accounts_auth_router(provider, fresh_store, AdminList(tmp_path / "admins")),
++        prefix="/auth",
++    )
++    board = "/v1/extensions/factory-board"
++
++    @app.get(board)
++    def identity(request: Request) -> str | None:
++        return provider.get_user_id(request)
++
++    with account_authority_scope(owner.id, owner.account_generation):
++        runner = (
++            mint_session_token(
++                owner.id, cfg.cookie_secret, 1800, "accounts",
++                account_generation=owner.account_generation,
++            )
++            if legacy else provider.mint_runner_token(owner.id, 1800)
++        )
++    assert runner is not None
++    with TestClient(app) as client, TestClient(app) as browser:
++        runner_headers = {"Authorization": f"Bearer {runner}"}
++        magic = client.post("/auth/magic", headers=runner_headers)
++        assert magic.status_code == 200
++        redeem = urlsplit(magic.json()["redeem_url"])
++        assert browser.get(f"{redeem.path}?{redeem.query}", follow_redirects=False).status_code == 302
++        assert browser.get("/auth/me").json()["id"] == owner.id
++        assert browser.get(board).json() is None
++        assert client.post("/auth/users/owner/reset", headers=runner_headers).status_code == 403
++        assert client.post("/auth/invite", headers=runner_headers, json={"is_admin": True}).status_code == 403
++        assert client.delete("/auth/users/owner", headers=runner_headers).status_code == 403
++        assert browser.post("/auth/invite", json={"is_admin": True}).status_code == 403
++
++        _login(browser, owner.id, "test-owner-password")
++        assert browser.get(board).json() == owner.id
++        assert browser.post("/auth/invite", json={"is_admin": True}).status_code == 200
++        assert browser.post("/auth/users/owner/reset").status_code == 200
++        assert browser.get(board).json() == owner.id
++
++
+ def test_magic_link_is_single_use(accounts_app: TestClient) -> None:
+     """A second redeem of the same token redirects to ``/login?magic=expired``."""
+diff --git a/omnigent/server/routes/accounts_auth.py b/omnigent/server/routes/accounts_auth.py
+index b8c2fe3..fd5c2be 100644
+--- a/omnigent/server/routes/accounts_auth.py
++++ b/omnigent/server/routes/accounts_auth.py
+@@ -273,5 +273,5 @@ def create_accounts_auth_router(
+ 
+     def _reissue_session_cookie(response: Response, user_id: str, generation: str) -> None:
+-        """Keep the caller signed in after rotating their own account generation."""
++        """Reissue after a verified login resets or proves the old password."""
+         bind_account_authority(user_id, generation)
+         session_jwt = mint_session_cookie(
+@@ -281,4 +281,5 @@ def create_accounts_auth_router(
+             provider="accounts",
+             account_generation=generation,
++            verified_login=True,
+         )
+         _set_session_cookie(
+@@ -352,4 +353,5 @@ def create_accounts_auth_router(
+             provider="accounts",
+             account_generation=generation,
++            verified_login=True,
+         )
+ 
+@@ -521,4 +523,5 @@ def create_accounts_auth_router(
+             provider="accounts",
+             account_generation=user.account_generation,
++            verified_login=True,
+         )
+         resp = JSONResponse(
+@@ -624,4 +627,5 @@ def create_accounts_auth_router(
+             provider="accounts",
+             account_generation=user.account_generation,
++            verified_login=True,
+         )
+         resp = JSONResponse(
+diff --git a/tests/server/test_oidc_callback.py b/tests/server/test_oidc_callback.py
+index 2630934..657d933 100644
+--- a/tests/server/test_oidc_callback.py
++++ b/tests/server/test_oidc_callback.py
+@@ -300,4 +300,5 @@ def test_callback_verified_email_mints_session(
+     # decoded claim flowed all the way into the minted session.
+     assert decoded["sub"] == "alice@example.com"
++    assert decoded["verified_login"] is True
+ 
+ 
+diff --git a/omnigent/server/routes/auth.py b/omnigent/server/routes/auth.py
+index 7d5fcec..b2dd4b9 100644
+--- a/omnigent/server/routes/auth.py
++++ b/omnigent/server/routes/auth.py
+@@ -617,4 +617,5 @@ def create_auth_router(
+             provider=config.provider_type,
+             cli_login_ticket=authenticated_ticket,
++            verified_login=True,
+         )
+ 
+@@ -930,4 +931,5 @@ def create_auth_router(
+             ttl_hours=config.session_ttl_hours,
+             provider=config.provider_type,
++            verified_login=True,
+         )
+         ticket.user_id = user_id
+@@ -1116,4 +1118,5 @@ def create_auth_router(
+                 ttl_hours=config.session_ttl_hours,
+                 provider=config.provider_type,
++                verified_login=True,
+             ),
+             "user_id": pending.user_id,

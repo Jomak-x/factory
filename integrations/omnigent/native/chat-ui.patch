@@ -4108,10 +4108,10 @@ index 0000000..28f4724
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..2b4aab1
+index 0000000..cca3915
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,860 @@
+@@ -0,0 +1,904 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -4139,6 +4139,7 @@ index 0000000..2b4aab1
 +} from "./FactoryCollaborationPanel";
 +import { FactoryStandaloneControls, type RenewalDraft } from "./FactoryStandaloneControls";
 +import { PlanSummary } from "./FactoryPlanEditor";
++import { FactoryClaims, factoryClaimsPath, type ClaimProject, type PathClaim } from "./FactoryClaims";
 +import { FactoryRunStatus, factoryRunLabel, isActiveRun, useFactoryDraftIssue } from "./FactoryChatRuns";
 +import {
 +  draftMatchesRun,
@@ -4170,6 +4171,7 @@ index 0000000..2b4aab1
 +  backend: "demo" | "live";
 +  projects: Project[];
 +  repository_writers?: { run_id: string | null; kind: "builder" | "takeover" | "board_claim"; paths: string[] }[];
++  repository_releases?: { id: number; run_id: string; created_at: string; kept_paths: string[] }[];
 +  source_chats?: string[];
 +  source_chat_info?: Record<string, { title: string; project_id: string | null; project_name: string | null; orbit: boolean }>;
 +  denied?: string;
@@ -4309,6 +4311,8 @@ index 0000000..2b4aab1
 +  const runId = factoryTargetId(params, "run");
 +  const explicit = projectId !== undefined || runId !== undefined;
 +  const view = params.get("view") ?? (explicit ? "projects" : "overview");
++  const viewClaims = board && view === "claims";
++  const claimsProjectId = viewClaims ? params.get("claimsProject") : null;
 +  const canFilterRuns = !board && !explicit && (view === "overview" || view === "runs");
 +  const runFilter = canFilterRuns ? filterText : "";
 +  const sessions = useQuery({
@@ -4382,10 +4386,16 @@ index 0000000..2b4aab1
 +  const projects = snapshot.data?.projects ?? [];
 +  const omnigentProjects = useProjects();
 +  const chatInfo = snapshot.isError ? undefined : snapshot.data?.source_chat_info;
++  function claimProject(project: Project): ClaimProject {
++    const source = project.source_session ? chatInfo?.[project.source_session] : undefined;
++    const projectId = source?.project_id;
++    const name = omnigentProjects.data?.find(({ id }) => id === projectId)?.name ?? source?.project_name;
++    return projectId && name
++      ? { id: projectId, title: name }
++      : { id: "ungrouped", title: "Ungrouped" };
++  }
 +  function projectName(project: Project) {
-+    const source = project.source_session && chatInfo?.[project.source_session];
-+    return source && ((source.project_id && omnigentProjects.data?.find(({ id }) => id === source.project_id)?.name)
-+      || source.project_name) || "Ungrouped";
++    return claimProject(project).title;
 +  }
 +  const groups = new Map<string, Project[]>();
 +  for (const project of projects) {
@@ -4500,6 +4510,47 @@ index 0000000..2b4aab1
 +    project.tasks.flatMap((task) => (task.run ? [{ project, task, run: task.run }] : [])),
 +  );
 +  const writers = snapshot.isError ? [] : snapshot.data?.repository_writers ?? [];
++  const claims: PathClaim[] = [];
++  const workspaceClaimProject = { id: "workspace", title: "Workspace" };
++  const byRun = new Map(runs.map((entry) => [entry.run.id, entry]));
++  if (viewClaims) {
++    for (const writer of writers) {
++      const entry = writer.run_id ? byRun.get(writer.run_id) : undefined;
++      claims.push({
++        id: writer.run_id ?? "board-claim",
++        project: entry ? claimProject(entry.project) : workspaceClaimProject,
++        title: entry?.run.title ?? "Board builder",
++        href: entry ? projectPath(entry.project, entry.run) : undefined,
++        paths: writer.paths,
++        status: entry?.run.worker_fence ? "Cleanup pending" : writer.kind === "takeover" ? "Handed back" : "Editing",
++        narrowed: entry?.run.repository_narrowed,
++      });
++    }
++    for (const { project, run } of runs) {
++      if (run.repository_wait) claims.push({
++        id: run.id, project: claimProject(project), title: run.title,
++        href: projectPath(project, run), paths: run.repository_blocked_paths ?? ["."], status: "Waiting",
++      });
++    }
++  }
++  const claimReleases = viewClaims ? (snapshot.data?.repository_releases ?? []).flatMap((event) => {
++    const entry = byRun.get(event.run_id);
++    return entry ? [{
++      id: event.id, project: claimProject(entry.project), title: entry.run.title,
++      href: projectPath(entry.project, entry.run), at: event.created_at, kept: event.kept_paths,
++    }] : [];
++  }) : [];
++  const selectedClaimsProject = claimsProjectId ? (
++    omnigentProjects.data?.find(({ id }) => id === claimsProjectId) ??
++    claims.find(({ project }) => project.id === claimsProjectId)?.project ??
++    claimReleases.find(({ project }) => project.id === claimsProjectId)?.project
++  ) : undefined;
++  const claimScope = claimsProjectId ? {
++    id: claimsProjectId,
++    title: selectedClaimsProject && "name" in selectedClaimsProject
++      ? selectedClaimsProject.name
++      : selectedClaimsProject?.title ?? (claimsProjectId === "ungrouped" ? "Ungrouped" : "Selected project"),
++  } : undefined;
 +  function sourceTitle(source: string | undefined) {
 +    return source ? chatInfo?.[source]?.title?.trim() || recent.find((s) => s.id === source)?.title?.trim() : undefined;
 +  }
@@ -4616,7 +4667,7 @@ index 0000000..2b4aab1
 +      data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
 +      className="h-full min-h-0 w-full min-w-0 overflow-y-auto bg-background pt-16 text-foreground md:pt-14"
 +    >
-+      <div className="mx-auto max-w-4xl space-y-5 px-4 pb-12 [overflow-wrap:anywhere] md:px-8">
++      <div className={`mx-auto space-y-5 px-4 pb-12 [overflow-wrap:anywhere] md:px-8 ${viewClaims ? "max-w-6xl" : "max-w-4xl"}`}>
 +        <header className="flex flex-wrap items-center justify-between gap-3">
 +          <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
 +          {!board && (
@@ -4630,39 +4681,17 @@ index 0000000..2b4aab1
 +          )}
 +        </header>
 +        {suspension && retryStatus}
-+        {writers.length > 0 && (
-+          <section aria-label="Editing access" className="space-y-1 text-sm">
-+            <h2 className="font-medium">Editing access</h2>
-+            <ul className="space-y-1">
-+              {writers.map((writer) => {
-+                const entry = runs.find(({ run }) => run.id === writer.run_id);
-+                return (
-+                  <li key={writer.run_id ?? "board"} className="break-words text-muted-foreground">
-+                    {entry ? (
-+                      <Link className="underline" to={projectPath(entry.project, entry.run)}>
-+                        {entry.project.title}
-+                        {entry.project.title !== entry.run.title && " · " + entry.run.title}
-+                      </Link>
-+                    ) : "Board builder"}
-+                    {" · "}{writer.kind === "takeover" ? "Handed back" : "Editing"}
-+                    {" · "}{writer.paths.includes(".") ? "Whole repository" : writer.paths.join(", ")}
-+                    {entry?.run.repository_narrowed && " · Narrowed claim"}
-+                  </li>
-+                );
-+              })}
-+            </ul>
-+          </section>
-+        )}
 +        {board && !suspension && (
 +          <nav aria-label="Factory views" className="flex flex-wrap gap-1">
-+            {["overview", "projects", "runs", "queue", "replay", "health"].map((name) => (
++            {["overview", "projects", "claims", "runs", "queue", "replay", "health"].map((name) => (
 +              <Button
 +                key={name}
 +                size="sm"
 +                className="min-h-10 capitalize"
 +                variant={view === name ? "secondary" : "ghost"}
++                aria-current={view === name ? "page" : undefined}
 +                onClick={() => {
-+                  const next = new URLSearchParams(params);
++                  const next = name === "claims" || viewClaims ? new URLSearchParams() : new URLSearchParams(params);
 +                  next.set("view", name);
 +                  setParams(next);
 +                }}
@@ -4671,6 +4700,14 @@ index 0000000..2b4aab1
 +              </Button>
 +            ))}
 +          </nav>
++        )}
++        {viewClaims && !snapshot.isPending && (
++          <FactoryClaims
++            claims={claims}
++            releases={claimReleases}
++            project={claimScope}
++            onProjectChange={(id) => setParams(id ? { view: "claims", claimsProject: id } : { view: "claims" })}
++          />
 +        )}
 +        {snapshot.isPending && <p role="status">Loading Factory…</p>}
 +        {error && !suspension && <p role="alert">{error.message}</p>}
@@ -4722,7 +4759,14 @@ index 0000000..2b4aab1
 +          <section className="space-y-2 rounded-lg border p-4">
 +            <PlanSummary project={selected} />
 +            <p className="text-sm text-muted-foreground">{projectName(selected)} · {selected.status}</p>
-+            {sourceLink(selected, run ?? undefined)}
++            <div className="flex flex-wrap items-center gap-4">
++              {sourceLink(selected, run ?? undefined)}
++              {board && (
++                <Link to={factoryClaimsPath(claimProject(selected).id)} className="inline-flex min-h-9 items-center text-sm underline">
++                  Project claims
++                </Link>
++              )}
++            </div>
 +            {board && !selected.source_session && (
 +              <FactoryStandaloneControls key={`${selected.id}:${selected.revision}:${selected.status}`}
 +                project={selected} demo={snapshot.data?.backend === "demo"}
@@ -9971,3 +10015,240 @@ index 0000000..67a10e9
 +    </article>
 +  );
 +}
+diff --git a/web/src/components/factory/FactoryClaims.tsx b/web/src/components/factory/FactoryClaims.tsx
+new file mode 100644
+index 0000000..1df5169
+--- /dev/null
++++ b/web/src/components/factory/FactoryClaims.tsx
+@@ -0,0 +1,179 @@
++import { ArrowUpRightIcon, FolderIcon } from "lucide-react";
++import {
++  Select,
++  SelectContent,
++  SelectItem,
++  SelectTrigger,
++  SelectValue,
++} from "@/components/ui/select";
++import { Link } from "@/lib/routing";
++
++export type ClaimProject = { id: string; title: string };
++
++export type PathClaim = {
++  id: string;
++  project: ClaimProject;
++  title: string;
++  href?: string;
++  paths: string[];
++  status: "Editing" | "Handed back" | "Waiting" | "Cleanup pending";
++  narrowed?: boolean;
++};
++
++export type ClaimRelease = {
++  id: number;
++  project: ClaimProject;
++  title: string;
++  href: string;
++  at: string;
++  kept: string[];
++};
++
++export function factoryClaimsPath(project?: string) {
++  const params = new URLSearchParams({ view: "claims" });
++  if (project) params.set("claimsProject", project);
++  return "/extensions/jomak.factory-board/home?" + params;
++}
++
++const rowGrid = "grid gap-x-4 gap-y-2 px-4 @min-[36rem]:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)_8rem]";
++const statusTone: Record<PathClaim["status"], string> = {
++  Editing: "bg-emerald-600 dark:bg-emerald-400",
++  "Handed back": "bg-amber-600 dark:bg-amber-400",
++  Waiting: "border border-current text-muted-foreground",
++  "Cleanup pending": "bg-amber-600 dark:bg-amber-400",
++};
++
++function ClaimPaths({ paths }: { paths: string[] }) {
++  return (
++    <ul aria-label="Paths" className="flex min-w-0 flex-wrap gap-x-2 gap-y-1">
++      {paths.map((path) => (
++        <li key={path} className="min-w-0">
++          <code className="block max-w-full rounded bg-muted/65 px-1.5 py-0.5 text-xs leading-4 [overflow-wrap:anywhere]">
++            {path === "." ? "Whole repository" : path}
++          </code>
++        </li>
++      ))}
++    </ul>
++  );
++}
++
++export function FactoryClaims({ claims, releases, project, onProjectChange }: {
++  claims: PathClaim[];
++  releases: ClaimRelease[];
++  project?: ClaimProject;
++  onProjectChange: (id?: string) => void;
++}) {
++  const groups = new Map<string, { project: ClaimProject; claims: PathClaim[] }>();
++  for (const claim of claims) {
++    const group = groups.get(claim.project.id);
++    if (group) group.claims.push(claim);
++    else groups.set(claim.project.id, { project: claim.project, claims: [claim] });
++  }
++  const options = new Map([...groups].map(([id, group]) => [id, group.project]));
++  for (const release of releases) options.set(release.project.id, release.project);
++  if (project) options.set(project.id, project);
++
++  const visible = [...groups.values()]
++    .filter((group) => !project || group.project.id === project.id)
++    .sort((a, b) => a.project.title.localeCompare(b.project.title));
++  const activity = releases.filter((release) => !project || release.project.id === project.id);
++  const waiting = visible.flatMap((group) => group.claims).filter((claim) => claim.status === "Waiting").length;
++  const held = visible.reduce((count, group) => count + group.claims.length, 0) - waiting;
++
++  return (
++    <section aria-label="Edit claims" className="@container space-y-6">
++      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
++        <div className="space-y-1">
++          <h2 className="text-2xl font-medium">Edit claims</h2>
++          <p className="text-sm leading-5 text-muted-foreground">See which paths runs hold and what is waiting for access</p>
++        </div>
++        <p className="inline-flex items-center gap-2 text-xs text-muted-foreground">
++          <span className="size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" aria-hidden="true" />
++          Updates every 5s
++        </p>
++      </header>
++
++      <div className="flex min-h-9 flex-wrap items-center justify-between gap-3">
++        <Select value={project?.id ?? "all"} onValueChange={(value) => onProjectChange(value === "all" ? undefined : value)}>
++          <SelectTrigger aria-label="Filter claims by project" className="h-9 w-[min(100%,14rem)]">
++            <SelectValue />
++          </SelectTrigger>
++          <SelectContent>
++            <SelectItem value="all">All projects</SelectItem>
++            {[...options.values()].sort((a, b) => a.title.localeCompare(b.title)).map((option) => (
++              <SelectItem key={option.id} value={option.id}>{option.title}</SelectItem>
++            ))}
++          </SelectContent>
++        </Select>
++        <p className="text-sm tabular-nums text-muted-foreground" role="status">
++          <span className="font-medium text-foreground">{held}</span> held
++          {" · "}
++          <span className="font-medium text-foreground">{waiting}</span> waiting
++        </p>
++      </div>
++
++      <div className="space-y-4">
++        {visible.map((group) => (
++          <section key={group.project.id} aria-label={group.project.title} className="rounded-xl border border-border bg-card/30">
++            <h3 className="flex items-center gap-2 border-b border-border bg-muted/25 px-4 py-3 text-sm font-medium">
++              <FolderIcon size={16} strokeWidth={1.5} className="shrink-0 text-muted-foreground" aria-hidden="true" />
++              {group.project.title}
++            </h3>
++            <div aria-hidden="true" className={rowGrid + " hidden border-b border-border py-2 text-xs text-muted-foreground @min-[36rem]:grid"}>
++              <span>Task</span><span>Paths</span><span>Status</span>
++            </div>
++            <ul className="divide-y divide-border">
++              {group.claims.map((claim) => (
++                <li key={claim.id} className={rowGrid + " items-start py-3 text-sm"}>
++                  {claim.href ? (
++                    <Link to={claim.href} className="group inline-flex min-w-0 items-baseline gap-1.5 rounded-sm font-medium hover:underline focus-visible:outline-2 focus-visible:outline-ring">
++                      <span className="min-w-0 [overflow-wrap:anywhere]">{claim.title}</span>
++                      <ArrowUpRightIcon size={14} strokeWidth={1.5} className="shrink-0 self-center text-muted-foreground" aria-hidden="true" />
++                    </Link>
++                  ) : <span className="font-medium">{claim.title}</span>}
++                  <ClaimPaths paths={claim.paths} />
++                  <div className="space-y-0.5">
++                    <span className="inline-flex items-center gap-2">
++                      <span className={"size-2 shrink-0 rounded-full " + statusTone[claim.status]} aria-hidden="true" />
++                      {claim.status}
++                    </span>
++                    {claim.narrowed && <p className="pl-4 text-xs text-muted-foreground">Scope narrowed</p>}
++                  </div>
++                </li>
++              ))}
++            </ul>
++          </section>
++        ))}
++        {visible.length === 0 && (
++          <p className="rounded-xl border border-border px-4 py-8 text-sm text-muted-foreground">
++            {project ? "No paths held or waiting in this project" : "No paths held or waiting"}
++          </p>
++        )}
++      </div>
++
++      {activity.length > 0 && (
++        <details className="border-t border-border pt-4">
++          <summary className="w-fit cursor-pointer rounded-sm text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring">
++            Recent releases <span className="ml-1 tabular-nums text-muted-foreground">{activity.length}</span>
++          </summary>
++          <ol className="mt-2 divide-y divide-border">
++            {activity.map((release) => (
++              <li key={release.id} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-3 text-sm">
++                <div className="min-w-0">
++                  <Link to={release.href} className="font-medium hover:underline">{release.title}</Link>
++                  <p className="text-xs text-muted-foreground">{release.project.title}</p>
++                </div>
++                <time className="text-xs tabular-nums text-muted-foreground" dateTime={release.at}>
++                  {new Date(release.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
++                </time>
++                <p className="w-full text-sm text-muted-foreground">
++                  {release.kept.length ? "Released unused paths · Kept " + release.kept.join(", ") : "Released editing access"}
++                </p>
++              </li>
++            ))}
++          </ol>
++        </details>
++      )}
++    </section>
++  );
++}
+diff --git a/web/src/projectHome/ProjectHomeHeader.tsx b/web/src/projectHome/ProjectHomeHeader.tsx
+index 6118494..094452a 100644
+--- a/web/src/projectHome/ProjectHomeHeader.tsx
++++ b/web/src/projectHome/ProjectHomeHeader.tsx
+@@ -2,6 +2,7 @@ import {
+   BellIcon,
+   BellOffIcon,
+   Columns3Icon,
++  FileLock2Icon,
+   MessageCirclePlusIcon,
+   MoreHorizontalIcon,
+   PencilIcon,
+@@ -28,7 +29,9 @@ import {
+ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+ import { useProjectConfig, useProjects } from "@/hooks/useConversations";
+ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+-import { useNavigate } from "@/lib/routing";
++import { Link, useNavigate } from "@/lib/routing";
++import { useExtensions } from "@/extensions/ExtensionProvider";
++import { factoryClaimsPath } from "@/components/factory/FactoryClaims";
+ import { useServerInfo } from "@/lib/CapabilitiesContext";
+ import { cn } from "@/lib/utils";
+ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
+@@ -118,6 +121,13 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
+ export function ProjectHomeHeaderActions({ projectName }: { projectName: string }) {
+   const isMobile = useIsMobileViewport();
+   const { projectId, pending, error, canEdit, canCreateSession } = useFactoryProject(projectName);
++  const claimsAvailable = useExtensions().some((extension) =>
++    extension.id === "jomak.factory-board" && extension.distribution === "omnigent-factory-board" &&
++    extension.version === "0.1.0" && extension.status === "enabled" && extension.pages.some((page) => page.route === "home"),
++  );
++  const projects = useProjects({ enabled: claimsAvailable });
++  const claimsProjectId = claimsAvailable ? projects.data?.find(({ name }) => name === projectName)?.id : undefined;
++
+   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
+   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
+   if (pending || error) searchLabel = "Search project";
+@@ -138,6 +148,14 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string
+   return (
+     <>
+       <ProjectBoardSearch label={searchLabel} />
++      {claimsProjectId && (
++        <Button asChild variant="ghost" size="sm">
++          <Link to={factoryClaimsPath(claimsProjectId)} aria-label="Project claims">
++            <FileLock2Icon size={16} strokeWidth={1.5} aria-hidden="true" />
++            <span className="hidden sm:inline">Claims</span>
++          </Link>
++        </Button>
++      )}
+       {createAction}
+       {isMobile && <ProjectHomeActions projectName={projectName} />}
+     </>

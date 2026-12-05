@@ -266,6 +266,8 @@ class ParallelBuildTests(TestCase):
                         if event["kind"] == "repository_narrowed"]
         self.assertEqual((scope_event["data"]["previous_paths"], scope_event["data"]["kept_paths"]),
                          (["orders.py", "web"], ["orders.py"]))
+        release, = self.controller.state()["repository_releases"]
+        self.assertEqual((release["run_id"], release["kept_paths"]), (first, ["orders.py"]))
 
         continuing = self.live.gates["totals"] = BuilderGate()
         frontend_gate = self.live.gates["names"] = BuilderGate()

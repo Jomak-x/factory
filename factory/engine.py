@@ -179,6 +179,8 @@ class Controller:
                     data TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS events_run ON events(run_id);
+                CREATE INDEX IF NOT EXISTS events_claim_releases ON events(idx)
+                    WHERE kind IN ('repository_narrowed', 'repository_released');
                 CREATE TABLE IF NOT EXISTS demo_drafts (
                     number INTEGER PRIMARY KEY, run_id TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL
                 );
@@ -655,8 +657,14 @@ class Controller:
                     task["run"] = runs.get(task["key"])
             replays = [decode(row, "baseline", "proposed", "control", "provenance") for row in db.execute(
                 "SELECT * FROM replays ORDER BY created_at DESC, rowid DESC LIMIT 12")]
+            releases = [{
+                "id": row["idx"], "run_id": row["run_id"], "created_at": row["created_at"],
+                "kept_paths": json.loads(row["data"]).get("kept_paths", []),
+            } for row in db.execute("""SELECT idx,run_id,created_at,data FROM events
+                WHERE kind IN ('repository_narrowed', 'repository_released') ORDER BY idx DESC LIMIT 12""")]
         return {"backend": "live" if self.live else "demo", "projects": projects, "replays": replays,
                 "repository_writers": [{key: writer[key] for key in ("run_id", "kind", "paths")} for writer in writers],
+                "repository_releases": releases,
                 "issue_intake_available": self.issue_intake_available(), "profiles": self.public_profiles(),
                 "planner_available": bool(self.live and hasattr(self.live, "plan")),
                 **({"required_ci": self.live.required_ci_checks} if getattr(self.live, "required_ci_checks", []) else {})}

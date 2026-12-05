@@ -62,7 +62,7 @@ def check_monitor_run_sources(context, origin, output):
             page.go_back()
             expect(monitor).to_be_visible()
 
-        # Older, unlisted chats retain the exact link without borrowing another session's title.
+        # The board snapshot still identifies chats outside the recent sessions list.
         source, target = fixtures[0]
 
         def omit_source(route):
@@ -72,9 +72,23 @@ def check_monitor_run_sources(context, origin, output):
             route.fulfill(response=response, json=payload)
 
         page.route("**/v1/sessions?limit=12&**", omit_source)
-        page.reload()
+        page.reload(wait_until="domcontentloaded")
         link = monitor.locator(f'a[href="{target}"]')
         expect(monitor.get_by_role("link", name=f"Source chat · {titles[1]} · {fixtures[1][0]}")).to_be_visible()
+        expect(link).to_have_accessible_name("Source chat · " + titles[0])
+
+        # With neither title source available, the link still identifies the correct chat.
+        def omit_source_info(route):
+            if route.request.post_data_json.get("operation") != "state":
+                route.continue_()
+                return
+            response = route.fetch()
+            payload = response.json()
+            payload.get("source_chat_info", {}).pop(source, None)
+            route.fulfill(response=response, json=payload)
+
+        page.route("**/v1/extensions/factory-board", omit_source_info)
+        page.reload(wait_until="domcontentloaded")
         expect(link).to_have_accessible_name("Source chat · " + source)
         expect(link).to_have_text("Source chat · " + source)
         page.goto("/extensions/jomak.factory-board/home")

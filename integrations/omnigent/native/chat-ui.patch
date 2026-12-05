@@ -16224,3 +16224,87 @@ index 0000000..90b1b3b
 +    </Dialog>
 +  );
 +}
+diff --git a/omnigent/server/auth.py b/omnigent/server/auth.py
+index 1c76286..00ff6c3 100644
+--- a/omnigent/server/auth.py
++++ b/omnigent/server/auth.py
+@@ -657,2 +657,3 @@ class UnifiedAuthProvider(AuthProvider):
+             account_generation=account_generation(user_id),
++            managed_runner=True,
+         )
+@@ -715,2 +716,9 @@ class UnifiedAuthProvider(AuthProvider):
+
++        managed_runner = payload.get("managed_runner") is True
++        path = request.scope.get("path", "")
++        if managed_runner and (path == "/v1/extensions/factory-board" or path.startswith((
++            "/v1/extensions/factory-board/", "/v1/extensions/factory-chat/",
++        ))):
++            return None
++
+         # Machine-issued tokens carry ``grant_id`` (store-backed grant),
+@@ -753,3 +761,4 @@ class UnifiedAuthProvider(AuthProvider):
+
+-        if self._account_check is None:
++        # A managed runner's identity depends on the route, not just the token.
++        if self._account_check is None and not managed_runner:
+             remaining = payload.get("exp", 0) - time.time()
+diff --git a/omnigent/server/oidc.py b/omnigent/server/oidc.py
+index 0753dee..ba3637a 100644
+--- a/omnigent/server/oidc.py
++++ b/omnigent/server/oidc.py
+@@ -102,2 +102,3 @@ def mint_session_token(
+     cli_login_ticket: str | None = None,
++    managed_runner: bool = False,
+ ) -> str:
+@@ -133,2 +134,4 @@ def mint_session_token(
+         payload["cli_login_ticket"] = cli_login_ticket
++    if managed_runner:
++        payload["managed_runner"] = True
+     return jwt.encode(payload, cookie_secret, algorithm="HS256")
+diff --git a/tests/server/test_accounts.py b/tests/server/test_accounts.py
+index 7921b73..83c6152 100644
+--- a/tests/server/test_accounts.py
++++ b/tests/server/test_accounts.py
+@@ -31,2 +31,3 @@ from pathlib import Path
+ import pytest
++from fastapi import FastAPI, Request
+ from fastapi.testclient import TestClient
+@@ -40,2 +41,3 @@ from omnigent.server.accounts_store import SqlAlchemyAccountStore
+ from omnigent.server.auth import (
++    AccountAuthenticationMiddleware,
+     AuthProvider,
+@@ -394,2 +396,34 @@ def test_mint_runner_token_rejects_empty_and_reserved_owner() -> None:
+
++@pytest.mark.parametrize("use_cookie", [False, True])
++def test_runner_token_cannot_access_factory_browser_routes(use_cookie: bool) -> None:
++    from omnigent.server.oidc import mint_session_cookie
++
++    cfg = _make_accounts_config()
++    provider = UnifiedAuthProvider(source="accounts", accounts_config=cfg)
++    app = FastAPI()
++    app.add_middleware(AccountAuthenticationMiddleware, auth_provider=provider)
++
++    @app.post("/{path:path}")
++    def identity(request: Request) -> str | None:
++        return provider.get_user_id(request)
++
++    owner = "alice@example.com"
++    runner_token = provider.mint_runner_token(owner, 1800)
++    browser_token = mint_session_cookie(
++        owner, _TEST_COOKIE_SECRET, ttl_hours=8, provider="accounts"
++    )
++    assert runner_token
++    with TestClient(app) as client:
++        runner_headers = {"Authorization": f"Bearer {runner_token}"}
++        if use_cookie:
++            runner_headers = {"Cookie": f"{cfg.session_cookie_name}={runner_token}"}
++        orbit_path = "/v1/extensions/factory-orbit/conv_first/draft"
++        assert client.post(orbit_path, headers=runner_headers).json() == owner
++
++        for path in ("/v1/extensions/factory-chat/conv_first", "/v1/extensions/factory-board"):
++            assert client.post(path, headers=runner_headers).json() is None
++            browser_headers = {"Cookie": f"{cfg.session_cookie_name}={browser_token}"}
++            assert client.post(path, headers=browser_headers).json() == owner
++
++
+ def test_mint_runner_token_returns_none_for_header_source() -> None:

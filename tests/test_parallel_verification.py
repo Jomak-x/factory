@@ -15,6 +15,7 @@ from factory.capacity import Capacity
 from factory.chat import ChatFactory
 from factory.engine import BUDGET_ERROR, Conflict, Controller
 from factory.gitops import WorkerFenceError, execute, git
+from factory.live import FactoryLive
 
 
 class CheckGate:
@@ -90,6 +91,42 @@ class OfflineLive:
         if receipt["number"] in self.merged:
             return {**receipt, "state": "merged", "merge_commit_sha": self.merged[receipt["number"]]}
         return receipt
+
+
+class ReviewCapacityLive(OfflineLive):
+    remote_verifier = None
+    verification_slot = FactoryLive.verification_slot
+    verifier_checks_for = FactoryLive.verifier_checks_for
+    reproduce_check = FactoryLive.reproduce_check
+    local_slot = FactoryLive.local_slot
+    verify = FactoryLive.verify
+
+    def __init__(self, repo):
+        super().__init__(repo, parallel=False)
+        self.available = 2000
+        self.capacity = Capacity({"headroom_mib": 400, "pool_mib": 1000,
+                                  "model_mib": 700, "verifier_mib": 500}, lambda: self.available)
+        self.reviews = []
+        self.delay_reproduction = False
+
+    def build(self, work, task, prompt, interrupted, **options):
+        self.built.append(task["key"])
+        (work / "orders.py").write_text("def total(items):\n    return "
+                                        + ("1" if len(self.built) == 1 else "sum(items or [])") + "\n")
+        write_fixture_evidence(work, prompt)
+        return {}
+
+    def critique(self, work, *args, **options):
+        self.reviews.append(git(work, "rev-parse", "HEAD"))
+        if len(self.built) == 1:
+            if self.delay_reproduction:
+                self.available = 700
+            return {"verdict": "challenge", "check": 1, "finding": "Two items must total five"}
+        return {"verdict": "accept", "finding": "Both cases pass"}
+
+    def run_verifier_check(self, work, check, interrupted, *, worker="local"):
+        code, output = execute(check["command"], cwd=work, interrupted=interrupted)
+        return {"name": check["name"], "command": check["command"], "code": code, "output": output}
 
 
 class ParallelVerificationTests(TestCase):
@@ -253,6 +290,45 @@ class ParallelVerificationTests(TestCase):
         self.assertEqual(self.live.built, ["totals"])
         self.assertEqual(self.row(run_id)["state"], "verify")
         self.assertFalse(self.row(run_id)["capacity_wait"])
+
+    def test_challenge_reproduction_fits_a_single_worker_pool(self):
+        self.start(parallel=False)
+        self.controller.live = self.live = ReviewCapacityLive(self.controller.repo)
+        run_id, = self.send(demo.TASKS[0])
+        before = self.advance(run_id, "review")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.row(run_id)["state"], "build")
+        self.assertEqual(self.live.reviews, [before["candidate_sha"]])
+        self.assertEqual(self.live.capacity.reserved, 0)
+
+    def test_challenge_survives_verifier_wait_and_restart(self):
+        self.start(parallel=False)
+        self.controller.live = self.live = ReviewCapacityLive(self.controller.repo)
+        self.live.delay_reproduction = True
+        run_id, = self.send(demo.TASKS[0])
+        before = self.advance(run_id, "review")
+        self.assertTrue(self.controller.step())
+        waiting = self.row(run_id)
+        self.assertTrue(waiting["capacity_wait"])
+        self.assertEqual(self.live.reviews, [before["candidate_sha"]])
+        self.assertEqual(self.live.published, [])
+
+        self.controller.telemetry.close()
+        self.controller = Controller(self.root, self.live)
+        self.controller.chat_fixture_model = True
+        self.live.available = 2000
+        with patch("factory.engine.time.time", return_value=waiting["retry_after"] + 1):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.live.reviews, [before["candidate_sha"]])
+        self.assertEqual(self.row(run_id)["state"], "build")
+        challenge, = [event["data"] for event in self.controller.run_record(run_id)["events"]
+                      if event["kind"] == "challenge"]
+        self.assertEqual(challenge["reproduction"]["code"], 1)
+        self.assertEqual(challenge["candidate_sha"], before["candidate_sha"])
+        final = self.advance(run_id, "draft")
+        self.assertNotEqual(final["candidate_sha"], before["candidate_sha"])
+        self.assertEqual(self.live.reviews, [before["candidate_sha"], final["candidate_sha"]])
+        self.assertEqual(final["pr"]["commit"], final["candidate_sha"])
 
     def test_parallel_startup_switches_old_sqlite_from_wal_without_losing_queued_work(self):
         self.start()

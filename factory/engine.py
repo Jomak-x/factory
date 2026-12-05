@@ -2227,10 +2227,7 @@ class Controller:
         elif stage == "verify":
             self.verify(run, project, task)
         elif stage == "review":
-            slot = getattr(self.live, "local_slot", None)
-            with slot("model") if slot else nullcontext():
-                self.capacity_ready(run, project)
-                self.review(run, project, task, self.account_binding(run))
+            self.review(run, project, task)
         elif stage == "publish":
             with self.publish_guard:
                 if self.interrupted(run):
@@ -2860,22 +2857,7 @@ class Controller:
                            round=run["round"], attempt=run["attempt"]):
             raise Interrupted()
 
-    def review(self, run, project, task, account=None):
-        events = self.run_record(run["id"])["events"]
-        if project["routing"]:
-            events = [e for e in events if e["data"].get("attempt") == run["attempt"]
-                      and e["data"].get("candidate_sha") == run["candidate_sha"]
-                      and e["data"].get("round") == run["round"]]
-        receipt = next(e["data"] for e in reversed(events)
-                       if e["kind"] == "verification" and e["data"]["candidate_sha"] == run["candidate_sha"])
-        checks_failed = not receipt["passed"]
-        delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
-        if delivery and delivery["missing"] and not checks_failed:
-            message = "PR evidence missing or invalid. Add these files, then verify the candidate again: " + ", ".join(delivery["missing"])
-            self.update(run, "delivery_evidence", message, fields={"state": "needs_you", "error": message},
-                        stage_project=project, base_sha=run["base_sha"], candidate_sha=run["candidate_sha"],
-                        round=run["round"], attempt=run["attempt"])
-            return
+    def review_finding(self, run, project, task, account, events, receipt, delivery):
         if self.live:
             with TemporaryDirectory(dir=self.root) as scratch:
                 work = Path(scratch) / "reviewer"
@@ -2929,6 +2911,36 @@ class Controller:
                         finding["ui_review_skill"] = self.profiles.ui_review_skill["digest"]
         else:
             finding = demo.critique(task["key"], receipt["candidate"])
+        return finding
+
+    def review(self, run, project, task, account=None):
+        events = self.run_record(run["id"])["events"]
+        if project["routing"]:
+            events = [e for e in events if e["data"].get("attempt") == run["attempt"]
+                      and e["data"].get("candidate_sha") == run["candidate_sha"]
+                      and e["data"].get("round") == run["round"]]
+        receipt = next(e["data"] for e in reversed(events)
+                       if e["kind"] == "verification" and e["data"]["candidate_sha"] == run["candidate_sha"])
+        checks_failed = not receipt["passed"]
+        delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
+        if delivery and delivery["missing"] and not checks_failed:
+            message = "PR evidence missing or invalid. Add these files, then verify the candidate again: " + ", ".join(delivery["missing"])
+            self.update(run, "delivery_evidence", message, fields={"state": "needs_you", "error": message},
+                        stage_project=project, base_sha=run["base_sha"], candidate_sha=run["candidate_sha"],
+                        round=run["round"], attempt=run["attempt"])
+            return
+        pending = next((e["data"].get("review_finding") for e in reversed(events)
+                        if e["kind"] == "check_reproduction_started"
+                        and all(e["data"].get(key) == run[key] for key in
+                                ("base_sha", "candidate_sha", "attempt", "round"))), None)
+        if pending is None:
+            slot = getattr(self.live, "local_slot", None)
+            with slot("model") if slot else nullcontext():
+                self.capacity_ready(run, project)
+                finding = self.review_finding(run, project, task, account or self.account_binding(run),
+                                              events, receipt, delivery)
+        else:
+            finding = pending
         if checks_failed and finding["verdict"] == "accept":
             missing = [f"{check['name']} ({', '.join(check['missing_output_lines'])})" for check in receipt["candidate"]
                        if check.get("missing_output_lines")]
@@ -2946,9 +2958,11 @@ class Controller:
             reproduced = False
             if type(index) is int and 0 <= index < len(receipt["candidate"]):
                 observed = receipt["candidate"][index]
-                if not self.update(run, "check_reproduction_started", f"Re-running {observed['name']}",
-                                   stage_project=project, attempt=run["attempt"], round=run["round"],
-                                   candidate_sha=run["candidate_sha"]):
+                if pending is None and not self.update(
+                    run, "check_reproduction_started", f"Re-running {observed['name']}",
+                    stage_project=project, attempt=run["attempt"], round=run["round"],
+                    base_sha=run["base_sha"], candidate_sha=run["candidate_sha"], review_finding=finding,
+                ):
                     raise Interrupted()
                 with TemporaryDirectory(dir=self.root) as scratch:
                     work = Path(scratch) / "challenge"

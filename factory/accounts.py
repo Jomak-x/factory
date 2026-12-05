@@ -632,7 +632,7 @@ class AccountRoutes:
                     "window_minutes": minutes if type(minutes) is int and 0 < minutes <= 2**53 - 1 else None})
         result["ordinary_usage_allowed"] = allowed if type(allowed) is bool else None
         balance = report.get("credit_balance")
-        if isinstance(balance, str) and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,8})?", balance):
+        if isinstance(balance, str) and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,18})?", balance):
             result["credit_balance"] = balance
         fresh = result["observed_at"] is not None and self.now() - result["observed_at"] <= 60
         credits_allowed = bool(

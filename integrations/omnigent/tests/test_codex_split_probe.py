@@ -70,7 +70,7 @@ class AppServerProbeTests(unittest.TestCase):
     def test_prepaid_credits_can_extend_the_pinned_account_but_cannot_override_spend_controls(self):
         bucket = {**QUOTA["rateLimitsByLimitId"]["codex"], "primary": {"usedPercent": 100},
                   "rateLimitReachedType": "rate_limit_reached",
-                  "credits": {"hasCredits": True, "unlimited": False, "balance": "2500.00",
+                  "credits": {"hasCredits": True, "unlimited": False, "balance": "2500.0123456789",
                               "private": "omit"}}
         limits = {**QUOTA, "ordinaryUsageAllowed": False, "rateLimitsByLimitId": {"codex": bucket}}
         client = client_with(IDENTITY, limits)
@@ -80,7 +80,7 @@ class AppServerProbeTests(unittest.TestCase):
         )
         snapshot = client.probe_account()
         self.assertEqual(snapshot["limit_status"], "reported")
-        self.assertEqual(snapshot["credit_balance"], "2500.00")
+        self.assertEqual(snapshot["credit_balance"], "2500.0123456789")
         self.assertIs(snapshot["credit_usage_allowed"], True)
         self.assertNotIn("private", json.dumps(snapshot))
         bucket["spendControlReached"] = True

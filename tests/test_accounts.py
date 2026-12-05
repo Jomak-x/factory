@@ -166,14 +166,14 @@ class AccountPolicyTests(unittest.TestCase):
         report = {
             "status": "connected", "observed_at": now, "limit_status": "reported",
             "ordinary_usage_allowed": False, "limits": [{"name": "primary", "used_percent": 100}],
-            "credit_usage_allowed": True, "credit_balance": "2500.00",
+            "credit_usage_allowed": True, "credit_balance": "2500.0123456789",
         }
         with self.assertRaises(AccountPause):
             AccountRoutes(config, broker_probe=lambda *_: report, now=lambda: now).select()
         config["routes"][0]["codex_broker"]["allow_prepaid_credits"] = True
         routes = AccountRoutes(config, broker_probe=lambda *_: report, now=lambda: now)
         snapshot = routes.select(require_recovered=True)[1]
-        self.assertEqual(snapshot["credit_balance"], "2500.00")
+        self.assertEqual(snapshot["credit_balance"], "2500.0123456789")
         self.assertIs(snapshot["ordinary_usage_allowed"], False)
         self.assertIs(snapshot["credit_usage_allowed"], True)
         report["observed_at"] -= 61

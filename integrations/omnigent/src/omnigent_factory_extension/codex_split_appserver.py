@@ -182,7 +182,7 @@ def _credit_balance(bucket):
         return None
     value = credits.get("balance")
     if (type(credits.get("hasCredits")) is not bool or not isinstance(value, str)
-            or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,8})?", value)):
+            or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,18})?", value)):
         return None
     return value
 

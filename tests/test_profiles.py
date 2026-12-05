@@ -235,7 +235,14 @@ class TrustedProfileTest(TestCase):
         }})
         self.live.build = Mock()
         self.assertTrue(self.service.step())
+        run = self.run_for(staged["id"])
+        with self.service.connect(True) as db:
+            self.service.event(db, run["id"], "research", "An old result lacked evidence",
+                               attempt=run["attempt"], base_sha=run["base_sha"],
+                               research={"approach": "build", "summary": "No reuse.", "paths": [], "sources": [],
+                                         "scope": "repository"})
         self.assertTrue(self.service.step())
+        self.live.research.assert_called_once()
         self.live.build.assert_not_called()
         run = self.run_for(staged["id"])
         self.assertEqual(run["state"], "needs_you")
@@ -246,7 +253,7 @@ class TrustedProfileTest(TestCase):
         workspace.mkdir()
         (workspace / ".git").mkdir()
         reply = {"approach": "build", "summary": "Start a new implementation.", "paths": [], "sources": []}
-        self.assertEqual(research_receipt(workspace, {"reply": reply})["scope"], "repository")
+        self.assertTrue(research_receipt(workspace, {"reply": reply})["empty_repository"])
         (workspace / "TEST.md").touch()
         reply["sources"] = ["https://example.invalid/docs"]
         with self.assertRaisesRegex(RuntimeError, "must cite"):

@@ -2487,7 +2487,11 @@ class Controller:
             row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='research'
                 AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.base_sha')=?
                 ORDER BY idx DESC LIMIT 1""", (run["id"], run["attempt"], run["base_sha"])).fetchone()
-        return json.loads(row["data"])["research"] if row else None
+        if row:
+            receipt = json.loads(row["data"])["research"]
+            if receipt.get("paths") or receipt.get("sources") or receipt.get("empty_repository") is True:
+                return receipt
+        return None
 
     def research(self, work, run, project, task, account, cancel, *, stage_project=None):
         skills, applied_skills = self.worker_instructions(project, "researcher")

@@ -41,9 +41,11 @@ def research_receipt(workspace, result):
                     links.append(raw)
             except ValueError:
                 continue
-    if not (inspected or links) and (
+    without_sources = not (inspected or links)
+    if without_sources and (
         approach != "build" or paths or sources or any(child.name != ".git" for child in root.iterdir())
     ):
         raise RuntimeError("The Send off researcher must cite an existing repository file or a source from public search")
     scope = "public" if public else "public-unavailable" if result.get("public_requested") else "repository"
-    return {"approach": approach, "summary": summary.strip()[:500], "paths": inspected, "sources": links, "scope": scope}
+    return {"approach": approach, "summary": summary.strip()[:500], "paths": inspected, "sources": links, "scope": scope,
+            **({"empty_repository": True} if without_sources else {})}

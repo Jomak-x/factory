@@ -14,7 +14,7 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
 
 from .accounts import AccountRoutes
 from .board_workflow import BoardWorkflow
@@ -103,6 +103,12 @@ class SendOffModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
     route: Key
     model: str = Field(min_length=1, max_length=124)
+
+
+class CodexCreditSetting(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: StrictBool
 
 
 class ChatPlan(Project):
@@ -256,7 +262,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
             if "accounts" in config:
                 if not live or not live.omnigent:
                     raise ValueError("Named account routes require a managed Omnigent deployment")
-                service.accounts = AccountRoutes(config["accounts"], broker_probe=broker_probe)
+                service.accounts = AccountRoutes(config["accounts"], broker_probe=broker_probe,
+                                                 credit_preference=service.codex_credits_enabled)
                 if "send_off_neon_gateway" in config["accounts"]:
                     from .neon_budget import NeonBudget
 
@@ -368,6 +375,14 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     @app.get("/api/metrics", dependencies=Auth)
     def metrics(svc: Controller = Service):
         return svc.metrics()
+
+    @app.get("/api/settings/codex-credits", dependencies=Auth)
+    def codex_credits(svc: Controller = Service):
+        return svc.codex_credit_setting()
+
+    @app.patch("/api/settings/codex-credits", dependencies=Auth)
+    def update_codex_credits(body: CodexCreditSetting, svc: Controller = Service):
+        return svc.codex_credit_setting(enabled=body.enabled)
 
     @app.post("/api/plan/suggest", dependencies=Auth)
     def suggest(body: Project, svc: Controller = Service):

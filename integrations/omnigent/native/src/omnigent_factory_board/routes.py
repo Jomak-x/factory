@@ -20,6 +20,7 @@ MAX_RESPONSE = 2 * 1024 * 1024
 CHAT_ID = re.compile(r"(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})")
 Operation = Literal[
     "state", "metrics", "suggest", "createProject", "editPlan", "projectAction", "getPolicies", "savePolicy",
+    "getCodexCreditSetting", "saveCodexCreditSetting",
     "registerPolicySkill", "getPolicySkill", "intake", "getRun", "runAction", "getDraft", "replay", "proposal",
 ]
 ID = Annotated[str, Field(pattern=r"^[0-9a-f]{12}$")]
@@ -28,6 +29,8 @@ TARGETS = {
     "metrics": ("GET", "/api/metrics"),
     "getPolicies": ("GET", "/api/policies"),
     "savePolicy": ("PATCH", "/api/policies"),
+    "getCodexCreditSetting": ("GET", "/api/settings/codex-credits"),
+    "saveCodexCreditSetting": ("PATCH", "/api/settings/codex-credits"),
     "registerPolicySkill": ("POST", "/api/policies/skills"),
     "getPolicySkill": ("POST", "/api/policies/skill-details"),
     "suggest": ("POST", "/api/plan/suggest"),

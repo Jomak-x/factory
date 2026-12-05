@@ -192,7 +192,8 @@ def reported_usage(usage):
 
 
 class AccountRoutes:
-    def __init__(self, config=None, *, probe=probe_codex, broker_probe=None, paid_permit=None, now=time.time):
+    def __init__(self, config=None, *, probe=probe_codex, broker_probe=None, paid_permit=None, now=time.time,
+                 credit_preference=lambda: True):
         self.fixture = config is None
         config = config if config is not None else {}
         if not isinstance(config, dict):
@@ -204,6 +205,7 @@ class AccountRoutes:
         self.default = config.get("default", "codex")
         self.probe = probe
         self.broker_probe = broker_probe
+        self.credit_preference = credit_preference
         self.broker_locks = {}
         self.broker_turns = set()
         self.catalog_guard = Lock()
@@ -703,7 +705,8 @@ class AccountRoutes:
         return result
 
     def cache_snapshot(self, route, *, allow_cache=False):
-        previous = self.snapshots.get(route.id)
+        key = self.snapshot_key(route)
+        previous = self.snapshots.get(key)
         if allow_cache and previous and time.monotonic() - previous[0] <= 15:
             return previous[1]
         lock = self.broker_locks.get(route.broker_identity)
@@ -716,14 +719,24 @@ class AccountRoutes:
             result = self.snapshot(route)
             if route.broker and result["status"] == "busy" and previous:
                 result = {**previous[1], "status": "busy"}
-            self.snapshots[route.id] = (time.monotonic(), result)
+            self.snapshots[key] = (time.monotonic(), result)
             return result
         finally:
             if lock is not None:
                 lock.release()
 
+    @staticmethod
+    def snapshot_key(route):
+        return route.id, bool(route.broker and route.broker.allow_prepaid_credits)
+
+    def credit_route(self, route):
+        if route.broker and route.broker.allow_prepaid_credits and not self.credit_preference():
+            return replace(route, broker=replace(route.broker, allow_prepaid_credits=False))
+        return route
+
     def broker_catalog_snapshot(self, route):
-        saved = self.snapshots.get(route.id)
+        route = self.credit_route(route)
+        saved = self.snapshots.get(self.snapshot_key(route))
         last = saved[1] if saved else self.unknown_snapshot(route)
         if route.broker_identity in self.broker_turns:
             return {**last, "status": "busy"}
@@ -773,6 +786,7 @@ class AccountRoutes:
         route = self.routes.get(route_id or self.default)
         if route is None:
             raise ValueError("Unknown model route")
+        route = self.credit_route(route)
         snapshot = self.cache_snapshot(route)
         if route.kind == "paid":
             if (

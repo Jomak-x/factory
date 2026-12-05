@@ -283,6 +283,19 @@ class FactoryCodexProviderTests(unittest.TestCase):
             self.launcher._prepare_job(other, self.launcher.control.state(other))
         self.assertFalse((other / "account").exists())
 
+    def test_job_may_decline_prepaid_credits_but_cannot_enable_them_for_an_included_only_route(self):
+        self.configure_live(allow_prepaid_credits=True)
+        job = self.create_job("live-codex", SUBSCRIPTION)
+        with patch.object(self.launcher.control, "check_account_network"):
+            self.launcher._prepare_job(job, self.launcher.control.state(job))
+        self.assertEqual(json.loads((job / "account/factory-job.json").read_text())["subscription"], SUBSCRIPTION)
+
+        self.configure_live()
+        explicit = {**SUBSCRIPTION, "allow_prepaid_credits": True}
+        other = self.create_job("live-codex", explicit, host_id="c" * 32)
+        with self.assertRaisesRegex(PermissionError, "No approved Codex subscription"):
+            self.launcher._prepare_job(other, self.launcher.control.state(other))
+
     def test_subscription_route_requires_exact_live_binding(self):
         self.configure_live()
         bindings = [None, *({**SUBSCRIPTION, field: changed} for field, changed in (

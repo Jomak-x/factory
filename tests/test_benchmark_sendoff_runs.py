@@ -12,7 +12,8 @@ class SendoffRunBenchmarkTests(TestCase):
         attempt = {"attempt": 0, "round": 1}
         repair, reviewer, rerun = workers_for([
             event("account_route", 0, role="repair", route_id="test-codex", **attempt),
-            event("session", 3, role="builder", stage="build", **attempt),
+            event("session", 3, role="builder", stage="build", **attempt,
+                  skills=[{"name": "ponytail", "digest": "a" * 64, "content": "omit this text"}]),
             event("model_usage", 7, stage="build", usage={"input_tokens": 300}, **attempt),
             event("account_route", 9, role="reviewer", route_id="test-pi", **attempt),
             event("session", 10, role="reviewer", stage="review", **attempt),
@@ -20,6 +21,7 @@ class SendoffRunBenchmarkTests(TestCase):
             event("session", 18, role="reviewer", stage="review", **attempt),
         ])
         self.assertEqual((repair["role"], repair["dispatch_ms"], repair["elapsed_ms"]), ("repair", 3000, 4000))
+        self.assertEqual(repair["instructions_supplied"], [{"name": "ponytail", "digest": "a" * 64}])
         self.assertEqual((reviewer["route_id"], reviewer["dispatch_ms"]), ("test-pi", 1000))
         self.assertIsNone(rerun["dispatch_ms"])
 

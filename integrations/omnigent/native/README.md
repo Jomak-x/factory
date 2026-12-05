@@ -28,7 +28,7 @@ The **Chat** menu appears on the new-session composer, including new sessions in
 
 ## Prepare an Omnigent instance
 
-Use a disposable Omnigent checkout pinned at `508ff283c2b45c501ea5875af1fdd4b9038afe8d`, Python 3.12, Node 22.13 or newer, and the upstream pnpm version. From the Factory root:
+Use a disposable Omnigent checkout at [the Factory release pin](../../../deploy/release/omnigent.ref), Python 3.12, Node 22.13 or newer, and the upstream pnpm version. From the Factory root:
 
 ```sh
 OMNI_CHECKOUT=/absolute/path/to/omnigent

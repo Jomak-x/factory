@@ -75,6 +75,9 @@ def workers_for(events):
             activity = data.get("activity") or {}
             active = {**details, "opened_at": at, "elapsed_ms": None,
                       "usage": reported_usage(activity), "dispatch_ms": dispatch_ms}
+            if isinstance(skills := data.get("skills"), list):
+                active["instructions_supplied"] = [fields(skill, ("name", "digest")) for skill in skills
+                                                   if isinstance(skill, dict)]
             coverage = ("commands", "patches", "tool_calls", "subagents_started", "model_requests", "usage_reports",
                         "usage_samples", "last_request_tokens", "peak_request_tokens", "context_window")
             active.update(fields(activity, coverage))

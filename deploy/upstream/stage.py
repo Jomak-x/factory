@@ -44,7 +44,7 @@ def read_stage_config(path):
     return config, token
 
 
-def load_artifact(github, run):
+def load_artifact(github, run, patch_output=None):
     run_id, attempt = run["id"], run["run_attempt"]
     require(type(run_id) is int and run_id > 0 and type(attempt) is int and attempt > 0,
             "Invalid maintenance run identity")
@@ -82,6 +82,11 @@ def load_artifact(github, run):
                     "Unexpected maintenance artifact contents")
             with archive.open(reports[0]) as report:
                 result = json.loads(report.read(MAX_REPORT + 1))
+            if patch_output is not None:
+                patches = [item for item in files if item.filename == 'updates.patch']
+                require(len(patches) == 1 and patches[0].file_size <= 8 * 1024 * 1024,
+                        'Expected one bounded verified maintenance patch')
+                patch_output.write_bytes(archive.read(patches[0]))
     require(result.get("base") == run["head_sha"], "Maintenance report does not match its scan base")
     return result
 

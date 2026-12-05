@@ -627,6 +627,22 @@
       "check": "Verify the immutable action commit and test the workflow configuration."
     },
     {
+      "id": "tailscale-action",
+      "label": "Tailscale GitHub Action",
+      "upstream": {
+        "kind": "release",
+        "name": "tailscale/github-action"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": ".github/workflows/factory-delivery.yml",
+          "pattern": "tailscale/github-action@[0-9a-f]{40} # v([\\d.]+)"
+        }
+      ],
+      "check": "Verify the signed action commit and test OIDC access to the private Factory event receiver."
+    },
+    {
       "id": "docker",
       "label": "Docker Engine / Moby",
       "upstream": {
@@ -909,6 +925,9 @@
     }
   ],
   "manifests": {
+    ".github/workflows/factory-delivery.yml": [
+      "tailscale-action"
+    ],
     ".github/workflows/factory-ci.yml": [
       "action-checkout",
       "action-setup-python",

@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
-from deploy.upstream import publish, repair, stage, upkeep
+from deploy.upstream import publish, receive_event, repair, stage, upkeep
 from factory.app import make_app
 
 
@@ -122,6 +122,7 @@ class MaintenanceTests(unittest.TestCase):
         with ZipFile(output, "w") as archive:
             archive.writestr("report.json", json.dumps({"schema": 1, "base": BASE, "deliver": True,
                                                       "entries": [self.result]}))
+            archive.writestr("updates.patch", b"verified bytes")
         bundle = output.getvalue()
         artifact = {"id": 19, "name": "factory-upstream-14-2", "expired": False, "size_in_bytes": len(bundle),
                     "digest": "sha256:" + hashlib.sha256(bundle).hexdigest(),
@@ -136,9 +137,28 @@ class MaintenanceTests(unittest.TestCase):
 
         github = Mock(repo_id=6, api=Mock(side_effect=api))
         self.assertEqual(stage.load_artifact(github, run)["entries"], [self.result])
+        verified_patch = self.root / 'updates.patch'
+        stage.load_artifact(github, run, verified_patch)
+        self.assertEqual(verified_patch.read_bytes(), b'verified bytes')
         artifact["digest"] = "sha256:" + "0" * 64
         with self.assertRaisesRegex(ValueError, "checksum"):
             stage.load_artifact(github, run)
+
+    def test_private_events_only_wake_their_allowlisted_factory_service(self):
+        repo = {'id': receive_event.REPOSITORY_ID}
+        payload = {'action': 'completed', 'repository': repo,
+                   'workflow': {'path': receive_event.WORKFLOW}, 'workflow_run': {
+                       'status': 'completed', 'conclusion': 'success', 'head_sha': BASE,
+                       'head_repository': repo, 'head_branch': receive_event.BRANCH, 'event': 'push',
+                   }}
+        self.assertEqual(receive_event.delivery_service(payload), 'factory-maintenance-inbox.service')
+        payload['workflow_run']['conclusion'] = 'failure'
+        self.assertIsNone(receive_event.delivery_service(payload))
+        payload['workflow'] = {'path': receive_event.MAINTENANCE}
+        payload['workflow_run'].update(head_branch='main', event='schedule')
+        self.assertEqual(receive_event.delivery_service(payload), 'factory-upstream-repair.service')
+        payload['workflow_run']['head_repository'] = {'id': 7}
+        self.assertIsNone(receive_event.delivery_service(payload))
 
     def test_plan_is_staging_only_and_deterministic(self):
         first = stage.plan_for(self.entry, self.result, CHAT, BASE)

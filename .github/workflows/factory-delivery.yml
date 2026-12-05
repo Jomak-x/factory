@@ -1,0 +1,74 @@
+name: Factory private delivery
+
+'on':
+  workflow_run:
+    workflows: [Factory CI, Factory upstream maintenance]
+    branches: [main, factory/upstream-maintenance]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+
+jobs:
+  notify:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      vars.FACTORY_CI_CLIENT_ID != '' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.head_repository.id == github.event.repository.id &&
+        ((github.event.workflow_run.path == '.github/workflows/factory-ci.yml' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.head_branch == 'factory/upstream-maintenance') ||
+         (github.event.workflow_run.path == '.github/workflows/factory-upstream.yml' &&
+          github.event.workflow_run.head_branch == 'main' && vars.FACTORY_PRIVATE_DELIVERY == 'true'))))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Open the restricted private network connection
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ vars.FACTORY_CI_CLIENT_ID }}
+          audience: ${{ vars.FACTORY_CI_AUDIENCE }}
+          tags: tag:factory-ci-delivery
+      - name: Deliver the signed workflow result
+        env:
+          FACTORY_EVENT_SECRET: ${{ secrets.FACTORY_EVENT_SECRET }}
+          FACTORY_EVENT_URL: ${{ vars.FACTORY_EVENT_URL }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import hmac
+          import json
+          import os
+          from pathlib import Path
+          from urllib.request import ProxyHandler, Request, build_opener
+
+          incoming = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          event = os.environ['GITHUB_EVENT_NAME']
+          secret = os.environ['FACTORY_EVENT_SECRET'].encode()
+          if len(secret) != 64:
+              raise SystemExit('Configure the dedicated Factory event signing secret.')
+          if event == 'workflow_dispatch':
+              event, payload = 'ping', {}
+          else:
+              run = incoming['workflow_run']
+              payload = {
+                  'action': incoming['action'], 'repository': {'id': incoming['repository']['id']},
+                  'workflow': {'path': incoming['workflow']['path']},
+                  'workflow_run': {
+                      **{key: run[key] for key in ('head_branch', 'head_sha', 'event', 'status', 'conclusion')},
+                      'head_repository': {'id': run['head_repository']['id']},
+                  },
+              }
+          body = json.dumps(payload).encode()
+          signature = hmac.new(secret, body, hashlib.sha256).hexdigest()
+          request = Request(os.environ['FACTORY_EVENT_URL'], data=body, headers={
+              'Content-Type': 'application/json', 'X-GitHub-Event': event,
+              'X-Hub-Signature-256': f'sha256={signature}',
+          })
+          with build_opener(ProxyHandler({})).open(request, timeout=20) as response:
+              if response.status not in {202, 204}:
+                  raise SystemExit(f'Unexpected Factory receiver response {response.status}')
+              print(f'Factory receiver acknowledged delivery ({response.status}).')
+          PY

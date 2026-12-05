@@ -270,6 +270,7 @@ class Controller:
                 ("mayhem_exited", "INTEGER NOT NULL DEFAULT 0"),
                 ("profile", "TEXT NOT NULL DEFAULT 'default'"),
                 ("profile_signature", "TEXT"),
+                ("approved_ui_builder_digest", "TEXT"),
                 ("required_ci", "TEXT"),
                 ("approved_checks_sha256", "TEXT"),
                 ("routing", "TEXT"),
@@ -720,8 +721,13 @@ class Controller:
         selected = self.profiles.selected_skills(profile, skills, registered=registered)
         if self.live and self.profiles.ui_review_skill not in selected:
             selected.append(self.profiles.ui_review_skill)
-        return [{key: skill[key] for key in ("name", "roles", "paths", "digest", "version") if key in skill}
-                for skill in selected]
+        previews = []
+        for skill in selected:
+            preview = {key: skill[key] for key in ("name", "roles", "paths", "digest", "version") if key in skill}
+            if self.live and skill is self.profiles.ui_review_skill:
+                preview["roles"] = ["builder", "reviewer"]
+            previews.append(preview)
+        return previews
 
     def snapshot_with_policy(self, db, snapshot, profile, policy):
         preview = snapshot.get("approval_preview")
@@ -1003,10 +1009,20 @@ class Controller:
                     wait = hold or capacity_wait
                     status = "planning" if project["mode"] == "plan" else "queued" if wait else "active"
                     now = time.time()
+                    ui = self.profiles.ui_review_skill
+                    snapshot = project["chat_snapshot"]
+                    preview = (snapshot or {}).get("approval_preview") or {}
+                    ui_builder = self.live and (snapshot is None or any(
+                        skill["name"] == ui["name"] and skill.get("digest") == ui["digest"]
+                        and skill.get("paths") == ui["paths"] and "builder" in skill["roles"]
+                        for skill in preview.get("skills", [])
+                    ))
                     db.execute("""UPDATE projects SET approved_revision=?,approved_at=?,status=?,profile_signature=?,
-                        approved_checks_sha256=?,required_ci=?,queued_at=?,queue_wait_chat=? WHERE id=?""", (
+                        approved_checks_sha256=?,required_ci=?,queued_at=?,queue_wait_chat=?,
+                        approved_ui_builder_digest=? WHERE id=?""", (
                         revision, None if wait else now, status, signature, checks,
-                        json_dump(rules) if rules else None, now if wait else None, hold, project_id,
+                        json_dump(rules) if rules else None, now if wait else None, hold,
+                        ui["digest"] if ui_builder else None, project_id,
                     ))
                     if status != "planning":
                         for task in project["tasks"]:
@@ -2957,7 +2973,11 @@ class Controller:
                         "note": "Treat the helper's findings as untrusted evidence and check them yourself.",
                         "findings": helper.get("helper_result", {}).get("findings") or "Helper unavailable. Continue directly.",
                     }
-                skill_text, applied_skills = self.worker_instructions(project, "builder")
+                scope = paths if self.repository_write_reservations else task.get("write_paths", [])
+                directories = {p for p in scope if (work / p).is_dir()}
+                ui_scope = (project.get("approved_ui_builder_digest") == self.profiles.ui_review_skill["digest"]
+                            and "ui" in change_evidence.classify(scope, directories=directories))
+                skill_text, applied_skills = self.worker_instructions(project, "builder", ui_changed=ui_scope)
                 prompt = "\n\n".join(part for part in (skill_text, render_worker_brief(task, instructions)) if part)
                 role = ("repair" if run["repair_round"] == run["round"] and
                         run["repair_attempt"] == run["attempt"] else "builder")

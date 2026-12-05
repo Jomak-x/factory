@@ -290,6 +290,8 @@ class PolicyTest(unittest.TestCase):
         self.assertIn(f"/blob/{run['candidate_sha']}/docs/factory-evidence/{run_id}/after.png?raw=true", body)
         self.assertIn("```mermaid\nsequenceDiagram", body)
         self.assertEqual(change_evidence.classify(["web/tests/order.tsx", "test_totals.py", "docs/setup.md"]), set())
+        self.assertEqual(change_evidence.classify(["frontend"], directories={"frontend"}), {"ui"})
+        self.assertEqual(change_evidence.classify(["web/tests", "."], directories={"web/tests", "."}), set())
 
         critique = Mock(return_value={"verdict": "accept", "finding": "Accepted in fixture."})
         self.service.live = SimpleNamespace(critique=critique)

@@ -202,7 +202,7 @@ class Profiles:
                 fnmatchcase(path, pattern) for path in changed_paths for pattern in skill["paths"]
             )
         )]
-        if role == "reviewer" and ui_changed:
+        if role in {"builder", "reviewer"} and ui_changed:
             documents.append(self.ui_review_skill)
         return documents
 

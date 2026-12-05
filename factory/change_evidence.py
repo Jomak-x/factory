@@ -16,16 +16,17 @@ SCRIPT_SUFFIXES = {".cjs", ".js", ".mjs", ".ts"}
 MERMAID = re.compile(r"^(?:(?:flowchart|graph)\s+(?:TD|TB|BT|RL|LR)\b|sequenceDiagram\b|classDiagram\b|stateDiagram-v2\b|erDiagram\b)")
 
 
-def classify(paths):
+def classify(paths, *, directories=()):
     kinds = set()
     for path in paths:
         file = PurePosixPath(path.lower())
-        folders = set(file.parts[:-1])
+        is_directory = path in directories
+        folders = set(file.parts if is_directory else file.parts[:-1])
         if (folders & SKIP_DIRS or file.name.startswith("test_") or file.stem.endswith((".spec", ".test"))
                 or file.name.endswith("_test.go") or file.name.endswith(".d.ts")):
             continue
         if (path == NATIVE_UI_PATCH or file.suffix in UI_SUFFIXES
-                or (file.suffix in SCRIPT_SUFFIXES and folders & UI_DIRS and not folders & SERVER_DIRS)):
+                or ((is_directory or file.suffix in SCRIPT_SUFFIXES) and folders & UI_DIRS and not folders & SERVER_DIRS)):
             kinds.add("ui")
         elif file.suffix in SERVER_SUFFIXES or (file.suffix in SCRIPT_SUFFIXES and folders & SERVER_DIRS):
             kinds.add("backend")

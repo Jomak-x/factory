@@ -838,6 +838,19 @@ asyncio.run(main())
     return json.loads(result.stdout)
 
 
+def approve_mayhem(page, start, origin, source, draft):
+    endpoint = f"{origin}/v1/extensions/factory-chat/{source}"
+    action = {"action": "start_mayhem", "project_id": draft["id"], "revision": draft["revision"]}
+    with page.expect_response(lambda reply: reply.url == endpoint and reply.request.method == "POST"
+                              and reply.request.post_data_json == action) as approved:
+        start.tap()
+    response = approved.value
+    assert response.ok, response.text()
+    project = next(project for project in response.json()["projects"] if project["id"] == draft["id"])
+    assert project["approved_revision"] == draft["revision"], project
+    expect(start).to_be_hidden()
+
+
 def check_stale_mayhem_exit(browser, mobile, origin, checkout, width, mode, plan_data):
     source = chat(mobile.request, origin, "Mayhem exit from another browser", labels={"factory_chat_mode": "orbit"})
     path = f"/v1/extensions/factory-chat/{source}"
@@ -876,8 +889,7 @@ def check_stale_mayhem_exit(browser, mobile, origin, checkout, width, mode, plan
         panel = owner.get_by_test_id("factory-orbit-cockpit")
         panel.get_by_role("button", name=plan_data["title"], exact=True).tap()
         start = panel.get_by_role("button", name="Start Mayhem", exact=True)
-        start.tap()
-        expect(start).to_be_hidden()
+        approve_mayhem(owner, start, origin, source, staged)
         before = chat_state(mobile.request, origin, source)
         assert before["mayhem_enabled"] is True
         dependent = before["projects"][0]["tasks"][1]["run"]
@@ -981,8 +993,7 @@ def check_mayhem(browser, context, origin, checkout, output):
             snapshot = receipt(mobile.request, origin, source)
             assert snapshot["approved_revision"] is None
             assert all(task["run"] is None for task in snapshot["tasks"])
-            start.tap()
-            expect(start).to_be_hidden()
+            approve_mayhem(page, start, origin, source, draft)
             snapshot = receipt(mobile.request, origin, source)
             assert snapshot["approved_revision"] == draft["revision"]
             assert snapshot["tasks"][1]["run"]["state"] == "queued"

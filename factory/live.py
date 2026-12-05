@@ -1139,7 +1139,7 @@ class FactoryLive:
         return {**self.github.pr(result), "base_sha": verified_base}
 
     def recover_published_draft(self, intent, run_id):
-        """Find an already-written draft without restoring publication authority."""
+        """Read the existing draft or confirm its pending branch without writes."""
         if not isinstance(intent, dict) or intent.get("repository") != self.repository:
             return None
         if intent.get("owner_publish") != self.owner_publish_identity:
@@ -1164,6 +1164,8 @@ class FactoryLive:
         token = self.github.token("reconcile")
         try:
             found = self.github.request("GET", f"{self.github.repo_api}/pulls?{query}", token)
+            if found == [] and number is None and self.branch_sha(branch, token) == candidate:
+                return {"pending_branch": branch, "candidate_sha": candidate}
             if not isinstance(found, list) or len(found) != 1 or not isinstance(found[0], dict):
                 return None
             draft = found[0]

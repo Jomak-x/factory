@@ -285,7 +285,7 @@ class RequiredCILifecycleTests(TestCase):
 
         def limit_read(method, path, *args):
             if method == "GET" and "/pulls?" in path:
-                raise GitHubRateLimited(method, path, 429, 120)
+                raise GitHubRateLimited(method, path, 429, 30)
             return request(method, path, *args)
 
         started = time.time()
@@ -296,7 +296,7 @@ class RequiredCILifecycleTests(TestCase):
         delayed = self.run_row()
         self.assertEqual(delayed["state"], "publish")
         self.assertIsNone(delayed["pr"])
-        self.assertGreaterEqual(delayed["retry_after"], started + 120)
+        self.assertGreaterEqual(delayed["retry_after"], started + 30)
         self.assertEqual(self.forge.writes, ["POST"])
 
         with self.controller.connect(True) as db:
@@ -308,8 +308,56 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.forge.writes, ["POST"])
         self.assertEqual(len(self.build_prompts), 1)
 
-    def test_restored_research_never_creates_a_draft_from_a_stale_intent(self):
+    def test_persistent_github_lookup_failure_releases_the_same_chat_queue(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        chat_id = "conv_legacy_publication"
+        ChatFactory(self.controller, chat_id).action("publish_as_user", project["id"], run_id=run["id"],
+                                                    candidate_sha=run["candidate_sha"])
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+
+        limited = GitHubRateLimited("GET", "/pulls", 429, 30)
+        with patch.object(self.forge, "request", side_effect=limited) as read:
+            for lookup in range(3):
+                self.assertTrue(self.controller.step())
+                if lookup < 2:
+                    with self.controller.connect(True) as db:
+                        self.assertTrue(self.controller.chat_has_pending_work(db, chat_id))
+                        db.execute("UPDATE runs SET retry_after=0 WHERE id=?", (run["id"],))
+            self.assertEqual(read.call_count, 3)
+        with self.controller.connect() as db:
+            self.assertFalse(self.controller.chat_has_pending_work(db, chat_id))
+        blocked = ChatFactory(self.controller, chat_id).state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual((blocked["state"], blocked["pr"]), ("needs_you", None))
+        self.assertIn("could not confirm", blocked["error"])
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(run["id"], "retry")
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_long_github_retry_hint_pauses_without_another_lookup(self):
         profiles, _, run = self.stage_legacy_publication()
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+
+        limited = GitHubRateLimited("GET", "/pulls", 429, 3600)
+        with patch.object(self.forge, "request", side_effect=limited) as read:
+            self.assertTrue(self.controller.step())
+            self.assertFalse(self.controller.step())
+        self.assertEqual(read.call_count, 1)
+        blocked = self.run_row()
+        self.assertEqual((blocked["state"], blocked["retry_after"], blocked["pr"]), ("needs_you", None, None))
+        self.assertEqual(blocked["candidate_sha"], run["candidate_sha"])
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_restored_research_never_creates_a_draft_from_a_stale_intent(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        chat_id = "conv_legacy_publication"
+        ChatFactory(self.controller, chat_id).action("publish_as_user", project["id"], run_id=run["id"],
+                                                    candidate_sha=run["candidate_sha"])
         request = self.forge.request
 
         def lose_controller_before_post(method, *args):
@@ -327,8 +375,16 @@ class RequiredCILifecycleTests(TestCase):
         publish.assert_not_called()
         blocked = self.run_row()
         self.assertEqual(blocked["state"], "needs_you")
-        self.assertIn("Start a new plan", blocked["error"])
         self.assertIsNone(blocked["pr"])
+        branch = f"factory/{project['id']}/{run['task_key']}"
+        self.assertEqual(self.forge.ref(branch), run["candidate_sha"])
+        visible = ChatFactory(self.controller, chat_id).state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(visible["error"], blocked["error"])
+        event = next(event for event in visible["events"] if event["kind"] == "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"branch": branch, "candidate_sha": run["candidate_sha"], "reason": "branch_only"})
+        self.assertIn(f"on {branch} with no pull request", blocked["error"])
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(run["id"], "retry")
         self.assertEqual(self.forge.writes, [])
 
     def test_stale_ready_candidate_tells_the_operator_how_to_replan(self):

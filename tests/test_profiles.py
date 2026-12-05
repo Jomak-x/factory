@@ -525,13 +525,27 @@ class TrustedProfileTest(TestCase):
                          [skills["ponytail-build"]])
         researcher = {"file": "ponytail-pstack/research/SKILL.md", "sha256": skills["pstack-research"]["digest"],
                       "roles": ["researcher"]}
-        same_name = {"profiles": {profile: {"skills": [{**researcher, "roles": ["builder"]}]}}}
-        self.assertEqual(Profiles({**config, **same_name}).require(profile)["skills"], [skills["pstack-research"]])
         config["profiles"][profile]["skills"].append(researcher)
         replacement = Profiles(config)
         self.assertEqual(replacement.require(profile)["skills"], [skills["ponytail-build"], skills["pstack-research"]])
         self.assertNotEqual(replacement.signature(profile), built_in.signature(profile))
         self.assertEqual(replacement.ui_review_skill, built_in.ui_review_skill)
+
+    def test_restoring_the_bundled_researcher_preserves_a_same_name_builder_skill(self):
+        profile = "ponytail-pstack"
+        content = "---\nname: pstack-research\n---\nPreserve our custom builder workflow.\n"
+        custom = self.root / "SKILL.md"
+        custom.write_text(content)
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        config = {"skills_dir": str(self.root), "profiles": {profile: {"skills": [
+            {"file": "SKILL.md", "sha256": digest, "roles": ["builder"]},
+        ]}}}
+        profiles = Profiles(config)
+        builder, = profiles.instruction_skills(profile, "builder")
+        researcher, = profiles.instruction_skills(profile, "researcher")
+        self.assertEqual((builder["name"], builder["digest"], builder["content"]), ("pstack-research", digest, content))
+        self.assertEqual(researcher, Profiles().instruction_skills(profile, "researcher")[0])
+        self.assertEqual(len(profiles.require(profile)["skills"]), 2)
 
     def test_missing_research_decision_stops_before_the_builder(self):
         self.chat.stage(self.plan("ponytail-pstack"))

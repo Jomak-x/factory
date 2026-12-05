@@ -41,6 +41,7 @@ CAPACITY_ERROR = "Out of compute capacity. Queued until a worker is available."
 CAPACITY_RETRY_SECONDS = 15
 STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
 STALE_PUBLICATION_ERROR = "The approved Sendoff configuration changed. Stop this Sendoff and approve a new plan."
+PUBLICATION_RECOVERY_GUIDANCE = "Review the branch and any pull request on GitHub, then stop this Sendoff and approve a new plan."
 SEND_OFF_OPTIONS = ("send_off_account", "send_off_account_pool", "send_off_models", "neon_cap_cents")
 GITHUB_SYNC_INTERVAL = 60
 DIFF_PREVIEW_LIMIT = 12000
@@ -1776,6 +1777,8 @@ class Controller:
             elif action == "retry":
                 if state not in {"needs_you", "taken_over", "cancelled"}:
                     raise Conflict("Only a stopped run can be retried")
+                if state == "needs_you" and (run["error"] or "").endswith(PUBLICATION_RECOVERY_GUIDANCE):
+                    raise Conflict(run["error"])
                 if repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db)).get("repository_reserved"):
                     raise Conflict("Release or submit the handed-back workspace before retrying the run")
                 if state == "needs_you" and run["budget_stage"]:
@@ -3515,19 +3518,32 @@ class Controller:
         try:
             receipt = self.live.recover_published_draft(intent, run["id"])
         except (RuntimeError, ValueError) as error:
-            if not getattr(error, "retryable", False):
-                return False
-            retries = min(run["infra_retries"] + 1, 3)
-            delay = (8, 25, 60)[retries - 1]
-            if isinstance(hint := getattr(error, "retry_after", None), (int, float)):
-                delay = max(delay, hint)
-            self.update(run, "infra_retry", "GitHub was unavailable. Retrying the read-only draft lookup.",
-                        fields={"infra_retries": retries, "retry_after": time.time() + delay},
-                        retry=retries, stage=run["state"])
-            return True
+            retries = run["infra_retries"]
+            hint = getattr(error, "retry_after", 0)
+            if not isinstance(hint, (int, float)):
+                hint = 0
+            if getattr(error, "retryable", False) and retries < 2 and hint <= 60:
+                delay = max((8, 25)[retries], hint)
+                self.update(run, "infra_retry", "GitHub was unavailable. Retrying the read-only draft lookup.",
+                            fields={"infra_retries": retries + 1, "retry_after": time.time() + delay},
+                            retry=retries + 1, stage=run["state"])
+                return True
+            return self.block_publication_recovery(run, expected["branch"], reason="lookup_unavailable")
         if receipt is None:
             return False
+        if receipt.get("pending_branch") == expected["branch"] and receipt.get("candidate_sha") == run["candidate_sha"]:
+            return self.block_publication_recovery(run, expected["branch"], reason="branch_only")
         return self.record_draft(run, project, receipt, recovery=recovery)
+
+    def block_publication_recovery(self, run, branch, *, reason):
+        if reason == "branch_only":
+            message = f"GitHub has the verified commit {run['candidate_sha']} on {branch} with no pull request."
+        else:
+            message = f"Factory could not confirm whether the approved draft for {branch} exists."
+        message = f"{message} {PUBLICATION_RECOVERY_GUIDANCE}"
+        return self.update(run, "publication_recovery_blocked", message,
+                           fields={"state": "needs_you", "error": message, "budget_stage": None},
+                           reason=reason, branch=branch, candidate_sha=run["candidate_sha"])
 
     def native_review(self, receipt, previous):
         runner = getattr(self.live, "omnigent", None)

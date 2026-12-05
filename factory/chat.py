@@ -3,7 +3,8 @@ import time
 
 from . import repository_writes
 from .accounts import reported_usage
-from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links, sendoff_can_delete, task_paths
+from .engine import (PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links,
+                     sendoff_can_delete, task_paths)
 from .policies import effective_policy, policy_settings
 
 RUN_FIELDS = (
@@ -57,6 +58,8 @@ def event_receipt(event):
     public = pick(data, EVENT_FIELDS)
     if event["kind"] == "infra_retry":
         public.pop("reason", None)
+    if event["kind"] == "publication_recovery_blocked":
+        public.update(pick(data, ("branch",)))
     if event["kind"] == "verification":
         public["candidate"] = [check_receipt(item) for item in data.get("candidate", [])]
         public["base"] = [check_receipt(item) for item in data.get("base", [])]
@@ -390,6 +393,8 @@ class ChatFactory:
             output["publish_review"] = self.svc.user_publication_preview(db, run, project)
             if output["publish_review"] is None and (error := self.svc.ready_publication_error(run, project)):
                 output["error"] = error
+        if run["state"] == "needs_you" and (run["error"] or "").endswith(PUBLICATION_RECOVERY_GUIDANCE):
+            output["error"] = run["error"]
         if run["state"] == "draft" and not self.svc.policy_merge_error(db, run, project, candidate=run["candidate_sha"]):
             output["merge_approval"] = {"candidate_sha": run["candidate_sha"]}
         return output

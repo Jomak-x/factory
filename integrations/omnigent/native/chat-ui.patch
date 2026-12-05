@@ -3686,7 +3686,7 @@ index 0000000..ad73027
 +          {preview.skills.length ? (
 +            <ul>
 +              {preview.skills.map((skill) => (
-+                <li key={`${skill.name}:${skill.digest ?? ""}`}>
++                <li key={`${skill.name}:${skill.digest ?? ""}:${skill.roles.join(",")}`}>
 +                  {skill.name} · {skill.roles.join(", ")}
 +                  {skill.paths && " · matching changes"}
 +                </li>
@@ -6804,7 +6804,7 @@ index 0000000..049cfc9
 +                </section>
 +              )}
 +              {skills?.map((skill) => (
-+                <p key={skill.name}>
++                <p key={`${skill.name}:${skill.digest}:${skill.roles.join(",")}`}>
 +                  {skill.name} · {skill.roles.join(", ")} ·{" "}
 +                  <code className="break-all">{skill.digest}</code>
 +                </p>

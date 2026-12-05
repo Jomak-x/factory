@@ -574,7 +574,11 @@ class LivePublishTest(TestCase):
             self.publish(on_intent=intents.append, before_write=expire_after_push)
         self.assertEqual(heads, [None, self.candidate])
         self.assertEqual(self.remote.created, 0)
-        self.assertIsNone(self.live.recover_published_draft(intents[-1], "run-1"))
+        intent = intents[-1]
+        self.assertEqual(self.live.recover_published_draft(intent, "run-1"),
+                         {"pending_branch": intent["branch"], "candidate_sha": self.candidate})
+        self.remote.head = "b" * 40
+        self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
 
     def test_existing_draft_update_checks_budget_before_patch_even_without_push(self):
         first = self.publish(base="factory/project/parent")

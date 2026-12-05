@@ -86,7 +86,8 @@ class Profiles:
                     self.ui_review_skill = next(skill for skill in skills if skill["name"] == "unslop-ui-review")
                 elif not any("researcher" in skill["roles"] for skill in skills):
                     researcher = next(skill for skill in bundled_override["skills"] if "researcher" in skill["roles"])
-                    skills = [skill for skill in skills if skill["name"] != researcher["name"]] + [researcher]
+                    # A legacy namesake still belongs to its approved non-research roles.
+                    skills.append(researcher)
             checks = profile.get("checks")
             if "checks" in profile and (
                 not isinstance(checks, list) or not 1 <= len(checks) <= 12

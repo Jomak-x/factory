@@ -156,6 +156,22 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
                 await agent.new_session(cwd, **options)
         self.assertIsNone(agent.session_id)
 
+    async def test_exact_job_binding_disables_native_agents_for_a_dedicated_helper(self):
+        job_id = "d" * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "job-id").write_text(f"{job_id}\n")
+            binding = {"job_id": job_id, "prompt_sha256": self.digest, "no_delegation": True}
+            (directory / "factory-job.json").write_text(json.dumps(binding))
+            with patch("omnigent_factory_extension.codex_split_acp.subprocess.Popen") as spawn:
+                Binding.load(directory).start_app_server()
+            self.assertEqual(spawn.call_args.args[0],
+                             [CODEX_BINARY, "-c", "agents.enabled=false", "app-server", "--listen", "stdio://"])
+            binding["no_delegation"] = "true"
+            (directory / "factory-job.json").write_text(json.dumps(binding))
+            with self.assertRaisesRegex(ValueError, "Invalid Codex job binding"):
+                Binding.load(directory)
+
     async def test_broker_subscription_binding_checks_identity_before_dispatch(self):
         job_id = "d" * 32
         binding = {"job_id": job_id, "prompt_sha256": self.digest,

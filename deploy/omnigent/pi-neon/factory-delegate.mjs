@@ -59,7 +59,7 @@ async function investigate(route, task, signal, request) {
 }
 
 export function delegationTool(route, request = fetch) {
-  let remaining = MAX_TASKS;
+  const askedQuestions = new Set();
   return {
     name: "factory_delegate",
     label: "Delegate independent Pi investigations",
@@ -83,16 +83,17 @@ export function delegationTool(route, request = fetch) {
       if (ctx.model?.provider !== "neon" || ctx.model.id !== route.model) {
         throw new Error("The current Pi model is outside this Factory lease");
       }
-      if (!Array.isArray(tasks) || !tasks.length || tasks.length > remaining || tasks.some(task =>
+      signal?.throwIfAborted();
+      if (!Array.isArray(tasks) || !tasks.length || tasks.length > MAX_TASKS - askedQuestions.size || tasks.some(task =>
         typeof task?.question !== "string" || !task.question.trim() || task.question.length > MAX_QUESTION
         || typeof task.evidence !== "string" || !task.evidence.trim() || task.evidence.length > MAX_EVIDENCE)) {
         throw new Error("Use the remaining delegation slots for distinct questions with bounded evidence");
       }
       const questions = new Set(tasks.map(({ question }) => question.trim().replace(/\s+/g, " ").toLowerCase()));
-      if (questions.size !== tasks.length) {
+      if (questions.size !== tasks.length || [...questions].some(question => askedQuestions.has(question))) {
         throw new Error("Ask each delegate a distinct question");
       }
-      remaining -= tasks.length;
+      for (const question of questions) askedQuestions.add(question);
       const findings = await Promise.all(tasks.map(async task => {
         try {
           return await investigate(route, { question: task.question, evidence: task.evidence }, signal, request);

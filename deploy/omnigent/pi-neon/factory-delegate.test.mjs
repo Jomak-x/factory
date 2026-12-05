@@ -68,3 +68,19 @@ test("duplicate questions consume neither paid requests nor delegation slots", a
     undefined, undefined, context);
   assert.equal(count, 3);
 });
+
+
+test("repeated and cancelled questions do not consume another paid request", async () => {
+  const requests = [];
+  const tool = delegationTool(route, async (_url, options) => {
+    requests.push(JSON.parse(options.body).messages[1].content);
+    return stream("Independent finding");
+  });
+  const ask = (questions, signal) => tool.execute("id", { tasks: questions.map(task) }, signal, undefined, context);
+  await ask(["Review check results"]);
+  await assert.rejects(ask(["  review CHECK   results", "new question"]), /distinct question/);
+  await assert.rejects(ask(["Cancelled"], AbortSignal.abort()), { name: "AbortError" });
+  await ask(["Find fixtures", "Trace caller"]);
+  assert.deepEqual(requests.map(request => JSON.parse(request).question),
+    ["Review check results", "Find fixtures", "Trace caller"]);
+});

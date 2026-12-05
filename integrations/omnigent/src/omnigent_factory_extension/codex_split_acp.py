@@ -55,6 +55,7 @@ class Binding:
     timeout_seconds: int
     egress_proxy: str | None
     account: CodexAccountExpectation | None = None
+    no_delegation: bool = False
 
     @classmethod
     def load(cls, directory=CONTROL):
@@ -63,16 +64,18 @@ class Binding:
             raise ValueError("No trusted Codex job binding is available")
         data = json.loads(path.read_text())
         if not isinstance(data, dict) or set(data) - {
-            "job_id", "prompt_sha256", "timeout_seconds", "egress_proxy", "subscription",
+            "job_id", "prompt_sha256", "timeout_seconds", "egress_proxy", "subscription", "no_delegation",
         }:
             raise ValueError("Invalid Codex job binding")
         job_id, digest = data.get("job_id"), data.get("prompt_sha256")
         timeout = data.get("timeout_seconds", 180)
         proxy = data.get("egress_proxy")
+        no_delegation = data.get("no_delegation", False)
         if (not isinstance(job_id, str) or not re.fullmatch(r"[a-f0-9]{32}", job_id)
                 or (directory / "job-id").read_text() != f"{job_id}\n"
                 or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
-                or type(timeout) is not int or not 10 <= timeout <= 1800):
+                or type(timeout) is not int or not 10 <= timeout <= 1800
+                or type(no_delegation) is not bool):
             raise ValueError("Invalid Codex job binding")
         if proxy is not None:
             validate_egress_proxy(proxy)
@@ -83,7 +86,7 @@ class Binding:
             if not proxy:
                 raise ValueError("A Codex subscription job requires approved account routing")
             account = CodexAccountExpectation(**subscription)
-        return cls(job_id, digest, timeout, proxy, account)
+        return cls(job_id, digest, timeout, proxy, account, no_delegation)
 
     def start_app_server(self, *, credential_lease=None):
         # Codex reads a per-job config from its supported application-home setting.
@@ -93,10 +96,12 @@ class Binding:
             raise CodexCredentialsUnavailable()
         # Keep the selected model's native backend. The pinned CLI maps the
         # sibling cap to both backends and applies the depth limit only to V1.
-        command = [
-            CODEX_BINARY, "-c", "agents.enabled=true",
-            "-c", "agents.max_concurrent_threads_per_session=5", "-c", "agents.max_depth=1",
-        ]
+        command = [CODEX_BINARY]
+        if self.no_delegation:
+            command.extend(("-c", "agents.enabled=false"))
+        else:
+            command.extend(("-c", "agents.enabled=true", "-c", "agents.max_concurrent_threads_per_session=5",
+                            "-c", "agents.max_depth=1"))
         lease_descriptors = ()
         if credential_lease is not None:
             command.extend(("-c", FILE_STORE_CONFIG))

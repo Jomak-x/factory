@@ -433,6 +433,31 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(seen[0], early)
                 self.assertEqual(result["usage"], final)
 
+    def test_dedicated_helper_requires_single_worker_codex_binding(self):
+        runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,
+                                client_factory=object, allow_split_fixture=True)
+        account = SimpleNamespace(route=SimpleNamespace(id="codex", kind="subscription"))
+
+        async def run_helper(host_id, prompt, interrupted, on_session, **options):
+            state = runner.control.state(runner.control.job(host_id))
+            self.assertEqual(options["role"], "helper")
+            self.assertIs(state["read_only"], True)
+            self.assertIs(state["no_delegation"], True)
+            return {"reply": {"findings": "Fixture finding"}}
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        with patch.object(runner, "cancellable", side_effect=run_helper) as run, patch.object(
+            runner.control, "call", return_value=absent,
+        ):
+            with self.assertRaisesRegex(ValueError, "read-only split Codex"):
+                runner.build(self.workspace, "Approved prompt", lambda: False, account=account, role="helper")
+            with self.assertRaisesRegex(ValueError, "read-only split Codex"):
+                runner.build(self.workspace, "Approved prompt", lambda: False, role="helper", read_only=True)
+            result = runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                                  role="helper", read_only=True)
+            run.assert_awaited_once()
+        self.assertEqual(result["reply"], {"findings": "Fixture finding"})
+
     def test_split_broker_quota_receipt_preserves_the_fenced_workspace(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,
                                 client_factory=object, allow_split_fixture=True)

@@ -260,6 +260,8 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
             "job_id": job.name, "prompt_sha256": prompt_sha256,
             "timeout_seconds": account.timeout_seconds,
         }
+        if state.get("no_delegation"):
+            binding["no_delegation"] = state["no_delegation"]
         if credentials is not None:
             binding.update(subscription=expected, egress_proxy=account.egress_proxy)
         if models is not None:

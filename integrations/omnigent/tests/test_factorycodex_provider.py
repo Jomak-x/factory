@@ -265,6 +265,16 @@ class FactoryCodexProviderTests(unittest.TestCase):
                 self.start()
         docker.assert_not_called()
 
+    def test_read_only_helper_disables_native_delegation_in_broker_binding(self):
+        for options in ({}, {"read_only": True}, {"split_route": "test-route", "prompt_sha256": PROMPT_DIGEST}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "read-only split Codex"):
+                self.launcher.control.create(HOST, expires=time.time() + 60, no_delegation=True, **options)
+        job = self.launcher.control.create(HOST, expires=time.time() + 60, read_only=True, split_route="test-route",
+                                           prompt_sha256=PROMPT_DIGEST, no_delegation=True)
+        self.launcher._prepare_job(job, self.launcher.control.state(job))
+        binding = json.loads((job / "account/factory-job.json").read_text())
+        self.assertIs(binding["no_delegation"], True)
+
     def test_public_search_is_bound_to_a_read_only_subscription_job(self):
         self.configure_live()
         for options in ({"split_subscription": SUBSCRIPTION}, {"read_only": True}):

@@ -575,6 +575,10 @@ class OmnigentRunner:
         if self.uses_split_codex(account):
             binding = {"split_route": account.route.id,
                        "prompt_sha256": hashlib.sha256(instructions.encode()).hexdigest()}
+        if role == "helper":
+            if not (read_only and binding.get("split_route")):
+                raise ValueError("An approved helper requires a read-only split Codex worker")
+            binding["no_delegation"] = True
         marker = self.subscription_marker(account)
         if marker:
             binding["split_subscription"] = marker

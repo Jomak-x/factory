@@ -12,7 +12,41 @@ diff --git a/omnigent/extensions/api.py b/omnigent/extensions/api.py
 diff --git a/omnigent/server/app.py b/omnigent/server/app.py
 --- a/omnigent/server/app.py
 +++ b/omnigent/server/app.py
-@@ -4539,6 +4539,15 @@
+@@ -4381,12 +4381,28 @@ def create_app(
+         sandbox_providers: list[str] = []
+         sandbox_provider_capabilities: dict[str, dict[str, bool]] = {}
+         sandbox_provider_automation_notices: dict[str, str] = {}
+-        if sandbox_config is not None and sandbox_config.managed_launch_supported:
++        # Factory's controller stages an approved workspace before requesting
++        # either provider. The chat picker cannot perform that preparation.
++        interactive_sandboxes = [
++            config
++            for config in (sandbox_config.offered() if sandbox_config is not None else ())
++            if config.managed_launch_supported
++            and config.provider not in {"factorycodex", "factorydocker"}
++        ]
++        if sandbox_config is not None and interactive_sandboxes:
+             managed_sandboxes_enabled = True
+-            sandbox_provider = sandbox_config.default.provider
+-            sandbox_providers = list(sandbox_config.launchable_providers())
+-            sandbox_provider_capabilities = sandbox_config.provider_ui_capabilities()
+-            sandbox_provider_automation_notices = sandbox_config.provider_automation_notices()
++            sandbox_provider = interactive_sandboxes[0].provider
++            sandbox_providers = [
++                config.provider for config in interactive_sandboxes if config.provider is not None
++            ]
++            capabilities = sandbox_config.provider_ui_capabilities()
++            notices = sandbox_config.provider_automation_notices()
++            sandbox_provider_capabilities = {
++                name: capabilities[name] for name in sandbox_providers if name in capabilities
++            }
++            sandbox_provider_automation_notices = {
++                name: notices[name] for name in sandbox_providers if name in notices
++            }
+         # enabled_connections lists the connection providers this deploy has
+         # wired (config + store present), in a stable order. The web UI shows
+         # the Sandbox Integrations nav when the list is non-empty and renders
+@@ -4539,6 +4555,15 @@
          prefix="/v1",
          tags=["extensions"],
      )
@@ -228,3 +262,40 @@ index 0000000..38e0dd5
 +  }
 +  return data;
 +}
+diff --git a/tests/server/test_managed_hosts.py b/tests/server/test_managed_hosts.py
+index 7bf4401..65ab41e 100644
+--- a/tests/server/test_managed_hosts.py
++++ b/tests/server/test_managed_hosts.py
+@@ -6097,6 +6097,32 @@ async def test_info_lists_every_offered_provider(db_uri: str, tmp_path: Path) ->
+     assert body["sandbox_providers"] == ["modal", "e2b"]
+
+
++@pytest.mark.parametrize("interactive", [False, True])
++async def test_info_omits_prepared_factory_workers(
++    db_uri: str, tmp_path: Path, interactive: bool,
++) -> None:
++    factory = _injected_config(FakeSandboxLauncher()).default
++    configs = (
++        replace(factory, provider="factorycodex"),
++        replace(factory, provider="factorydocker"),
++    )
++    if interactive:
++        configs += (replace(factory, provider="modal"),)
++    deployment = ManagedSandboxDeployment(configs=configs)
++    app = _capability_probe_app(db_uri, tmp_path, deployment)
++    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
++        resp = await client.get("/v1/info")
++    assert resp.status_code == 200, resp.text
++    body = resp.json()
++    assert body["managed_sandboxes_enabled"] is interactive
++    assert body["sandbox_provider"] == ("modal" if interactive else None)
++    assert body["sandbox_providers"] == (["modal"] if interactive else [])
++    assert set(body["sandbox_provider_capabilities"]) == ({"modal"} if interactive else set())
++    assert body["request_managed_sandbox_host_id"] is True
++    assert deployment.for_provider("factorycodex") is configs[0]
++    assert deployment.for_provider("factorydocker") is configs[1]
++
++
+ async def test_info_lists_single_provider(db_uri: str, tmp_path: Path) -> None:
+     """
+     A single-provider server reports its one provider in the list too, so

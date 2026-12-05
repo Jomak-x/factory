@@ -89,7 +89,6 @@ class OrbitLearningDraft(BaseModel):
 
     note: LearningNote
     write_paths: LearningPaths
-    source: LearningSource | None = None
 
 
 class OrbitDraft(BaseModel):
@@ -111,8 +110,6 @@ class OrbitDraft(BaseModel):
         if "learning" in self.model_fields_set:
             if self.learning is None or not self.request_id or self.model_fields_set - {"learning", "request_id"}:
                 raise ValueError("Create a learning draft with its feedback, edit paths and request ID")
-            if self.learning.source and self.learning.source.retrospective:
-                raise ValueError("Choose earlier review feedback in the Orbit Learning panel")
             return self
         if self.view == "control" and self.model_fields_set - {"view", "project_id", "run_id", "after_event"}:
             raise ValueError("Control only reads Send off status")
@@ -533,8 +530,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         chat = ChatFactory(svc, chat_id, policy_scope)
         if body.learning:
             lesson = body.learning
-            source = lesson.source.model_dump() if lesson.source else None
-            receipt = chat.stage_learning(lesson.note, lesson.write_paths, body.request_id, source)
+            receipt = chat.stage_learning(lesson.note, lesson.write_paths, body.request_id)
             return {"id": receipt["id"], "revision": receipt["revision"], "state": chat.project(receipt["id"])["status"]}
         if body.view == "control":
             if body.run_id:

@@ -5,7 +5,10 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock
 
-from factory.chat import ChatFactory
+from pydantic import ValidationError
+
+from factory.app import ChatAction, OrbitDraft
+from factory.chat import ChatFactory, learning_provenance
 from factory.engine import Conflict, Controller
 from factory.gitops import TransientFailure, git
 from factory.live import GitHubError, GitHubRateLimited
@@ -147,11 +150,12 @@ class LearningTests(TestCase):
         self.assertEqual(skill["instructions"], self.note)
 
         self.feedback["items"][0]["commit"] = self.feedback["commit"]
+        self.assertEqual(self.chat.save_learning("claim-keyboard", self.note, source), lesson)
         with self.assertRaisesRegex(Conflict, "Reload the review feedback"):
-            self.chat.save_learning("claim-keyboard", self.note, source)
+            self.chat.save_learning("another-lesson", self.note, source)
         self.feedback["items"][0].update(commit=self.source["commit"], digest="8" * 64)
         with self.assertRaisesRegex(Conflict, "Reload the review feedback"):
-            self.chat.save_learning("claim-keyboard", self.note, source)
+            self.chat.save_learning("another-lesson", self.note, source)
 
     def test_reports_a_moved_pr_as_a_reload_conflict(self):
         self.live.review_feedback.side_effect = StaleReviewFeedback("internal transport detail")
@@ -201,3 +205,42 @@ class LearningTests(TestCase):
                 self.assertNotIn(self.note, prior)
                 self.assertIn(self.note, current)
                 self.assertIn({"name": lesson["name"], "digest": skill["digest"]}, delivered)
+
+    def test_saved_lesson_replays_its_original_receipt_before_retrying_github(self):
+        lesson = self.chat.save_learning("claim-keyboard", self.note, self.source)
+        self.live.review_feedback.reset_mock()
+        self.live.review_feedback.side_effect = TransientFailure("GitHub unavailable")
+        reopened = ChatFactory(Controller(self.root, self.live), "conv_learning", "native:orders")
+        self.assertEqual(reopened.save_learning("claim-keyboard", self.note, self.source), lesson)
+        self.live.review_feedback.assert_not_called()
+        for note, source in (
+            ("Different lesson", self.source),
+            (self.note, {**self.source, "feedback_digest": "a" * 64}),
+        ):
+            with self.assertRaisesRegex(Conflict, "temporarily unavailable"):
+                reopened.save_learning("claim-keyboard", note, source)
+        self.assertEqual(self.live.review_feedback.call_count, 2)
+        self.assertEqual(self.service.policy_skill(lesson["id"])["instructions"], self.note)
+
+    def test_orbit_tool_only_accepts_notes_and_owner_chat_can_attach_github_evidence(self):
+        body = {"request_id": self.request_id, "learning": {"note": self.note, "write_paths": ["factory"]}}
+        self.assertEqual(OrbitDraft.model_validate(body).learning.note, self.note)
+        for source in (self.source, {**self.source, "retrospective": True}):
+            with self.assertRaises(ValidationError):
+                OrbitDraft.model_validate({**body, "learning": {**body["learning"], "source": source}})
+            self.assertEqual(ChatAction.model_validate({
+                "action": "stage_learning", "learning_note": self.note, "write_paths": ["factory"],
+                "request_id": self.request_id, "learning_source": source,
+            }).learning_source.feedback_digest, source["feedback_digest"])
+
+    def test_manual_skill_metadata_does_not_create_a_learning_receipt(self):
+        description = f"Owner-curated workflow lesson. {learning_provenance(self.source)}."
+        saved = self.service.register_skill("claim-keyboard", description, ["builder", "reviewer"], self.note)
+        self.live.review_feedback.side_effect = TransientFailure("GitHub unavailable")
+        with self.assertRaisesRegex(Conflict, "temporarily unavailable"):
+            self.chat.save_learning("claim-keyboard", self.note, self.source)
+        self.live.review_feedback.side_effect = None
+        self.assertEqual(self.chat.save_learning("claim-keyboard", self.note, self.source)["id"], saved["skill_id"])
+        self.live.review_feedback.reset_mock()
+        self.assertEqual(self.chat.save_learning("claim-keyboard", self.note, self.source)["id"], saved["skill_id"])
+        self.live.review_feedback.assert_not_called()

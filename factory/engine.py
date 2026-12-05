@@ -224,6 +224,9 @@ class Controller:
                     id TEXT PRIMARY KEY, original_id TEXT NOT NULL, version INTEGER NOT NULL, skill TEXT NOT NULL,
                     UNIQUE(original_id,version)
                 );
+                CREATE TABLE IF NOT EXISTS learning_skill_receipts (
+                    skill_id TEXT PRIMARY KEY
+                );
                 CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
                     task_key TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
@@ -416,13 +419,23 @@ class Controller:
                                   UNION ALL SELECT skill,original_id,version FROM policy_skill_edits""")
         ]
 
-    def register_skill(self, name, description, roles, instructions, edit_of=None):
+    @staticmethod
+    def skill_document(name, description, roles, instructions):
         content = f"---\nname: {name}\ndescription: {json_dump(description)}\n---\n\n{instructions}\n"
         encoded = content.encode("utf-8")
         if len(encoded) > MAX_SKILL_BYTES:
             raise ValueError("The complete skill must fit in 24 KB")
-        skill = {"name": name, "description": description, "roles": roles, "content": content,
-                 "digest": hashlib.sha256(encoded).hexdigest()}
+        return {"name": name, "description": description, "roles": roles, "content": content,
+                "digest": hashlib.sha256(encoded).hexdigest()}
+
+    def learning_skill_receipt(self, name, description, roles, instructions):
+        key = skill_identity(self.skill_document(name, description, roles, instructions))
+        with self.connect() as db:
+            exists = db.execute("SELECT 1 FROM learning_skill_receipts WHERE skill_id=?", (key,)).fetchone()
+        return key if exists else None
+
+    def register_skill(self, name, description, roles, instructions, edit_of=None, *, learning=False):
+        skill = self.skill_document(name, description, roles, instructions)
         key = skill_identity(skill)
         with self.connect(True) as db:
             catalog = self.profiles.skill_catalog(self.registered_skills(db))
@@ -447,6 +460,8 @@ class Controller:
                 if any(existing["name"] == name for existing in catalog.values()):
                     raise Conflict("A skill with this name already exists. Choose a new name.")
                 db.execute("INSERT INTO policy_skills VALUES (?,?,?)", (key, name, json_dump(skill)))
+            if learning:
+                db.execute("INSERT OR IGNORE INTO learning_skill_receipts VALUES (?)", (key,))
         return {**self.policy_state(), "skill_id": key}
 
     def policy_skill(self, key):

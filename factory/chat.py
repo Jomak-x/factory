@@ -96,6 +96,14 @@ def learning_note(note):
     return note.strip()
 
 
+def learning_provenance(source):
+    reference = (
+        f"GitHub PR #{source['pr_number']}, commit {source['commit']}, "
+        f"feedback {source['feedback_id']}, digest {source['feedback_digest']}"
+    )
+    return f"{reference}, earlier review" if source.get("retrospective") else reference
+
+
 class ChatFactory:
     def __init__(self, controller, chat_id, policy_scope=None):
         self.svc = controller
@@ -166,8 +174,7 @@ class ChatFactory:
                 item["id"] == feedback_id and item["digest"] == digest
                 and (item.get("commit") if retrospective else review["commit"]) == commit for item in review["items"]):
             raise Conflict("This finding changed or is no longer available. Reload the review feedback.")
-        reference = f"GitHub PR #{number}, commit {commit}, feedback {feedback_id}, digest {digest}"
-        return f"{reference}, earlier review" if retrospective else reference
+        return learning_provenance(source)
 
     def stage_learning(self, note, paths, request_id, source=None):
         if not self.svc.live:
@@ -222,12 +229,14 @@ class ChatFactory:
 
     def save_learning(self, name, note, source=None):
         note = learning_note(note)
-        reference = self.learning_reference(source)
         description = "Owner-curated workflow lesson."
-        if reference:
-            description = f"{description} {reference}."
+        if source is not None:
+            description = f"{description} {learning_provenance(source)}."
         skill = SkillRegistration(name=name, description=description, roles=["builder", "reviewer"], instructions=note)
-        library = self.svc.register_skill(**skill.model_dump())
+        if existing := self.svc.learning_skill_receipt(skill.name, skill.description, skill.roles, skill.instructions):
+            return {"id": existing, "name": skill.name}
+        self.learning_reference(source)
+        library = self.svc.register_skill(**skill.model_dump(), learning=True)
         return {"id": library["skill_id"], "name": skill.name}
 
     def editable_drafts(self, project_id=None):

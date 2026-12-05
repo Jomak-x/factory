@@ -3003,10 +3003,13 @@ class Controller:
                         options.update(self.worker_continuity(run, account, role,
                                                               ci_repair=ci_repair_reservation is not None))
                     if ci_repair_reservation is not None:
-                        if isinstance(managed, OmnigentRunner) and managed.uses_split_codex(account):
-                            # An oversized prompt cannot start a worker or consume a CI repair dispatch.
-                            managed.split_prompt_bytes(self.live.builder_instructions(task, prompt, role, account))
-                        ci_repair_dispatch = self.recheck_ci_repair(run, project, admit=ci_repair_reservation)
+                        def preflight():
+                            if isinstance(managed, OmnigentRunner) and managed.uses_split_codex(account):
+                                managed.split_prompt_bytes(self.live.builder_instructions(task, prompt, role, account))
+
+                        ci_repair_dispatch = self.recheck_ci_repair(
+                            run, project, admit=ci_repair_reservation, preflight=preflight,
+                        )
                         if ci_repair_dispatch is None:
                             return
                     self.admit_mayhem_build(run, project)
@@ -3544,7 +3547,7 @@ class Controller:
             run["id"], dispatch_id, run["attempt"], run["round"], run["base_sha"], run["candidate_sha"],
         )).fetchone() is not None
 
-    def recheck_ci_repair(self, run, project, *, admit=None):
+    def recheck_ci_repair(self, run, project, *, admit=None, preflight=None):
         with self.draft_sync_lock(run["id"]):
             with self.github_read_slots:
                 if self.interrupted(run, stage_project=project):
@@ -3565,7 +3568,24 @@ class Controller:
                     return selected
                 if selected != admit:
                     raise Interrupted()
+                if preflight is not None:
+                    try:
+                        preflight()
+                    except ValueError:
+                        self.release_unused_ci_repair_allowance(run, project, admit)
+                        raise
                 return self.record_ci_repair_dispatch(run, project, admit)
+
+    def release_unused_ci_repair_allowance(self, run, project, reservation_id):
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            if (current["pr"] != run["pr"] or self.stage_obsolete(db, run, current, project)
+                    or (current["repair_round"], current["repair_attempt"]) != (run["round"], run["attempt"])):
+                return
+            reservation = self.ci_repair_reservation(db, current, project)
+            if (reservation and reservation["reservation_only"] and reservation["idx"] == reservation_id
+                    and self.last_ci_repair_dispatch(db, current, reservation_id) is None):
+                db.execute("UPDATE runs SET repair_round=NULL,repair_attempt=NULL WHERE id=?", (run["id"],))
 
     def apply_ci_repair_observation(self, run, project, receipt, reservation, dispatch_id, may_dispatch):
         if reservation is None:

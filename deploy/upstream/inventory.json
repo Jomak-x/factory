@@ -4,9 +4,9 @@
       "id": "omnigent-host",
       "label": "Omnigent host, browser and SDKs",
       "upstream": {
-        "kind": "release",
+        "kind": "ref",
         "name": "omnigent-ai/omnigent",
-        "commit": true
+        "ref": "main"
       },
       "mode": "overlay",
       "pins": [
@@ -488,14 +488,18 @@
         "kind": "pypi",
         "name": "uv"
       },
-      "mode": "review",
+      "mode": "text",
       "pins": [
         {
           "file": ".github/workflows/factory-ci.yml",
           "pattern": "uv==([\\d.]+)"
+        },
+        {
+          "file": ".github/workflows/factory-upstream.yml",
+          "pattern": "uv==([\\d.]+)"
         }
       ],
-      "check": "Update pinned CI tooling and check both worker and offline host builds."
+      "check": "Update both CI pins and verify the offline host release using the proposed version."
     },
     {
       "id": "pip",

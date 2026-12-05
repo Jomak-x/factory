@@ -1,5 +1,6 @@
 """Deliver one verified weekly update using Factory's existing GitHub login."""
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ from deploy.release.main_release import GitHub, private, read_config, require
 from factory.live import GitHubUser
 from . import repair_dispatch
 from .repair import git
-from .stage import WORKFLOW, latest_report, load_artifact
+from .stage import WORKFLOW, latest_report, load_artifact, save_receipts
 
 
 RELEASE = Path(__file__).resolve().parents[2]
@@ -53,9 +54,27 @@ def publish_verified(github, forge, key):
 def wait_for_repair():
     deadline = time.monotonic() + REPAIR_DEADLINE_SECONDS
     handoff = repair_dispatch.WORK / 'repair-ready.txt'
+    receipt_path = repair_dispatch.RECEIPT
+    receipt = json.loads(receipt_path.read_text())
+    requested = int(datetime.fromisoformat(receipt['created_at']).timestamp())
+    config = private(repair_dispatch.CONFIG / 'upstream-repair.json', directory=False)
+    task_id = json.loads(config.read_text())['task_id']
+    request = repair_dispatch.omnigent_api()
     while not handoff.is_file() and time.monotonic() < deadline:
-        time.sleep(5)
-    return handoff.is_file()
+        try:
+            task = request(f'/v1/scheduled-tasks/{task_id}')
+        except OSError:
+            time.sleep(15)
+            continue
+        terminal = task['last_run_status'] in {'succeeded', 'failed', 'cancelled', 'canceled', 'skipped'}
+        if terminal and (task['last_run_at'] or 0) >= requested:
+            break
+        time.sleep(15)
+    if handoff.is_file():
+        return True
+    receipt['state'] = 'finished_without_repair'
+    save_receipts(receipt_path, receipt)
+    return False
 
 
 def run():

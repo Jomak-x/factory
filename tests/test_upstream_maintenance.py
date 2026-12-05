@@ -36,6 +36,31 @@ class MaintenanceTests(unittest.TestCase):
     def test_repository_inventory_matches_tracked_skill_registrations(self):
         upkeep.check_coverage(ROOT, upkeep.inventory(ROOT))
 
+    def test_overlay_candidates_cannot_replace_the_upstream_lineage(self):
+        candidate = '2' * 40
+        entry = {'upstream': {'name': 'omnigent-ai/omnigent'}}
+        with patch.object(upkeep, 'api') as compare:
+            for status, merge_base, expected in [('ahead', BASE, 'candidate'), ('behind', candidate, 'current'),
+                                                  ('diverged', '3' * 40, 'blocked')]:
+                compare.return_value = {'status': status, 'merge_base_commit': {'sha': merge_base}}
+                self.assertEqual(upkeep.overlay_lineage(entry, BASE, candidate)[0], expected)
+            compare.assert_called_with(f'/repos/omnigent-ai/omnigent/compare/{BASE}...{candidate}?per_page=1')
+            compare.return_value = {'status': 'ahead', 'merge_base_commit': {'sha': '3' * 40}}
+            with self.assertRaisesRegex(ValueError, 'lineage'):
+                upkeep.overlay_lineage(entry, BASE, candidate)
+
+    def test_repair_verification_uses_the_proposed_revision_if_upstream_moved(self):
+        entry = {'id': 'omnigent-host', 'label': 'Omnigent host', 'mode': 'overlay',
+                 'upstream': {'name': 'omnigent-ai/omnigent'}}
+        candidate = '2' * 40
+        with (patch.object(upkeep, 'current', return_value=BASE),
+              patch.object(upkeep, 'latest', return_value='3' * 40) as latest,
+              patch.object(upkeep, 'inherited_skills', return_value=[]),
+              patch.object(upkeep, 'overlay_lineage', return_value=('candidate', ''))):
+            result, _ = upkeep.discover(self.root, entry, (BASE, candidate))
+        latest.assert_not_called()
+        self.assertEqual(result['candidate'], candidate)
+
     def test_unregistered_skill_and_unregistered_package_fail_coverage(self):
         self.git("init", "--quiet")
         skill = self.root / "agents/new/SKILL.md"

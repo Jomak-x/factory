@@ -28,15 +28,25 @@ def metadata(base, current, candidate):
     return f'Factory-Overlay-Repair: {base} {current} {candidate}'
 
 
-def proposal(root, branch_commit, scan_base, result):
-    """Validate one repair commit against the exact source snapshot and upstream pin pair."""
+def proposal_revisions(root, branch_commit, scan_base):
+    """Return the proposal's exact pin pair when it belongs to this scan base."""
     if not SHA.fullmatch(branch_commit):
         raise ValueError('The repair commit is invalid')
-    expected = metadata(scan_base, result['current'], result['candidate'])
     header = git(root, 'cat-file', '-p', branch_commit).decode().split('\n\n', 1)[0]
     parents = [line[7:] for line in header.splitlines() if line.startswith('parent ')]
     message = git(root, 'show', '-s', '--format=%B', branch_commit).decode()
-    if parents != [scan_base] or expected not in message.splitlines():
+    trailers = re.findall(r'^Factory-Overlay-Repair: ([0-9a-f]{40}) ([0-9a-f]{40}) ([0-9a-f]{40})$',
+                          message, re.MULTILINE)
+    if parents != [scan_base] or len(trailers) != 1 or trailers[0][0] != scan_base:
+        return None
+    _, current, candidate = trailers[0]
+    metadata(scan_base, current, candidate)
+    return current, candidate
+
+
+def proposal(root, branch_commit, scan_base, result):
+    """Validate one repair commit against the exact source snapshot and upstream pin pair."""
+    if proposal_revisions(root, branch_commit, scan_base) != (result['current'], result['candidate']):
         return None
     files = changed_files(root, scan_base, branch_commit)
     modes = git(root, 'diff', '--summary', scan_base, branch_commit)

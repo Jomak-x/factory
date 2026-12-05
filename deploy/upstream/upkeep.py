@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from .repair import BLOCKED_OVERLAY, OVERLAYS, apply_proposal
+from .repair import BLOCKED_OVERLAY, OVERLAYS, apply_proposal, proposal_revisions
 
 
 INVENTORY = Path("deploy/upstream/inventory.json")
@@ -267,7 +267,23 @@ def inherited_skills(entry, pin):
                   if item["type"] == "blob" and SKILL_PATH.fullmatch(item["path"]))
 
 
-def discover(root, entry):
+def overlay_lineage(entry, current, candidate):
+    if not SHA.fullmatch(current) or not SHA.fullmatch(candidate):
+        raise ValueError('Expected exact Omnigent commits')
+    repo = entry['upstream']['name']
+    comparison = api(f'/repos/{repo}/compare/{current}...{candidate}?per_page=1')
+    status = comparison['status']
+    merge_base = comparison['merge_base_commit']['sha']
+    if status == 'ahead' and merge_base == current:
+        return 'candidate', ''
+    if status in {'identical', 'behind'} and merge_base == candidate:
+        return 'current', 'The pinned Omnigent commit already contains this candidate.'
+    if status == 'diverged':
+        return 'blocked', 'Candidate is on a different Omnigent lineage. Keep the pinned host.'
+    raise ValueError('Could not verify the Omnigent upgrade lineage')
+
+
+def discover(root, entry, repair_revisions=None):
     result = {"id": entry["id"], "label": entry["label"], "status": "observed"}
     vendored = None
     try:
@@ -276,7 +292,10 @@ def discover(root, entry):
         if entry["mode"] == "inherited":
             result["detail"] = f"Updated with {entry['owner']}"
             return result, vendored
-        candidate = safe_value(latest(entry["upstream"]))
+        if entry['id'] == 'omnigent-host' and repair_revisions and repair_revisions[0] == pinned:
+            candidate = repair_revisions[1]
+        else:
+            candidate = safe_value(latest(entry['upstream']))
         result["candidate"] = candidate
         if entry["mode"] == "overlay":
             result["skills"] = inherited_skills(entry, pinned)
@@ -284,6 +303,11 @@ def discover(root, entry):
             result["status"] = "pending"
         elif pinned == candidate or (version(pinned) and version(candidate) and version(candidate) <= version(pinned)):
             result["status"] = "current"
+        elif entry['mode'] == 'overlay':
+            status, detail = overlay_lineage(entry, pinned, candidate)
+            result['status'] = status
+            if detail:
+                result['detail'] = detail
         elif entry["mode"] == "vendored":
             if not SHA.fullmatch(candidate):
                 raise ValueError("Expected an immutable skill source commit")
@@ -399,9 +423,12 @@ def scan(root, data, report_path, report_only=False, repair_commit=None):
     base = run("git", "rev-parse", "HEAD", cwd=root).strip()
     if not SHA.fullmatch(base):
         raise ValueError("Expected a Git commit for the maintenance report")
+    repair_revisions = None
+    if repair_commit and not report_only:
+        repair_revisions = proposal_revisions(root, repair_commit, base)
     results = []
     with ThreadPoolExecutor(max_workers=6) as workers:
-        for entry, (result, vendored) in zip(entries, workers.map(lambda item: discover(root, item), entries)):
+        for entry, (result, vendored) in zip(entries, workers.map(lambda item: discover(root, item, repair_revisions), entries)):
             if result["status"] == "candidate" and not report_only:
                 try:
                     apply(root, entry, result, vendored)

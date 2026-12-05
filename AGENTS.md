@@ -11,7 +11,7 @@ Use Python 3.12 and Git. From the repository root, install `requirements-dev.txt
 PYTHONPATH=integrations/omnigent/native/src .venv/bin/python -m unittest discover -s integrations/omnigent/native/tests -p 'test_*.py' -v
 ```
 
-For Firstmate changes, use the integration checks in [the Firstmate guide](integrations/firstmate/README.md#test-locally). For browser checks, use the fixture workflow in [the README](README.md#checks).
+For Firstmate changes, use the integration checks in [the Firstmate guide](integrations/firstmate/README.md#test-locally). For verification, PR handoff, Orbit, and Factory Board changes, follow the representative end-to-end checks in [TEST.md](TEST.md).
 
 ## Upstream inventory
 

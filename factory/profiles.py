@@ -41,6 +41,11 @@ def check_applies(check, task_key):
     return keys is None or task_key in keys
 
 
+def check_identity(check):
+    return (check["name"], json.dumps(check["command"], separators=(",", ":")),
+            tuple(check.get("required_output_lines", [])))
+
+
 class Profiles:
     def __init__(self, config=None):
         config = config or {}

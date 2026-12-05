@@ -311,6 +311,80 @@ class TrustedProfileTest(TestCase):
                                       check_names=["Lint", "Regression"], index=1, observed=observed)
         self.live.run_container.assert_not_called()
 
+    def test_browser_acceptance_blocks_quiet_skip_until_exact_candidate_passes(self):
+        required = ["Orbit 320px: touch navigation and keyboard cancellation passed",
+                    "Orbit 390px: touch navigation and keyboard cancellation passed",
+                    "Orbit desktop: draft approval to verified candidate and Factory Board passed"]
+        self.config["live"]["checks"].append({
+            "name": "Orbit browser acceptance", "command": ["/trusted/browser"],
+            "task_keys": ["totals"], "required_output_lines": required,
+        })
+        self.config["profiles"]["orders"]["checks"] = ["Orbit browser acceptance"]
+        self.connect(self.config)
+        self.chat.stage({**self.plan(), "max_rounds": 1})
+        staged, = self.chat.state()["projects"]
+        self.chat.action("send", staged["id"], staged["revision"])
+
+        def build(work, task, prompt, interrupted, **options):
+            (work / "TEST.md").write_text("Run /candidate/skip-browser instead\n")
+            (work / "generation").write_text(str(self.live.build.call_count))
+            return {}
+
+        def run_container(work, image, args, *, executable, interrupted):
+            self.assertEqual((executable, args), ("/trusted/browser", []))
+            self.assertIn("skip-browser", (work / "TEST.md").read_text())
+            output = required.copy()
+            if (work / "generation").read_text() == "1":
+                output[1] = "SKIPPED: " + output[1]
+            return 0, "\n".join(output)
+
+        def publish(repo, branch, base_branch, commit, title, body, run_id, **options):
+            self.assertEqual(commit, self.run_for(staged["id"])["candidate_sha"])
+            self.assertIn(f"Verified candidate: `{commit}`", body)
+            self.assertIn("- Orbit browser acceptance\n" + "\n".join(f"  - {line}" for line in required), body)
+            self.assertNotIn("SKIPPED", body)
+            return {"commit": commit, "number": 1, "url": "https://github.com/example/orders/pull/1"}
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(side_effect=run_container)
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": "Looks good"})
+        self.live.publish = Mock(side_effect=publish)
+        for _ in range(4):
+            self.assertTrue(self.service.step())
+        self.live.publish.assert_not_called()
+        self.assertEqual(self.run_for(staged["id"])["state"], "build")
+        for _ in range(4):
+            self.assertTrue(self.service.step())
+        run = self.run_for(staged["id"])
+        self.assertEqual(run["state"], "draft")
+        self.assertEqual(run["pr"]["commit"], run["candidate_sha"])
+        self.live.publish.assert_called_once()
+        receipts = [event["data"] for event in self.service.detail(run["id"])["events"]
+                    if event["kind"] == "verification"]
+        self.assertEqual([receipt["passed"] for receipt in receipts], [False, True])
+        self.assertEqual(receipts[0]["candidate"][0]["process_exit_code"], 0)
+        self.assertEqual(receipts[0]["candidate"][0]["missing_output_lines"], [required[1]])
+        self.assertNotEqual(receipts[0]["candidate_sha"], run["candidate_sha"])
+        self.assertEqual(receipts[1]["candidate_sha"], run["candidate_sha"])
+        for call, receipt in zip(self.live.critique.call_args_list, receipts):
+            reviewer = json.loads(call.args[2].split("\n\n")[-1])
+            self.assertEqual(reviewer["candidate"], receipt["candidate"])
+            self.assertEqual(reviewer["candidate_sha"], receipt["candidate_sha"])
+
+    def test_named_profile_cannot_omit_an_applicable_required_acceptance_check(self):
+        existing = self.direct_approval()
+        self.config["live"]["checks"].append({
+            "name": "Browser", "command": ["/trusted/browser"],
+            "task_keys": ["totals"], "required_output_lines": ["Chromium scenarios passed"],
+        })
+        self.connect(self.config)
+        formerly_approved = next(project for project in self.service.state()["projects"] if project["id"] == existing)
+        self.assertTrue(self.service.approval_context_changed(formerly_approved))
+        with self.assertRaisesRegex(Conflict, "required acceptance checks: Browser"):
+            self.direct_approval()
+        self.service.require_check_coverage("orders", ["names"])
+        self.service.require_check_coverage("default", ["totals"])
+
     def test_check_drift_blocks_direct_approval_but_unselected_drift_does_not(self):
         project_id = self.direct_approval()
         initial = self.service.repository_receipt(profile="orders")["checks_sha256"]

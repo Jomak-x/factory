@@ -855,6 +855,14 @@ def check_orbit(browser, context, origin, checkout, output):
     def tool(session, payload):
         return call_orbit_tool(context, origin, checkout, session, payload)
 
+    def current_projects():
+        response = context.request.post(
+            f"/v1/extensions/factory-chat/{source}",
+            headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"}, data={"action": "state"},
+        )
+        assert response.ok, response.text()
+        return {project["id"]: project for project in response.json()["projects"]}
+
     regular = tool(normal, {})
     assert regular["schemas"] == [] and "error" in regular["result"]
     plan = {"title": "Fix order totals", "goal": "Handle empty orders while preserving normal totals.", "tasks": [
@@ -896,23 +904,25 @@ def check_orbit(browser, context, origin, checkout, output):
     assert untouched["goal"] == follow_up_plan["goal"] and untouched["revision"] == 1
     screenshot(page, output / "orbit-review-plan.png")
 
-    phone_context = browser.new_context(base_url=origin, storage_state=context.storage_state(),
-                                         viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
-    phone = phone_context.new_page()
-    phone.goto(f"/c/{source}")
-    phone.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
-    drawer = phone.get_by_test_id("factory-orbit-cockpit")
-    drawer.get_by_role("button", name="Fix order totals", exact=True).click()
-    expect(drawer.get_by_role("button", name="Send off", exact=True)).to_be_visible()
-    delete_button = drawer.get_by_role("button", name="Delete draft", exact=True)
-    delete_button.click()
-    confirmation = phone.get_by_role("dialog", name="Delete draft?")
-    expect(confirmation).to_contain_text(plan["title"])
-    confirmation.get_by_role("button", name="Cancel", exact=True).click()
-    expect(confirmation).to_be_hidden()
-    expect(delete_button).to_be_focused()
-    screenshot(phone, output / "orbit-mobile-plan.png")
-    phone_context.close()
+    mobile_widths = (320, 390)
+    for width in mobile_widths:
+        phone_context = browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                             viewport={"width": width, "height": 844}, is_mobile=True, has_touch=True)
+        phone = phone_context.new_page()
+        phone.goto(f"/c/{source}")
+        phone.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").tap()
+        drawer = phone.get_by_test_id("factory-orbit-cockpit")
+        drawer.get_by_role("button", name="Fix order totals", exact=True).tap()
+        expect(drawer.get_by_role("button", name="Send off", exact=True)).to_be_visible()
+        delete_button = drawer.get_by_role("button", name="Delete draft", exact=True)
+        delete_button.tap()
+        confirmation = phone.get_by_role("dialog", name="Delete draft?")
+        expect(confirmation).to_contain_text(plan["title"])
+        confirmation.get_by_role("button", name="Cancel", exact=True).press("Enter")
+        expect(confirmation).to_be_hidden()
+        expect(delete_button).to_be_focused()
+        screenshot(phone, output / f"orbit-mobile-plan-{width}.png")
+        phone_context.close()
 
     panel.get_by_role("button", name="Send off").click()
     expect(page.get_by_test_id("factory-chat-phase")).to_have_text("Ready to review", timeout=45_000)
@@ -931,12 +941,7 @@ def check_orbit(browser, context, origin, checkout, output):
     assert returned[0]["runs"][0]["state"] == "draft"
     assert returned[0]["runs"][0]["verification"]["passed"]
     assert returned[0]["runs"][0]["review"]["verdict"] == "accept"
-    response = context.request.post(
-        f"/v1/extensions/factory-chat/{source}",
-        headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"}, data={"action": "state"},
-    )
-    assert response.ok, response.text()
-    state = next(project for project in response.json()["projects"] if project["id"] == draft["id"])
+    state = current_projects()[draft["id"]]
     assert state["approved_revision"] == 2
     run = state["tasks"][0]["run"]
     assert run["pr"]["commit"] == run["candidate_sha"]
@@ -967,14 +972,14 @@ def check_orbit(browser, context, origin, checkout, output):
     confirmation.get_by_role("button", name="Delete draft", exact=True).click()
     expect(confirmation).to_be_hidden()
     expect(panel.get_by_role("button", name="Manual shipping draft", exact=True)).to_have_count(0)
-    assert {item["id"] for item in tool(source, {})["result"]["drafts"]} == {follow_up["id"]}
+    assert {key for key, item in current_projects().items() if item["status"] == "planning"} == {follow_up["id"]}
     panel.get_by_role("button", name="Check order formatting", exact=True).click()
     expect(panel.get_by_role("heading", name="Check order formatting")).to_be_visible()
     panel.get_by_role("button", name="Queue", exact=True).click()
+
     def check_returned():
-        return any(entry["id"] == follow_up["id"] and entry["runs"] and
-                   entry["runs"][0]["state"] == "draft"
-                   for entry in tool(source, {"view": "control"})["result"]["send_offs"])
+        queued_run = current_projects()[follow_up["id"]]["tasks"][0]["run"]
+        return queued_run and queued_run["state"] == "draft" and queued_run["pr"]["commit"] == queued_run["candidate_sha"]
 
     for _ in range(12):
         if check_returned():
@@ -988,7 +993,9 @@ def check_orbit(browser, context, origin, checkout, output):
     expect(board.get_by_role("heading", name="Orbit sample", exact=True)).to_be_visible()
     expect(board.get_by_role("link", name=plan["title"], exact=True)).to_be_visible()
     screenshot(page, output / "orbit-factory-board.png")
-    print("Orbit selector, isolated drafts, draft deletion, mobile cancel, Control, and automatic queue passed.")
+    for width in mobile_widths:
+        print(f"Orbit {width}px: touch navigation and keyboard cancellation passed")
+    print("Orbit desktop: draft approval to verified candidate and Factory Board passed")
 
 
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,

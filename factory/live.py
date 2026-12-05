@@ -38,7 +38,7 @@ import uuid
 from .capacity import Capacity, CapacityWait
 from .change_evidence import UI_DIRS, classify
 from .gitops import DraftBaseMoved, Interrupted, TransientFailure, WorkerFenceError, execute, git, git_prefix, safe_ref
-from .profiles import check_applies, select_checks
+from .profiles import check_applies, check_identity, select_checks
 from .remote_verifier import RemoteVerifier
 from .required_ci import check_receipt, combined_state, required_checks
 
@@ -562,6 +562,14 @@ class FactoryLive:
             marker = check.get("base_failure_contains")
             if marker is not None and (not isinstance(marker, str) or not 1 <= len(marker) <= 500):
                 raise ValueError("Expected base failure marker must be a short non-empty string")
+            lines = check.get("required_output_lines")
+            if "required_output_lines" in check and (
+                not isinstance(lines, list) or not 1 <= len(lines) <= 8
+                or any(not isinstance(line, str) or not 1 <= len(line) <= 160
+                       or not line.isprintable() or line != line.strip() for line in lines)
+                or len(set(lines)) != len(lines)
+            ):
+                raise ValueError("Verifier required_output_lines must contain one to eight unique, printable lines")
             keys = check.get("task_keys")
             if keys is not None and (
                 not isinstance(keys, list) or not keys
@@ -857,7 +865,7 @@ class FactoryLive:
         if not 0 <= index < len(checks):
             raise RuntimeError("Approved verifier check is missing at reproduction")
         check = checks[index]
-        if check["name"] != observed["name"] or check["command"] != observed["command"]:
+        if check_identity(check) != check_identity(observed):
             raise RuntimeError("Approved verifier check changed before reproduction")
         worker = observed.get("worker", "local")
         with self.verification_slot(task, check_names, preferred=worker):
@@ -885,10 +893,18 @@ class FactoryLive:
                 )
         if code in (124, 125, 126, 127):
             raise RuntimeError(f"Verifier could not complete {check['name']}: {output[:500]}")
+        evidence = {}
+        if lines := check.get("required_output_lines"):
+            observed_lines = set(output.splitlines())
+            missing = [line for line in lines if line not in observed_lines]
+            evidence = {"required_output_lines": lines, "missing_output_lines": missing, "process_exit_code": code}
+            if missing and code == 0:
+                code = 1
         return {
             "name": check["name"], "command": command, "code": code, "output": output,
             "expected_base_failure": check.get("base_failure_contains"),
             "duration_ms": int((time.monotonic() - started) * 1000),
+            **evidence,
             **({"worker": worker} if self.remote_verifier else {}),
         }
 

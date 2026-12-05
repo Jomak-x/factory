@@ -23,7 +23,7 @@ from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure
 from .policies import effective_policy, limits, policy_settings, saved_policy
-from .profiles import MAX_SKILL_BYTES, Profiles, check_applies, select_checks, skill_identity, skill_instructions
+from .profiles import MAX_SKILL_BYTES, Profiles, check_applies, check_identity, select_checks, skill_identity, skill_instructions
 from .required_ci import repeated_failed_check
 from .research import research_receipt
 from .sqlite_snapshot import read_stopped_database
@@ -86,10 +86,6 @@ def decode(row, *fields):
         if value is not None:
             item[field] = json.loads(value)
     return item
-
-
-def check_identity(check):
-    return check["name"], json.dumps(check["command"], separators=(",", ":"))
 
 
 def plan_tasks(tasks, max_tasks):
@@ -675,7 +671,9 @@ class Controller:
             scope = []
             for check in checks:
                 keys = check.get("task_keys")
-                scope.append({"name": check["name"], "task_keys": list(keys) if keys is not None else None})
+                scope.append({"name": check["name"], "task_keys": list(keys) if keys is not None else None,
+                              **({"required_output_lines": check["required_output_lines"]}
+                                 if "required_output_lines" in check else {})})
         else:
             source = "fixture"
             scope = [{"name": name, "task_keys": [key]} for key, entries in demo.CHECKS.items()
@@ -738,6 +736,10 @@ class Controller:
         return {"login": login, "id": self.live.owner_publish_user_id,
                 "repository_id": self.live.owner_publish_repository_id}
 
+    def acceptance_checks(self, task_keys):
+        return [check for check in getattr(self.live, "verify_checks", [])
+                if check.get("required_output_lines") and any(check_applies(check, key) for key in task_keys)]
+
     def require_check_coverage(self, profile, task_keys):
         selection = self.profiles.require(profile)["checks"]
         if selection is not None:
@@ -745,6 +747,9 @@ class Controller:
             uncovered = [key for key in task_keys if not any(check_applies(check, key) for check in checks)]
             if uncovered:
                 raise Conflict("The profile has no trusted checks for tasks: " + ", ".join(uncovered))
+            omitted = [check["name"] for check in self.acceptance_checks(task_keys) if check["name"] not in selection]
+            if omitted:
+                raise Conflict("The profile needs these required acceptance checks: " + ", ".join(omitted))
 
     def queue(self, db, project_id, task):
         run_id = uuid4().hex[:12]
@@ -1133,9 +1138,13 @@ class Controller:
         if [row["kind"] for row in rows] != ["review", "verification"]:
             return False
         review = json.loads(rows[0]["data"])
+        verification = json.loads(rows[1]["data"])
+        required = {check_identity(check) for check in self.acceptance_checks([run["task_key"]])}
+        proven = {check_identity(check) for check in verification.get("candidate", [])
+                  if check.get("process_exit_code") == 0 and check.get("missing_output_lines") == []}
         return (
             review.get("verdict") == "accept"
-            and json.loads(rows[1]["data"]).get("passed") is True
+            and verification.get("passed") is True and required <= proven
             and (not evidence or (
                 not evidence["missing"] and review.get("delivery_evidence_checked") is True
                 and ("ui" not in evidence["kinds"] or review.get("ui_review_skill") == self.profiles.ui_review_skill["digest"])
@@ -2119,6 +2128,11 @@ class Controller:
         profile = project["profile"]
         if self.user_publisher() and not snapshot:
             return True
+        if self.live and project["mode"] != "plan":
+            try:
+                self.require_check_coverage(profile, [task["key"] for task in project["tasks"]])
+            except Conflict:
+                return True
         if not snapshot and not approved:
             # Older cockpit approvals predate check pins and can only use inherited checks.
             return self.profiles.require(profile)["checks"] is not None
@@ -2693,7 +2707,7 @@ class Controller:
                     or [check_identity(check) for check in baseline] != [check_identity(check) for check in expected_base]):
                 raise RuntimeError("Verifier returned checks that differ from the approved check set")
         absent = [c["name"] for c in baseline if c.get("expected_base_failure") and
-                  (c["code"] == 0 or c["expected_base_failure"] not in c["output"])]
+                  (c.get("process_exit_code", c["code"]) == 0 or c["expected_base_failure"] not in c["output"])]
         passed = not absent and all(c["code"] == 0 for c in observed)
         fields = {"state": "review"}
         if absent:
@@ -2777,7 +2791,11 @@ class Controller:
         else:
             finding = demo.critique(task["key"], receipt["candidate"])
         if checks_failed and finding["verdict"] == "accept":
+            missing = [f"{check['name']} ({', '.join(check['missing_output_lines'])})" for check in receipt["candidate"]
+                       if check.get("missing_output_lines")]
             finding = {"verdict": "challenge", "finding": "One or more mandatory checks failed"}
+            if missing:
+                finding["finding"] = "Required verification evidence missing for " + ", ".join(missing)
         blocked = checks_failed or finding["verdict"] != "accept"
         fields = {"state": "ready_to_publish" if self.approval_needed_to_publish(project) else "publish"}
         message = "Reviewer accepted the candidate and required checks passed"
@@ -2806,7 +2824,9 @@ class Controller:
                         repeat = reproduce(work, task, cancel, check_names=check_names, index=index, observed=observed)
                 finding["reproduction"] = repeat
                 reproduced = (observed["code"] != 0 and repeat["code"] == observed["code"]
-                              and check_identity(repeat) == check_identity(observed))
+                              and check_identity(repeat) == check_identity(observed)
+                              and repeat.get("process_exit_code") == observed.get("process_exit_code")
+                              and repeat.get("missing_output_lines") == observed.get("missing_output_lines"))
             operator_candidate = any(
                 event["kind"] == "candidate" and event["data"].get("resume") == "operator"
                 and event["data"].get("candidate_sha") == run["candidate_sha"]
@@ -2851,18 +2871,26 @@ class Controller:
         if self.approval_context_changed(project) or not self.has_publication_approval(run, project):
             raise Conflict("This candidate needs exact publication approval in its originating chat")
         delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
-        if delivery:
+        if delivery or self.acceptance_checks([run["task_key"]]):
             with self.connect() as db:
                 if not self.accepted_exact_candidate(db, run, evidence=delivery):
-                    raise Conflict("The approved candidate needs valid PR evidence and an accepted review")
+                    message = "The approved candidate needs valid PR evidence and an accepted review" if delivery else (
+                        "The approved candidate needs complete acceptance checks and an accepted review"
+                    )
+                    raise Conflict(message)
         branch = f"factory/{project['id']}/{task['key']}"
         if self.live:
             body = f"Factory run: {run['id']}\n\nPlan revision {project['approved_revision']}\n\n"
             body += f"Verified candidate: `{run['candidate_sha']}`\n\n{task['description']}"
             events = self.run_record(run["id"])["events"]
-            checks = next(e["data"]["candidate"] for e in reversed(events)
-                          if e["kind"] == "verification" and e["data"]["candidate_sha"] == run["candidate_sha"])
-            body += "\n\nRequired checks passed:\n" + "\n".join(f"- {check['name']}" for check in checks)
+            checks = next(e["data"]["candidate"] for e in reversed(events) if e["kind"] == "verification"
+                          and all(e["data"].get(field) == run[field]
+                                  for field in ("attempt", "round", "base_sha", "candidate_sha")))
+            check_summary = []
+            for check in checks:
+                check_summary.append(f"- {check['name']}")
+                check_summary.extend(f"  - {line}" for line in check.get("required_output_lines", []))
+            body += "\n\nRequired checks passed:\n" + "\n".join(check_summary)
             if delivery:
                 attachments = change_evidence.pr_evidence(delivery, self.live.repository, run["candidate_sha"])
                 if attachments:

@@ -53,6 +53,13 @@ def usage_totals(value):
     return usage
 
 
+def complete_usage(worker):
+    if worker.get("timing_end") != "model_usage":
+        return False
+    requests = worker.get("model_requests")
+    return requests is None or worker.get("usage_reports") == requests
+
+
 def workers_for(events):
     workers, active, choice, route_at = [], None, {}, None
     for kind, at, data in events:
@@ -63,18 +70,21 @@ def workers_for(events):
             details = fields(data, WORKER)
             role = details.get("role")
             routed = all(details.get(key) == choice[key] for key in ("attempt", "round") if key in choice)
-            routed = routed and (not choice.get("role") or role == choice["role"]
-                                 or (choice["role"] == "repair" and role == "builder"))
-            dispatch_ms = None
+            expected_role = choice.get("role")
+            if expected_role:
+                routed = routed and (role == expected_role or (expected_role == "repair" and role == "builder"))
+            else:
+                routed = routed and kind == "session" and role in {None, "builder", "repair", "reviewer"}
+            route_to_session_ms = None
             if routed and route_at:
                 details = {**choice, **details}
                 if choice.get("role") == "repair" and details.get("role") == "builder":
                     details["role"] = "repair"
-                dispatch_ms = elapsed(route_at, at)
+                route_to_session_ms = elapsed(route_at, at)
                 route_at = None
             activity = data.get("activity") or {}
             active = {**details, "opened_at": at, "elapsed_ms": None,
-                      "usage": reported_usage(activity), "dispatch_ms": dispatch_ms}
+                      "usage": reported_usage(activity), "route_to_session_ms": route_to_session_ms}
             if isinstance(skills := data.get("skills"), list):
                 active["instructions_supplied"] = [fields(skill, ("name", "digest")) for skill in skills
                                                    if isinstance(skill, dict)]
@@ -120,7 +130,7 @@ def delivery_for(run, events):
         if kind == "candidate" and data.get("candidate_sha") == candidate:
             delivery = {"candidate_at": at}
         elif kind == "verification_started" and data.get("candidate_sha") == candidate:
-            delivery["verification_started_at"] = at
+            delivery.setdefault("verification_started_at", at)
         elif kind == "verification" and data.get("candidate_sha") == candidate and data.get("passed") is True:
             delivery["verified_at"] = at
         elif kind == "review" and data.get("candidate_sha") == candidate and data.get("verdict") == "accept":
@@ -190,12 +200,14 @@ def read_run(path, run_id):
         stages[stage]["samples"] += 1
         stages[stage]["elapsed_ms"] += duration
     workers = workers_for(events)
-    totals, coverage = defaultdict(int), defaultdict(int)
+    totals, coverage, complete_coverage = defaultdict(int), defaultdict(int), defaultdict(int)
     for worker in workers:
         worker["usage"] = usage_totals(worker["usage"])
+        completed = complete_usage(worker)
         for token, count in worker["usage"].items():
             totals[token] += count
             coverage[token] += 1
+            complete_coverage[token] += completed
 
     verification = verification_for(events, samples)
     reviews = []
@@ -237,6 +249,7 @@ def read_run(path, run_id):
         **fields(run, ("id", "task_key", "state", "attempt", "round", "base_sha", "candidate_sha", "budget_stage",
                        "created_at")),
         "plan": plan, "workers": workers, "usage_tokens": dict(totals), "workers_reporting_tokens": dict(coverage),
+        "workers_with_complete_usage": dict(complete_coverage),
         "verification": verification, "reviews": reviews, "draft": draft, "stage_processing": dict(stages),
         "delivery": delivery_for(run, events),
         "recorded_wall_ms": elapsed(run.get("created_at"), last_event_at),
@@ -250,7 +263,7 @@ def comparison(before, after):
     old_stages, new_stages = before["stage_processing"], after["stage_processing"]
     counts = {}
     for key, new_count in after["usage_tokens"].items():
-        if all(run["workers_reporting_tokens"].get(key) == len(run["workers"]) for run in (before, after)):
+        if all(run["workers_with_complete_usage"].get(key) == len(run["workers"]) for run in (before, after)):
             counts[key] = new_count - before["usage_tokens"][key]
     return {
         "same_plan_content": same(before["plan"].get("content_sha256"), after["plan"].get("content_sha256")),

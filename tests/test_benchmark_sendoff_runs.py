@@ -1,6 +1,6 @@
 from unittest import TestCase
 
-from scripts.benchmark_sendoff_runs import delivery_for, usage_totals, workers_for
+from scripts.benchmark_sendoff_runs import comparison, complete_usage, delivery_for, usage_totals, workers_for
 
 
 def event(kind, seconds, **data):
@@ -20,16 +20,38 @@ class SendoffRunBenchmarkTests(TestCase):
             event("model_usage", 14, stage="review", usage={"input_tokens": 200}, **attempt),
             event("session", 18, role="reviewer", stage="review", **attempt),
         ])
-        self.assertEqual((repair["role"], repair["dispatch_ms"], repair["elapsed_ms"]), ("repair", 3000, 4000))
+        self.assertEqual((repair["role"], repair["route_to_session_ms"], repair["elapsed_ms"]), ("repair", 3000, 4000))
         self.assertEqual(repair["instructions_supplied"], [{"name": "ponytail", "digest": "a" * 64}])
-        self.assertEqual((reviewer["route_id"], reviewer["dispatch_ms"]), ("test-pi", 1000))
-        self.assertIsNone(rerun["dispatch_ms"])
+        self.assertEqual((reviewer["route_id"], reviewer["route_to_session_ms"]), ("test-pi", 1000))
+        self.assertIsNone(rerun["route_to_session_ms"])
+
+    def test_unscoped_legacy_route_does_not_describe_the_researcher(self):
+        research, builder = workers_for([
+            event("account_route", 1, route_id="test-codex", attempt=0),
+            event("session", 2, role="researcher", stage="build", attempt=0),
+            event("research", 19),
+            event("session", 20, role="builder", stage="build", attempt=0),
+        ])
+        self.assertIsNone(research["route_to_session_ms"])
+        self.assertEqual(builder["route_to_session_ms"], 19000)
 
     def test_uncached_count_requires_a_reported_cache_bucket(self):
         self.assertEqual(usage_totals({"input_tokens": 300}), {"input_tokens": 300})
         self.assertEqual(usage_totals({"input_tokens": 300, "cached_input_tokens": 0})["uncached_input_tokens"], 300)
         self.assertEqual(usage_totals({"input_tokens": 300, "cached_input_tokens": 270})["uncached_input_tokens"], 30)
         self.assertNotIn("uncached_input_tokens", usage_totals({"input_tokens": 1, "cached_input_tokens": 2}))
+
+    def test_partial_gateway_usage_cannot_produce_a_comparative_delta(self):
+        worker = {"timing_end": "model_usage", "model_requests": 4, "usage_reports": 1}
+        self.assertFalse(complete_usage(worker))
+        self.assertTrue(complete_usage({**worker, "usage_reports": 4}))
+        self.assertFalse(complete_usage({"timing_end": "error"}))
+        before = {"recorded_wall_ms": 1000, "stage_processing": {}, "plan": {}, "workers": [worker],
+                  "usage_tokens": {"input_tokens": 100}, "workers_reporting_tokens": {"input_tokens": 1},
+                  "workers_with_complete_usage": {"input_tokens": 1}}
+        after = {**before, "usage_tokens": {"input_tokens": 40},
+                 "workers_with_complete_usage": {"input_tokens": 0}}
+        self.assertEqual(comparison(before, after)["reported_token_delta"], {})
 
     def test_delivered_head_has_separate_handoff_and_ci_timings(self):
         run = {"created_at": event("queued", 0)[1], "candidate_sha": "new"}
@@ -38,6 +60,7 @@ class SendoffRunBenchmarkTests(TestCase):
             event("ci_ready", 15, candidate_sha="old", commit="old"),
             event("candidate", 20, candidate_sha="new"),
             event("verification_started", 25, candidate_sha="new"),
+            event("verification_started", 28, candidate_sha="new"),
             event("verification", 30, candidate_sha="new", passed=True),
             event("review", 33, candidate_sha="new", verdict="accept"),
             event("draft", 35, commit="new", ci_required=True),
@@ -45,7 +68,7 @@ class SendoffRunBenchmarkTests(TestCase):
             event("ci_ready", 50, candidate_sha="new", commit="new"),
             event("ci_ready", 55, candidate_sha="new", commit="new"),
         ]
-        self.assertNotIn("ready_at", delivery_for(run, events[:8]))
+        self.assertNotIn("ready_at", delivery_for(run, events[:9]))
         timings = delivery_for(run, events)
         self.assertEqual(timings["candidate_to_verifier_ms"], 5000)
         self.assertEqual(timings["verification_to_review_acceptance_ms"], 3000)

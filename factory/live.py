@@ -812,8 +812,8 @@ class FactoryLive:
             "Return a single final JSON object with approach (reuse, adapt, or build), "
             "summary (the decision and why the closest alternative fits or falls short), "
             "paths (up to six inspected repository file paths), and sources (up to four public HTTPS URLs). "
-            "Keep the summary under 500 characters. Cite at least one repository file or public source "
-            "unless this is a new build in an empty repository.\n\n"
+            "Keep the summary under 500 characters. Cite at least one existing repository file "
+            "unless this is a new build in an empty repository. Public URLs are advisory.\n\n"
             f"Approved task:\n{json.dumps(task, ensure_ascii=False)}"
         )
         if self.omnigent:

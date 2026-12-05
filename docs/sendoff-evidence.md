@@ -7,7 +7,7 @@ Factory separates evidence preparation from judgment. The approved planner, buil
 | Requirement | What Factory checks |
 | --- | --- |
 | Skills | The approval binds skill contents by digest. Factory selects instructions by worker role and applies UI review instructions to rendered changes. Worker records identify the selected instructions. |
-| Research | A profile with a researcher runs it read-only before building. A decision needs a valid repository file or a public citation accompanied by observed search. An empty repository can proceed with a build decision. Accepted evidence is reused for the same run attempt and base. |
+| Research | A profile with a researcher runs it read-only before building. A decision needs a citation to an existing repository file. An empty repository can proceed with a build decision. The broker records completed public search activity when approved. It currently has no source URL receipt, so links supplied by the researcher are advisory. Accepted evidence is reused for the same run attempt and base. |
 | Delegation | Regular Codex workers can run up to five native subagents concurrently. Dedicated read-only helpers cannot spawn Codex agents. Pi delegates use the approved worker model and lease, reject repeated requests within a session, and share the existing delegation budget. |
 | Edit scope | The controller acquires the approved edit claim before starting the managed builder. It checks the resulting Git diff before retaining changes or accepting the candidate. |
 | Task acceptance | Applicable required regression and exact-output checks come from operator configuration. The independent verifier tests the pinned candidate. Publishing requires a matching passing receipt and an accepted review for that candidate. |

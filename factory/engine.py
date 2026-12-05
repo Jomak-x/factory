@@ -2684,7 +2684,9 @@ class Controller:
                 ORDER BY idx DESC LIMIT 1""", (run["id"], run["attempt"], run["base_sha"])).fetchone()
         if row:
             receipt = json.loads(row["data"])["research"]
-            if receipt.get("paths") or receipt.get("sources") or receipt.get("empty_repository") is True:
+            if receipt.get("paths") or receipt.get("empty_repository") is True:
+                if receipt.get("sources"):
+                    receipt["source_provenance"] = "advisory"
                 return receipt
         return None
 
@@ -2705,7 +2707,7 @@ class Controller:
             worker_url = url
             self.record_worker_session(run, "session", "Opened a read-only Send off researcher session",
                         url=url, role="researcher", stage="build", round=run["round"], attempt=run["attempt"],
-                        skills=applied_skills)
+                        model=account.model if account else None, skills=applied_skills)
 
         options = {"account": account, "public": approved.get("research") == "public",
                    "on_session": on_session, **self.worker_chat_placement(run, project)}

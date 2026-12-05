@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock
 
@@ -226,6 +227,10 @@ class TrustedProfileTest(TestCase):
         profile = "ponytail-pstack"
         self.live.research = Mock()
         self.live.build = Mock()
+        self.live.omnigent = SimpleNamespace(url=None, split_codex=True)
+        self.service.account_binding = Mock(return_value=SimpleNamespace(
+            route=SimpleNamespace(id="codex", provider="codex"), model="gpt-6.2-sol",
+        ))
         self.chat.stage(self.plan(profile))
         staged, = self.chat.state()["projects"]
         self.live.research.assert_not_called()
@@ -241,10 +246,12 @@ class TrustedProfileTest(TestCase):
             self.assertIn("name: pstack-research", instructions)
             self.assertFalse(options["public"])
             options["on_session"](research_url)
+            options["on_activity"]({"subagents_started": 2, "subagents_completed": 1,
+                                    "subagent_models": ["gpt-6.2-astra"]})
             return {"reply": {"approach": "adapt", "summary": "Reuse the existing Orders check.",
                               "paths": ["orders.py", "../private", "missing.py"],
                               "sources": ["https://unproven.example/docs"], "public_search_used": True},
-                    "session_url": research_url}
+                    "session_url": research_url, "usage": {"input_tokens": 17}}
 
         self.live.research.side_effect = research
         self.live.build.side_effect = Interrupted()
@@ -312,6 +319,8 @@ class TrustedProfileTest(TestCase):
         self.assertIn("UI review used `unslop-ui-review`", body)
         self.assertIn("Builder used `gpt-6.2-sol` through Codex.", body)
         self.assertIn("3 started and 2 completed.", body)
+        self.assertIn("Researcher used `gpt-6.2-sol` through Codex. Native subagent activity recorded "
+                      "2 started and 1 completed. Reported child models `gpt-6.2-astra`.", body)
         self.assertIn("Reported child models `gpt-6.2-astra`", body)
         self.assertIn("Reviewer used `neon/fixture-review` through Neon.", body)
         self.assertIn("Usage reported for 2 of 3 gateway requests.", body)
@@ -343,9 +352,9 @@ class TrustedProfileTest(TestCase):
         self.chat.stage(self.plan("ponytail-pstack"))
         staged, = self.chat.state()["projects"]
         self.chat.action("send", staged["id"], staged["revision"])
-        self.live.research = Mock(return_value={"reply": {
+        self.live.research = Mock(return_value={"public_requested": True, "public_search_used": True, "reply": {
             "approach": "build", "summary": "No reusable code exists.", "paths": ["missing.py"],
-            "sources": ["https://example.invalid/docs"], "public_search_used": True,
+            "sources": ["https://example.invalid/docs"],
         }})
         self.live.build = Mock()
         self.assertTrue(self.service.step())
@@ -353,8 +362,8 @@ class TrustedProfileTest(TestCase):
         with self.service.connect(True) as db:
             self.service.event(db, run["id"], "research", "An old result lacked evidence",
                                attempt=run["attempt"], base_sha=run["base_sha"],
-                               research={"approach": "build", "summary": "No reuse.", "paths": [], "sources": [],
-                                         "scope": "repository"})
+                               research={"approach": "build", "summary": "No reuse.", "paths": [],
+                                         "sources": ["https://example.invalid/docs"], "scope": "public"})
         self.assertTrue(self.service.step())
         self.live.research.assert_called_once()
         self.live.build.assert_not_called()
@@ -362,7 +371,7 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(run["state"], "needs_you")
         self.assertIn("must cite an existing repository file", run["error"])
 
-    def test_research_accepts_observed_public_search_and_empty_repository_builds(self):
+    def test_research_uses_repository_evidence_and_treats_public_links_as_advisory(self):
         workspace = self.root / "empty"
         workspace.mkdir()
         (workspace / ".git").mkdir()
@@ -372,8 +381,13 @@ class TrustedProfileTest(TestCase):
         reply["sources"] = ["https://example.invalid/docs"]
         with self.assertRaisesRegex(RuntimeError, "must cite"):
             research_receipt(workspace, {"reply": reply, "public_requested": True})
+        with self.assertRaisesRegex(RuntimeError, "Public links are advisory"):
+            research_receipt(workspace, {"reply": reply, "public_requested": True, "public_search_used": True})
+        reply["paths"] = ["TEST.md"]
         result = research_receipt(workspace, {"reply": reply, "public_requested": True, "public_search_used": True})
         self.assertEqual(result["sources"], reply["sources"])
+        self.assertEqual(result["source_provenance"], "advisory")
+        self.assertEqual(result["paths"], ["TEST.md"])
         self.assertEqual(result["scope"], "public")
 
     def test_profile_previews_are_safe_and_approval_details_are_frozen(self):

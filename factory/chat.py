@@ -18,7 +18,7 @@ PR_FIELDS = (
 EVENT_FIELDS = (
     "candidate_sha", "base_sha", "base_branch", "plan_revision", "round", "attempt", "passed", "url",
     "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "role", "model", "route_pinned", "resume",
-    "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage",
+    "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage", "research",
     "previous_paths", "kept_paths",
 )
 PROJECT_FIELDS = (

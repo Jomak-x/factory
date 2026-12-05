@@ -171,6 +171,9 @@ class OmnigentRunner:
         if split is True and not allow_split_fixture:
             raise ValueError("The split Codex provider is available only to the credential-free fixture")
         self.split_codex = self.subscription_split or split is True
+        self.public_research = config.get("public_research", self.subscription_split)
+        if type(self.public_research) is not bool or (self.public_research and not self.subscription_split):
+            raise ValueError("Public research requires the split Codex subscription route")
         self.spool = Path(config["spool"]).expanduser().resolve(strict=True)
         data_root = live.repo_path.parent.resolve()
         if self.spool.is_relative_to(data_root) or data_root.is_relative_to(self.spool):
@@ -457,7 +460,8 @@ class OmnigentRunner:
                     await task
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
-              role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None):
+              role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
+              public_research=False):
         if interrupted():
             raise Interrupted()
         host_id = uuid.uuid4().hex
@@ -468,6 +472,10 @@ class OmnigentRunner:
         marker = self.subscription_marker(account)
         if marker:
             binding["split_subscription"] = marker
+        if public_research:
+            if not (self.public_research and marker and read_only and role == "researcher"):
+                raise ValueError("Public search belongs to the approved read-only research worker")
+            binding["public_research"] = True
         lock = account.broker_turn_lock() if marker else nullcontext()
         with lock:
             return self._build(host_id, workspace, instructions, interrupted, on_session, account,
@@ -524,6 +532,10 @@ class OmnigentRunner:
             if read_only:
                 if pause:
                     raise pause
+                if binding.get("public_research"):
+                    from omnigent_factory_extension.codex_split_pause import read_public_search
+
+                    result["public_search_used"] = read_public_search(job / "account", host_id)
                 return result
             sealed = job / "sealed"
             if not sealed.is_dir():

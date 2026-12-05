@@ -805,6 +805,57 @@
       "mode": "observe",
       "current": "operator",
       "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "ponytail",
+      "label": "Ponytail builder skill",
+      "upstream": {
+        "kind": "release",
+        "name": "DietrichGebert/ponytail",
+        "commit": true
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "skills/ponytail-pstack/profiles.json",
+          "pattern": "\"ponytail\": \"([0-9a-f]{40})\""
+        }
+      ],
+      "check": "Compare the reuse-first instruction and run paired builder checks before refreshing the profile."
+    },
+    {
+      "id": "pstack",
+      "label": "Cursor P-Stack research and reviewer guidance",
+      "upstream": {
+        "kind": "ref",
+        "name": "cursor/plugins",
+        "ref": "main"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "skills/ponytail-pstack/profiles.json",
+          "pattern": "\"pstack\": \"([0-9a-f]{40})\""
+        }
+      ],
+      "check": "Review only P-Stack source changes and rerun the research handoff and evidence tests."
+    },
+    {
+      "id": "unslop-design",
+      "label": "Unslop Design web reviewer",
+      "upstream": {
+        "kind": "ref",
+        "name": "marcosnovo/unslop-design",
+        "ref": "main"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "skills/ponytail-pstack/profiles.json",
+          "pattern": "\"unslop-design\": \"([0-9a-f]{40})\""
+        }
+      ],
+      "check": "Compare the web playbook and rerun changed-path and browser evidence checks."
     }
   ],
   "skills": [
@@ -827,6 +878,34 @@
       "owner": "firstmate-skill",
       "used_by": [
         "integrations/firstmate/agent/config.yaml"
+      ]
+    },
+    {
+      "file": "skills/ponytail-pstack/build/SKILL.md",
+      "owner": "ponytail",
+      "used_by": [
+        "skills/ponytail-pstack/profiles.json"
+      ]
+    },
+    {
+      "file": "skills/ponytail-pstack/research/SKILL.md",
+      "owner": "pstack",
+      "used_by": [
+        "skills/ponytail-pstack/profiles.json"
+      ]
+    },
+    {
+      "file": "skills/ponytail-pstack/review/SKILL.md",
+      "owner": "pstack",
+      "used_by": [
+        "skills/ponytail-pstack/profiles.json"
+      ]
+    },
+    {
+      "file": "skills/ponytail-pstack/ui/SKILL.md",
+      "owner": "unslop-design",
+      "used_by": [
+        "skills/ponytail-pstack/profiles.json"
       ]
     }
   ],

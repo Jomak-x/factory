@@ -83,7 +83,11 @@ Factory refreshes open drafts while other approved tasks build or run local chec
 
 ## Execution profiles
 
-`profiles.example.json` registers two example `SKILL.md` files. Set `FACTORY_CONFIG` to an operator-owned configuration with the absolute `skills_dir`. A profile pins the skill content by SHA-256 and selects the planner, builder, or reviewer roles that receive its instructions. Skill scripts and candidate-repository skill files are outside this registry's execution path.
+`profiles.example.json` registers two example `SKILL.md` files. Set `FACTORY_CONFIG` to an operator-owned configuration with the absolute `skills_dir`. A profile pins the skill content by SHA-256 and selects the planner, researcher, builder, or reviewer roles that receive its instructions. Skill scripts and candidate-repository skill files are outside this registry's execution path.
+
+Select **Ponytail + P-Stack** in **Budget and profile** to run a read-only researcher inside Send off before the first build. The researcher checks for existing solutions and records what the builder should reuse, adapt, or create. Factory gives that decision to the builder and reviewer. A restarted worker or an automated repair on the same approved base and attempt can reuse the recorded decision. The reviewer receives Unslop Design guidance when the pinned candidate changes UI files, including the native chat overlay. The chat displays the research and opens the worker session. The managed worker performs the research and implementation.
+
+On the split Codex subscription route, the profile preview shows **Repository and public sources**. Approving that plan permits Codex's hosted web search in the read-only researcher. Set `live.omnigent.public_research` to `false` for repository-only research. Repository executors keep their existing per-job network policy. Other routes use the repository. Rebuild the split worker image from this revision to record proof of completed public search. The research summary remains available while the existing worker image is in use. [Managed worker setup](deploy/omnigent/README.md)
 
 In live mode, add an ordered `checks` list to a profile as shown in `live.example.json`. Each entry must match a unique name in the operator's `live.checks` list. Profiles without a `checks` list inherit all live checks. You can configure skills, checks, or both in the same profile. A selected check retains its `task_keys` filter and expected base failure marker. Every task in an execution plan with an explicit selection must have at least one applicable check.
 

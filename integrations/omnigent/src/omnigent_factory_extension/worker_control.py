@@ -81,7 +81,7 @@ class WorkerControl:
         return path
 
     def create(self, host_id, expires, *, read_only=False, split_route=None, prompt_sha256=None,
-               split_subscription=None):
+               split_subscription=None, public_research=False):
         job = self.job(host_id)
         state = {"state": "prepared", "expires": expires, "read_only": read_only}
         if split_route is not None:
@@ -95,6 +95,10 @@ class WorkerControl:
                 state["subscription"] = dict(split_subscription)
         elif prompt_sha256 is not None or split_subscription is not None:
             raise ValueError("The prompt digest and subscription binding belong to a split Codex job")
+        if type(public_research) is not bool or (public_research and (read_only is not True or "subscription" not in state)):
+            raise ValueError("Public search requires a read-only subscription job")
+        if public_research:
+            state["public_research"] = True
         job.mkdir(mode=0o700)
         self.record(job, state)
         return job

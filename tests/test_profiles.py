@@ -9,7 +9,7 @@ from unittest.mock import Mock
 from factory import demo
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
-from factory.gitops import git
+from factory.gitops import Interrupted, git
 from factory.live import FactoryLive
 from factory.profiles import Profiles
 
@@ -62,6 +62,91 @@ class TrustedProfileTest(TestCase):
     def run_for(self, project_id):
         project = next(project for project in self.service.state()["projects"] if project["id"] == project_id)
         return project["tasks"][0]["run"]
+
+    def test_ponytail_pstack_research_is_retained_across_worker_restart_and_routes_ui_review(self):
+        profile = "ponytail-pstack"
+        self.live.research = Mock()
+        self.live.build = Mock()
+        self.chat.stage(self.plan(profile))
+        staged, = self.chat.state()["projects"]
+        self.live.research.assert_not_called()
+        self.live.build.assert_not_called()
+        self.assertEqual(staged["chat_snapshot"]["approval_preview"]["research"], "repository")
+        self.chat.action("send", staged["id"], staged["revision"])
+        self.assertTrue(self.service.step())
+        self.assertEqual(self.run_for(staged["id"])["state"], "build")
+        research_url = "https://omni.invalid/c/research-worker"
+
+        def research(work, task, instructions, cancelled, **options):
+            self.assertEqual(git(work, "rev-parse", "HEAD"), self.base)
+            self.assertIn("name: pstack-research", instructions)
+            self.assertFalse(options["public"])
+            options["on_session"](research_url)
+            return {"reply": {"approach": "adapt", "summary": "Reuse the existing Orders check.",
+                              "paths": ["orders.py", "../private", "missing.py"],
+                              "sources": ["https://unproven.example/docs"], "public_search_used": True},
+                    "session_url": research_url}
+
+        self.live.research.side_effect = research
+        self.live.build.side_effect = Interrupted()
+        self.assertTrue(self.service.step())
+        self.live.research.assert_called_once()
+        self.assertIn("Reuse the existing Orders check.", self.live.build.call_args.args[2])
+        self.connect(self.config)
+        self.live.research = Mock(side_effect=AssertionError("research should survive restart"))
+
+        def build(work, task, prompt, cancelled, **_):
+            self.assertIn("name: ponytail-build", prompt)
+            self.assertIn("Reuse the existing Orders check.", prompt)
+            self.assertNotIn("unproven.example", prompt)
+            overlay = work / "integrations/omnigent/native/chat-ui.patch"
+            overlay.parent.mkdir(parents=True)
+            overlay.write_text("Fixture native UI change\n")
+            return {}
+
+        def check(work, image, args, *, executable, interrupted):
+            if executable == "/trusted/regression" and not (work / "integrations").exists():
+                return 1, "missing totals"
+            return 0, "passed"
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(side_effect=check)
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": ""})
+        for _ in range(3):
+            self.assertTrue(self.service.step())
+        self.assertEqual(self.run_for(staged["id"])["state"], "publish")
+        self.live.research.assert_not_called()
+        reviewer_prompt = self.live.critique.call_args.args[2]
+        self.assertIn("name: unslop-ui-review", reviewer_prompt)
+        self.assertIn("Reuse the existing Orders check.", reviewer_prompt)
+        self.assertNotIn("unslop-ui-review", self.service.profiles.instructions(
+            profile, "reviewer", changed_paths=["factory/engine.py", "docs/README.md"],
+        ))
+        run = self.chat.state()["projects"][0]["tasks"][0]["run"]
+        evidence, = [event["data"]["research"] for event in run["events"] if event["kind"] == "research"]
+        self.assertEqual(evidence["paths"], ["orders.py"])
+        self.assertEqual(evidence["sources"], [])
+        self.assertEqual(evidence["scope"], "repository")
+
+    def test_public_research_cannot_be_added_after_staging(self):
+        self.chat.stage(self.plan("ponytail-pstack"))
+        staged, = self.chat.state()["projects"]
+        self.live.omnigent = Mock(public_research=True, url=None)
+        with self.assertRaisesRegex(Conflict, "Save the plan again"):
+            self.chat.action("send", staged["id"], staged["revision"])
+
+    def test_missing_research_decision_stops_before_the_builder(self):
+        self.chat.stage(self.plan("ponytail-pstack"))
+        staged, = self.chat.state()["projects"]
+        self.chat.action("send", staged["id"], staged["revision"])
+        self.live.research = Mock(return_value={"reply": {}})
+        self.live.build = Mock()
+        self.assertTrue(self.service.step())
+        self.assertTrue(self.service.step())
+        self.live.build.assert_not_called()
+        run = self.run_for(staged["id"])
+        self.assertEqual(run["state"], "needs_you")
+        self.assertIn("did not return a decision", run["error"])
 
     def test_profile_previews_are_safe_and_approval_details_are_frozen(self):
         skill = self.root / "private-skills" / "owner-only" / "SKILL.md"

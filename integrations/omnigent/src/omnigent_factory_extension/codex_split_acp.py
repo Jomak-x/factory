@@ -27,14 +27,15 @@ from .codex_split_appserver import (
     CodexAccountExpectation, CodexAccountPreflightFailed, CodexCancelled, CodexProtocolError,
     CodexSplitAppServer, CodexTurnFailed,
 )
-from .codex_split_pause import record_account_pause
+from .codex_split_pause import record_account_pause, record_public_search
 from .worker_control import validate_split_subscription
 
 
 CONTROL = Path("/run/factory-account")
 WORKSPACE = "/workspace"
 TOOL_LABELS = {"commandExecution": ("Run command in worker", "execute"),
-               "fileChange": ("Apply patch in worker", "edit")}
+               "fileChange": ("Apply patch in worker", "edit"),
+               "webSearch": ("Search public sources", "other")}
 
 
 @dataclass(frozen=True)
@@ -143,7 +144,8 @@ class FactoryCodexAgent:
                 kind=kind, status="in_progress",
             ))
         if event.event == "completed":
-            status = "completed" if event.status == "completed" else "failed"
+            complete = event.status == "completed" or (event.kind == "webSearch" and event.status is None)
+            status = "completed" if complete else "failed"
             await self.connection.session_update(self.session_id, ToolCallProgress(
                 session_update="tool_call_update", tool_call_id=event.item_id, status=status,
             ))
@@ -212,6 +214,11 @@ class FactoryCodexAgent:
                                {"reason": error.code or "unknown"}) from None
         except (CodexCancelled, CodexProtocolError, TimeoutError, OSError):
             raise RequestError(-32010, "The approved Factory Codex turn did not finish") from None
+        if self.binding.account and any(
+            event.kind == "webSearch" and event.event == "completed" and event.status in {None, "completed"}
+            for event in result.tool_events
+        ):
+            record_public_search(CONTROL, self.binding.job_id)
         await self.connection.session_update(self.session_id, AgentMessageChunk(
             session_update="agent_message_chunk", content=TextContentBlock(type="text", text=result.text),
         ))

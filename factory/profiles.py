@@ -2,12 +2,14 @@
 import hashlib
 import json
 import re
+from fnmatch import fnmatchcase
 from pathlib import Path
 
-ROLES = {"planner", "builder", "reviewer"}
+ROLES = {"planner", "researcher", "builder", "reviewer"}
 PROFILE_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 MAX_SKILL_BYTES = 24_000
+BUNDLED_SKILLS = Path(__file__).resolve().parent.parent / "skills"
 
 
 def select_checks(definitions, names):
@@ -35,7 +37,11 @@ class Profiles:
         if not isinstance(custom, dict) or len(custom) > 20:
             raise ValueError("Configure no more than 20 Factory profiles")
         root = Path(config["skills_dir"]).resolve() if config.get("skills_dir") else None
-        for name, profile in custom.items():
+        manifest = json.loads((BUNDLED_SKILLS / "ponytail-pstack" / "profiles.json").read_text())
+        bundled = manifest["profiles"]["ponytail-pstack"]
+        definitions = [("ponytail-pstack", bundled, BUNDLED_SKILLS)]
+        definitions.extend((name, profile, root) for name, profile in custom.items())
+        for name, profile, skills_root in definitions:
             if not PROFILE_ID.fullmatch(name) or not isinstance(profile, dict):
                 raise ValueError("Invalid Factory profile")
             title = profile.get("title", name)
@@ -44,9 +50,9 @@ class Profiles:
             entries = profile.get("skills", [])
             if not isinstance(entries, list) or len(entries) > 6:
                 raise ValueError("Configure no more than six skills per profile")
-            if entries and root is None:
+            if entries and skills_root is None:
                 raise ValueError("Configure skills_dir to load profile skills")
-            skills = [self.load_skill(root, entry) for entry in entries]
+            skills = [self.load_skill(skills_root, entry) for entry in entries]
             if len({skill["name"] for skill in skills}) != len(skills):
                 raise ValueError("Profile skill names must be unique")
             checks = profile.get("checks")
@@ -74,7 +80,15 @@ class Profiles:
         if not isinstance(roles, list) or not roles or any(
             not isinstance(role, str) or role not in ROLES for role in roles
         ):
-            raise ValueError("Choose planner, builder or reviewer for each skill")
+            raise ValueError("Choose planner, researcher, builder or reviewer for each skill")
+        paths = entry.get("paths", [])
+        if "paths" in entry and (
+            set(roles) != {"reviewer"} or not isinstance(paths, list) or not 1 <= len(paths) <= 32
+            or any(not isinstance(pattern, str) or not 1 <= len(pattern) <= 200
+                   or pattern.startswith("/") or ".." in pattern.split("/")
+                   or any(char in pattern for char in "\0\r\n\\") for pattern in paths)
+        ):
+            raise ValueError("Use repository-relative path patterns for reviewer skills")
         relative = Path(entry.get("file", ""))
         if relative.is_absolute() or ".." in relative.parts or relative.name != "SKILL.md":
             raise ValueError("Use a relative path to a SKILL.md inside skills_dir")
@@ -93,7 +107,8 @@ class Profiles:
         name = re.search(r"^name:\s*([a-z][a-z0-9-]{0,63})\s*$", meta[1], re.M) if meta else None
         if not name:
             raise ValueError("Skill must declare a valid name in its front matter")
-        return {"name": name[1], "digest": digest, "roles": sorted(set(roles)), "content": document}
+        return {"name": name[1], "digest": digest, "roles": sorted(set(roles)), "content": document,
+                **({"paths": paths} if paths else {})}
 
     def public(self):
         return [
@@ -118,11 +133,17 @@ class Profiles:
 
     def signature(self, profile):
         record = self.require(profile)
-        payload = json.dumps([[skill["name"], skill["digest"], skill["roles"]]
-                              for skill in record["skills"]], separators=(",", ":"))
+        identity = [[skill["name"], skill["digest"], skill["roles"],
+                     *([skill["paths"]] if "paths" in skill else [])] for skill in record["skills"]]
+        payload = json.dumps(identity, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()
 
-    def instructions(self, profile, role):
+    def instructions(self, profile, role, *, changed_paths=(), paths_incomplete=False):
         return "\n\n".join(
-            skill["content"] for skill in self.require(profile)["skills"] if role in skill["roles"]
+            skill["content"] for skill in self.require(profile)["skills"]
+            if role in skill["roles"] and (
+                "paths" not in skill or paths_incomplete or any(
+                    fnmatchcase(path, pattern) for path in changed_paths for pattern in skill["paths"]
+                )
+            )
         )

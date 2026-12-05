@@ -1488,10 +1488,10 @@ index 0000000..143a849
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..3f71311
+index 0000000..a453d01
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,623 @@
+@@ -0,0 +1,641 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1835,6 +1835,9 @@ index 0000000..3f71311
 +  const [confirmTakeover, setConfirmTakeover] = useState(false);
 +  const draftIssue = useFactoryDraftIssue(demo ? undefined : chatId, run);
 +  const candidate = verificationForCandidate(run);
++  const research = run.events?.findLast(
++    ({ kind, data }) => kind === "research" && data?.attempt === run.attempt && data?.base_sha === run.base_sha,
++  )?.data?.research;
 +  const attention = runAttention(run);
 +  const checkpoint = attention?.kind === "account_pause" ? JSON.stringify([
 +    run.attempt, run.round, attention.created_at, attention.data?.stage,
@@ -1979,6 +1982,21 @@ index 0000000..3f71311
 +            </p>
 +          )}
 +        </div>
++      )}
++      {research && (
++        <details className="space-y-1 break-words text-sm text-muted-foreground">
++          <summary className="w-fit cursor-pointer font-medium text-foreground">Research before building</summary>
++          <p>{research.summary}</p>
++          {research.scope === "public-unavailable" && <p>Public search returned no verified tool result.</p>}
++          {research.paths.length > 0 && <p>Repository references · {research.paths.join(", ")}</p>}
++          {research.sources.length > 0 && (
++            <ul className="space-y-1">
++              {research.sources.map((url) => (
++                <li key={url}><a className="underline" href={url} target="_blank" rel="noreferrer">{url}</a></li>
++              ))}
++            </ul>
++          )}
++        </details>
 +      )}
 +      {!run.error && latestReview && (
 +        <div className="break-words text-sm text-muted-foreground">
@@ -3243,10 +3261,10 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..e2717cd
+index 0000000..3544bd7
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,696 @@
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -3377,6 +3395,7 @@ index 0000000..e2717cd
 +              {preview.skills.map((skill) => (
 +                <li key={skill.name}>
 +                  {skill.name} · {skill.roles.join(", ")}
++                  {skill.paths && " · matching changes"}
 +                </li>
 +              ))}
 +            </ul>
@@ -3385,6 +3404,14 @@ index 0000000..e2717cd
 +          )}
 +        </dd>
 +      </div>
++      {preview.research && (
++        <div>
++          <dt className="font-medium">Research before building</dt>
++          <dd className="text-muted-foreground">
++            {preview.research === "public" ? "Repository and public sources" : "Repository sources"}
++          </dd>
++        </div>
++      )}
 +      <div>
 +        <dt className="font-medium">
 +          {checkLabel[preview.check_source]}
@@ -5045,10 +5072,10 @@ index 0000000..cca3915
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..f4e6580
+index 0000000..9b83f72
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,326 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5111,6 +5138,13 @@ index 0000000..f4e6580
 +    checks_passed?: boolean | null;
 +    stage?: string;
 +    reproduction?: { name: string; code: number } | null;
++    research?: {
++      approach: "reuse" | "adapt" | "build";
++      summary: string;
++      paths: string[];
++      sources: string[];
++      scope: "repository" | "public" | "public-unavailable";
++    };
 +    candidate?: { name: string; code: number }[];
 +    base?: { name: string; code: number }[];
 +  };
@@ -5168,7 +5202,8 @@ index 0000000..f4e6580
 +
 +export interface ProfilePreview {
 +  profile: string;
-+  skills: { name: string; roles: string[] }[];
++  skills: { name: string; roles: string[]; paths?: string[] }[];
++  research?: "repository" | "public";
 +  check_source: "fixture" | "inherited" | "selected";
 +  checks: { name: string; task_keys: string[] | null }[];
 +}
@@ -7725,7 +7760,7 @@ index 0000000..7fd3c7f
 +});
 diff --git a/web/src/components/factory/FactoryWorkers.tsx b/web/src/components/factory/FactoryWorkers.tsx
 new file mode 100644
-index 0000000..f9819da
+index 0000000..b584b15
 --- /dev/null
 +++ b/web/src/components/factory/FactoryWorkers.tsx
 @@ -0,0 +1,209 @@
@@ -7813,7 +7848,7 @@ index 0000000..f9819da
 +        ? "Reading model…"
 +        : "Model unavailable");
 +  const reviewer = event.data?.role === "reviewer";
-+  const role = reviewer ? "Reviewer" : "Builder";
++  const role = reviewer ? "Reviewer" : event.data?.role === "researcher" ? "Researcher" : "Builder";
 +  const RoleIcon = reviewer ? ScanEyeIcon : CodeXmlIcon;
 +  const status = failed
 +    ? "Failed"
@@ -8606,10 +8641,10 @@ index 30b3c2e..541aee2 100644
 +    assert observed.model_override == "requested-model"
 diff --git a/web/src/components/factory/FactoryChatRuns.test.tsx b/web/src/components/factory/FactoryChatRuns.test.tsx
 new file mode 100644
-index 0000000..86c7552
+index 0000000..2b44a9a
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.test.tsx
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,254 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 +import type { ReactNode } from "react";
@@ -8810,6 +8845,19 @@ index 0000000..86c7552
 +  const run: FactoryRun = {
 +    ...runFor(),
 +    state: "ready_to_publish",
++    attempt: 0,
++    events: [
++      ...(runFor().events ?? []),
++      {
++        kind: "research",
++        message: "Research complete",
++        data: {
++          attempt: 0,
++          base_sha: BASE,
++          research: { approach: "reuse", summary: "Reuse the order total helper.", paths: ["orders.py"], sources: [], scope: "repository" },
++        },
++      },
++    ],
 +    pr: null,
 +    publish_review: {
 +      login: "fixture",
@@ -8847,6 +8895,8 @@ index 0000000..86c7552
 +  expect(screen.getByText("No pull request has been published.")).toBeVisible();
 +  expect(screen.getByRole("heading", { name: "Review candidate changes" })).toBeVisible();
 +  expect(screen.getByText("+return 0")).toBeVisible();
++  fireEvent.click(screen.getByText("Research before building"));
++  expect(screen.getByText("Reuse the order total helper.")).toBeVisible();
 +  expect(screen.queryByRole("button", { name: "Open PR" })).toBeNull();
 +});
 diff --git a/web/src/lib/sessionsApi.ts b/web/src/lib/sessionsApi.ts

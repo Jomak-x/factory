@@ -187,6 +187,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(self.tasks(pid)["tags"]["run"]["state"], "queued")
 
     def test_parent_sync_reads_during_child_publication_but_applies_after_its_receipt(self):
+        # This fixture switches a demo-reviewed candidate to a fake live publisher.
+        self.enterContext(patch("factory.engine.change_evidence.inspect_evidence", return_value=None))
         pid = self.create("pr", stack=True)
         self.engine.project_action(pid, "approve", 1)
         for _ in range(50):
@@ -305,6 +307,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual((current["state"], current["budget_stage"]), ("publish", None))
 
     def test_live_publication_stops_if_its_budget_expires_during_preflight(self):
+        # This fixture switches a demo-reviewed candidate to a fake live publisher.
+        self.enterContext(patch("factory.engine.change_evidence.inspect_evidence", return_value=None))
         pid, run, _ = self.prepare_expired_publication()
         self.engine.project_action(pid, "renew", minutes=5)
 
@@ -350,6 +354,7 @@ class EngineTests(unittest.TestCase):
             reply = client.post("/api/stage", json=payload, headers={"Authorization": f"Bearer {token}"})
             self.assertEqual(reply.status_code, 201)
             project = client.get("/api/state").json()["projects"][0]
+            self.assertEqual(reply.json()["url"], f"/extensions/jomak.factory-board/home?view=projects&project={project['id']}")
             self.assertEqual((project["status"], project["source_session"]), ("planning", "session-123"))
             self.assertIsNone(project["tasks"][0]["run"])
 

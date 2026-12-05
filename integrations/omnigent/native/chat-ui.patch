@@ -61,10 +61,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..6bb93f7
+index 0000000..d4fd5a3
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1437 @@
+@@ -0,0 +1,1443 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -94,6 +94,7 @@ index 0000000..6bb93f7
 +import { toast } from "sonner";
 +
 +import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
 +import {
 +  Dialog,
 +  DialogClose,
@@ -161,6 +162,35 @@ index 0000000..6bb93f7
 +  type FactoryRun,
 +  type PlanDraft,
 +} from "./factoryChatApi";
++
++function FactoryTimeExtension({ project, pending, onApprove }: {
++  project: ChatProject;
++  pending: boolean;
++  onApprove: (minutes: number) => void;
++}) {
++  return (
++    <section aria-label="Project time window" className="space-y-3 rounded-lg border border-border p-3">
++      <div className="space-y-1">
++        <h2 className="text-sm font-medium">Time limit reached</h2>
++        <p className="text-sm text-muted-foreground">
++          {project.status === "paused"
++            ? "Saved work is retained. Resume the queue after approving more time."
++            : "Factory keeps saved work and continues from the last saved stage when you approve more time."}
++        </p>
++      </div>
++      <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => {
++        event.preventDefault();
++        if (!pending) onApprove(Number(new FormData(event.currentTarget).get("minutes")));
++      }}>
++        <label className="w-32 space-y-1.5 text-sm">
++          <span className="block">Extra minutes</span>
++          <Input name="minutes" type="number" required min={1} max={1440} defaultValue={project.max_minutes} disabled={pending} />
++        </label>
++        <Button type="submit" size="sm" loading={pending}>Approve more time</Button>
++      </form>
++    </section>
++  );
++}
 +
 +interface ChatActivity {
 +  chatId: string;
@@ -899,6 +929,10 @@ index 0000000..6bb93f7
 +        busy={command.isPending || answeringRuns.includes(run.id)}
 +        publishDisabled={current.status !== "active" || !!current.time_window_expired}
 +        onPublish={() => publishCandidate(current.id, run)}
++        onApproveMerge={run.merge_approval ? () => act({
++          action: "approve_merge", project_id: current.id, run_id: run.id,
++          candidate_sha: run.merge_approval!.candidate_sha,
++        }) : undefined}
 +        accounts={supported?.accounts}
 +        cockpit={orbit}
 +        answerDraft={answerDrafts[run.id]}
@@ -1145,31 +1179,8 @@ index 0000000..6bb93f7
 +                )}
 +                {project.time_window_expired &&
 +                  (project.status === "active" || project.status === "paused") && (
-+                    <section
-+                      aria-label="Project time window"
-+                      className="space-y-2 rounded-lg border border-border p-2"
-+                    >
-+                      <p className="text-sm">Time window expired</p>
-+                      <p className="text-sm text-muted-foreground">
-+                        Renew for {project.max_minutes}{" "}
-+                        {project.max_minutes === 1 ? "minute" : "minutes"}.
-+                      </p>
-+                      <Button
-+                        type="button"
-+                        size="sm"
-+                        variant="outline"
-+                        loading={command.isPending}
-+                        onClick={() =>
-+                          act({
-+                            action: "renew",
-+                            project_id: project.id,
-+                            minutes: project.max_minutes,
-+                          })
-+                        }
-+                      >
-+                        Renew time window
-+                      </Button>
-+                    </section>
++                    <FactoryTimeExtension key={project.id} project={project} pending={command.isPending}
++                      onApprove={(minutes) => act({ action: "renew", project_id: project.id, minutes, only_if_expired: true })} />
 +                  )}
 +                {runs.length > 0 && (
 +                  <section
@@ -1325,14 +1336,9 @@ index 0000000..6bb93f7
 +                {run ? <ul aria-label="Run details">{renderRun(orbitDetail, run)}</ul> :
 +                  unavailable && <p role="status" className="text-sm text-muted-foreground">{unavailable}</p>}
 +                <FactoryRoutingReceipt project={orbitDetail} catalog={supported?.accounts} />
-+                {orbitDetail.time_window_expired && (
-+                  <div className="space-y-2 border-t border-border pt-3">
-+                    <p className="text-sm text-muted-foreground">This Send off reached its time limit.</p>
-+                    <Button type="button" size="sm" variant="outline" loading={command.isPending}
-+                      onClick={() => act({ action: "renew", project_id: orbitDetail.id, minutes: orbitDetail.max_minutes })}>
-+                      Renew {orbitDetail.max_minutes} minutes
-+                    </Button>
-+                  </div>
++                {orbitDetail.time_window_expired && ["active", "paused"].includes(orbitDetail.status) && (
++                  <FactoryTimeExtension key={orbitDetail.id} project={orbitDetail} pending={command.isPending}
++                    onApprove={(minutes) => act({ action: "renew", project_id: orbitDetail.id, minutes, only_if_expired: true })} />
 +                )}
 +              </>
 +            ) : visibleTab === "draft" ? (
@@ -1504,10 +1510,10 @@ index 0000000..6bb93f7
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..a453d01
+index 0000000..0f39639
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,641 @@
+@@ -0,0 +1,650 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1583,6 +1589,7 @@ index 0000000..a453d01
 +}
 +
 +export function factoryRunLabel(run: FactoryRun, issue: DraftIssue) {
++  if (run.state === "needs_you" && run.budget_stage) return "Waiting for more time";
 +  if (run.repository_wait) {
 +    const paths = run.repository_blocked_paths?.filter((path) => path !== ".");
 +    return paths?.length ? "Waiting for " + paths.join(", ") : "Waiting for editing access";
@@ -1826,6 +1833,7 @@ index 0000000..a453d01
 +  publishDisabled,
 +  onPublish,
 +  cockpit = false,
++  onApproveMerge,
 +}: {
 +  run: FactoryRun;
 +  projectId: string;
@@ -1847,6 +1855,7 @@ index 0000000..a453d01
 +  publishDisabled: boolean;
 +  onPublish: () => void;
 +  cockpit?: boolean;
++  onApproveMerge?: () => void;
 +}) {
 +  const [confirmTakeover, setConfirmTakeover] = useState(false);
 +  const draftIssue = useFactoryDraftIssue(demo ? undefined : chatId, run);
@@ -1886,7 +1895,7 @@ index 0000000..a453d01
 +    (event) => reviewEvents.includes(event) && event.data?.candidate_sha === run.candidate_sha,
 +  );
 +  const checks = candidate?.data?.candidate ?? [];
-+  const publication = !demo || cockpit ? publicationForCandidate(run) : undefined;
++  const publication = publicationForCandidate(run);
 +  const CandidateReview = cockpit ? "section" : "details";
 +  const merged = run.state === "merged";
 +  const ci = run.pr?.ci;
@@ -2079,6 +2088,12 @@ index 0000000..a453d01
 +          )}
 +        </div>
 +      )}
++      {onApproveMerge && run.merge_approval && (
++        <section className="space-y-2 border-t border-border pt-2" aria-label="Merge approval">
++          <p className="text-sm">Merge verified commit <code>{run.merge_approval.candidate_sha.slice(0, 12)}</code></p>
++          <Button type="button" size="sm" loading={busy} disabled={publishDisabled} onClick={onApproveMerge}>Approve merge</Button>
++        </section>
++      )}
 +      {publication && (
 +        <CandidateReview
 +          key={JSON.stringify([publication.base_sha, publication.candidate_sha, publication.login])}
@@ -2105,8 +2120,8 @@ index 0000000..a453d01
 +            className="max-h-80 max-w-full overflow-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-xs">
 +            {publication.diff}
 +          </pre>
-+          {!demo && <Button type="button" size="sm" loading={busy} disabled={publishDisabled} onClick={onPublish}>
-+            Publish as {publication.login}
++          {(!demo || !publication.login) && <Button type="button" size="sm" loading={busy} disabled={publishDisabled} onClick={onPublish}>
++            {publication.login ? "Publish as " + publication.login : "Open draft PR"}
 +          </Button>}
 +        </CandidateReview>
 +      )}
@@ -3277,7 +3292,7 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..5c45be1
+index 0000000..b7406d7
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
 @@ -0,0 +1,724 @@
@@ -3331,9 +3346,9 @@ index 0000000..5c45be1
 +    goal: project.goal,
 +    mode: project.mode,
 +    stack: project.stack,
-+    max_tasks: project.max_tasks,
++    max_tasks: project.max_tasks || 30,
 +    max_rounds: project.max_rounds,
-+    max_minutes: project.max_minutes,
++    max_minutes: project.max_minutes || 1440,
 +    profile: project.profile,
 +    ...(project.model_accounts?.length
 +      ? { model_accounts: project.model_accounts }
@@ -3977,7 +3992,7 @@ index 0000000..5c45be1
 +        {MODE_LABEL[planMode(project)]}
 +        {project.mode === "auto" && project.stack && " · stacks enabled"}
 +        {!compact &&
-+          ` · ${project.max_minutes} min · ${project.max_rounds} review ${project.max_rounds === 1 ? "round" : "rounds"}`}
++          ` · ${project.max_minutes ? project.max_minutes + " min" : "Unlimited time"} · ${project.max_rounds} review ${project.max_rounds === 1 ? "round" : "rounds"}`}
 +      </p>
 +      {project.tasks.length > 0 && (
 +        <ol className="list-decimal space-y-1 pl-4 text-sm text-muted-foreground">
@@ -4007,10 +4022,10 @@ index 0000000..5c45be1
 +}
 diff --git a/web/src/components/factory/FactoryRunAttention.tsx b/web/src/components/factory/FactoryRunAttention.tsx
 new file mode 100644
-index 0000000..28f4724
+index 0000000..fa81aa8
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,194 @@
 +import { useId, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
@@ -4036,6 +4051,7 @@ index 0000000..28f4724
 +      "account_pause",
 +      "account_resume",
 +      "budget",
++      "delivery_evidence",
 +      "error",
 +      "worker_fence",
 +      "checks_changed",
@@ -4206,10 +4222,10 @@ index 0000000..28f4724
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..cca3915
+index 0000000..dd88744
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,908 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -4679,7 +4695,7 @@ index 0000000..cca3915
 +  function sourceLink(p: Project, run?: FactoryRun) {
 +    const source = p.source_session;
 +    if (!source || !nativeSessionPath(source)) return null;
-+    const label = ["Source chat"];
++    const label = [p.time_window_expired && ["active", "paused"].includes(p.status) ? "Approve more time in chat" : "Source chat"];
 +    if (!board && run) {
 +      const title = sourceTitle(source);
 +      if (title) label.push(title);
@@ -4768,6 +4784,10 @@ index 0000000..cca3915
 +      <div className={`mx-auto space-y-5 px-4 pb-12 [overflow-wrap:anywhere] md:px-8 ${viewClaims ? "max-w-6xl" : "max-w-4xl"}`}>
 +        <header className="flex flex-wrap items-center justify-between gap-3">
 +          <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
++          {board && (
++            <Link className="inline-flex min-h-9 items-center text-sm underline underline-offset-4"
++              to="/extensions/jomak.factory-board/policies">Policies</Link>
++          )}
 +          {!board && (
 +            <Button
 +              onClick={() =>
@@ -5116,10 +5136,10 @@ index 0000000..cca3915
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..13646d2
+index 0000000..5c4bbf2
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,352 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5209,7 +5229,7 @@ index 0000000..13646d2
 +}
 +
 +export interface PublishReview {
-+  login: string;
++  login: string | null;
 +  base_sha: string;
 +  candidate_sha: string;
 +  diff: string;
@@ -5228,6 +5248,7 @@ index 0000000..13646d2
 +  base_sha?: string | null;
 +  candidate_sha?: string | null;
 +  error?: string | null;
++  budget_stage?: string | null;
 +  worker_fence?: string | null;
 +  write_paths?: string[];
 +  repository_wait?: boolean;
@@ -5237,6 +5258,7 @@ index 0000000..13646d2
 +  session_url?: string | null;
 +  review_session_id?: string | null;
 +  publish_review?: PublishReview | null;
++  merge_approval?: { candidate_sha: string } | null;
 +  model_usage?: {
 +    input_tokens?: number;
 +    output_tokens?: number;
@@ -5348,8 +5370,8 @@ index 0000000..13646d2
 +  | { action: "pause" | "resume" | "cancel_queue"; project_id: string }
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
 +  | { action: "release"; project_id: string; run_id: string; attempt: number }
-+  | { action: "publish_as_user"; project_id: string; run_id: string; candidate_sha: string }
-+  | { action: "renew"; project_id: string; minutes: number }
++  | { action: "publish_as_user" | "approve_merge"; project_id: string; run_id: string; candidate_sha: string }
++  | { action: "renew"; project_id: string; minutes: number; only_if_expired?: boolean }
 +  | {
 +      action: "account_resume";
 +      project_id: string;
@@ -5414,7 +5436,7 @@ index 0000000..13646d2
 +
 +export function publicationForCandidate(run: FactoryRun) {
 +  const review = run.publish_review;
-+  if (run.state !== "ready_to_publish" || !review || !review.login || !run.base_sha || !run.candidate_sha ||
++  if (run.state !== "ready_to_publish" || !review || !run.base_sha || !run.candidate_sha ||
 +      review.base_sha !== run.base_sha || review.candidate_sha !== run.candidate_sha) return undefined;
 +  return review;
 +}
@@ -5471,7 +5493,7 @@ index 0000000..13646d2
 +  ].join("\n");
 +}
 diff --git a/web/src/extensions/ExtensionViewHost.tsx b/web/src/extensions/ExtensionViewHost.tsx
-index 97581af..fda6d10 100644
+index 97581af..13abded 100644
 --- a/web/src/extensions/ExtensionViewHost.tsx
 +++ b/web/src/extensions/ExtensionViewHost.tsx
 @@ -1,5 +1,18 @@
@@ -5494,10 +5516,10 @@ index 97581af..fda6d10 100644
  import type { ExtensionCatalogItem, ExtensionPage } from "./types";
  import { buildExtensionDocument, createExtensionNonce, loadExtensionBundle } from "./rpc/host";
  import {
-@@ -34,19 +47,108 @@ interface DocumentState {
+@@ -34,19 +47,112 @@ interface DocumentState {
    identity: ExtensionIdentity;
  }
- 
+
 -export function ExtensionViewHost({
 -  extension,
 -  page,
@@ -5508,6 +5530,11 @@ index 97581af..fda6d10 100644
 +const FactorySurface = lazy(async () => {
 +  const module = await import("@/components/factory/FactorySurface");
 +  return { default: module.FactorySurface };
++});
++
++const FactoryPolicies = lazy(async () => {
++  const module = await import("@/components/factory/FactoryPolicies");
++  return { default: module.FactoryPolicies };
 +});
 +
 +interface HostProps {
@@ -5528,25 +5555,23 @@ index 97581af..fda6d10 100644
 +    extension.id === "jomak.factory" &&
 +    extension.distribution === "omnigent-factory-extension" &&
 +    !!methods["sessions.listPage"];
-+  if (
-+    (board || monitor) &&
-+    !!methods["navigation.openNewSession"] &&
-+    extension.status === "enabled" &&
-+    extension.version === "0.1.0" &&
-+    page.id === extension.id + ".home" &&
-+    page.route === "home" &&
-+    page.view === "home"
-+  ) {
-+    return <NativeFactoryPage key={extension.id} board={board} methods={methods} />;
++  const home = (board || monitor) && !!methods["navigation.openNewSession"] &&
++    page.id === extension.id + ".home" && page.route === "home" && page.view === "home";
++  const policies = board && page.id === extension.id + ".policies" &&
++    page.route === "policies" && page.view === "policies";
++  if ((home || policies) && extension.status === "enabled" && extension.version === "0.1.0") {
++    return <NativeFactoryPage key={page.id} board={board} policies={policies} methods={methods} />;
 +  }
 +  return <FramedExtension {...props} />;
 +}
 +
 +function NativeFactoryPage({
 +  board,
++  policies,
 +  methods,
 +}: {
 +  board: boolean;
++  policies: boolean;
 +  methods: Readonly<Record<string, HostMethod>>;
  }) {
 +  const skipLinkSlot = useContext(ShellSkipLinkSlot);
@@ -5589,11 +5614,12 @@ index 97581af..fda6d10 100644
 +        ref={contentRef}
 +        tabIndex={-1}
 +        role="region"
-+        aria-label={board ? "Factory board" : "Factory"}
++        aria-label={policies ? "Factory policies" : board ? "Factory board" : "Factory"}
 +        className="flex min-h-0 min-w-0 flex-1 flex-col focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
 +      >
 +        <Suspense fallback={<Spinner aria-label="Loading Factory" />}>
-+          <FactorySurface board={board} methods={methods} />
++          {policies ? <FactoryPolicies request={methods["factory.board"]} />
++            : <FactorySurface board={board} methods={methods} />}
 +        </Suspense>
 +      </div>
 +    </>
@@ -5610,7 +5636,7 @@ index 97581af..fda6d10 100644
    const iframeRef = useRef<HTMLIFrameElement>(null);
    const portRef = useRef<MessagePort | null>(null);
    const identityRef = useRef<ExtensionIdentity | null>(null);
-@@ -198,28 +300,40 @@ export function ExtensionViewHost({
+@@ -198,28 +304,40 @@ export function ExtensionViewHost({
          ? currentMethods[message.method]
          : undefined;
        if (!method) {
@@ -5661,7 +5687,7 @@ index 97581af..fda6d10 100644
        const requestTimeout = setTimeout(() => {
          if (!pendingRef.current.delete(message.requestId)) return;
          controller.abort();
-@@ -228,7 +342,10 @@ export function ExtensionViewHost({
+@@ -228,7 +346,10 @@ export function ExtensionViewHost({
            error: { code: "RequestTimeout", message: "Host request timed out" },
          });
        }, timeoutMs);
@@ -5673,7 +5699,7 @@ index 97581af..fda6d10 100644
        void Promise.resolve()
          .then(() => method(message.params, controller.signal))
          .then(
-@@ -237,14 +354,18 @@ export function ExtensionViewHost({
+@@ -237,14 +358,18 @@ export function ExtensionViewHost({
              if (!pending || !pendingRef.current.delete(message.requestId)) return;
              clearTimeout(pending.timeout);
              const withinBudget =
@@ -5920,7 +5946,7 @@ index 8355de0..bd248af 100644
 +++ b/web/src/extensions/catalog.ts
 @@ -14,7 +14,10 @@ function isCatalogResponse(value: unknown): value is ExtensionCatalogResponse {
  }
- 
+
  export async function fetchExtensionCatalog(signal?: AbortSignal): Promise<ExtensionCatalogItem[]> {
 -  const response = await authenticatedFetch("/v1/extensions", { signal });
 +  const response = await authenticatedFetch("/v1/extensions", {
@@ -5932,7 +5958,7 @@ index 8355de0..bd248af 100644
    if (!isCatalogResponse(payload)) throw new Error("Invalid extension catalog response");
 diff --git a/web/src/components/factory/FactoryIntakeForm.tsx b/web/src/components/factory/FactoryIntakeForm.tsx
 new file mode 100644
-index 0000000..eccd84c
+index 0000000..0af758b
 --- /dev/null
 +++ b/web/src/components/factory/FactoryIntakeForm.tsx
 @@ -0,0 +1,169 @@
@@ -5976,7 +6002,7 @@ index 0000000..eccd84c
 +  const canQueue =
 +    (project.status === "active" || project.status === "paused") &&
 +    !project.time_window_expired &&
-+    project.tasks.length < project.max_tasks;
++    (!project.max_tasks || project.tasks.length < project.max_tasks);
 +
 +  function close() {
 +    onDraftChange(null);
@@ -6107,10 +6133,10 @@ index 0000000..eccd84c
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..de6285d
+index 0000000..c15abfc
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,346 @@
 +import { useState, type Dispatch, type SetStateAction } from "react";
 +import { useMutation } from "@tanstack/react-query";
 +import { Button } from "@/components/ui/button";
@@ -6183,6 +6209,7 @@ index 0000000..de6285d
 +  );
 +  if (
 +    ["needs_you", "taken_over", "cancelled"].includes(run.state) &&
++    !run.budget_stage &&
 +    account?.kind !== "account_pause" && !run.repository_reserved
 +  ) {
 +    actions.push("retry");
@@ -6222,6 +6249,7 @@ index 0000000..de6285d
 +  const [otherConfirm, setOtherConfirm] = useState<Exclude<Action, "renew"> | null>(null);
 +  const confirm = renewalDraft?.confirming ? "renew" : otherConfirm;
 +  const minutes = renewalDraft?.minutes ?? String(project.max_minutes);
++  const expired = !!project.time_window_expired;
 +  const dismissRenewal = () => setRenewalDraft?.((current) =>
 +    current?.confirming ? { ...current, confirming: false } : current,
 +  );
@@ -6235,11 +6263,9 @@ index 0000000..de6285d
 +  if (project.status === "planning" && project.approved_revision === null)
 +    projectActions.push("approve");
 +  if (["active", "paused"].includes(project.status)) {
-+    projectActions.push(
-+      project.status === "active" ? "pause" : "resume",
-+      "renew",
-+      "stop",
-+    );
++    projectActions.push(project.status === "active" ? "pause" : "resume");
++    if (project.max_minutes) projectActions.push("renew");
++    projectActions.push("stop");
 +  }
 +  const actions = run
 +    ? runActions(project, run, demo, workspace ?? undefined)
@@ -6276,7 +6302,7 @@ index 0000000..de6285d
 +        action === "approve"
 +          ? { action, revision: project.revision }
 +          : action === "renew"
-+            ? { action, minutes: Number(minutes) }
++            ? { action, minutes: Number(minutes), ...(expired ? { only_if_expired: true } : {}) }
 +            : { action };
 +      return boardRequest(
 +        { operation: "projectAction", id: project.id, body },
@@ -6328,6 +6354,9 @@ index 0000000..de6285d
 +          Open GitHub pull request
 +        </a>
 +      )}
++      {!run && expired && ["active", "paused"].includes(project.status) && (
++        <p className="text-sm">Time limit reached. Approve more time to continue from saved work.</p>
++      )}
 +      <div className="flex flex-wrap gap-2">
 +        {actions.map((action) => (
 +          <Button
@@ -6351,7 +6380,7 @@ index 0000000..de6285d
 +              }
 +            }}
 +          >
-+            {labels[action]}
++            {action === "renew" && expired ? "Approve more time" : labels[action]}
 +          </Button>
 +        ))}
 +      </div>
@@ -6369,7 +6398,7 @@ index 0000000..de6285d
 +                Review revision {project.revision}.{" "}
 +                {project.mode === "plan"
 +                  ? "Save this planning revision."
-+                  : `Authorize up to ${project.max_tasks} tasks, ${project.max_rounds} review rounds, and ${project.max_minutes} minutes.`}
++                  : `Authorize ${project.max_tasks ? "up to " + project.max_tasks : "unlimited"} tasks, ${project.max_rounds} review rounds, and ${project.max_minutes ? project.max_minutes + " minutes" : "unlimited time"}.`}
 +              </p>
 +              <p>Execution profile · {project.profile}</p>
 +              {!!checks?.length && <p>Local checks · {checks.join(", ")}</p>}
@@ -6432,7 +6461,7 @@ index 0000000..de6285d
 +                ? project.mode === "plan"
 +                  ? "Approve revision"
 +                  : "Approve and start"
-+                : `Confirm ${labels[confirm].toLowerCase()}`}
++                : confirm === "renew" && expired ? "Approve time and reopen window" : `Confirm ${labels[confirm].toLowerCase()}`}
 +            </Button>
 +            <Button
 +              type="button"
@@ -6896,7 +6925,7 @@ index c2c1b69..b5399fd 100644
  import { replaceFeatureFlagsPicker } from "@/store/featureFlagsPicker";
  import { commandViewForPath, useCommandSession } from "./commandContext";
 @@ -567,6 +569,7 @@ function GridSessionMain(props: ComponentProps<"main">) {
- 
+
  function AppShellImpl() {
    const shellDrafts = useContext(ShellCommandDraftContext);
 +  const [skipLinkSlot, setSkipLinkSlot] = useState<HTMLDivElement | null>(null);
@@ -7243,7 +7272,7 @@ index 61d97b4..31e168d 100644
 @@ -6579,6 +6582,9 @@ function NewChatLandingContent({
              }
            : { ...(baseLabels ?? {}), ...composerContextLabels };
- 
+
 +      // Mode belongs to the new session, including when settings were copied from another chat.
 +      delete createLabels.factory_chat_mode;
 +      if (!siblingSourceId && chatMode !== "chat") createLabels.factory_chat_mode = chatMode;
@@ -7284,7 +7313,7 @@ index c754bc3..e29f4ed 100644
              mcp = await ProxyMcpManager(session_id, server_client).schemas_for(relay_spec)
 @@ -6740,6 +6743,10 @@ def create_runner_app(
          from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
- 
+
          _spec_tools = filter_turn_browser_tools(_spec_tools, msg_body)
 +        if msg_body.get("factory_orbit_planning") is True:
 +            from omnigent.tools.factory_orbit import orbit_tool_schema
@@ -7355,10 +7384,10 @@ index 2d7b94e..99bf85b 100644
 +++ b/omnigent/server/routes/_sessions/helpers.py
 @@ -9003,6 +9003,7 @@ async def _dispatch_skill_slash_command_to_runner(
      )
- 
+
      from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
 +    from omnigent.tools.factory_orbit import orbit_mode
- 
+
      runner_body: dict[str, Any] = {
          "type": "message",
 @@ -9016,6 +9017,7 @@ async def _dispatch_skill_slash_command_to_runner(
@@ -7417,7 +7446,7 @@ index 7dcfe9f..057c53e 100644
          and artifact_store is not None
 @@ -8676,6 +8692,15 @@ async def _forward_event_to_runner(
                  )
- 
+
      from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
 +    from omnigent.tools.factory_orbit import orbit_message_instruction, orbit_mode
 +
@@ -7428,7 +7457,7 @@ index 7dcfe9f..057c53e 100644
 +        if instruction and isinstance(content, list):
 +            # The typed message is the only item stored in the transcript.
 +            forwarded_data["content"] = [*content, {"type": "input_text", "text": instruction}]
- 
+
      # Flatten SessionEventInput {type, data} into the runner's
      # discriminated-union shape {type, ...data_fields}. The runner's
 @@ -8705,6 +8730,7 @@ async def _forward_event_to_runner(
@@ -7641,7 +7670,7 @@ index 948ab8a..ab07b9e 100644
 @@ -1102,6 +1104,18 @@ class SessionsNamespace:
              require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
          )
- 
+
 +    async def set_project(self, session_id: str, project_id: str) -> Session:
 +        """File an existing session in an owned project without applying launch defaults."""
 +        resp = await self._http.patch(
@@ -8051,7 +8080,7 @@ index ba4c2a6..b482a54 100644
 +import { CHAT_MODE_LABEL } from "@/shell/ChatModePicker";
  // A project's sessions as cards in the sidebar's Status columns. Columns follow
  // live status; dragging a card between Unread and Done marks it read or unread.
- 
+
 @@ -782,6 +783,12 @@ export function KanbanCardBody({
          <span className="min-w-0 flex-1 truncate font-medium">
            {conversationDisplayLabel(conversation)}
@@ -12675,3 +12704,582 @@ index eb446ac..07b9a6d 100644
        </div>
      </SettingsItem>
    );
+diff --git a/web/src/components/factory/FactoryPolicies.tsx b/web/src/components/factory/FactoryPolicies.tsx
+new file mode 100644
+index 0000000..8bbadc1
+--- /dev/null
++++ b/web/src/components/factory/FactoryPolicies.tsx
+@@ -0,0 +1,312 @@
++import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { ChevronRightIcon } from "lucide-react";
++import { useId, useState, type FormEvent, type ReactNode } from "react";
++import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
++import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
++import { Spinner } from "@/components/ui/spinner";
++import { Link } from "@/lib/routing";
++import { PolicySkillDialog, PolicySkillRow, type LoadSkill, type NewPolicySkill, type PolicySkill, type SkillVersion } from "./FactoryPolicySkills";
++
++type BoardRequest = (params: unknown, signal: AbortSignal) => unknown | Promise<unknown>;
++
++type Policy = {
++  max_minutes?: number | null;
++  max_tasks?: number | null;
++  skills?: string[];
++  publish?: "ask" | "auto";
++  merge?: "manual" | "ask" | "auto";
++};
++type StoredPolicy = { revision: number; settings: Policy };
++type Catalog = {
++  global: StoredPolicy;
++  defaults: Required<Policy>;
++  overrides: Record<string, StoredPolicy>;
++  native_projects: { id: string; name: string }[];
++  skills: Record<string, PolicySkill>;
++};
++
++const GLOBAL = "global";
++const catalogKey = ["factory-policies"];
++const emptyPolicy: StoredPolicy = { revision: 0, settings: {} };
++const publishLabels = { ask: "Ask me first", auto: "Open after verification" };
++const mergeLabels = { manual: "I merge in GitHub", ask: "Ask me in Factory", auto: "Auto-merge after checks" };
++
++function PolicySelect({ label, value, options, onChange }: {
++  label: string;
++  value: string;
++  options: readonly (readonly [string, string])[];
++  onChange: (value: string) => void;
++}) {
++  const id = useId();
++  return (
++    <div className="min-w-0 space-y-1.5">
++      <label htmlFor={id} className="block text-sm text-muted-foreground">{label}</label>
++      <Select value={value} onValueChange={onChange}>
++        <SelectTrigger id={id} className="min-h-9 w-full max-sm:min-h-11">
++          <SelectValue />
++        </SelectTrigger>
++        <SelectContent>
++          {options.map(([key, text]) => <SelectItem key={key} value={key}>{text}</SelectItem>)}
++        </SelectContent>
++      </Select>
++    </div>
++  );
++}
++
++function LimitField({ label, value, inherited, inheritLabel, unit, max, onChange }: {
++  label: string;
++  value: number | null | undefined;
++  inherited: number | null;
++  inheritLabel: string;
++  unit: string;
++  max: number;
++  onChange: (value: number | null | undefined) => void;
++}) {
++  const id = useId();
++  const kind = value === undefined ? "inherit" : value === null ? "unlimited" : "fixed";
++  const inheritedValue = inherited === null ? "Unlimited" : inherited + " " + unit;
++  return (
++    <div className="min-w-0 space-y-2">
++      <PolicySelect
++        label={label}
++        value={kind}
++        options={[["inherit", inheritLabel + " · " + inheritedValue], ["fixed", "Set a limit"], ["unlimited", "Unlimited"]]}
++        onChange={(next) => onChange(next === "inherit" ? undefined : next === "unlimited" ? null : (inherited ?? 1))}
++      />
++      {kind === "fixed" && (
++        <div className="space-y-1.5">
++          <label htmlFor={id} className="block text-sm text-muted-foreground">{label} ({unit})</label>
++          <Input id={id} type="number" min={1} max={max} required value={value || ""}
++            className="w-full tabular-nums max-sm:min-h-11"
++            onChange={(event) => onChange(event.currentTarget.valueAsNumber || 0)} />
++        </div>
++      )}
++    </div>
++  );
++}
++
++function PolicySection({ title, children }: { title: string; children: ReactNode }) {
++  return (
++    <section className="grid gap-3 border-t border-border py-4 sm:grid-cols-[8rem_minmax(0,1fr)] sm:gap-6">
++      <h2 className="font-medium text-ui">{title}</h2>
++      <div className="min-w-0">{children}</div>
++    </section>
++  );
++}
++
++function PolicyForm({ scope, stored, inherited, catalog, saving, error, onSave, loadSkill, addSkill }: {
++  scope: string;
++  stored: StoredPolicy;
++  inherited: Required<Policy>;
++  catalog: Catalog;
++  saving: boolean;
++  error: string | undefined;
++  onSave: (settings: Policy) => void;
++  loadSkill: LoadSkill;
++  addSkill: (skill: NewPolicySkill) => Promise<{ id: string; skill: PolicySkill }>;
++}) {
++  const [draft, setDraft] = useState(stored.settings);
++  const [skillNotice, setSkillNotice] = useState("");
++  const dirty = hashKey([draft]) !== hashKey([stored.settings]);
++  const global = scope === GLOBAL;
++  const fallback = global ? "Default" : "Inherit";
++  const selected = draft.skills ?? inherited.skills;
++  const skills = Object.entries(catalog.skills).sort(([, a], [, b]) => a.name.localeCompare(b.name));
++  const availableSelection = selected.filter((id) => Object.hasOwn(catalog.skills, id));
++  const versionsBySkill = new Map<string, SkillVersion[]>();
++  for (const entry of skills) {
++    const [id, skill] = entry;
++    const root = skill.original_id ?? id;
++    const versions = versionsBySkill.get(root) ?? [];
++    versions.push(entry);
++    versionsBySkill.set(root, versions);
++  }
++
++  function setSetting<K extends keyof Policy>(key: K, value: Policy[K]) {
++    setDraft((current) => {
++      if (value !== undefined) return { ...current, [key]: value };
++      const next = { ...current };
++      delete next[key];
++      return next;
++    });
++  }
++
++  function submit(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    if (dirty && !saving) onSave(draft);
++  }
++
++  function selectSkillVersion(id: string, skill: PolicySkill, selectIfUnused: boolean) {
++    const root = skill.original_id ?? id;
++    const sameSkill = (key: string) => key === root || catalog.skills[key]?.original_id === root;
++    const inSelection = availableSelection.some(sameSkill);
++    const next = { ...draft };
++    if ((inSelection || selectIfUnused) && !selected.includes(id) &&
++        (inSelection || availableSelection.length < 12)) {
++      next.skills = [...availableSelection.filter((key) => !sameSkill(key)), id];
++    }
++    const changed = hashKey([next]) !== hashKey([draft]);
++    setDraft(next);
++    setSkillNotice(changed ? "Save the policy to use this selection." : "Saved to the library.");
++  }
++
++  async function saveSkill(skill: NewPolicySkill) {
++    const result = await addSkill(skill);
++    selectSkillVersion(result.id, result.skill, !skill.edit_of);
++  }
++
++  return (
++    <form onSubmit={submit} aria-label="Send off policy">
++      <fieldset disabled={saving} className="min-w-0">
++        <PolicySection title="Run limits">
++          <div className="grid gap-4 sm:grid-cols-2">
++            <LimitField label="Time limit" unit="minutes" max={1440} inheritLabel={fallback}
++              value={draft.max_minutes} inherited={inherited.max_minutes}
++              onChange={(value) => setSetting("max_minutes", value)} />
++            <LimitField label="Task limit" unit="tasks" max={30} inheritLabel={fallback}
++              value={draft.max_tasks} inherited={inherited.max_tasks}
++              onChange={(value) => setSetting("max_tasks", value)} />
++          </div>
++          <p className="mt-3 text-sm text-muted-foreground">
++            The time window starts when you approve a plan. If it runs out, Factory pauses and keeps saved work. Approve more time from the run.
++          </p>
++        </PolicySection>
++        <PolicySection title="Skills">
++          <div className="space-y-2">
++            <div className="flex flex-wrap items-start justify-between gap-3">
++              <div className="space-y-1">
++                <p className="text-sm">Check the skills you want Factory to use.</p>
++                {!global && <p className="text-xs text-muted-foreground">
++                  {draft.skills === undefined ? "Using the global selection. Check or uncheck a skill to customize this project." : "Custom selection for this project"}
++                </p>}
++              </div>
++              <PolicySkillDialog load={loadSkill} save={saveSkill} />
++            </div>
++            {skills.length ? (
++              <ul aria-label="Available skills" className="divide-y divide-border border-y border-border">
++                {Array.from(versionsBySkill, ([root, versions]) => {
++                  versions.sort(([, a], [, b]) => (b.version ?? 1) - (a.version ?? 1));
++                  const entry = versions.find(([id]) => selected.includes(id)) ?? versions[0]!;
++                  const [id] = entry;
++                  const checked = selected.includes(id);
++                  return <PolicySkillRow key={root} entry={entry} versions={versions} checked={checked}
++                    canSelect={!saving && (selected.length < 12 || checked)}
++                    onChange={(next) => {
++                      setSetting("skills", next ? [...availableSelection, id] : availableSelection.filter((key) => key !== id));
++                      setSkillNotice("");
++                    }}
++                    load={loadSkill} save={saveSkill}
++                    useVersion={(next) => selectSkillVersion(next, catalog.skills[next]!, true)} />;
++                })}
++              </ul>
++            ) : (
++              <p className="text-sm text-muted-foreground">Add a skill to give Factory instructions it can reuse.</p>
++            )}
++            {!global && draft.skills !== undefined && (
++              <Button type="button" size="sm" variant="ghost" className="-ml-2" onClick={() => {
++                setSetting("skills", undefined);
++                setSkillNotice("");
++              }}>Use global selection</Button>
++            )}
++            {selected.length >= 12 && <p className="text-sm text-muted-foreground">This policy has 12 skills, the maximum.</p>}
++            {availableSelection.length < selected.length && (
++              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
++                <p className="text-sm text-destructive" role="status">A selected skill is unavailable.</p>
++                <Button type="button" variant="ghost" size="sm" onClick={() => setSetting("skills", availableSelection)}>
++                  Remove unavailable skills
++                </Button>
++              </div>
++            )}
++            {skillNotice && <p role="status" className="text-sm text-muted-foreground">{skillNotice}</p>}
++          </div>
++        </PolicySection>
++        <PolicySection title="Pull requests">
++          <div className="grid gap-4 sm:grid-cols-2">
++            <PolicySelect label="Open draft PR" value={draft.publish ?? "inherit"}
++              options={[["inherit", fallback + " · " + publishLabels[inherited.publish]], ...Object.entries(publishLabels)]}
++              onChange={(value) => setSetting("publish", value === "inherit" ? undefined : value as Policy["publish"])} />
++            <PolicySelect label="Merge PR" value={draft.merge ?? "inherit"}
++              options={[["inherit", fallback + " · " + mergeLabels[inherited.merge]], ...Object.entries(mergeLabels)]}
++              onChange={(value) => setSetting("merge", value === "inherit" ? undefined : value as Policy["merge"])} />
++          </div>
++          <p className="mt-3 text-sm text-muted-foreground">
++            Factory checks UI changes with Unslop and attaches a screenshot. Backend changes include a Mermaid diagram.
++          </p>
++        </PolicySection>
++        <div className={`flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border bg-background py-3 ${dirty ? "sticky bottom-0 z-10" : ""}`}>
++          <Button type="submit" size="lg" loading={saving} disabled={!dirty}>Save policy</Button>
++          <p className="text-sm text-muted-foreground">{dirty ? "Unsaved changes" : "Applies to newly approved plans"}</p>
++          {error && <p role="alert" className="w-full text-sm text-destructive">{error}</p>}
++        </div>
++      </fieldset>
++    </form>
++  );
++}
++
++export function FactoryPolicies({ request }: { request: BoardRequest }) {
++  const [scope, setScope] = useState(GLOBAL);
++  const queryClient = useQueryClient();
++  const catalog = useQuery({
++    queryKey: catalogKey,
++    queryFn: async ({ signal }) => (await request({ operation: "getPolicies" }, signal)) as Catalog,
++    retry: false,
++    refetchOnWindowFocus: false,
++  });
++  const save = useMutation({
++    mutationFn: async ({ selected, revision, settings }: { selected: string; revision: number; settings: Policy }) =>
++      (await request({ operation: "savePolicy", body: { scope: selected, revision, settings } },
++        new AbortController().signal)) as Catalog,
++    onSuccess: (data) => queryClient.setQueryData(catalogKey, data),
++  });
++  async function addSkill(skill: NewPolicySkill) {
++    const result = (await request({ operation: "registerPolicySkill", body: skill }, new AbortController().signal)) as Catalog & { skill_id: string };
++    queryClient.setQueryData<Catalog>(catalogKey, (current) => current && { ...current, skills: result.skills });
++    return { id: result.skill_id, skill: result.skills[result.skill_id]! };
++  }
++
++  const loadSkill: LoadSkill = async (id, signal) =>
++    (await request({ operation: "getPolicySkill", body: { id } }, signal)) as Awaited<ReturnType<LoadSkill>>;
++  const data = catalog.data;
++  const projects = data?.native_projects ?? [];
++  const selectedScope = projects.some(({ id }) => "native:" + id === scope) ? scope : GLOBAL;
++  const stored = data && (selectedScope === GLOBAL ? data.global : data.overrides[selectedScope] ?? emptyPolicy);
++  const inherited = data && (selectedScope === GLOBAL ? data.defaults : { ...data.defaults, ...data.global.settings });
++
++  return (
++    <main data-testid="factory-native-policies" className="h-full min-h-0 min-w-0 flex-1 overflow-y-auto bg-background text-foreground">
++      <div className="mx-auto min-w-0 max-w-4xl px-4 pb-12 pt-16 md:px-8 md:pt-14">
++        <nav aria-label="Factory location" className="mb-4 flex items-center gap-1.5 text-sm text-muted-foreground">
++          <Link className="rounded-sm hover:text-foreground" to="/extensions/jomak.factory-board/home">Factory board</Link>
++          <ChevronRightIcon aria-hidden="true" className="size-3.5" />
++          <span aria-current="page">Policies</span>
++        </nav>
++        <header className="mb-6">
++          <h1 className="text-2xl font-medium">Send off policies</h1>
++          <p className="mt-1 text-sm text-muted-foreground">Set global defaults and override them for individual projects.</p>
++        </header>
++        {catalog.isPending && <Spinner aria-label="Loading policies" />}
++        {catalog.isError && (
++          <div className="space-y-3">
++            <p role="alert" className="text-ui text-destructive">{catalog.error.message}</p>
++            <Button type="button" variant="outline" onClick={() => void catalog.refetch()}>Retry</Button>
++          </div>
++        )}
++        {stored && inherited && data && (
++          <>
++            <div className="mb-6 max-w-sm">
++              <PolicySelect label="Apply to" value={selectedScope}
++                options={[[GLOBAL, "Global defaults"], ...projects.map(({ id, name }) => ["native:" + id, name] as const)]}
++                onChange={(next) => { if (!save.isPending) { save.reset(); setScope(next); } }} />
++            </div>
++            <PolicyForm key={selectedScope + ":" + stored.revision} scope={selectedScope} stored={stored}
++              inherited={inherited} catalog={data} saving={save.isPending} error={save.error?.message}
++              loadSkill={loadSkill} addSkill={addSkill}
++              onSave={(settings) => save.mutate({ selected: selectedScope, revision: stored.revision, settings })} />
++            <p role="status" className="mt-2 text-sm text-muted-foreground">{save.isSuccess ? "Policy saved" : ""}</p>
++          </>
++        )}
++      </div>
++    </main>
++  );
++}
+diff --git a/web/src/components/factory/FactoryPolicySkills.tsx b/web/src/components/factory/FactoryPolicySkills.tsx
+new file mode 100644
+index 0000000..3f68848
+--- /dev/null
++++ b/web/src/components/factory/FactoryPolicySkills.tsx
+@@ -0,0 +1,255 @@
++import { useMutation, useQuery } from "@tanstack/react-query";
++import { PlusIcon } from "lucide-react";
++import { useId, useRef, useState, type FormEvent } from "react";
++import { Button } from "@/components/ui/button";
++import { Checkbox } from "@/components/ui/checkbox";
++import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
++import { Input } from "@/components/ui/input";
++import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
++import { Spinner } from "@/components/ui/spinner";
++import { Textarea } from "@/components/ui/textarea";
++
++const roles = {
++  planner: ["Planning", "Break the request into tasks"],
++  builder: ["Building", "Make the changes"],
++  reviewer: ["Review", "Check the changes before opening a PR"],
++} as const;
++type Role = keyof typeof roles;
++
++export type PolicySkill = {
++  name: string;
++  description: string;
++  roles: Role[];
++  original_id?: string;
++  version?: number;
++};
++export type NewPolicySkill = Pick<PolicySkill, "name" | "description" | "roles"> & { instructions: string; edit_of?: string };
++export type SkillVersion = [id: string, skill: PolicySkill];
++export type LoadSkill = (id: string, signal: AbortSignal) => Promise<PolicySkill & { instructions: string }>;
++
++export function skillLabel(name: string) {
++  return name.split("-").map((word, index) => {
++    if (["api", "ci", "pr", "ui"].includes(word)) return word.toUpperCase();
++    return index === 0 ? word.charAt(0).toUpperCase() + word.slice(1) : word;
++  }).join(" ");
++}
++
++function versionLabel(skill: PolicySkill) {
++  return skill.version ? `Version ${skill.version}` : "Original";
++}
++
++function skillFile(text: string) {
++  const source = text.replace(/^\uFEFF/, "");
++  const header = source.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
++  const field = (key: "name" | "description") => {
++    const value = header?.[1].match(new RegExp(`^${key}:[ \\t]*(.*)$`, "m"))?.[1]?.trim() ?? "";
++    if (/^[>|][+-]?$/.test(value)) return "";
++    return value.replace(/^(["'])(.*)\1$/, "$2");
++  };
++  return {
++    name: field("name"),
++    description: field("description"),
++    instructions: source.slice(header?.[0].length ?? 0).trim(),
++  };
++}
++
++export function PolicySkillRow({ entry, versions, checked, canSelect, onChange, load, save, useVersion }: {
++  entry: SkillVersion;
++  versions: SkillVersion[];
++  checked: boolean;
++  canSelect: boolean;
++  onChange: (checked: boolean) => void;
++  load: LoadSkill;
++  save: (skill: NewPolicySkill) => Promise<void>;
++  useVersion: (next: string) => void;
++}) {
++  const [, skill] = entry;
++  const label = skillLabel(skill.name);
++  return (
++    <li className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3 py-3">
++      <label className="grid min-w-0 cursor-pointer grid-cols-[auto_minmax(0,1fr)] gap-3">
++        <Checkbox className="mt-0.5" aria-label={label} disabled={!canSelect} checked={checked}
++          onCheckedChange={(next) => onChange(next === true)} />
++        <span className="min-w-0 space-y-1 break-words">
++          <span className="block font-medium">{label}</span>
++          {skill.description && <span className="block text-sm text-muted-foreground">{skill.description}</span>}
++          <span className="block text-xs text-muted-foreground">
++            {skill.roles.map((role) => roles[role][0]).join(" · ")}
++            {versions.length > 1 && ` · ${versionLabel(skill)}`}
++          </span>
++        </span>
++      </label>
++      <PolicySkillDialog entry={entry} versions={versions} load={load} save={save} useVersion={useVersion} />
++    </li>
++  );
++}
++
++export function PolicySkillDialog({ entry, versions = [], load, save, useVersion }: {
++  entry?: SkillVersion;
++  versions?: SkillVersion[];
++  load: LoadSkill;
++  save: (skill: NewPolicySkill) => Promise<void>;
++  useVersion?: (next: string) => void;
++}) {
++  const [open, setOpen] = useState(false);
++  const [version, setVersion] = useState(entry?.[0]);
++  const mutation = useMutation({ mutationFn: save, onSuccess: () => setOpen(false) });
++  const title = entry ? `Edit ${skillLabel(entry[1].name)}` : "Add skill";
++
++  return (
++    <Dialog open={open} onOpenChange={(next) => {
++      if (mutation.isPending) return;
++      if (next) { setVersion(entry?.[0]); mutation.reset(); }
++      setOpen(next);
++    }}>
++      <DialogTrigger asChild>
++        <Button type="button" size="sm" variant={entry ? "ghost" : "outline"} aria-label={title}>
++          {entry ? "Edit" : <><PlusIcon className="size-4" /> Add skill</>}
++        </Button>
++      </DialogTrigger>
++      <DialogContent className="max-h-[85dvh] gap-4 overflow-y-auto sm:max-w-xl">
++        <DialogHeader className="pr-10">
++          <DialogTitle>{title}</DialogTitle>
++          <DialogDescription>
++            {entry
++              ? "Edits create a new version. Save the policy to apply it to future plans."
++              : "Write instructions or import a SKILL.md file. Then choose when Factory should use them."}
++          </DialogDescription>
++        </DialogHeader>
++        {entry && versions.length > 1 && version && (
++          <div className="flex flex-wrap items-center gap-2">
++            <Select value={version} onValueChange={(id) => { mutation.reset(); setVersion(id); }} disabled={mutation.isPending}>
++              <SelectTrigger className="w-36" aria-label="Skill version"><SelectValue /></SelectTrigger>
++              <SelectContent>
++                {versions.map(([id, skill]) => <SelectItem key={id} value={id}>{versionLabel(skill)}</SelectItem>)}
++              </SelectContent>
++            </Select>
++            {version !== entry[0] && useVersion && (
++              <Button type="button" size="sm" variant="outline" onClick={() => {
++                useVersion(version);
++                setOpen(false);
++              }}>Use this version</Button>
++            )}
++          </div>
++        )}
++        {version
++          ? <ExistingSkillForm key={version} id={version} load={load} pending={mutation.isPending}
++              error={mutation.error?.message} onSave={mutation.mutate} onCancel={() => setOpen(false)} />
++          : <SkillForm pending={mutation.isPending} error={mutation.error?.message}
++              onSave={mutation.mutate} onCancel={() => setOpen(false)} />}
++      </DialogContent>
++    </Dialog>
++  );
++}
++
++function ExistingSkillForm({ id, load, ...form }: {
++  id: string;
++  load: LoadSkill;
++} & Omit<SkillFormProps, "initial" | "id">) {
++  const detail = useQuery({ queryKey: ["factory-skill", id], queryFn: ({ signal }) => load(id, signal), retry: false });
++  if (detail.isPending) return <Spinner aria-label="Loading skill" />;
++  if (detail.isError) return <>
++    <p role="alert" className="text-sm text-destructive">{detail.error.message}</p>
++    <Button type="button" variant="outline" onClick={() => void detail.refetch()}>Retry</Button>
++  </>;
++  return <SkillForm id={id} initial={detail.data} {...form} />;
++}
++
++type SkillFormProps = {
++  id?: string;
++  initial?: NewPolicySkill;
++  pending: boolean;
++  error?: string;
++  onSave: (skill: NewPolicySkill) => void;
++  onCancel: () => void;
++};
++
++function SkillForm({ id, initial, pending, error, onSave, onCancel }: SkillFormProps) {
++  const inputId = useId();
++  const fileInput = useRef<HTMLInputElement>(null);
++  const [name, setName] = useState(initial ? skillLabel(initial.name) : "");
++  const [description, setDescription] = useState(initial?.description ?? "");
++  const [selected, setSelected] = useState<Role[]>(initial?.roles ?? []);
++  const [instructions, setInstructions] = useState(initial?.instructions ?? "");
++  const [formError, setFormError] = useState("");
++
++  async function importFile(file: File | undefined) {
++    if (!file) return;
++    if (file.size > 24000) {
++      setFormError("Choose a Markdown file under 24 KB.");
++      return;
++    }
++    try {
++      const imported = skillFile(await file.text());
++      if (imported.name) setName(skillLabel(imported.name));
++      if (imported.description) setDescription(imported.description.slice(0, 240));
++      setInstructions(imported.instructions);
++      setFormError("");
++    } catch {
++      setFormError("Could not read that file. You can paste the instructions below.");
++    }
++  }
++
++  function submit(event: FormEvent<HTMLFormElement>) {
++    event.preventDefault();
++    event.stopPropagation();
++    if (pending) return;
++    const skillName = initial?.name ?? name.trim().toLowerCase().replace(/\s+/g, "-");
++    if (!/^[a-z][a-z0-9-]{0,63}$/.test(skillName)) {
++      setFormError("Start the name with a letter and use letters, numbers, spaces, or hyphens.");
++    } else if (selected.length === 0 || !description.trim() || !instructions.trim()) {
++      setFormError("Add a description and instructions, then choose when the skill should run.");
++    } else {
++      setFormError("");
++      onSave({ name: skillName, roles: selected, description: description.trim(), instructions: instructions.trim(), edit_of: id });
++    }
++  }
++
++  return (
++    <form onSubmit={submit} className="space-y-4">
++      <fieldset disabled={pending} className="min-w-0 space-y-4">
++        {!initial && (
++          <div className="space-y-2">
++            <input type="file" ref={fileInput} accept=".md,text/markdown" className="hidden" onChange={(event) => {
++              const file = event.currentTarget.files?.[0];
++              event.currentTarget.value = "";
++              void importFile(file);
++            }} />
++            <Button type="button" size="sm" variant="outline" onClick={() => fileInput.current?.click()}>Import SKILL.md</Button>
++            <p className="text-xs text-muted-foreground">Imports the text in the file. Include any instructions Factory needs from linked files.</p>
++            <label className="block space-y-1.5">
++              <span>Skill name</span>
++              <Input required maxLength={64} value={name} onChange={(event) => setName(event.target.value)} placeholder="Release notes" />
++            </label>
++          </div>
++        )}
++        <label className="block space-y-1.5">
++          <span>What it does</span>
++          <Input required maxLength={240} value={description} onChange={(event) => setDescription(event.target.value)}
++            placeholder="Summarize the changes that users will notice" />
++        </label>
++        <fieldset className="space-y-2">
++          <legend className="pb-1">When should it run?</legend>
++          {(Object.keys(roles) as Role[]).map((role) => (
++            <label key={role} className="flex items-center gap-3">
++              <Checkbox checked={selected.includes(role)} onCheckedChange={(next) => setSelected((current) =>
++                next === true ? [...current, role] : current.filter((value) => value !== role))} />
++              <span>{roles[role][0]} <span className="text-sm text-muted-foreground">· {roles[role][1]}</span></span>
++            </label>
++          ))}
++        </fieldset>
++        <div className="space-y-1.5">
++          <label htmlFor={inputId}>Instructions</label>
++          <Textarea id={inputId} required maxLength={24000} rows={5} value={instructions}
++            onChange={(event) => setInstructions(event.target.value)}
++            placeholder="Tell Factory what to do, what to check, and what to report" />
++        </div>
++      </fieldset>
++      {(formError || error) && <p role="alert" className="text-sm text-destructive">{formError || error}</p>}
++      <DialogFooter>
++        <Button type="button" variant="ghost" disabled={pending} onClick={onCancel}>Cancel</Button>
++        <Button type="submit" loading={pending}>{id ? "Save version" : "Add skill"}</Button>
++      </DialogFooter>
++    </form>
++  );
++}

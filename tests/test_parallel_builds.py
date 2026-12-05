@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+from evidence_fixture import write_fixture_evidence
+
 from factory import demo
 from factory.accounts import AccountRoutes
 from factory.chat import ChatFactory
@@ -52,6 +54,7 @@ class BuildLive(OfflineLive):
             path = work / edit
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("Fixture edit\n")
+            write_fixture_evidence(work, prompt, ui=path.suffix == ".tsx")
             self.built.append(task["key"])
             return {}
         return super().build(work, task, prompt, interrupted, **options)
@@ -206,8 +209,9 @@ class ParallelBuildTests(TestCase):
         self.assertNotIn("repository_wait", self.row(overlap))
         for run_id, path in ((first, "web/card.tsx"), (second, "api/records.py")):
             run = self.row(run_id)
-            self.assertEqual(git(self.controller.repo, "diff", "--name-only", run["base_sha"],
-                                 run["candidate_sha"]), path)
+            files = git(self.controller.repo, "diff", "--name-only", run["base_sha"], run["candidate_sha"]).splitlines()
+            attachment = "after.png" if path.endswith(".tsx") else "architecture.mmd"
+            self.assertCountEqual(files, [path, f"docs/factory-evidence/{run_id}/{attachment}"])
 
     def test_builder_cannot_submit_changes_outside_approved_paths(self):
         self.start(reservations=True)
@@ -296,8 +300,9 @@ class ParallelBuildTests(TestCase):
         for run_id, expected in ((first, "orders.py"), (second, "web/button.tsx")):
             run = self.row(run_id)
             self.assertEqual(run["pr"]["commit"], run["candidate_sha"])
-            self.assertEqual(git(self.controller.repo, "diff", "--name-only", run["base_sha"],
-                                 run["candidate_sha"]), expected)
+            files = git(self.controller.repo, "diff", "--name-only", run["base_sha"], run["candidate_sha"]).splitlines()
+            attachment = "after.png" if expected.endswith(".tsx") else "architecture.mmd"
+            self.assertCountEqual(files, [expected, f"docs/factory-evidence/{run_id}/{attachment}"])
 
     def test_cannot_release_a_path_with_retained_edits(self):
         self.start(reservations=True)

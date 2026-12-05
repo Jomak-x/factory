@@ -8,6 +8,8 @@ from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 
+from evidence_fixture import write_fixture_evidence
+
 from factory import demo
 from factory.chat import ChatFactory
 from factory.engine import BUDGET_ERROR, Conflict, Controller
@@ -56,6 +58,7 @@ class OfflineLive:
     def build(self, work, task, prompt, interrupted, **options):
         self.built.append(task["key"])
         demo.apply_patch(work, task["key"], 99)
+        write_fixture_evidence(work, prompt)
         return {}
 
     def verify(self, work, task, interrupted):

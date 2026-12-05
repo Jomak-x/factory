@@ -116,7 +116,7 @@ def run_status(run, paths, writers):
     return result
 
 
-def check_changes(work, base, paths, candidate=None):
+def check_changes(work, base, paths, candidate=None, *, evidence_paths=()):
     if not paths or paths == ALL_PATHS:
         return
     revisions = [base, candidate] if candidate else ["--cached", base]
@@ -126,7 +126,7 @@ def check_changes(work, base, paths, candidate=None):
         raise ValueError("Factory could not check every changed path against the approved edit scope")
     allowed = [path_key(path) for path in paths]
     outside = [name for name in names.decode(errors="surrogateescape").split("\x00")[:-1]
-               if not any(contains(parent, path_key(name)) for parent in allowed)]
+               if name not in evidence_paths and not any(contains(parent, path_key(name)) for parent in allowed)]
     if outside:
         excerpt = ", ".join(ascii(name) for name in outside[:4])
         raise ValueError(f"Changes outside approved edit paths: {excerpt}")

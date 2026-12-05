@@ -40,7 +40,6 @@ The public Unslop Design source checked for this work reports version 1.14.2 at 
 | Contrast | Measure text against its actual dark and light rendered backgrounds. Target WCAG AA 4.5:1 for ordinary text and 3:1 for large text or meaningful icons. |
 | Content | Show one next action for a paused or challenged run. Keep exact commit evidence and the native PR action available from the result. Unavailable usage reads “Unknown.” |
 
-A source scan on the three files of the earlier standalone board flagged 137 spacing, type, or radius values outside the scanner's default scale and 26 raw colors in components. The native Factory scan covered seven files and flagged the plan editor's viewport-relative height cap. The cap keeps a long input from displacing the surrounding controls on a phone.
 
 An authenticated Chromium pass measured the actual Factory panel at 390, 768, 1280, and 1440 px in the default theme. The document and active panel fit each width. The visible text and buttons sampled in those states met the 4.5:1 contrast and 24 px target-size thresholds respectively. The 390 and 768 px layouts used the host drawer. The evidence directory contains the source and rendered audit JSON.
 

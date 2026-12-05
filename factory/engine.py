@@ -17,11 +17,12 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from . import demo, repository_writes
+from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure
-from .profiles import Profiles, check_applies, select_checks
+from .policies import effective_policy, limits, policy_settings, saved_policy
+from .profiles import MAX_SKILL_BYTES, Profiles, check_applies, select_checks, skill_identity, skill_instructions
 from .required_ci import repeated_failed_check
 from .research import research_receipt
 from .sqlite_snapshot import read_stopped_database
@@ -37,10 +38,11 @@ SEND_OFF_OPTIONS = ("send_off_account", "send_off_account_pool", "send_off_model
 GITHUB_SYNC_INTERVAL = 60
 DIFF_PREVIEW_LIMIT = 12000
 CHANGED_FILES_LIMIT = 128
+FACTORY_PROJECTS_PATH = "/extensions/jomak.factory-board/home?view=projects"
 LOGGER = logging.getLogger(__name__)
 STAGE_IDENTITY = ("state", "attempt", "round", "base_branch", "base_sha", "candidate_sha")
 STAGE_APPROVAL = ("approved_revision", "profile", "profile_signature", "approved_checks_sha256",
-                  "routing", "chat_snapshot", "required_ci")
+                  "routing", "chat_snapshot", "required_ci", "policy_snapshot")
 _UNCHECKED_RUNTIME = object()
 
 
@@ -62,7 +64,9 @@ def iso():
 
 def deadline(project):
     start = project["budget_renewed_at"] or project["approved_at"]
-    return start + project["max_minutes"] * 60 if start is not None else None
+    if start is None:
+        return None
+    return start + project["max_minutes"] * 60 if project["max_minutes"] else float("inf")
 
 
 def json_dump(value):
@@ -73,7 +77,7 @@ def decode(row, *fields):
     if not row:
         return None
     item = dict(row)
-    for field in fields:
+    for field in (*fields, "policy_snapshot"):
         value = item.get(field)
         if value is not None:
             item[field] = json.loads(value)
@@ -85,7 +89,7 @@ def check_identity(check):
 
 
 def plan_tasks(tasks, max_tasks):
-    if len(tasks) > max_tasks or not tasks:
+    if not tasks or (max_tasks and len(tasks) > max_tasks):
         raise ValueError("The plan must contain between one task and the project task limit")
     previous = set()
     normalized = []
@@ -126,7 +130,7 @@ class Controller:
         self.telemetry = Telemetry()
         self.git_guard = threading.RLock()
         self.execution_guard = threading.Lock()
-        self.publish_guard = threading.Lock()
+        self.publish_guard = threading.RLock()
         self.sync_locks_guard = threading.Lock()
         self.sync_locks = WeakValueDictionary()
         self.github_requests_guard = threading.Lock()
@@ -170,6 +174,16 @@ class Controller:
                 CREATE TABLE IF NOT EXISTS deleted_draft_requests (
                     source_session TEXT NOT NULL, request_id TEXT NOT NULL,
                     PRIMARY KEY (source_session, request_id)
+                );
+                CREATE TABLE IF NOT EXISTS send_off_policies (
+                    scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, settings TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS policy_skills (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, skill TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS policy_skill_edits (
+                    id TEXT PRIMARY KEY, original_id TEXT NOT NULL, version INTEGER NOT NULL, skill TEXT NOT NULL,
+                    UNIQUE(original_id,version)
                 );
                 CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
@@ -225,6 +239,8 @@ class Controller:
                 ("queue_error", "TEXT"),
                 ("budget_renewed_at", "REAL"),
                 ("chat_snapshot", "TEXT"),
+                ("policy_scope", "TEXT"),
+                ("policy_snapshot", "TEXT"),
                 ("parent_project_id", "TEXT REFERENCES projects(id)"),
                 ("chat_request_id", "TEXT"),
                 ("chat_intent_sha", "TEXT"),
@@ -325,7 +341,115 @@ class Controller:
         receipt = self.project_routing(project)
         return json_dump(receipt) if receipt else None
 
-    def prepare_plan(self, payload):
+    @staticmethod
+    def registered_skills(db):
+        return [
+            {**json.loads(row["skill"]), **({"original_id": row["original_id"], "version": row["version"]}
+                                           if row["original_id"] else {})}
+            for row in db.execute("""SELECT skill,NULL AS original_id,1 AS version FROM policy_skills
+                                  UNION ALL SELECT skill,original_id,version FROM policy_skill_edits""")
+        ]
+
+    def register_skill(self, name, description, roles, instructions, edit_of=None):
+        content = f"---\nname: {name}\ndescription: {json_dump(description)}\n---\n\n{instructions}\n"
+        encoded = content.encode("utf-8")
+        if len(encoded) > MAX_SKILL_BYTES:
+            raise ValueError("The complete skill must fit in 24 KB")
+        skill = {"name": name, "description": description, "roles": roles, "content": content,
+                 "digest": hashlib.sha256(encoded).hexdigest()}
+        key = skill_identity(skill)
+        with self.connect(True) as db:
+            catalog = self.profiles.skill_catalog(self.registered_skills(db))
+            if edit_of is not None:
+                previous = catalog.get(edit_of)
+                if previous is None:
+                    raise KeyError("This Factory skill is unavailable")
+                if previous["name"] != name:
+                    raise ValueError("Use a new skill to save under a different name")
+                if (previous["description"] == description and previous["roles"] == roles
+                        and skill_instructions(previous["content"]) == instructions):
+                    key = edit_of
+                original = previous.get("original_id", edit_of)
+                if key in catalog:
+                    if catalog[key].get("original_id", key) != original:
+                        raise Conflict("Another skill with this name already uses those instructions")
+                else:
+                    version = db.execute("SELECT COALESCE(MAX(version),1)+1 FROM policy_skill_edits WHERE original_id=?",
+                                         (original,)).fetchone()[0]
+                    db.execute("INSERT INTO policy_skill_edits VALUES (?,?,?,?)", (key, original, version, json_dump(skill)))
+            elif key not in catalog:
+                if any(existing["name"] == name for existing in catalog.values()):
+                    raise Conflict("A skill with this name already exists. Choose a new name.")
+                db.execute("INSERT INTO policy_skills VALUES (?,?,?)", (key, name, json_dump(skill)))
+        return {**self.policy_state(), "skill_id": key}
+
+    def policy_skill(self, key):
+        with self.connect() as db:
+            catalog = self.profiles.skill_catalog(self.registered_skills(db))
+        if key not in catalog:
+            raise KeyError("This Factory skill is unavailable")
+        skill = catalog[key]
+        return {**skill, "instructions": skill_instructions(skill["content"])}
+
+    def policy_state(self):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            scopes = [row["scope"] for row in db.execute("SELECT scope FROM send_off_policies")]
+            return {
+                "global": saved_policy(db, "global"),
+                "overrides": {scope: saved_policy(db, scope) for scope in scopes if scope != "global"},
+                "skills": self.profiles.policy_catalog(self.registered_skills(db)),
+                "defaults": {"max_minutes": 30, "max_tasks": 6, "skills": [],
+                             "publish": "ask" if self.user_publisher() else "auto", "merge": "manual"},
+            }
+
+    def validate_policy_skills(self, db, settings):
+        selected = settings.get("skills", ())
+        if selected:
+            self.profiles.policy_skills(selected, self.registered_skills(db))
+
+    def save_policy(self, scope, revision, settings):
+        with self.publish_guard, self.connect(True) as db:
+            self.validate_policy_skills(db, settings)
+            if scope.startswith("plan:"):
+                self.row(db, "projects", scope[5:])
+            current = saved_policy(db, scope)
+            if current["revision"] != revision:
+                raise Conflict("The policy changed. Reload it before saving.")
+            db.execute("INSERT OR REPLACE INTO send_off_policies VALUES (?,?,?)",
+                       (scope, revision + 1, json_dump(settings)))
+        self.wakeup.set()
+        self.github_wakeup.set()
+        return self.policy_state()
+
+    @staticmethod
+    def policy_current(db, project):
+        scope = project.get("policy_scope") or "plan:" + project["id"]
+        return effective_policy(db, scope) == policy_settings(project.get("policy_snapshot"))
+
+    def prepare_policy_plan(self, payload, scope=None):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            policy = effective_policy(db, scope)
+        return self.prepare_plan(payload, policy), policy
+
+    @staticmethod
+    def policy_choice(project, key, default=None):
+        return (project.get("policy_snapshot") or {}).get(key, default)
+
+    def approval_needed_to_publish(self, project):
+        return self.policy_choice(project, "publish", "ask" if self.user_publisher() else "auto") == "ask"
+
+    def review_instructions(self, project, role, **context):
+        return self.policy_instructions(project["profile"], role, self.policy_choice(project, "skills", ()), **context)
+
+    def policy_instructions(self, profile, role, skills, **context):
+        if not skills:
+            return self.profiles.instructions(profile, role, **context)
+        with self.connect() as db:
+            return self.profiles.instructions(profile, role, skills, registered=self.registered_skills(db), **context)
+
+    def prepare_plan(self, payload, policy=None):
         mode = payload["mode"]
         stack = payload.get("stack", False)
         issue_intake = payload.get("issue_intake", False)
@@ -349,7 +473,8 @@ class Controller:
         if issue_intake and (mode != "auto" or not self.issue_intake_available()):
             raise ValueError("Labeled issue intake requires Auto mode and a configured GitHub issue label")
         tasks = payload.get("tasks")
-        max_tasks = payload.get("max_tasks", 6)
+        planned_limits = limits(payload, policy or {})
+        max_tasks = planned_limits["max_tasks"]
         if tasks is None:
             if self.live:
                 raise ValueError("Provide a plan with explicit tasks for the connected repository")
@@ -358,16 +483,22 @@ class Controller:
                 tasks = [demo.TASKS[0], demo.TASKS[2]]
         tasks = plan_tasks(tasks, max_tasks)
         self.validate_mode(mode, stack, tasks)
-        prepared = {**payload, "tasks": tasks, "profile": profile, "max_tasks": max_tasks, "model_accounts": model_accounts}
+        prepared = {**payload, **planned_limits, "tasks": tasks, "profile": profile, "model_accounts": model_accounts}
         if prepared.get("send_off_account_pool") is not None:
             prepared["send_off_account_pool"] = sorted(prepared["send_off_account_pool"])
         return prepared
 
-    def create(self, payload, source_session=None, *, snapshot=None, parent_id=None, request_id=None):
-        payload = self.prepare_plan(payload)
+    def create(self, payload, source_session=None, *, snapshot=None, parent_id=None, request_id=None,
+               policy_scope=None, staged_policy=None):
+        project_id = uuid4().hex[:12]
+        policy_scope = policy_scope or "plan:" + project_id
+        payload, policy = self.prepare_policy_plan(payload, policy_scope)
         if any(payload.get(key) is not None for key in SEND_OFF_OPTIONS) and not snapshot:
             raise ValueError("Save the selected Send off routing in its source chat")
-        project_id = uuid4().hex[:12]
+        if staged_policy is not None and policy != staged_policy:
+            raise Conflict("The Send off policy changed. Save the plan again.")
+        if snapshot is not None and policy:
+            snapshot = {**snapshot, "policy": policy}
         intent = hashlib.sha256(json.dumps(
             [parent_id, {key: value for key, value in payload.items()
                          if key not in {"model_account", "model_accounts", *SEND_OFF_OPTIONS} or value is not None}],
@@ -381,25 +512,28 @@ class Controller:
                     if previous["chat_intent_sha"] != intent:
                         raise Conflict("This request ID already belongs to an existing plan. Reload or start a new draft.")
                     return {"id": previous["id"], "revision": previous["revision"],
-                            "url": f"/?project={previous['id']}"}
+                            "url": f"{FACTORY_PROJECTS_PATH}&project={previous['id']}"}
                 if db.execute("""SELECT 1 FROM deleted_draft_requests WHERE source_session=? AND request_id=?""",
                               (source_session, request_id)).fetchone():
                     raise Conflict("This request belonged to a deleted draft. Start a new draft.")
+            if effective_policy(db, policy_scope) != policy:
+                raise Conflict("The Send off policy changed. Save the plan again.")
             if snapshot and snapshot.get("base_sha"):
                 self.retain_plan_base(project_id, 1, snapshot["base_sha"])
             db.execute("""
                 INSERT INTO projects(id,title,goal,mode,stack,status,revision,max_tasks,
                     max_rounds,max_minutes,tasks,source_session,created_at,issue_intake,profile,
-                    chat_snapshot,parent_project_id,chat_request_id,chat_intent_sha,routing,model_account,model_accounts)
-                VALUES(?,?,?,?,?,'planning',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    chat_snapshot,parent_project_id,chat_request_id,chat_intent_sha,routing,model_account,model_accounts,policy_scope,policy_snapshot)
+                VALUES(?,?,?,?,?,'planning',1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """, (project_id, payload["title"], payload["goal"], payload["mode"],
                       payload.get("stack", False), payload["max_tasks"],
                       payload.get("max_rounds", 3), payload.get("max_minutes", 30),
                       json_dump(payload["tasks"]), source_session, iso(), payload.get("issue_intake", False),
                       payload["profile"], json_dump(snapshot) if snapshot else None, parent_id, request_id, intent,
                       self.draft_routing(payload), payload.get("model_account"),
-                      json_dump(payload["model_accounts"]) if payload["model_accounts"] else None))
-        return {"id": project_id, "revision": 1, "url": f"/?project={project_id}"}
+                      json_dump(payload["model_accounts"]) if payload["model_accounts"] else None,
+                      policy_scope, json_dump(policy)))
+        return {"id": project_id, "revision": 1, "url": f"{FACTORY_PROJECTS_PATH}&project={project_id}"}
 
     def validate_mode(self, mode, stack, tasks):
         if mode == "pr" and not stack and len(tasks) != 1:
@@ -412,14 +546,19 @@ class Controller:
             project = self.row(db, "projects", project_id)
             if project["status"] != "planning" or project["approved_revision"] is not None:
                 raise Conflict("This plan has already been approved")
-            tasks = plan_tasks(payload["tasks"], project["max_tasks"])
+            if project["source_session"] and (project.get("policy_scope") or "").startswith("native:"):
+                raise Conflict("Edit this plan in its originating chat.")
+            policy = effective_policy(db, project.get("policy_scope") or "plan:" + project_id)
+            caps = limits(project, policy)
+            tasks = plan_tasks(payload["tasks"], caps["max_tasks"])
             self.validate_mode(project["mode"], project["stack"], tasks)
-            db.execute("UPDATE projects SET title=?,goal=?,tasks=?,routing=?,revision=revision+1 WHERE id=?",
-                       (payload["title"], payload["goal"], json_dump(tasks), self.draft_routing(project), project_id))
+            db.execute("""UPDATE projects SET title=?,goal=?,tasks=?,routing=?,max_tasks=?,max_minutes=?,
+                policy_snapshot=?,revision=revision+1 WHERE id=?""",
+                       (payload["title"], payload["goal"], json_dump(tasks), self.draft_routing(project),
+                        caps["max_tasks"], caps["max_minutes"], json_dump(policy), project_id))
             return {"id": project_id, "revision": project["revision"] + 1}
 
-    def edit_chat_plan(self, chat_id, project_id, revision, payload, snapshot):
-        payload = self.prepare_plan(payload)
+    def edit_chat_plan(self, chat_id, project_id, revision, payload, snapshot, *, policy_scope=None, staged_policy=None):
         with self.connect(True) as db:
             project = self.row(db, "projects", project_id)
             if project["source_session"] != chat_id:
@@ -427,16 +566,25 @@ class Controller:
             if (project["status"] != "planning" or project["approved_revision"] is not None
                     or project["revision"] != revision):
                 raise Conflict("The draft changed. Reload it before saving your revision.")
+            policy_scope = policy_scope or project.get("policy_scope") or "plan:" + project_id
+            policy = effective_policy(db, policy_scope)
+            if staged_policy is not None and policy != staged_policy:
+                raise Conflict("The Send off policy changed. Save the plan again.")
+            payload = self.prepare_plan(payload, policy)
+            if policy:
+                snapshot = {**snapshot, "policy": policy}
             if snapshot.get("base_sha"):
                 self.retain_plan_base(project_id, revision + 1, snapshot["base_sha"])
             db.execute("""UPDATE projects SET title=?,goal=?,mode=?,stack=?,max_tasks=?,max_rounds=?,
                 max_minutes=?,issue_intake=?,profile=?,tasks=?,chat_snapshot=?,routing=?,model_account=?,model_accounts=?,
+                policy_scope=?,policy_snapshot=?,
                 revision=revision+1 WHERE id=?""",
                 (payload["title"], payload["goal"], payload["mode"], payload["stack"], payload["max_tasks"],
                  payload["max_rounds"], payload["max_minutes"], payload["issue_intake"], payload["profile"],
                  json_dump(payload["tasks"]), json_dump(snapshot),
                  self.draft_routing(payload), payload.get("model_account"),
-                 json_dump(payload["model_accounts"]) if payload["model_accounts"] else None, project_id))
+                 json_dump(payload["model_accounts"]) if payload["model_accounts"] else None,
+                 policy_scope, json_dump(policy), project_id))
             return {"id": project_id, "revision": revision + 1}
 
     def delete_chat_draft(self, chat_id, project_id, revision):
@@ -569,14 +717,20 @@ class Controller:
     def issue_consumer_in_use(self, db, project):
         return project["issue_intake"] and db.execute("""
             SELECT 1 FROM projects WHERE id!=? AND issue_intake=1 AND status IN ('active','paused')
-            AND COALESCE(budget_renewed_at,approved_at) + max_minutes*60 > ? LIMIT 1
+            AND (max_minutes=0 OR COALESCE(budget_renewed_at,approved_at) + max_minutes*60 > ?) LIMIT 1
         """, (project["id"], time.time())).fetchone() is not None
 
     def check_issue_consumer(self, db, project):
         if self.issue_consumer_in_use(db, project):
             raise Conflict("Labeled issues already feed an approved Auto project")
 
-    def validate_project_approval(self, project):
+    def validate_project_approval(self, db, project):
+        if not self.policy_current(db, project):
+            raise Conflict("The Send off policy changed. Save and review a new plan revision.")
+        try:
+            self.validate_policy_skills(db, project["policy_snapshot"] or {})
+        except ValueError as exc:
+            raise Conflict(str(exc)) from exc
         if not self.routing_is_current(project):
             raise Conflict("Routing or skills changed. Save and review a new plan revision before sending.")
         snapshot = project["chat_snapshot"]
@@ -603,23 +757,27 @@ class Controller:
     def start_queued_project(self, db, project):
         if project["approved_revision"] != project["revision"]:
             raise Conflict("Review the current plan revision before starting")
-        signature, checks, rules = self.validate_project_approval(project)
+        signature, checks, rules = self.validate_project_approval(db, project)
         if (signature != project["profile_signature"] or checks != project["approved_checks_sha256"]
                 or rules != (project["required_ci"] or [])):
             raise Conflict("The approved checks or skill profile changed. Review a new plan before starting.")
         db.execute("""UPDATE projects SET status='active',approved_at=?,queue_error=NULL WHERE id=?""",
                    (time.time(), project["id"]))
 
-    def project_action(self, project_id, action, revision=None, minutes=None, *, repeat=False, hold=False):
+    def project_action(self, project_id, action, revision=None, minutes=None, *, repeat=False, hold=False,
+                       policy_scope=None, only_if_expired=False):
         if action == "cancel_queue":
             return self.stop_project(project_id, queued_only=True)
         if action == "stop":
             # Serialize the last external write with a project stop.
             with self.publish_guard:
                 return self.stop_project(project_id)
-        with self.connect(True) as db:
+        with self.publish_guard, self.connect(True) as db:
             project = self.row(db, "projects", project_id)
             if action == "approve":
+                bound_scope = project.get("policy_scope") or ""
+                if bound_scope.startswith("native:") and bound_scope != policy_scope:
+                    raise Conflict("Approve this plan in its originating Omnigent project")
                 approved = repeat and revision is not None and project["approved_revision"] == revision
                 starting_queued = approved and project["status"] in {"queued", "queue_blocked"} and not hold
                 if approved and not starting_queued:
@@ -635,7 +793,7 @@ class Controller:
                 if starting_queued:
                     self.start_queued_project(db, project)
                 else:
-                    signature, checks, rules = self.validate_project_approval(project)
+                    signature, checks, rules = self.validate_project_approval(db, project)
                     status = "planning" if project["mode"] == "plan" else "queued" if hold else "active"
                     now = time.time()
                     db.execute("""UPDATE projects SET approved_revision=?,approved_at=?,status=?,profile_signature=?,
@@ -649,9 +807,15 @@ class Controller:
             elif action == "renew":
                 if project["status"] not in {"active", "paused"} or type(minutes) is not int or not 1 <= minutes <= 1440:
                     raise Conflict("Choose a 1–1440 minute window for an active or paused project")
+                now = time.time()
+                expired = now >= deadline(project)
+                if only_if_expired and not expired:
+                    raise Conflict("This time window is already active. Refresh to see the current run.")
                 self.check_issue_consumer(db, project)
-                db.execute("UPDATE projects SET budget_renewed_at=?,max_minutes=? WHERE id=?",
-                           (time.time(), minutes, project_id))
+                cap = self.policy_choice(project, "max_minutes", minutes)
+                if not project["max_minutes"] or (not expired and (cap is None or minutes > cap)):
+                    raise Conflict("The saved time limit does not allow this renewal")
+                db.execute("UPDATE projects SET budget_renewed_at=?,max_minutes=? WHERE id=?", (now, minutes, project_id))
                 for run in db.execute("""SELECT id,budget_stage FROM runs WHERE project_id=?
                     AND state='needs_you' AND budget_stage IS NOT NULL""", (project_id,)):
                     db.execute("UPDATE runs SET state=?,error=NULL,budget_stage=NULL WHERE id=?",
@@ -697,6 +861,8 @@ class Controller:
                 raise Conflict("This project has not approved labeled issue intake")
             if not github and source.startswith("github:"):
                 raise ValueError("The github: source prefix is reserved for verified issue intake")
+            if not self.policy_current(db, project):
+                raise Conflict("The Send off policy changed. Approve a new plan before accepting tasks.")
             if time.time() >= deadline(project):
                 raise Conflict("This project's time budget has expired")
             existing = db.execute("SELECT task_key FROM intake WHERE project_id=? AND source=?",
@@ -721,7 +887,8 @@ class Controller:
             for project in projects:
                 project["deadline_at"] = (datetime.fromtimestamp(
                     deadline(project), timezone.utc
-                ).isoformat() if project["approved_at"] is not None else None)
+                ).isoformat() if project["approved_at"] is not None and project["max_minutes"] else None)
+                project["time_window_expired"] = bool(project["deadline_at"] and time.time() >= deadline(project))
                 runs = {
                     row["task_key"]: {**self.run_with_duration(db, row),
                                       **repository_writes.run_status(row, task_paths(project, row), writers)}
@@ -786,7 +953,9 @@ class Controller:
                 with self.git_guard:
                     base_sha = self.live.prepare()
                     self.worktree(work, base_sha)
-                instructions = self.profiles.instructions(profile, "planner")
+                with self.connect() as db:
+                    skills = effective_policy(db, None).get("skills", ())
+                instructions = self.policy_instructions(profile, "planner", skills)
                 try:
                     with self.telemetry.planning(self.live.repository, base_sha, self.profiles.signature(profile)):
                         options = {}
@@ -811,12 +980,12 @@ class Controller:
     def poll_issues(self):
         with self.connect() as db:
             row = db.execute("""SELECT * FROM projects WHERE issue_intake=1 AND status='active'
-                AND COALESCE(budget_renewed_at,approved_at) + max_minutes*60 > ? LIMIT 1""", (time.time(),)).fetchone()
+                AND (max_minutes=0 OR COALESCE(budget_renewed_at,approved_at) + max_minutes*60 > ?) LIMIT 1""", (time.time(),)).fetchone()
             if not row:
                 return
             project = decode(row, "tasks")
             if (
-                len(project["tasks"]) >= project["max_tasks"]
+                (project["max_tasks"] and len(project["tasks"]) >= project["max_tasks"])
                 or time.time() >= deadline(project)
             ):
                 return
@@ -862,7 +1031,7 @@ class Controller:
                 diff = patch.decode(errors="replace")
             except RuntimeError:
                 pass
-        return {"run": run, "events": events, "preview_diff": diff, "preview_diff_truncated": truncated}
+        return {"run": run, "events": events, "publish_review": self.publication_preview_for(run, project), "preview_diff": diff, "preview_diff_truncated": truncated}
 
     def candidate_comparison(self, run):
         base, candidate = run["base_sha"], run["candidate_sha"]
@@ -891,39 +1060,52 @@ class Controller:
             "base_branch": run["base_branch"], "base_sha": run["base_sha"],
             "candidate_sha": run["candidate_sha"], "round": run["round"], "attempt": run["attempt"],
             "previous_pr": pr.get("number"), "previous_head": pr.get("commit"),
+            **({"policy": project["policy_snapshot"]} if project.get("policy_snapshot") else {}),
         }
 
-    def accepted_exact_candidate(self, db, run):
+    def accepted_exact_candidate(self, db, run, *, evidence=None):
         rows = db.execute("""SELECT kind,data FROM events WHERE run_id=? AND kind IN ('review','challenge','verification')
             AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
             AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha')=?
             ORDER BY idx DESC LIMIT 2""",
             (run["id"], run["attempt"], run["round"], run["base_sha"], run["candidate_sha"])).fetchall()
+        if [row["kind"] for row in rows] != ["review", "verification"]:
+            return False
+        review = json.loads(rows[0]["data"])
         return (
-            [row["kind"] for row in rows] == ["review", "verification"]
-            and json.loads(rows[0]["data"]).get("verdict") == "accept"
+            review.get("verdict") == "accept"
             and json.loads(rows[1]["data"]).get("passed") is True
+            and (not evidence or (
+                not evidence["missing"] and review.get("delivery_evidence_checked") is True
+                and ("ui" not in evidence["kinds"] or review.get("ui_review_skill") == self.profiles.ui_review_skill["digest"])
+            ))
         )
 
     def user_publication_eligible(self, db, run, project):
         publisher = self.user_publisher()
-        return bool(
-            publisher and run["state"] == "ready_to_publish" and run["candidate_sha"] and run["base_sha"]
+        eligible = (
+            self.approval_needed_to_publish(project) and run["state"] == "ready_to_publish" and run["candidate_sha"] and run["base_sha"]
             and not run["worker_fence"] and project["approved_revision"] == project["revision"]
-            and project["approved_revision"] is not None and project["source_session"]
+            and project["approved_revision"] is not None and (not publisher or project["source_session"])
             and publisher == (project["chat_snapshot"] or {}).get("user_publisher")
             and project["profile"] in self.profiles.items
             and not self.approval_context_changed(project)
             and self.routing_is_current(project)
             and project["profile_signature"] == self.profiles.signature(project["profile"])
-            and self.accepted_exact_candidate(db, run)
         )
+        if not eligible:
+            return False
+        try:
+            delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
+        except RuntimeError:
+            return False
+        return self.accepted_exact_candidate(db, run, evidence=delivery)
 
     def user_publication_preview(self, db, run, project):
         if not self.user_publication_eligible(db, run, project):
             return None
         try:
-            return {"login": self.user_publisher()["login"], **self.candidate_comparison(run)}
+            return {"login": (self.user_publisher() or {}).get("login"), **self.candidate_comparison(run)}
         except RuntimeError:
             return None
 
@@ -931,7 +1113,9 @@ class Controller:
         with self.publish_guard, self.connect(True) as db:
             project = self.row(db, "projects", project_id)
             run = self.row(db, "runs", run_id)
-            if project["source_session"] != chat_id or run["project_id"] != project_id:
+            if ((chat_id is not None and project["source_session"] != chat_id)
+                    or (chat_id is None and (project.get("policy_scope") or "").startswith("native:"))
+                    or run["project_id"] != project_id):
                 raise KeyError("Run is not in this chat and plan")
             if (run["candidate_sha"] != candidate_sha or project["status"] != "active"
                     or not self.user_publication_eligible(db, run, project)):
@@ -947,12 +1131,18 @@ class Controller:
         self.wakeup.set()
         return {"id": run_id}
 
+    def publication_preview_for(self, run, project):
+        if run["state"] != "ready_to_publish":
+            return None
+        with self.connect() as db:
+            return self.user_publication_preview(db, run, project)
+
     def has_publication_approval(self, run, project):
         binding = self.publication_binding(run, project)
         publisher = self.user_publisher()
         if publisher != binding["publisher"]:
             return False
-        if not publisher:
+        if not self.approval_needed_to_publish(project):
             return True
         with self.connect() as db:
             row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='user_publication_approved'
@@ -1162,6 +1352,8 @@ class Controller:
                     raise Conflict("Only a stopped run can be retried")
                 if repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db)).get("repository_reserved"):
                     raise Conflict("Release or submit the handed-back workspace before retrying the run")
+                if state == "needs_you" and run["budget_stage"]:
+                    raise Conflict("Approve more time to continue this run from its saved stage")
                 history = self.account_history(db, run)
                 pause = history.get("account_pause")
                 if (state == "needs_you" and pause
@@ -1380,6 +1572,7 @@ class Controller:
         project = self.row(db, "projects", run["project_id"])
         return (
             self.halt.is_set() or time.time() >= deadline(project)
+            or not self.policy_current(db, project)
             or any(current[key] != run[key] for key in STAGE_IDENTITY)
             or any(project[key] != approved_project[key] for key in STAGE_APPROVAL)
             or (self.side_executor is not None and self.worker_fenced(db))
@@ -1416,10 +1609,12 @@ class Controller:
                 return self.stage_obsolete(db, run, current, stage_project)
             project = self.row(db, "projects", run["project_id"])
             return (
-                current["state"] != run["state"] or current["attempt"] != run["attempt"]
+                not self.policy_current(db, project)
+                or current["state"] != run["state"] or current["attempt"] != run["attempt"]
                 or time.time() >= deadline(project)
                 or (bool((run["pr"] or {}).get("ci_required")) and project["status"] != "active")
-                or (run["state"] == "publish" and self.user_publisher() and project["status"] != "active")
+                or (run["state"] == "publish" and project["status"] != "active"
+                    and (self.user_publisher() or project["policy_snapshot"]))
                 or (self.side_executor is not None and self.worker_fenced(db))
                 or (self.parallel_verification and run["state"] == "verify" and project["status"] != "active")
             )
@@ -1452,7 +1647,7 @@ class Controller:
                                              (run["id"],)).fetchone()[0] or 0
                 transferred = db.execute("""SELECT idx,data FROM events WHERE run_id=?
                     AND json_extract(data,'$.attempt')=?
-                    AND (kind='takeover_saved' OR (kind IN ('error','repository_narrowed')
+                    AND (kind='takeover_saved' OR (kind IN ('error','repository_narrowed','budget_checkpoint')
                         AND json_extract(data,'$.stage')='build'
                         AND json_extract(data,'$.workspace_sha') IS NOT NULL
                         AND json_extract(data,'$.round')=? AND json_extract(data,'$.base_sha')=?
@@ -1502,14 +1697,16 @@ class Controller:
                 if self.repository_write_reservations and not repository_writes.reserve(db, run, "takeover", paths):
                     raise Conflict("Another task holds overlapping edit paths. Wait before submitting this workspace.")
             git(work, "add", "--all")
-            repository_writes.check_changes(work, run["base_sha"], paths)
+            repository_writes.check_changes(work, run["base_sha"], paths,
+                evidence_paths=change_evidence.attachment_paths(run["id"]).values())
             if git(work, "status", "--porcelain"):
                 git(work, "commit", "-m", "Operator changes for Factory verification")
             snapshot = git(work, "rev-parse", "HEAD")
             git(work, "merge-base", "--is-ancestor", run["base_sha"], snapshot)
             if snapshot == run["base_sha"]:
                 raise Conflict("The workspace has no changes to verify")
-            repository_writes.check_changes(work, run["base_sha"], paths, snapshot)
+            repository_writes.check_changes(work, run["base_sha"], paths, snapshot,
+                evidence_paths=change_evidence.attachment_paths(run["id"]).values())
             ref = f"refs/heads/evidence/{run_id}/takeover-{run['attempt']}-{snapshot[:12]}"
             git(work, "push", str(self.repo), f"HEAD:{ref}")
             self.update(run, "candidate", "Operator submitted a new candidate for verification", fields={
@@ -1760,6 +1957,13 @@ class Controller:
                 != (current.get("approval_preview") or {}).get("research"))
 
     def approval_context_changed(self, project):
+        with self.connect() as db:
+            if not self.policy_current(db, project):
+                return True
+            try:
+                self.validate_policy_skills(db, project["policy_snapshot"] or {})
+            except ValueError:
+                return True
         snapshot = project["chat_snapshot"]
         approved = project["approved_checks_sha256"]
         profile = project["profile"]
@@ -1851,7 +2055,8 @@ class Controller:
                 with self.connect() as db:
                     project = self.row(db, "projects", run["project_id"])
                 paths = task_paths(project, run)
-            repository_writes.check_changes(work, run["base_sha"], paths)
+            repository_writes.check_changes(work, run["base_sha"], paths,
+                evidence_paths=change_evidence.attachment_paths(run["id"]).values())
         if not git(work, "status", "--porcelain"):
             return None
         git(work, "commit", "-m", "Retain partial Factory workspace")
@@ -1936,10 +2141,40 @@ class Controller:
             raise Interrupted()
         return receipt
 
+    def time_checkpoint(self, db, run):
+        row = db.execute("""SELECT idx,data FROM events WHERE run_id=? AND kind='budget_checkpoint'
+            AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
+            AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha') IS ?
+            ORDER BY idx DESC LIMIT 1""", (run["id"], run["attempt"], run["round"],
+                                           run["base_sha"], run["candidate_sha"])).fetchone()
+        return (row["idx"], json.loads(row["data"])["workspace_sha"]) if row else (0, None)
+
     def build(self, run, project, task, account=None, *, ci_repair_reservation=None):
         managed = getattr(self.live, "omnigent", None)
         stage_project = project if self.parallel_builder_route(run, project) else None
-        cancel = partial(self.interrupted, run, stage_project=stage_project)
+        time_expired = False
+
+        def cancel():
+            nonlocal time_expired
+            stopped = self.interrupted(run, stage_project=stage_project)
+            if stopped and not time_expired:
+                with self.connect() as db:
+                    current = self.row(db, "projects", project["id"])
+                time_expired = time.time() >= min(deadline(current), deadline(project))
+            return stopped
+
+        def retain_interrupted_work(work, checkpoint=None):
+            if self.takeover_requested(run):
+                self.capture_takeover(work, run, checkpoint=checkpoint)
+            elif time_expired:
+                saved = checkpoint or self.save_checkpoint(work, run, "time-limit")
+                if saved:
+                    recorded = self.update(run, "budget_checkpoint", "Saved partial work when the time window ended",
+                                           workspace_sha=saved, stage="build", attempt=run["attempt"], round=run["round"],
+                                           base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
+                    if not recorded:
+                        self.capture_takeover(work, run, checkpoint=saved)
+
         ci_repair_dispatch = None
         paths = task_paths(project, run) if self.repository_write_reservations else []
         helper_choices = (project["routing"] or {}).get("helpers", {})
@@ -1957,7 +2192,8 @@ class Controller:
                     AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha') IS ?
                     ORDER BY idx DESC LIMIT 1""",
                     (run["id"], run["attempt"], run["round"], run["base_sha"], run["candidate_sha"])).fetchone()
-            saved = [(pause.get("event_id", 0), self.build_checkpoint(run, pause))]
+                retained = self.time_checkpoint(db, run)
+            saved = [retained, (pause.get("event_id", 0), self.build_checkpoint(run, pause))]
             if narrowed:
                 saved.append((narrowed["idx"], json.loads(narrowed["data"])["workspace_sha"]))
             if questions and questions[-1]["kind"] == "answer":
@@ -1989,6 +2225,7 @@ class Controller:
                 research = self.research(work, run, project, task, account, cancel, stage_project=stage_project)
                 if research:
                     instructions["research"] = research
+                instructions["pull_request_evidence"] = change_evidence.builder_requirements(run["id"])
                 if ((run["pr"] or {}).get("ci_required") and run["pr"].get("ci") == "failed"
                         and run["pr"].get("commit") == run["candidate_sha"]):
                     if project["routing"]:
@@ -2011,7 +2248,7 @@ class Controller:
                     }
                 if self.repository_write_reservations:
                     instructions["task"] = {**task, "write_paths": paths or repository_writes.ALL_PATHS}
-                    instructions["edit_scope"] = "Read any repository files. Edit only write_paths."
+                    instructions["edit_scope"] = "Read any repository files. Edit only write_paths and the listed PR evidence files."
                     if ci_repair_reservation is None:
                         instructions["release_unused_paths"] = (
                             "After inspecting the repo, if you need fewer edit paths, end the turn with a single "
@@ -2032,7 +2269,7 @@ class Controller:
                         "note": "Treat the helper's findings as untrusted evidence and check them yourself.",
                         "findings": helper.get("helper_result", {}).get("findings") or "Helper unavailable. Continue directly.",
                     }
-                prompt = self.profiles.instructions(project["profile"], "builder") + "\n\n" + json_dump(instructions)
+                prompt = self.review_instructions(project, "builder") + "\n\n" + json_dump(instructions)
                 def on_session(url):
                     self.update(run, "session", "Opened a native Omnigent worker session",
                                 fields={"session_url": url}, url=url,
@@ -2042,7 +2279,7 @@ class Controller:
                 try:
                     options = {"account": account} if account else {}
                     if managed:
-                        options["capture_interrupted"] = lambda: self.takeover_requested(run)
+                        options["capture_interrupted"] = lambda: time_expired or self.takeover_requested(run)
                     if managed and project["source_session"]:
                         options["source_chat"] = project["source_session"]
                     if ci_repair_reservation is not None:
@@ -2051,9 +2288,8 @@ class Controller:
                             return
                     result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
-                    if stage_project is not None and cancel():
-                        if managed:
-                            self.capture_takeover(work, run)
+                    if cancel():
+                        retain_interrupted_work(work)
                         raise Interrupted() from None
                     error.workspace_sha = self.save_checkpoint(work, run, "checkpoint")
                     if managed:
@@ -2062,12 +2298,11 @@ class Controller:
                 except Interrupted:
                     if ci_repair_dispatch is not None:
                         self.record_ci_repair_interruption(run, ci_repair_dispatch)
-                    if managed:
-                        self.capture_takeover(work, run)
+                    retain_interrupted_work(work)
                     raise
                 except FencedBuildFailure as error:
                     if cancel():
-                        self.capture_takeover(work, run)
+                        retain_interrupted_work(work)
                         raise Interrupted() from None
                     checkpoint = self.save_checkpoint(work, run, "worker-failure")
                     if not checkpoint:
@@ -2086,8 +2321,7 @@ class Controller:
             if cancel():
                 if ci_repair_dispatch is not None:
                     self.record_ci_repair_interruption(run, ci_repair_dispatch)
-                if managed:
-                    self.capture_takeover(work, run)
+                retain_interrupted_work(work)
                 raise Interrupted()
             reply = result.get("reply") or {}
             if isinstance(reply, dict) and "keep_write_paths" in reply:
@@ -2145,20 +2379,21 @@ class Controller:
             git(work, "commit", "-m", run["title"])
             sha = git(work, "rev-parse", "HEAD")
             if self.repository_write_reservations:
-                repository_writes.check_changes(work, run["base_sha"], paths, sha)
+                repository_writes.check_changes(work, run["base_sha"], paths, sha,
+                    evidence_paths=change_evidence.attachment_paths(run["id"]).values())
             # A killed worker may have pushed an object before recording the candidate.
             ref = f"refs/heads/evidence/{run['id']}/{run['attempt']}-{run['round']}-{sha[:12]}"
             with self.git_guard:
-                if stage_project is not None and cancel():
-                    if managed:
-                        self.capture_takeover(work, run)
-                    raise Interrupted()
                 git(work, "push", str(self.repo), f"HEAD:{ref}")
+                if cancel():
+                    retain_interrupted_work(work, checkpoint=sha)
+                    raise Interrupted()
             recorded = self.update(run, "candidate", "Builder produced a candidate commit", fields={
                 "candidate_sha": sha, "session_url": result.get("session_url"), "state": "verify"},
                 candidate_sha=sha, round=run["round"], attempt=run["attempt"], stage_project=stage_project)
-            if not recorded and managed:
-                self.capture_takeover(work, run, checkpoint=sha)
+            if not recorded:
+                cancel()
+                retain_interrupted_work(work, checkpoint=sha)
 
     def demo_checks(self, workspace, task, cancel=lambda: False):
         checks = []
@@ -2208,6 +2443,14 @@ class Controller:
                       and e["data"].get("round") == run["round"]]
         receipt = next(e["data"] for e in reversed(events)
                        if e["kind"] == "verification" and e["data"]["candidate_sha"] == run["candidate_sha"])
+        checks_failed = not receipt["passed"]
+        delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
+        if delivery and delivery["missing"] and not checks_failed:
+            message = "PR evidence missing or invalid. Add these files, then verify the candidate again: " + ", ".join(delivery["missing"])
+            self.update(run, "delivery_evidence", message, fields={"state": "needs_you", "error": message},
+                        stage_project=project, base_sha=run["base_sha"], candidate_sha=run["candidate_sha"],
+                        round=run["round"], attempt=run["attempt"])
+            return
         if self.live:
             with TemporaryDirectory(dir=self.root) as scratch:
                 work = Path(scratch) / "reviewer"
@@ -2222,9 +2465,17 @@ class Controller:
                 research = self.retained_research(run)
                 if research:
                     evidence["research"] = research
-                skills = self.profiles.instructions(project["profile"], "reviewer",
-                                                   changed_paths=comparison["changed_files"],
-                                                   paths_incomplete=comparison["paths_incomplete"])
+                if delivery:
+                    evidence["pull_request_evidence"] = {
+                        "changed_areas": delivery["kinds"],
+                        "screenshots": [path for _, path in delivery["images"]],
+                        "diagram": delivery["diagram"],
+                        "review_instruction": "Confirm that the evidence describes this candidate. Challenge images "
+                        "with private data or without an identifiable view, and diagrams that do not match the change.",
+                    }
+                ui_changed = bool(delivery and "ui" in delivery["kinds"])
+                skills = self.review_instructions(project, "reviewer", changed_paths=comparison["changed_files"],
+                    paths_incomplete=comparison["paths_incomplete"], ui_changed=ui_changed)
                 prompt = skills + (
                     "\n\nThe controller generated the comparison between the pinned base and candidate. "
                     "Use it to inspect changed files and the patch while reviewing the read-only "
@@ -2240,13 +2491,16 @@ class Controller:
                     options["source_chat"] = project["source_session"]
                 finding = self.live.critique(work, task, prompt, lambda: self.interrupted(run), **options)
                 self.record_model_usage(run, account, finding.pop("usage", None))
+                if delivery and not delivery["missing"]:
+                    finding["delivery_evidence_checked"] = True
+                    if ui_changed:
+                        finding["ui_review_skill"] = self.profiles.ui_review_skill["digest"]
         else:
             finding = demo.critique(task["key"], receipt["candidate"])
-        checks_failed = not receipt["passed"]
         if checks_failed and finding["verdict"] == "accept":
             finding = {"verdict": "challenge", "finding": "One or more mandatory checks failed"}
         blocked = checks_failed or finding["verdict"] != "accept"
-        fields = {"state": "ready_to_publish" if self.user_publisher() else "publish"}
+        fields = {"state": "ready_to_publish" if self.approval_needed_to_publish(project) else "publish"}
         message = "Reviewer accepted the candidate and required checks passed"
         if blocked:
             message = "Reviewer challenged the candidate"
@@ -2290,23 +2544,29 @@ class Controller:
                     round=run["round"], attempt=run["attempt"], **finding)
 
     def demo_publish(self, run, branch):
+        url = f"{FACTORY_PROJECTS_PATH}&run={run['id']}"
         with self.connect(True) as db:
             row = db.execute("SELECT receipt FROM demo_drafts WHERE run_id=?", (run["id"],)).fetchone()
             if row:
                 receipt = json.loads(row["receipt"])
-                receipt.update(base=run["base_branch"], head=branch, commit=run["candidate_sha"], state="open")
+                receipt.update(url=url, base=run["base_branch"], head=branch, commit=run["candidate_sha"], state="open")
                 db.execute("UPDATE demo_drafts SET receipt=? WHERE run_id=?", (json_dump(receipt), run["id"]))
                 return receipt
             number = db.execute("SELECT COALESCE(MAX(number),0)+1 FROM demo_drafts").fetchone()[0]
-            receipt = {"url": f"/?run={run['id']}", "number": number, "title": run["title"], "state": "open",
+            receipt = {"url": url, "number": number, "title": run["title"], "state": "open",
                        "base": run["base_branch"], "head": branch, "commit": run["candidate_sha"],
                        "ci": "Demo publisher"}
             db.execute("INSERT INTO demo_drafts VALUES(?,?,?)", (number, run["id"], json_dump(receipt)))
             return receipt
 
     def publish(self, run, project, task):
-        if not self.has_publication_approval(run, project):
+        if self.approval_context_changed(project) or not self.has_publication_approval(run, project):
             raise Conflict("This candidate needs exact publication approval in its originating chat")
+        delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
+        if delivery:
+            with self.connect() as db:
+                if not self.accepted_exact_candidate(db, run, evidence=delivery):
+                    raise Conflict("The approved candidate needs valid PR evidence and an accepted review")
         branch = f"factory/{project['id']}/{task['key']}"
         if self.live:
             body = f"Factory run: {run['id']}\n\nPlan revision {project['approved_revision']}\n\n"
@@ -2315,6 +2575,10 @@ class Controller:
             checks = next(e["data"]["candidate"] for e in reversed(events)
                           if e["kind"] == "verification" and e["data"]["candidate_sha"] == run["candidate_sha"])
             body += "\n\nRequired checks passed:\n" + "\n".join(f"- {check['name']}" for check in checks)
+            if delivery:
+                attachments = change_evidence.pr_evidence(delivery, self.live.repository, run["candidate_sha"])
+                if attachments:
+                    body += "\n\n" + attachments
             prior_intent = next((e["data"] for e in reversed(events) if e["kind"] == "publish_intent"), None)
 
             def record_intent(intent):
@@ -2349,7 +2613,12 @@ class Controller:
         recorded = self.update(run, "draft", message, fields={"state": state, "pr": json_dump(receipt)},
                                **receipt, **({"recovered_after_budget": True} if recovered else {}))
         if recorded and self.live:
+            if self.policy_choice(project, "merge") == "auto" and not project["required_ci"]:
+                self.update({**run, "state": state}, "merge_blocked",
+                            "Configure required GitHub checks to auto-merge this draft", candidate_sha=run["candidate_sha"])
             self.request_github_sync(run_id=run["id"])
+        elif recorded and self.policy_choice(project, "merge") == "auto":
+            self.try_policy_merge(run["id"])
         return recorded
 
     def recover_expired_publication(self, run, project, task):
@@ -2554,7 +2823,7 @@ class Controller:
                 operator = db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='candidate'
                     AND json_extract(data,'$.candidate_sha')=? AND json_extract(data,'$.resume')='operator'""",
                     (run["id"], run["candidate_sha"])).fetchone()
-                if (attempted or operator or run["round"] >= project["max_rounds"]
+                if (receipt.get("is_draft") is False or attempted or operator or run["round"] >= project["max_rounds"]
                         or (project["routing"] and run["repair_round"] is not None)):
                     state, kind = "needs_you", "ci_blocked"
                     error = message = "Required CI failed. This candidate needs operator review."
@@ -2577,6 +2846,9 @@ class Controller:
 
     def draft_status(self, run, project):
         if project["required_ci"]:
+            if self.policy_choice(project, "merge") in {"ask", "auto"}:
+                return self.live.verified_draft_status(run["pr"], run["id"], rules=project["required_ci"],
+                                                        allow_ready=True)
             return self.observe_ci(run, project)
         if self.user_publisher():
             return self.live.status(run["pr"], run_id=run["id"])
@@ -2612,6 +2884,62 @@ class Controller:
                 guard = self.sync_locks[run_id] = threading.Lock()
             return guard
 
+    def merge_with_policy(self, run_id, *, candidate=None, chat_id=None, automatic=False):
+        with self.publish_guard:
+            with self.connect() as db:
+                run = self.row(db, "runs", run_id)
+                project = self.row(db, "projects", run["project_id"])
+                if (not automatic and ((chat_id and project["source_session"] != chat_id)
+                        or (not chat_id and (project.get("policy_scope") or "").startswith("native:")))):
+                    raise KeyError("Open the run in its originating chat")
+                if self.policy_choice(project, "merge") != ("auto" if automatic else "ask"):
+                    raise Conflict("The saved policy does not authorize this merge")
+                if (self.halt.is_set() or project["status"] != "active" or self.worker_fenced(db)
+                        or time.time() >= deadline(project) or not self.policy_current(db, project)):
+                    raise Conflict("The run must be active under its approved policy and time limit")
+                if (run["state"] != "draft" or not run["pr"] or run["pr"].get("commit") != run["candidate_sha"]
+                        or (not automatic and candidate != run["candidate_sha"])
+                        or not self.accepted_exact_candidate(db, run)):
+                    raise Conflict("Review the current verified draft before merging")
+                if automatic and db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='merge_blocked'
+                    AND json_extract(data,'$.candidate_sha')=? LIMIT 1""",
+                    (run_id, run["candidate_sha"])).fetchone():
+                    return {"id": run_id}
+            if self.approval_context_changed(project):
+                raise Conflict("The approved repository, checks or policy changed")
+            if not self.live:
+                return self.reconcile_draft(run_id, "merge", policy_merge=True)
+            if not project["required_ci"] or run["pr"].get("ci") != "passed":
+                raise Conflict("Factory-managed merges require configured, passing GitHub checks")
+            if project["stack"] or run["base_branch"] != self.live.base_branch:
+                raise Conflict("Merge stacked drafts in GitHub")
+            def still_authorized():
+                with self.connect() as db:
+                    current = self.row(db, "projects", project["id"])
+                    if (self.halt.is_set() or current["status"] != "active" or self.worker_fenced(db)
+                            or time.time() >= deadline(current) or not self.policy_current(db, current)):
+                        raise Conflict("The approved work window ended or the project is no longer active")
+            try:
+                merged = self.live.merge_policy_draft(run["pr"], run_id, project["required_ci"], still_authorized)
+            except (RuntimeError, ValueError) as error:
+                self.update(run, "merge_blocked", str(error), candidate_sha=run["candidate_sha"])
+                raise Conflict(str(error)) from None
+            if merged:
+                with self.connect(True) as db:
+                    receipt = {**run["pr"], "state": "merged", "is_draft": False, "merge_commit_sha": merged}
+                    db.execute("UPDATE runs SET state='merged',pr=? WHERE id=?", (json_dump(receipt), run_id))
+                    self.event(db, run_id, "merged", "Merged under the approved Send off policy",
+                               **receipt, policy=project["policy_snapshot"], plan_revision=project["approved_revision"])
+                    self.after_merge(db, project, run)
+                self.wakeup.set()
+            return {"id": run_id}
+
+    def try_policy_merge(self, run_id):
+        try:
+            self.merge_with_policy(run_id, automatic=True)
+        except Conflict:
+            pass
+
     def merge_or_sync(self, run_id, action, *, active_only=False):
         if not self.live:
             return self.reconcile_draft(run_id, action)
@@ -2638,12 +2966,15 @@ class Controller:
                 receipt = self.draft_status(run, project)
             if active_only and self.halt.is_set():
                 return {"id": run_id}
-            return self.reconcile_draft(run_id, action, observation=(run, project, receipt),
-                                        active_only=active_only)
+            result = self.reconcile_draft(run_id, action, observation=(run, project, receipt),
+                                          active_only=active_only)
+            if active_only and self.policy_choice(project, "merge") == "auto" and receipt.get("ci") == "passed":
+                self.try_policy_merge(run_id)
+            return result
         finally:
             guard.release()
 
-    def reconcile_draft(self, run_id, action, *, observation=None, active_only=False):
+    def reconcile_draft(self, run_id, action, *, observation=None, active_only=False, policy_merge=False):
         with self.publish_guard, self.git_guard:
             with self.connect() as db:
                 if observation is None:
@@ -2688,6 +3019,8 @@ class Controller:
             else:
                 if action != "merge":
                     raise Conflict("Use the demo merge action")
+                if self.policy_choice(project, "merge", "manual") != "manual" and not policy_merge:
+                    raise Conflict("Use the merge approval required by the saved policy")
                 branch = f"demo/{project['id']}"
                 if run["base_branch"] != branch:
                     raise Conflict("Merge the parent draft and reverify this child first")
@@ -2723,13 +3056,16 @@ class Controller:
                 self.event(db, run_id, "merged" if merged else "ci", "Draft merged" if merged else "GitHub status refreshed",
                            **receipt)
                 if merged:
-                    self.invalidate_children(db, project, run["task_key"])
-                    if project["mode"] == "pr" and not db.execute(
-                        "SELECT 1 FROM runs WHERE project_id=? AND state!='merged'", (project["id"],)
-                    ).fetchone():
-                        db.execute("UPDATE projects SET status='complete' WHERE id=?", (project["id"],))
+                    self.after_merge(db, project, run)
         self.wakeup.set()
         return {"id": run_id}
+
+    def after_merge(self, db, project, run):
+        self.invalidate_children(db, project, run["task_key"])
+        if project["mode"] == "pr" and not db.execute(
+            "SELECT 1 FROM runs WHERE project_id=? AND state!='merged'", (project["id"],)
+        ).fetchone():
+            db.execute("UPDATE projects SET status='complete' WHERE id=?", (project["id"],))
 
     def stale(self, db, run, message):
         complete = self.row(db, "projects", run["project_id"])["status"] == "complete"

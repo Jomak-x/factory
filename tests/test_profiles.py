@@ -6,6 +6,8 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock
 
+from evidence_fixture import write_fixture_evidence
+
 from factory import demo
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
@@ -102,6 +104,7 @@ class TrustedProfileTest(TestCase):
             overlay = work / "integrations/omnigent/native/chat-ui.patch"
             overlay.parent.mkdir(parents=True)
             overlay.write_text("Fixture native UI change\n")
+            write_fixture_evidence(work, prompt, ui=True)
             return {}
 
         def check(work, image, args, *, executable, interrupted):

@@ -19,13 +19,17 @@ MAX_REQUEST = 64 * 1024
 MAX_RESPONSE = 2 * 1024 * 1024
 CHAT_ID = re.compile(r"(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})")
 Operation = Literal[
-    "state", "metrics", "suggest", "createProject", "editPlan", "projectAction",
-    "intake", "getRun", "runAction", "getDraft", "replay", "proposal",
+    "state", "metrics", "suggest", "createProject", "editPlan", "projectAction", "getPolicies", "savePolicy",
+    "registerPolicySkill", "getPolicySkill", "intake", "getRun", "runAction", "getDraft", "replay", "proposal",
 ]
 ID = Annotated[str, Field(pattern=r"^[0-9a-f]{12}$")]
 TARGETS = {
     "state": ("GET", "/api/state"),
     "metrics": ("GET", "/api/metrics"),
+    "getPolicies": ("GET", "/api/policies"),
+    "savePolicy": ("PATCH", "/api/policies"),
+    "registerPolicySkill": ("POST", "/api/policies/skills"),
+    "getPolicySkill": ("POST", "/api/policies/skill-details"),
     "suggest": ("POST", "/api/plan/suggest"),
     "createProject": ("POST", "/api/projects"),
     "editPlan": ("PATCH", "/api/projects/{id}/plan"),
@@ -120,7 +124,7 @@ async def _read_json(request):
 
 
 def create_board_router(settings, auth_provider, *, transport=None, owns_chat=None, owns_orbit=None, chat_info=None,
-                        runner_origin=None):
+                        runner_origin=None, chat_project=None, list_projects=None):
     """Bind a route to the real Omnigent auth provider configured by the host."""
     if auth_provider is None:
         raise ValueError("Factory board requires Omnigent authentication")
@@ -152,10 +156,12 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
         sources = dict.fromkeys(source for source in candidates if isinstance(source, str) and CHAT_ID.fullmatch(source))
         return [source for source in sources if owns_chat(actor, source)]
 
-    async def forward(method, path, body=None, *, timeout=12, actor=None):
+    async def forward(method, path, body=None, *, timeout=12, actor=None, policy_scope=None):
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if actor is not None:
             headers["X-Factory-Actor"] = actor
+        if policy_scope is not None:
+            headers["X-Factory-Policy-Scope"] = policy_scope
         try:
             async with httpx.AsyncClient(
                 base_url=settings.factory_origin,
@@ -202,6 +208,12 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
                 def source_info():
                     return {source: info for source in sources if (info := chat_info(actor, source))}
                 data["source_chat_info"] = await asyncio.to_thread(source_info)
+        if path in {"/api/policies", "/api/policies/skills"} and actor is not None and isinstance(data, dict):
+            projects = await asyncio.to_thread(list_projects, actor) if list_projects else []
+            allowed = {"native:" + project["id"] for project in projects}
+            data["native_projects"] = projects
+            data["overrides"] = {key: value for key, value in data["overrides"].items()
+                                 if key.startswith("plan:") or key in allowed}
         return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
 
     @router.post("/extensions/factory-board", include_in_schema=False)
@@ -212,9 +224,21 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
         except ValidationError as exc:
             raise HTTPException(422, "Invalid Factory board operation") from exc
         method, path = envelope.target()
+        if envelope.operation == "savePolicy":
+            scope = (envelope.body or {}).get("scope")
+            if isinstance(scope, str) and scope.startswith("native:"):
+                projects = await asyncio.to_thread(list_projects, actor) if list_projects else []
+                if not any(project["id"] == scope[7:] for project in projects):
+                    raise HTTPException(404, "This Omnigent project is unavailable")
         timeout = 300.0 if envelope.operation in {"suggest", "replay"} else 12.0
         return await forward(method, path, envelope.body, timeout=timeout,
-                             actor=actor if envelope.operation == "state" else None)
+                             actor=actor if envelope.operation in {"state", "getPolicies", "savePolicy", "registerPolicySkill"} else None)
+
+    async def chat_policy_scope(chat_id):
+        project_id = await asyncio.to_thread(chat_project, chat_id) if chat_project else None
+        if project_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", project_id):
+            raise HTTPException(409, "Unsupported Omnigent project identity")
+        return f"native:{project_id}" if project_id else None
 
     async def chat_request(request, chat_id, *, board=False):
         actor = require_actor(request, "x-omnigent-factory-chat")
@@ -234,7 +258,10 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
         timeout = 45 if body.get("action") in ("stage", "follow_up", "stage_task") else 12
         if body.get("action") == "account_resume":
             timeout = 150
-        return await forward("POST", f"/api/factory-chat/{chat_id}{suffix}", body, timeout=timeout, actor=actor)
+        if body.get("action") == "approve_merge":
+            timeout = 120
+        return await forward("POST", f"/api/factory-chat/{chat_id}{suffix}", body, timeout=timeout, actor=actor,
+                             policy_scope=await chat_policy_scope(chat_id))
 
     if owns_orbit is not None:
         @router.post("/extensions/factory-orbit/{chat_id}/draft", include_in_schema=False)
@@ -252,7 +279,8 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
                 raise HTTPException(422, "Invalid Orbit draft request") from exc
             if not isinstance(body, dict):
                 raise HTTPException(422, "Invalid Orbit draft request")
-            return await forward("POST", f"/api/factory-chat/{chat_id}/orbit-draft", body, timeout=45)
+            return await forward("POST", f"/api/factory-chat/{chat_id}/orbit-draft", body, timeout=45,
+                                 policy_scope=await chat_policy_scope(chat_id))
 
     if owns_chat is not None:
         @router.post("/extensions/factory-chat/{chat_id}", include_in_schema=False)
@@ -266,7 +294,7 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
     return router
 
 
-def enabled_board_router(auth_provider, permission_store, conversation_store):
+def enabled_board_router(auth_provider, permission_store, conversation_store, project_store=None):
     settings = Settings.from_environ()
     if settings is None:
         return None
@@ -299,5 +327,15 @@ def enabled_board_router(auth_provider, permission_store, conversation_store):
         return {"title": (conversation.title or "")[:200], "project_id": conversation.project_id,
                 "project_name": labels.get("omni_project"), "orbit": labels.get(ORBIT_LABEL) == "orbit"}
 
+    def chat_project(chat_id):
+        conversation = conversation_store.get_conversation(chat_id)
+        if conversation is None:
+            raise HTTPException(404, "This chat is unavailable")
+        return conversation.project_id
+
+    def list_projects(actor):
+        return [{"id": project.id, "name": project.name} for project in project_store.list(user_id=actor)]
+
     return create_board_router(settings, auth_provider, owns_chat=owns_chat, owns_orbit=owns_orbit,
-                               chat_info=chat_info, runner_origin=OMNIGENT_INTERNAL_WS_ORIGIN)
+                               chat_info=chat_info, runner_origin=OMNIGENT_INTERNAL_WS_ORIGIN,
+                               chat_project=chat_project, list_projects=list_projects if project_store is not None else None)

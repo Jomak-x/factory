@@ -854,7 +854,7 @@
           "pattern": "\"unslop-design\": \"([0-9a-f]{40})\""
         }
       ],
-      "check": "Compare the web playbook and rerun changed-path and browser evidence checks."
+      "check": "Compare the web playbook and verify that every live profile runs the bundled UI review and requires browser evidence on UI candidates."
     }
   ],
   "skills": [

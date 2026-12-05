@@ -16,7 +16,7 @@ class BoardWorkflow:
         self.controller = collaboration.controller
         self.connect = collaboration.connect
 
-    def stage_task(self, owner, scope, actor, task_id):
+    def stage_task(self, owner, scope, actor, task_id, *, policy_scope=None):
         owner, scope = identifier(owner, "owner"), identifier(scope, "board scope")
         actor, task_id = identifier(actor, "actor"), identifier(task_id, "task ID")
         with self.connect() as db:
@@ -61,7 +61,7 @@ class BoardWorkflow:
                 "title": task["title"], "goal": task["description"], "mode": "pr", "max_tasks": 1,
                 "tasks": [{"key": link["task_key"], "title": task["title"],
                            "description": task["description"], "depends": []}],
-            }, scope, snapshot=json.loads(link["snapshot"]), request_id=link["request_id"])
+            }, scope, snapshot=json.loads(link["snapshot"]), request_id=link["request_id"], policy_scope=policy_scope)
             with self.connect(True) as db:
                 db.execute("UPDATE collaboration_links SET project_id=? WHERE task_id=?",
                            (project["id"], task_id))

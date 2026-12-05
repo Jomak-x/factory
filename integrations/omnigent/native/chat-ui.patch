@@ -275,10 +275,10 @@ index 0000000..5a5f543
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..d3810be
+index 0000000..08b5d8c
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1558 @@
+@@ -0,0 +1,1562 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -777,10 +777,14 @@ index 0000000..d3810be
 +  const learningViewer = useViewerId();
 +  const learningServer = durableServerScope();
 +  const learningScope = JSON.stringify([learningServer, learningViewer, hostId, chatId]);
-+  const learningScopeCurrent = () => durableServerScope() === learningServer && getCurrentUserId() === learningViewer;
++  const activeLearningScope = useRef<string | null>(learningScope);
++  const learningScopeCurrent = () => activeLearningScope.current === learningScope &&
++    durableServerScope() === learningServer && getCurrentUserId() === learningViewer;
 +  const learningDraftRetry = useRef<LearningDraftRetry | null>(null);
 +  useLayoutEffect(() => {
++    activeLearningScope.current = learningScope;
 +    if (learningDraftRetry.current?.scope !== learningScope) learningDraftRetry.current = null;
++    return () => { activeLearningScope.current = null; };
 +  }, [learningScope]);
 +  const [deletingProject, setDeletingProject] = useState<(
 +    Pick<ChatProject, "id" | "title" | "revision"> & { action: "delete_draft" | "delete_sendoff" }

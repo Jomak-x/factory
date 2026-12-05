@@ -91,9 +91,11 @@ class Binding:
         # control runner and must never reach the app-server or its tool messages.
         if (self.account is not None) != (credential_lease is not None):
             raise CodexCredentialsUnavailable()
+        # Keep the selected model's native backend. The pinned CLI maps the
+        # sibling cap to both backends and applies the depth limit only to V1.
         command = [
-            CODEX_BINARY, "-c", "agents.max_concurrent_threads_per_session=5",
-            "-c", "agents.max_depth=1",
+            CODEX_BINARY, "-c", "agents.enabled=true",
+            "-c", "agents.max_concurrent_threads_per_session=5", "-c", "agents.max_depth=1",
         ]
         lease_descriptors = ()
         if credential_lease is not None:
@@ -188,9 +190,11 @@ class FactoryCodexAgent:
                         timeout=self.binding.timeout_seconds, account_expectation=self.binding.account,
                     ) as client:
                         client.start()
-                        activity = {"tool_calls": 0, "commands": 0, "patches": 0, "subagents_started": 0}
+                        activity = {"tool_calls": 0, "commands": 0, "patches": 0,
+                                    "subagents_started": 0, "subagents_completed": 0}
                         active_tools = {}
                         started_agents = set()
+                        completed_agents = set()
 
                         def report():
                             snapshot = activity.copy()
@@ -217,11 +221,10 @@ class FactoryCodexAgent:
                                 elif event.kind == "fileChange":
                                     activity["patches"] += 1
                                 if event.status == "completed" and event.action in ("spawnAgent", "started"):
-                                    new_agents = set(event.agents) - started_agents
-                                    started_agents.update(new_agents)
-                                    activity["subagents_started"] += len(new_agents) if event.agents else (
-                                        1 if event.action == "spawnAgent" else 0
-                                    )
+                                    started_agents.update(event.agents)
+                                    activity["subagents_started"] = len(started_agents)
+                                completed_agents.update(agent for agent in event.completed_agents if agent in started_agents)
+                                activity["subagents_completed"] = len(completed_agents)
                             report()
                             on_event(event)
 

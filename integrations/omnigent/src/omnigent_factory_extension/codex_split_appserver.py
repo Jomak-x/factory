@@ -117,6 +117,7 @@ class CodexToolEvent:
     action: str | None = None
     path: str | None = None
     agents: tuple[str, ...] = ()
+    completed_agents: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -146,19 +147,24 @@ def _tool_event(method, item):
     exit_code = item.get("exitCode")
     changes = item.get("changes")
     action = path = None
-    agents = ()
+    agents = completed_agents = ()
     if kind == "collabAgentToolCall" and item.get("tool") in (
         "spawnAgent", "sendInput", "resumeAgent", "wait", "closeAgent", "sendMessage",
         "followupTask", "interruptAgent", "listAgents",
     ):
         action = item["tool"]
-        if action == "spawnAgent" and isinstance(receivers := item.get("receiverThreadIds"), list):
+        if isinstance(receivers := item.get("receiverThreadIds"), list):
             agents = tuple(receiver for receiver in receivers[:5] if _identifier(receiver))
+        if isinstance(states := item.get("agentsStates"), dict):
+            completed_agents = tuple(thread for thread in agents if isinstance(states.get(thread), dict)
+                                     and states[thread].get("status") == "completed")
     elif kind == "subAgentActivity" and item.get("kind") in ("started", "interacted", "interrupted", "completed"):
         action = item["kind"]
         thread = item.get("agentThreadId")
         if _identifier(thread):
             agents = (thread,)
+            if action == "completed":
+                completed_agents = agents
         if method == "item/completed":
             status = "completed"
     elif kind == "commandExecution":
@@ -182,6 +188,7 @@ def _tool_event(method, item):
         action,
         path,
         agents,
+        completed_agents if method == "item/completed" else (),
     )
 
 

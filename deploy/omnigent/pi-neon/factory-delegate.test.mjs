@@ -54,3 +54,17 @@ test("a gateway denial makes one request and leaves the primary worker able to c
   assert.match(result.content[0].text, /Continue with available evidence/);
   assert.doesNotMatch(result.content[0].text, /fixture-private-error/);
 });
+
+test("duplicate questions consume neither paid requests nor delegation slots", async () => {
+  let count = 0;
+  const tool = delegationTool(route, async () => {
+    count++;
+    return stream("Independent finding");
+  });
+  await assert.rejects(tool.execute("id", { tasks: [task("Which   test?"), task(" which test? ")] },
+    undefined, undefined, context), /distinct question/);
+  assert.equal(count, 0);
+  await tool.execute("id", { tasks: [task("Test"), task("Source"), task("Failure")] },
+    undefined, undefined, context);
+  assert.equal(count, 3);
+});

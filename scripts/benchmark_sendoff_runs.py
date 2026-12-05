@@ -78,7 +78,8 @@ def workers_for(events):
             if isinstance(skills := data.get("skills"), list):
                 active["instructions_supplied"] = [fields(skill, ("name", "digest")) for skill in skills
                                                    if isinstance(skill, dict)]
-            coverage = ("commands", "patches", "tool_calls", "subagents_started", "model_requests", "usage_reports",
+            coverage = ("commands", "patches", "tool_calls", "subagents_started", "subagents_completed",
+                        "model_requests", "usage_reports",
                         "usage_samples", "last_request_tokens", "peak_request_tokens", "context_window")
             active.update(fields(activity, coverage))
             workers.append(active)

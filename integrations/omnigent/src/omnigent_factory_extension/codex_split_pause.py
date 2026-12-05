@@ -65,7 +65,7 @@ def read_public_search(account_dir, job_id):
 ACTIVITY_COUNTS = frozenset({
     "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens",
     "last_request_tokens", "peak_request_tokens", "context_window", "usage_samples",
-    "commands", "patches", "tool_calls", "subagents_started",
+    "commands", "patches", "tool_calls", "subagents_started", "subagents_completed",
 })
 ACTIVITY_TOOLS = frozenset({
     "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",

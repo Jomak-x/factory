@@ -18,7 +18,7 @@ if RequestError:
     )
     from omnigent_factory_extension.codex_split_acp import Binding, FactoryCodexAgent
     from omnigent_factory_extension.codex_split_appserver import (
-        CodexAccountExpectation, CodexAccountPreflightFailed, CodexTurnResult,
+        CodexAccountExpectation, CodexAccountPreflightFailed, CodexToolEvent, CodexTurnResult, _tool_event,
     )
     from omnigent_factory_extension.codex_split_pause import read_account_pause, read_public_search
 
@@ -55,14 +55,28 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             on_usage({"input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4,
                       "total_tokens": 11, "context_window": 20, "last_request_tokens": 8,
                       "peak_request_tokens": 9, "usage_samples": 2})
-            on_event(SimpleNamespace(item_id="tool-1", kind="commandExecution", action=None,
-                                     event="completed", status="completed"))
-            on_event(SimpleNamespace(item_id="tool-2", kind="collabAgentToolCall", action="spawnAgent",
-                                     event="completed", status="completed", agents=("child-1",)))
-            on_event(SimpleNamespace(item_id="tool-3", kind="subAgentActivity", action="started",
-                                     event="completed", status="completed", agents=("child-1",)))
-            on_event(SimpleNamespace(item_id="tool-4", kind="subAgentActivity", action="started",
-                                     event="completed", status="completed", agents=("child-2",)))
+            on_event(CodexToolEvent("completed", "commandExecution", "tool-1", "completed"))
+            on_event(CodexToolEvent("completed", "collabAgentToolCall", "tool-2", "completed",
+                                    action="spawnAgent", agents=("child-1",)))
+            on_event(CodexToolEvent("completed", "subAgentActivity", "tool-3", "completed",
+                                    action="started", agents=("child-1",)))
+            on_event(CodexToolEvent("completed", "subAgentActivity", "tool-4", "completed",
+                                    action="started", agents=("child-2",)))
+            on_event(_tool_event("item/completed", {
+                "id": "tool-5", "type": "collabAgentToolCall", "tool": "wait", "status": "completed",
+                "receiverThreadIds": ["child-1", "child-2"], "agentsStates": {
+                    "child-1": {"status": "completed", "message": "private finding"},
+                    "child-2": {"status": "running"},
+                    "child-unknown": {"status": "completed"},
+                },
+            }))
+            on_event(_tool_event("item/completed", {
+                "id": "tool-6", "type": "subAgentActivity", "kind": "completed", "agentThreadId": "child-1",
+            }))
+            on_event(_tool_event("item/completed", {
+                "id": "tool-7", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed",
+                "receiverThreadIds": [],
+            }))
             return CodexTurnResult("thread", "turn", '{"message":"done"}',
                                    dict(input_tokens=7, cached_input_tokens=5, output_tokens=4, total_tokens=11,
                                         reasoning_output_tokens=2), (),
@@ -83,7 +97,8 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(usage["usage_samples"], 2)
             self.assertEqual(usage["commands"], 1)
             self.assertEqual(usage["subagents_started"], 2)
-            self.assertEqual(usage["tool_calls"], 2)
+            self.assertEqual(usage["subagents_completed"], 1)
+            self.assertEqual(usage["tool_calls"], 4)
         self.assertEqual(result.usage.total_tokens, 11)
         self.assertEqual(result.usage.input_tokens, 2)
         self.assertEqual(result.usage.cached_read_tokens, 5)
@@ -92,9 +107,7 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client_factory.call_args.args[1], f"factory-{'d' * 32}")
         updates = [entry.args[1] for entry in self.connection.session_update.await_args_list]
         self.assertEqual([update.session_update for update in updates],
-                         ["tool_call", "tool_call_update", "tool_call", "tool_call_update",
-                          "tool_call", "tool_call_update", "tool_call", "tool_call_update",
-                          "agent_message_chunk", "config_option_update"])
+                         ["tool_call", "tool_call_update"] * 7 + ["agent_message_chunk", "config_option_update"])
         self.assertEqual(updates[2].title, "Start Codex subagent")
         self.assertEqual(updates[-2].content.text, '{"message":"done"}')
         model, = updates[-1].config_options
@@ -244,7 +257,8 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
                 await self.agent.prompt(self.session, self.text(self.prompt))
             self.assertEqual(
                 spawn.call_args.args[0],
-                [CODEX_BINARY, "-c", "agents.max_concurrent_threads_per_session=5",
+                [CODEX_BINARY, "-c", "agents.enabled=true",
+                 "-c", "agents.max_concurrent_threads_per_session=5",
                  "-c", "agents.max_depth=1", "-c", FILE_STORE_CONFIG,
                  "app-server", "--listen", "stdio://"],
             )

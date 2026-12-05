@@ -88,6 +88,10 @@ export function delegationTool(route, request = fetch) {
         || typeof task.evidence !== "string" || !task.evidence.trim() || task.evidence.length > MAX_EVIDENCE)) {
         throw new Error("Use the remaining delegation slots for distinct questions with bounded evidence");
       }
+      const questions = new Set(tasks.map(({ question }) => question.trim().replace(/\s+/g, " ").toLowerCase()));
+      if (questions.size !== tasks.length) {
+        throw new Error("Ask each delegate a distinct question");
+      }
       remaining -= tasks.length;
       const findings = await Promise.all(tasks.map(async task => {
         try {

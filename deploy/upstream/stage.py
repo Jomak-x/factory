@@ -15,7 +15,7 @@ from zipfile import BadZipFile, ZipFile
 
 from deploy.release.main_release import GitHub, private, read_config, require
 
-from .publish import report_data
+from .publish import SCAN_INPUTS, changes_between, input_paths, report_data
 from .upkeep import SHA, inventory
 
 
@@ -86,12 +86,12 @@ def load_artifact(github, run):
     return result
 
 
-def latest_report(github, base, completed):
+def latest_report(github, completed):
     query = urlencode({"branch": "main", "status": "completed", "per_page": 10})
     runs = github.api(f"/actions/workflows/{WORKFLOW}/runs?{query}")["workflow_runs"]
     for run in runs:
         if (run["path"] != f".github/workflows/{WORKFLOW}" or run["head_branch"] != "main"
-                or run["event"] not in {"schedule", "workflow_dispatch"} or run["head_sha"] != base
+                or run["event"] not in {"schedule", "workflow_dispatch"}
                 or run["repository"]["id"] != github.repo_id or run["head_repository"]["id"] != github.repo_id):
             continue
         key = f"{run['id']}-{run['run_attempt']}"
@@ -159,18 +159,27 @@ def sync(release_config, stage_config):
     except FileNotFoundError:
         receipts = {"session": config["source_session"], "runs": [], "drafts": []}
     require(receipts["session"] == config["source_session"], "Maintenance receipts belong to another chat")
-    available = latest_report(github, base, receipts["runs"])
+    available = latest_report(github, receipts["runs"])
     if available is None:
         print("No deliverable maintenance result on current main.")
         return
     run, report = available
+    changed = changes_between(github.api, report["base"], base)
+    if changed & SCAN_INPUTS:
+        print("The maintenance inventory or scanner changed. Awaiting a fresh scan.")
+        return
     components = {entry["id"]: entry for entry in inventory(Path.cwd())["components"]}
     results = report_data(report, components)
     failures = []
     for key, item in results.items():
         if item["status"] == "blocked":
+            entry = components[key]
+            if changed and (input_paths(entry) & changed or
+                            item.get("detail", "").startswith("The combined update failed")):
+                print(f"Awaiting a fresh scan for {key} after changes on main.")
+                continue
             try:
-                plan = plan_for(components[key], item, config["source_session"], base)
+                plan = plan_for(entry, item, config["source_session"], base)
                 if plan["request_id"] in receipts["drafts"]:
                     continue
                 receipt = stage_plan(config["factory_url"], token, plan)

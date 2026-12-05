@@ -16,6 +16,27 @@ BRANCH = "factory/upstream-maintenance"
 MARKER = "Factory-Upstream-Run"
 STATES = {"passed", "blocked", "candidate", "current", "error", "observed", "pending"}
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+SCAN_INPUTS = {".github/workflows/factory-upstream.yml", "deploy/upstream/inventory.json",
+               "deploy/upstream/upkeep.py"}
+OMNIGENT_OVERLAY = {f"integrations/omnigent/native/{name}"
+                    for name in ("upstream.patch", "chat-ui.patch", "check_upgrade.py")}
+
+
+def input_paths(entry):
+    return edit_paths(entry) | (OMNIGENT_OVERLAY if entry["mode"] == "overlay" else set())
+
+
+def changes_between(api, base, head):
+    if base == head:
+        return set()
+    if not SHA.fullmatch(base) or not SHA.fullmatch(head):
+        raise ValueError("Expected exact commits to compare maintenance inputs")
+    comparison = api(f"/compare/{base}...{head}")
+    files = comparison.get("files")
+    if (comparison.get("status") != "ahead" or comparison.get("merge_base_commit", {}).get("sha") != base
+            or not isinstance(files, list) or len(files) >= 300):
+        raise ValueError("Could not verify how main changed. Run a fresh maintenance check.")
+    return {path for file in files for key in ("filename", "previous_filename") if (path := file.get(key))}
 
 
 def report_data(report, entries):
@@ -89,8 +110,19 @@ def publish(report, results, entries, patch):
     origin = capture("git", "remote", "get-url", "origin").strip()
     if origin.removesuffix(".git") != f"https://github.com/{repo}":
         raise ValueError("Unexpected maintenance push target")
-    if github(repo, "/git/ref/heads/main")["object"]["sha"] != base:
-        raise ValueError("Main advanced during verification. Run a fresh maintenance check.")
+    def api(endpoint):
+        return github(repo, endpoint)
+
+    passing = [entries[key] for key, item in results.items() if item["status"] == "passed"]
+    tracked = SCAN_INPUTS.union(*(input_paths(entry) for entry in passing))
+
+    def verify_inputs():
+        head = api("/git/ref/heads/main")["object"]["sha"]
+        changed = changes_between(api, base, head) & tracked
+        if changed:
+            raise ValueError(f"Maintenance inputs changed on main: {', '.join(sorted(changed))}")
+
+    verify_inputs()
     owner = repo.split("/", 1)[0]
     query = urlencode({"head": f"{owner}:{BRANCH}", "base": "main", "state": "open"})
     pulls = github(repo, f"/pulls?{query}")
@@ -108,8 +140,7 @@ def publish(report, results, entries, patch):
             raise ValueError("The maintenance branch contains changes outside the updater")
     if not patch.is_file() or not 0 < patch.stat().st_size <= 8 * 1024 * 1024:
         raise ValueError("Missing or oversized verified update patch")
-    approved = set().union(*(edit_paths(entries[key]) for key, item in results.items()
-                             if item["status"] == "passed"))
+    approved = set().union(*(edit_paths(entry) for entry in passing))
     capture("git", "apply", "--index", "--", str(patch.resolve()))
     changes = set(capture("git", "diff", "--cached", "--name-only", "-z").split("\0")) - {""}
     if not changes or changes - approved:
@@ -124,8 +155,7 @@ def publish(report, results, entries, patch):
         capture("git", "-c", "user.name=Factory Upstream", "-c",
                 "user.email=github-actions[bot]@users.noreply.github.com", "-c", "core.hooksPath=/dev/null",
                 "commit", "-m", "Refresh Factory upstream dependencies", "-m", f"{MARKER}: {run_id}")
-        if github(repo, "/git/ref/heads/main")["object"]["sha"] != base:
-            raise ValueError("Main advanced during publishing. Run a fresh maintenance check.")
+        verify_inputs()
         remote_git("push", f"--force-with-lease={ref}:{previous}", "origin", f"HEAD:{ref}")
     url = f"https://github.com/{repo}/actions/runs/{run_id}"
     body = summary(report, results, entries, url)

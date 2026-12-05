@@ -109,7 +109,7 @@ async def may_retry_rate_limit(response, provider_delay, deadline):
                     return True
                 body.extend(chunk)
         detail = json.loads(body)
-    except TimeoutError:
+    except (TimeoutError, httpx.HTTPError):
         return False
     except (ValueError, RecursionError):
         return True
@@ -142,16 +142,12 @@ async def send_neon_request(upstream, budget, request, lease_key, token, payload
         await sleep(delay)
         if await request.is_disconnected() or not budget.lease_is_active(lease_key, payload["model"]):
             break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if time.monotonic() >= deadline:
             break
-        try:
-            async with timeout(remaining):
-                response = await upstream.send(upstream.build_request(
-                    "POST", url, headers=headers, json=payload,
-                ), stream=True)
-        except TimeoutError:
-            break
+        # The retry window controls when to resend. HTTPX owns the response timeout.
+        response = await upstream.send(upstream.build_request(
+            "POST", url, headers=headers, json=payload,
+        ), stream=True)
     return response
 
 

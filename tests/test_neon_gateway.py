@@ -1,4 +1,6 @@
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from email.utils import formatdate
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -6,6 +8,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import AsyncMock, call, patch
 
 from fastapi.testclient import TestClient
 import httpx
@@ -21,6 +24,14 @@ CONFIG = {
                            "input_microdollars_per_million": 6_000_000,
                            "output_microdollars_per_million": 1_000_000}},
 }
+REQUEST = {"model": "fixture", "stream": True, "max_tokens": 128,
+           "messages": [{"role": "user", "content": "A test request"}]}
+PROXY_PATH = "/v1/chat/completions"
+
+
+async def post_gateway(app, key):
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
+        return await client.post(PROXY_PATH, json=REQUEST, headers={"Authorization": f"Bearer {key}"})
 
 
 class NeonGatewayTests(unittest.TestCase):
@@ -113,6 +124,142 @@ class NeonGatewayTests(unittest.TestCase):
                 })
                 charge_for_missing_usage = self.budget.config.models["fixture"].price(1024, 128)
                 self.assertEqual(self.budget.remaining("plan:1", 10), 100_000 - (1234 + charge_for_missing_usage))
+
+    def test_upstream_rate_limit_retries_same_request_on_one_reservation(self):
+        responses = iter((
+            httpx.Response(429, headers={"Retry-After": "45"}, text="private provider detail"),
+            httpx.Response(429, headers={"Retry-After": "later"}, text="private provider detail"),
+            httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                           content='data: {"usage":{"prompt_tokens":100,"completion_tokens":20}}\n\ndata: [DONE]\n\n'),
+        ))
+        requests = []
+
+        def upstream(request):
+            requests.append(request.content)
+            self.assertEqual(request.headers["Authorization"], "Bearer fictional-neon-token")
+            self.assertEqual(self.budget.lease_usage(lease), {"model_requests": 1, "usage_reports": 0})
+            return next(responses)
+
+        app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+        with self.budget.lease("plan:1", "neon/fixture", 1, time.time() + 30) as lease, (
+            patch("factory.neon_gateway.sleep", new_callable=AsyncMock, create=True)
+        ) as sleep:
+            response = asyncio.run(post_gateway(app, lease.key))
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(len(requests), 3)
+            self.assertTrue(all(body == requests[0] for body in requests))
+            self.assertEqual(sleep.await_args_list, [call(45), call(2)])
+            self.assertEqual(self.budget.lease_usage(lease), {
+                "model_requests": 1, "usage_reports": 1, "input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
+            })
+            self.assertEqual(self.budget.remaining("plan:1", 1), 9380)
+
+    def test_exhausted_or_long_retry_is_safe_and_keeps_the_full_reservation(self):
+        for header, expected_calls, delays in (
+            (None, 3, [call(1), call(2)]),
+            ("120", 1, []),
+            (formatdate(time.time() + 120, usegmt=True), 1, []),
+        ):
+            with self.subTest(header=header):
+                requests = []
+
+                def upstream(request):
+                    requests.append(request)
+                    return httpx.Response(429, headers={"Retry-After": header} if header else {},
+                                          text="private provider detail")
+
+                scope = f"plan:{header}"
+                app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+                with self.budget.lease(scope, "neon/fixture", 1, time.time() + 30) as lease, (
+                    patch("factory.neon_gateway.sleep", new_callable=AsyncMock, create=True)
+                ) as sleep:
+                    response = asyncio.run(post_gateway(app, lease.key))
+                    self.assertEqual(response.status_code, 429)
+                    self.assertEqual(response.headers.get("X-Should-Retry"), "false")
+                    self.assertEqual(response.json(), {
+                        "detail": "Neon temporarily rate limited this request. Try again shortly.",
+                    })
+                    self.assertEqual(len(requests), expected_calls)
+                    self.assertEqual(sleep.await_args_list, delays)
+                    self.assertEqual(self.budget.lease_usage(lease), {"model_requests": 1, "usage_reports": 0})
+                    self.assertEqual(self.budget.remaining(scope, 1), 3728)
+
+    def test_explicit_upstream_blocks_do_not_retry_or_expose_provider_details(self):
+        cases = (
+            ({"X-Should-Retry": "false", "Retry-After": "0"}, {}),
+            ({}, {"error_code": "REQUEST_LIMIT_EXCEEDED"}),
+            ({"Retry-After": "0"}, {"unavailable_reason": "credits_required"}),
+        )
+        for index, (headers, error) in enumerate(cases):
+            with self.subTest(headers=headers, error=error):
+                upstream = unittest.mock.Mock(return_value=httpx.Response(
+                    429, headers=headers, json={**error, "message": "private provider detail"},
+                ))
+                app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+                with self.budget.lease(f"plan:{index}", "neon/fixture", 1, time.time() + 30) as lease:
+                    response = asyncio.run(post_gateway(app, lease.key))
+                    self.assertEqual(response.status_code, 429)
+                    self.assertEqual(response.headers.get("X-Should-Retry"), "false")
+                    self.assertNotIn("private provider detail", response.text)
+                    upstream.assert_called_once()
+
+    def test_expired_lease_stops_retry(self):
+        requests = []
+
+        def upstream(request):
+            requests.append(request)
+            with self.budget.write() as db:
+                db.execute("UPDATE leases SET expires=0")
+            return httpx.Response(429, headers={"Retry-After": "0"})
+
+        app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+        with self.budget.lease("plan:1", "neon/fixture", 1, time.time() + 30) as lease:
+            self.assertEqual(asyncio.run(post_gateway(app, lease.key)).status_code, 429)
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(self.budget.remaining("plan:1", 1), 3728)
+
+    def test_downstream_disconnect_stops_retry(self):
+        requests = []
+
+        def upstream(request):
+            requests.append(request)
+            return httpx.Response(429, headers={"Retry-After": "0"})
+
+        app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+        with self.budget.lease("plan:1", "neon/fixture", 1, time.time() + 30) as lease:
+            scope = {"type": "http", "method": "POST", "path": PROXY_PATH, "query_string": b"", "headers": [
+                (b"authorization", f"Bearer {lease.key}".encode()),
+                (b"content-type", b"application/json"),
+            ]}
+            receive = AsyncMock(side_effect=[
+                {"type": "http.request", "body": json.dumps(REQUEST).encode(), "more_body": False},
+                {"type": "http.disconnect"},
+            ])
+            asyncio.run(app(scope, receive, AsyncMock()))
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(receive.await_count, 2)
+            self.assertEqual(self.budget.remaining("plan:1", 1), 3728)
+
+    def test_an_incomplete_stream_and_a_local_cap_rejection_do_not_retry(self):
+        requests = []
+
+        def upstream(request):
+            requests.append(request)
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                                  content='data: {"usage":{"prompt_tokens":100,"completion_tokens":20}}\n\n')
+
+        app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+        with self.budget.lease("plan:1", "neon/fixture", 1, time.time() + 30) as lease:
+            response = asyncio.run(post_gateway(app, lease.key))
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("prompt_tokens", response.text)
+            self.assertEqual(self.budget.lease_usage(lease), {"model_requests": 1, "usage_reports": 0})
+            denied = asyncio.run(post_gateway(app, lease.key))
+            self.assertEqual(denied.status_code, 429)
+            self.assertEqual(denied.headers.get("X-Should-Retry"), "false")
+            self.assertIn("approved Neon budget", denied.json()["detail"])
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(self.budget.remaining("plan:1", 1), 3728)
 
     def test_migrates_live_lease_without_inventing_historical_usage(self):
         with TemporaryDirectory() as root:

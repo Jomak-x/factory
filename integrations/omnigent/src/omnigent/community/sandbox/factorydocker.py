@@ -112,6 +112,7 @@ class FactoryDockerLauncher(SandboxHostLauncher):
             "defaultProvider": "neon",
             "defaultModel": model,
             "enabledModels": [f"neon/{model}"],
+            "retry": {"enabled": False},
         }))
         env = ["--mount", f"type=bind,src={models},dst=/run/factory-pi-models.json,readonly",
                "--mount", f"type=bind,src={settings},dst=/run/factory-pi-settings.json,readonly",

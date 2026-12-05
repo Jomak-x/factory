@@ -166,6 +166,16 @@ class NeonBudget:
     def used(self, lease):
         return bool(self.lease_usage(lease).get("model_requests"))
 
+    def lease_is_active(self, key, model):
+        digest = sha256(key.encode()).hexdigest()
+        try:
+            with closing(sqlite3.connect(self.path, timeout=0)) as db:
+                active = db.execute("""SELECT 1 FROM leases WHERE token=? AND model=? AND expires>?
+                                       AND config_digest=?""", (digest, model, time.time(), self.config_digest)).fetchone()
+                return active is not None
+        except sqlite3.OperationalError:
+            return False
+
     def lease_usage(self, lease):
         """Read confirmed usage across all requests on one worker's exact lease."""
         digest = sha256(lease.key.encode()).hexdigest()

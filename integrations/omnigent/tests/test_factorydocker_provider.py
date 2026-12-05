@@ -81,6 +81,7 @@ class FactoryDockerProviderTests(unittest.TestCase):
         self.assertEqual(provider["apiKey"], NEON_GRANT["key"])
         self.assertEqual(provider["baseUrl"], NEON_GRANT["worker_origin"] + "/v1")
         self.assertEqual([model["id"] for model in provider["models"]], [NEON_GRANT["model"]])
+        self.assertEqual(json.loads((job / "pi-settings.json").read_text())["retry"], {"enabled": False})
 
     def test_neon_grant_cannot_target_a_different_gateway(self):
         job = self.staged_job({**NEON_GRANT, "worker_origin": "http://10.213.84.4:8783"})
@@ -99,6 +100,7 @@ class FactoryDockerProviderTests(unittest.TestCase):
         self.assertIn(self.config.worker_server_url, args)
         self.assertEqual(args[args.index("--network") + 1], self.config.worker_network)
         self.assertFalse((job / "pi-models.json").exists())
+        self.assertFalse((job / "pi-settings.json").exists())
 
     def test_neon_worker_requires_a_separate_network(self):
         config = self.config.model_dump()

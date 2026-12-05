@@ -1242,8 +1242,9 @@ class FactoryLive:
             current.update(checks)
         return current
 
-    def merge_policy_draft(self, pr, run_id, required, authorize):
+    def merge_policy_draft(self, pr, run_id, required, authorize, *, write_guard=None, before_merge=None):
         """Merge one verified PR using strict branch protection and a head precondition."""
+        guard = write_guard if write_guard is not None else nullcontext()
         publish = self.github.token("publish")
         branch = safe_ref(pr["base"])
         if branch != self.base_branch or not required:
@@ -1285,18 +1286,20 @@ class FactoryLive:
             node = raw.get("node_id")
             if not isinstance(node, str) or not node:
                 raise RuntimeError("GitHub did not identify the draft")
-            authorize()
-            marked = self.github.request("POST", "/graphql", publish, {
-                "query": "mutation($id: ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) "
-                         "{ pullRequest { isDraft headRefOid baseRefOid baseRefName } } }",
-                "variables": {"id": node},
-            })
+            with guard:
+                authorize()
+                marked = self.github.request("POST", "/graphql", publish, {
+                    "query": "mutation($id: ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) "
+                             "{ pullRequest { isDraft headRefOid baseRefOid baseRefName } } }",
+                    "variables": {"id": node},
+                })
             data = ((marked.get("data") or {}).get("markPullRequestReadyForReview") or {}).get("pullRequest") or {}
             if (marked.get("errors") or data.get("isDraft") is not False or data.get("headRefOid") != commit
                     or data.get("baseRefOid") != pr["base_sha"] or data.get("baseRefName") != branch):
                 raise RuntimeError("GitHub did not mark the exact draft ready for review")
-        authorize()
-        result = self.github.request("PUT", endpoint + "/merge", publish, {"sha": commit, "merge_method": method})
+        with guard:
+            (before_merge or authorize)()
+            result = self.github.request("PUT", endpoint + "/merge", publish, {"sha": commit, "merge_method": method})
         if result.get("merged") is not True:
             raise RuntimeError("GitHub did not merge the verified draft")
         return sha(result["sha"])

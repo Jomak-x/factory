@@ -148,10 +148,10 @@ index 0000000..0514f8f
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..29d88d0
+index 0000000..74a9dce
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1490 @@
+@@ -0,0 +1,1522 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -241,6 +241,7 @@ index 0000000..29d88d0
 +  hasVerifiedDraft,
 +  needsRunDecision,
 +  nativeSessionPath,
++  projectAllowsPublication,
 +  publicationForCandidate,
 +  verificationForCandidate,
 +  type ChatProject,
@@ -294,6 +295,8 @@ index 0000000..29d88d0
 +  retryState: () => void;
 +  orbitContext: OrbitComposerContext;
 +  switchMode: (mode: OrbitComposerMode) => void;
++  modePending: boolean;
++  modeError?: string;
 +  openSendOffs: () => void;
 +}
 +
@@ -313,7 +316,7 @@ index 0000000..29d88d0
 +}
 +
 +function OrbitChatControls({ activity }: { activity: ChatActivity }) {
-+  const { chatId, open, openSendOffs, projects, refreshFailed, orbitContext, switchMode, demo } = activity;
++  const { chatId, open, openSendOffs, projects, refreshFailed, orbitContext, switchMode, modePending, modeError, demo } = activity;
 +  const { mode } = orbitContext;
 +  const returned = refreshFailed ? undefined : projects.flatMap((project) =>
 +    orbitRuns(project)
@@ -323,7 +326,7 @@ index 0000000..29d88d0
 +  )[0];
 +  const draftIssue = useFactoryDraftIssue(demo ? undefined : chatId, returned?.run);
 +  return (
-+    <div data-testid="factory-chat-cockpit" className={`mx-auto w-full shrink-0 px-4 pb-1 md:px-7 ${CHAT_COLUMN_WIDTH}`}>
++    <div data-testid="factory-chat-cockpit" className={`pointer-events-auto relative z-10 mx-auto w-full shrink-0 bg-background px-3 pb-1 md:px-7 ${CHAT_COLUMN_WIDTH}`}>
 +      {returned && !draftIssue && (
 +        <div data-testid="factory-orbit-handback"
 +          className="mb-2 flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg border border-border bg-muted/45 px-2.5 py-1">
@@ -345,12 +348,14 @@ index 0000000..29d88d0
 +          )}
 +        </div>
 +      )}
-+      <div className="flex min-w-0 items-center justify-between gap-2">
++      {modeError && <p role="alert" className="text-xs text-destructive">{modeError}</p>}
++      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
 +        <div role="group" aria-label="Orbit mode" className="flex gap-0.5 rounded-md bg-muted p-0.5">
-+          {(["plan", "control"] as const).map((item) => (
-+            <button key={item} type="button" aria-pressed={mode === item} onClick={() => switchMode(item)}
-+              className="h-7 rounded-[5px] px-2.5 text-xs capitalize text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs">
-+              {item === "plan" ? "Plan" : "Control"}
++          {(["plan", "mayhem", "control"] as const).map((item) => (
++            <button key={item} id={`factory-mode-${item}-${chatId}`} type="button"
++              aria-pressed={mode === item} aria-disabled={modePending || undefined} onClick={() => switchMode(item)}
++              className={`h-8 shrink-0 rounded-[5px] px-2 text-xs capitalize focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring ${mode === item && item === "mayhem" ? "bg-red-700 font-semibold text-white dark:bg-red-800" : "text-muted-foreground hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs"}`}>
++              {item === "mayhem" ? "Mayhem" : item === "plan" ? "Plan" : "Control"}
 +            </button>
 +          ))}
 +        </div>
@@ -631,7 +636,7 @@ index 0000000..29d88d0
 +  };
 +  const [section, setSection] = useState<"plan" | "board">("plan");
 +  const [editing, setEditing] = useState<PlanEdit | null>(null);
-+  const [orbitMode, setOrbitMode] = useState<OrbitComposerMode>("plan");
++  const [orbitView, setOrbitView] = useState<"plan" | "control">("plan");
 +  const [orbitTab, setOrbitTab] = useState<OrbitTab>(explicit ? "flight" : "draft");
 +  const [inspecting, setInspecting] = useState(explicit);
 +  const [deletingProject, setDeletingProject] = useState<(
@@ -651,7 +656,7 @@ index 0000000..29d88d0
 +      setSection("plan");
 +      setInspecting(explicit);
 +      setOrbitTab(explicit ? "flight" : "draft");
-+      if (activeRoute.current.chatId !== chatId) setOrbitMode("plan");
++      if (activeRoute.current.chatId !== chatId) setOrbitView("plan");
 +    }
 +  }
 +  // The dialog can receive Escape while React is preparing the next URL. Only a
@@ -686,9 +691,17 @@ index 0000000..29d88d0
 +      return factoryChatRequest(chatId, action);
 +    },
 +    onMutate: () => queryKey,
-+    onSuccess: async (_next, _action, affectedKey) => {
-+      // Responses can arrive out of order after the user selects other work.
-+      if (affectedKey) await queryClient.invalidateQueries({ queryKey: affectedKey, exact: true });
++    onSuccess: async (next, action, affectedKey) => {
++      if (!affectedKey) return;
++      const filter = { queryKey: affectedKey, exact: true };
++      if (action.action === "orbit_mode") {
++        // A poll started before the command may still hold the previous mode.
++        await queryClient.cancelQueries(filter);
++        queryClient.setQueryData(affectedKey, next);
++        void queryClient.invalidateQueries(filter);
++      } else {
++        await queryClient.invalidateQueries(filter);
++      }
 +    },
 +  });
 +  const answeringRuns = useMutationState({
@@ -699,6 +712,8 @@ index 0000000..29d88d0
 +    },
 +  });
 +  const supported = state.data;
++  const orbitMode: OrbitComposerMode = supported?.mayhem_enabled ? "mayhem" : orbitView;
++  const modePending = command.isPending && command.variables?.action === "orbit_mode";
 +  const projects = supported?.projects ?? [];
 +  const latest =
 +    projects.find((p) => p.tasks.some((t) => t.run && needsRunDecision(t.run))) ??
@@ -722,7 +737,7 @@ index 0000000..29d88d0
 +  const drafts = sendOffs.filter((entry) => entry.approved_revision === null);
 +  const orbitDraft = inspecting && project?.approved_revision === null ? project : undefined;
 +  const orbitProjectId = !state.isError && inspecting
-+    ? (orbitMode === "plan" ? orbitDraft : project)?.id
++    ? (orbitMode !== "control" ? orbitDraft : project)?.id
 +    : undefined;
 +  const orbitContext = useMemo(
 +    () => ({ mode: orbitMode, projectId: orbitProjectId }), [orbitMode, orbitProjectId],
@@ -812,8 +827,9 @@ index 0000000..29d88d0
 +    interaction.current += 1;
 +    const profile = state.data?.backend === "live" && state.data.profiles?.some(({ id }) => id === "ponytail-pstack")
 +      ? "ponytail-pstack" : EMPTY_PLAN.profile;
-+    setEditing({ plan: { ...EMPTY_PLAN, profile }, requestId: crypto.randomUUID() });
-+  }, [state.data?.backend, state.data?.profiles]);
++    setEditing({ plan: { ...EMPTY_PLAN, profile, mode: orbit && orbitMode === "mayhem" ? "mayhem" : EMPTY_PLAN.mode },
++      requestId: crypto.randomUUID() });
++  }, [orbit, orbitMode, state.data?.backend, state.data?.profiles]);
 +
 +  function show(id: string, displayedRunId?: string) {
 +    interaction.current += 1;
@@ -870,7 +886,7 @@ index 0000000..29d88d0
 +  }
 +
 +  function inspectDraft(id: string) {
-+    setOrbitMode("plan");
++    setOrbitView("plan");
 +    inspectOrbit(id, undefined, "draft");
 +  }
 +
@@ -897,7 +913,7 @@ index 0000000..29d88d0
 +    const currentRun = currentProject?.tasks.find((task) => task.run?.id === displayed.id)?.run;
 +    const currentReview = currentRun && publicationForCandidate(currentRun);
 +    if (activeRoute.current.route !== route || snapshot?.status !== "success" || snapshot.fetchFailureCount ||
-+        currentProject?.status !== "active" || currentProject.time_window_expired ||
++        !projectAllowsPublication(currentProject) ||
 +        !displayedReview || !currentReview || currentReview.login !== displayedReview.login ||
 +        currentReview.base_sha !== displayedReview.base_sha ||
 +        currentReview.candidate_sha !== displayedReview.candidate_sha) {
@@ -968,7 +984,8 @@ index 0000000..29d88d0
 +  function sendPlan(current: ChatProject, action: "send" | "queue" = "send") {
 +    const started = interaction.current;
 +    command.mutate(
-+      { action, project_id: current.id, revision: current.approved_revision ?? current.revision },
++      { action: current.mode === "mayhem" && current.approved_revision === null ? "start_mayhem" : action,
++        project_id: current.id, revision: current.approved_revision ?? current.revision },
 +      {
 +        onSuccess: () => {
 +          if (!sameInteraction(started)) return;
@@ -1011,7 +1028,7 @@ index 0000000..29d88d0
 +  }
 +
 +  function sendoffLifecycle(project: ChatProject, size: "sm" | "lg") {
-+    if (project.status === "active" || project.status === "paused") {
++    if (project.status === "active" || project.status === "paused" || project.mayhem_draining) {
 +      return <Button type="button" size={size} variant="ghost" disabled={command.isPending}
 +        onClick={() => act({ action: "stop", project_id: project.id })}>Stop Sendoff</Button>;
 +    }
@@ -1040,7 +1057,7 @@ index 0000000..29d88d0
 +        chatId={chatId}
 +        demo={demo}
 +        busy={command.isPending || answeringRuns.includes(run.id)}
-+        publishDisabled={current.status !== "active" || !!current.time_window_expired}
++        publishDisabled={!projectAllowsPublication(current)}
 +        onPublish={() => publishCandidate(current.id, run)}
 +        onApproveMerge={run.merge_approval ? () => act({
 +          action: "approve_merge", project_id: current.id, run_id: run.id,
@@ -1407,10 +1424,11 @@ index 0000000..29d88d0
 +                    type="button"
 +                    size="lg"
 +                    loading={command.isPending}
++                    disabled={project.mode === "mayhem" && orbitMode !== "mayhem"}
 +                    onClick={() => sendPlan(project)}
 +                  >
 +                    <SendIcon className="size-4" />{" "}
-+                    {project.mode === "plan" ? "Approve plan" : "Send off"}
++                    {project.mode === "mayhem" ? "Start Mayhem" : project.mode === "plan" ? "Approve plan" : "Send off"}
 +                  </Button>
 +                  <Button
 +                    type="button"
@@ -1515,8 +1533,8 @@ index 0000000..29d88d0
 +                  <FactoryRoutingReceipt project={orbitDraft} catalog={supported?.accounts} />
 +                </>
 +              ) : (
-+                <OrbitDraftList drafts={drafts} onOpen={inspectDraft} onNew={() => {
-+                  setOrbitMode("plan");
++                <OrbitDraftList drafts={drafts} mayhem={orbitMode === "mayhem"} onOpen={inspectDraft} onNew={() => {
++                  setOrbitView("plan");
 +                  newPlan();
 +                }} />
 +              )
@@ -1531,9 +1549,10 @@ index 0000000..29d88d0
 +              <footer className="flex flex-wrap gap-2 border-t border-border p-3">
 +                {["queued", "queue_blocked"].includes(orbitDetail.status) ? (
 +                  <>
-+                    <Button type="button" size="sm" loading={command.isPending} onClick={() => sendPlan(orbitDetail)}>
-+                      <SendIcon className="size-4" strokeWidth={1.6} /> {orbitDetail.status === "queue_blocked" ? "Retry start" : "Run now"}
-+                    </Button>
++                    {orbitDetail.mode !== "mayhem" &&
++                      <Button type="button" size="sm" loading={command.isPending} onClick={() => sendPlan(orbitDetail)}>
++                        <SendIcon className="size-4" strokeWidth={1.6} /> {orbitDetail.status === "queue_blocked" ? "Retry start" : "Run now"}
++                      </Button>}
 +                    <Button type="button" size="sm" variant="ghost" disabled={command.isPending}
 +                      onClick={() => {
 +                        act({ action: "cancel_queue", project_id: orbitDetail.id });
@@ -1552,16 +1571,18 @@ index 0000000..29d88d0
 +            <footer className="flex flex-wrap items-center gap-2 border-t border-border p-3">
 +              {editing ? (
 +                <>
-+                  <Button type="submit" form="factory-chat-plan-form" size="sm" loading={command.isPending}>Save draft</Button>
++                  <Button type="submit" form="factory-chat-plan-form" size="sm" loading={command.isPending}
++                    disabled={editing.plan.mode === "mayhem" && !editing.plan.tasks?.length}>Save draft</Button>
 +                  <Button type="button" size="sm" variant="ghost" disabled={command.isPending}
 +                    onClick={() => { setEditing(null); command.reset(); }}>Cancel</Button>
 +                </>
 +              ) : orbitDraft && (
 +                <>
-+                  <Button type="button" size="sm" loading={command.isPending} onClick={() => sendPlan(orbitDraft)}>
-+                    <SendIcon className="size-4" strokeWidth={1.6} /> {orbitDraft.mode === "plan" ? "Approve plan" : "Send off"}
++                  <Button type="button" size="sm" loading={command.isPending}
++                    disabled={orbitDraft.mode === "mayhem" && orbitMode !== "mayhem"} onClick={() => sendPlan(orbitDraft)}>
++                    <SendIcon className="size-4" strokeWidth={1.6} /> {orbitDraft.mode === "mayhem" ? "Start Mayhem" : orbitDraft.mode === "plan" ? "Approve plan" : "Send off"}
 +                  </Button>
-+                  {orbitDraft.mode !== "plan" && <Button type="button" size="sm" variant="outline" disabled={command.isPending}
++                  {orbitDraft.mode !== "plan" && orbitDraft.mode !== "mayhem" && <Button type="button" size="sm" variant="outline" disabled={command.isPending}
 +                    title="Start after the current Send offs finish" onClick={() => sendPlan(orbitDraft, "queue")}>Queue</Button>}
 +                  <Button type="button" size="sm" variant="ghost" disabled={command.isPending}
 +                    onClick={() => editProject(orbitDraft)}>Edit draft</Button>
@@ -1586,9 +1607,20 @@ index 0000000..29d88d0
 +  const activity: ChatActivity | null = supported && chatId ? {
 +    chatId, orbit, demo, open: panelOpen, show, project, projects: supported.projects, run, unavailable,
 +    orbitContext,
++    modePending,
++    modeError: command.variables?.action === "orbit_mode" ? command.error?.message : undefined,
 +    switchMode: (mode) => {
-+      setOrbitMode(mode);
-+      showOrbit(mode === "plan" ? "draft" : "flight");
++      if (command.isPending) return;
++      const select = () => {
++        if (mode === "mayhem" || activeRoute.current.chatId !== chatId) return;
++        setOrbitView(mode);
++        showOrbit(mode === "plan" ? "draft" : "flight", `factory-mode-${mode}-${chatId}`);
++      };
++      if (mode !== "mayhem" || orbitMode !== "mayhem" || state.isError) {
++        command.mutate({ action: "orbit_mode", mode }, { onSuccess: select });
++      } else {
++        select();
++      }
 +    },
 +    openSendOffs: () => showOrbit(undefined, `factory-open-${chatId}`),
 +    refreshFailed: state.isError, retryState: () => void state.refetch(),
@@ -3452,10 +3484,10 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..b7406d7
+index 0000000..ad73027
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,725 @@
+@@ -0,0 +1,728 @@
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -3484,7 +3516,7 @@ index 0000000..b7406d7
 +  ProfilePreview,
 +} from "./factoryChatApi";
 +
-+export type PlanMode = "plan" | "pr" | "stack" | "auto";
++export type PlanMode = "plan" | "pr" | "stack" | "auto" | "mayhem";
 +
 +type EditorTask = PlanTask & { editorId: string };
 +export type EditorPlan = Omit<PlanDraft, "tasks"> & { tasks?: EditorTask[] };
@@ -3537,6 +3569,7 @@ index 0000000..b7406d7
 +  pr: "Single draft PR",
 +  stack: "Stacked draft PRs",
 +  auto: "Bounded Auto",
++  mayhem: "Mayhem",
 +};
 +
 +function taskKey(title: string) {
@@ -3766,12 +3799,12 @@ index 0000000..b7406d7
 +      <label htmlFor={`${formId}-mode`} className="font-medium text-ui">
 +        {orbit ? "Output" : "Mode"}
 +      </label>
-+      <Select value={mode} onValueChange={(next: PlanMode) => updateMode(next)} disabled={disabled}>
++      <Select value={mode} onValueChange={(next: PlanMode) => updateMode(next)} disabled={disabled || mode === "mayhem"}>
 +        <SelectTrigger id={`${formId}-mode`} className="w-full max-md:h-10">
 +          <SelectValue />
 +        </SelectTrigger>
 +        <SelectContent position="popper">
-+          {Object.entries(MODE_LABEL).map(([key, label]) => (
++          {Object.entries(MODE_LABEL).filter(([key]) => key !== "mayhem" || mode === key).map(([key, label]) => (
 +            <SelectItem key={key} value={key} disabled={orbit && key === "pr" && tasks.length > 1}>
 +              {orbit && key === "pr"
 +                ? "Draft PR"
@@ -3952,8 +3985,10 @@ index 0000000..b7406d7
 +            </summary>
 +          )}
 +          <div className="mt-3 space-y-3">
-+            {tasks.length === 0 && demo && (
-+              <p className="text-sm text-muted-foreground">Factory will use its fixture tasks.</p>
++            {tasks.length === 0 && (demo || mode === "mayhem") && (
++              <p className="text-sm text-muted-foreground">
++                {mode === "mayhem" ? "Add at least one milestone." : "Factory will use its fixture tasks."}
++              </p>
 +            )}
 +            {tasks.map((task, index) => (
 +              <fieldset
@@ -5350,10 +5385,10 @@ index 0000000..5015fb3
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..d6eb4aa
+index 0000000..7e1a584
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,406 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5389,7 +5424,7 @@ index 0000000..d6eb4aa
 +export interface PlanDraft {
 +  title: string;
 +  goal: string;
-+  mode: "plan" | "pr" | "auto";
++  mode: "plan" | "pr" | "auto" | "mayhem";
 +  stack: boolean;
 +  max_tasks: number;
 +  max_rounds: number;
@@ -5554,9 +5589,11 @@ index 0000000..d6eb4aa
 +  revision: number;
 +  approved_revision: number | null;
 +  approved_profile?: ProfilePreview | null;
++  policy_snapshot?: { publish?: "ask" | "auto"; merge?: "manual" | "ask" | "auto" };
 +  status: string;
 +  can_delete_sendoff?: boolean;
 +  time_window_expired?: boolean;
++  mayhem_draining?: boolean;
 +  queue_error?: string | null;
 +  neon_remaining_cents?: number;
 +  tasks: (PlanTask & { run?: FactoryRun | null })[];
@@ -5602,6 +5639,7 @@ index 0000000..d6eb4aa
 +export interface FactoryChatState {
 +  backend: "demo" | "live";
 +  projects: ChatProject[];
++  mayhem_enabled?: boolean;
 +  repository?: ChatProject["chat_snapshot"];
 +  profiles?: FactoryProfile[];
 +  accounts?: FactoryAccounts;
@@ -5616,6 +5654,7 @@ index 0000000..d6eb4aa
 +
 +export type FactoryAction =
 +  | { action: "state" }
++  | { action: "orbit_mode"; mode: "plan" | "control" | "mayhem" }
 +  | {
 +      action: "stage";
 +      plan: PlanDraft;
@@ -5623,7 +5662,7 @@ index 0000000..d6eb4aa
 +      revision?: number;
 +      request_id?: string;
 +    }
-+  | { action: "send" | "queue" | "delete_draft" | "delete_sendoff"; project_id: string; revision: number }
++  | { action: "send" | "queue" | "delete_draft" | "delete_sendoff" | "start_mayhem"; project_id: string; revision: number }
 +  | { action: "follow_up"; project_id: string; plan: PlanDraft; request_id?: string }
 +  | { action: "intake"; project_id: string; intake: TaskIntake }
 +  | { action: "pause" | "resume" | "stop" | "cancel_queue"; project_id: string }
@@ -5692,6 +5731,10 @@ index 0000000..d6eb4aa
 +
 +export function needsRunDecision(run: FactoryRun) {
 +  return ["needs_you", "quota_paused", "ready_to_publish", "stale"].includes(run.state);
++}
++
++export function projectAllowsPublication(project?: ChatProject) {
++  return (project?.status === "active" || project?.mayhem_draining === true) && !project.time_window_expired;
 +}
 +
 +export function publicationForCandidate(run: FactoryRun) {
@@ -6402,7 +6445,7 @@ index 0000000..0af758b
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..c15abfc
+index 0000000..6b97453
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
 @@ -0,0 +1,346 @@
@@ -6534,8 +6577,8 @@ index 0000000..c15abfc
 +  if (["active", "paused"].includes(project.status)) {
 +    projectActions.push(project.status === "active" ? "pause" : "resume");
 +    if (project.max_minutes) projectActions.push("renew");
-+    projectActions.push("stop");
 +  }
++  if (["active", "paused"].includes(project.status) || project.mayhem_draining) projectActions.push("stop");
 +  const actions = run
 +    ? runActions(project, run, demo, workspace ?? undefined)
 +    : projectActions;
@@ -7181,10 +7224,10 @@ index f9f9461..f0ff412 100644
            s.pendingModelChange !== null ? { pendingModelChange: null } : {},
          );
 diff --git a/web/src/shell/AppShell.tsx b/web/src/shell/AppShell.tsx
-index c2c1b69..b5399fd 100644
+index 8b1cd99..d887834 100644
 --- a/web/src/shell/AppShell.tsx
 +++ b/web/src/shell/AppShell.tsx
-@@ -214,6 +214,8 @@ import { AppShellOverlays } from "./AppShellOverlays";
+@@ -219,6 +219,8 @@ import { AppShellOverlays } from "./AppShellOverlays";
  import { MarkAllReadPaletteCommand } from "./markAllReadPaletteCommand";
  import { ResumeSandboxPaletteCommand } from "./resumeSandboxCommand";
  import { AppShellRootProviders } from "./AppShellRootProviders";
@@ -7193,7 +7236,7 @@ index c2c1b69..b5399fd 100644
  import { replaceThemePicker } from "@/store/themePicker";
  import { replaceFeatureFlagsPicker } from "@/store/featureFlagsPicker";
  import { commandViewForPath, useCommandSession } from "./commandContext";
-@@ -567,6 +569,7 @@ function GridSessionMain(props: ComponentProps<"main">) {
+@@ -572,6 +574,7 @@ function GridSessionMain(props: ComponentProps<"main">) {
 
  function AppShellImpl() {
    const shellDrafts = useContext(ShellCommandDraftContext);
@@ -7201,7 +7244,7 @@ index c2c1b69..b5399fd 100644
    // Cmd/Ctrl+Enter accepts the pending harness approval prompt. Bound once
    // here so it works on every chat route, regardless of where focus sits.
    useApproveHotkey();
-@@ -651,6 +654,28 @@ function AppShellImpl() {
+@@ -659,6 +662,28 @@ function AppShellImpl() {
    // A narrow window shows the tabs in a drawer over the chat, as it does each classic panel.
    const [tabsDrawerOpen, setTabsDrawerOpen] = useState(false);
    const [tabsDrawerTarget, setTabsDrawerTarget] = useState<HTMLDivElement | null>(null);
@@ -7230,7 +7273,7 @@ index c2c1b69..b5399fd 100644
    // The classic drawers answer only in a narrow window without the tabs.
    const classicDrawers = () => isMobileViewport() && !tabsModeRef.current;
    const [fileViewerCommentsOpen, setFileViewerCommentsOpen] = useState(false);
-@@ -1351,6 +1376,7 @@ function AppShellImpl() {
+@@ -1359,6 +1384,7 @@ function AppShellImpl() {
      () =>
        ({
          files: showFilesPanel,
@@ -7238,7 +7281,7 @@ index c2c1b69..b5399fd 100644
          "content-search":
            showFilesPanel && isFeatureEnabled(serverInfo, "workspace_content_search"),
          // Changes tab shares the Files gate — same on-disk workspace, just the
-@@ -1376,7 +1402,7 @@ function AppShellImpl() {
+@@ -1384,7 +1410,7 @@ function AppShellImpl() {
          // rail's tab strip (see WorkspacePanel's TerminalTabsStrip / "+"
          // menu). Mobile keeps a shells drawer (see ``showShellsTab`` below).
        }) as const,
@@ -7247,7 +7290,7 @@ index c2c1b69..b5399fd 100644
    );
    // Whether the rail has anything at all to show. When false the workspace
    // card doesn't mount and the header hides its collapse toggle — a
-@@ -1577,6 +1603,7 @@ function AppShellImpl() {
+@@ -1585,6 +1611,7 @@ function AppShellImpl() {
      setTasksPanelOpen(false);
      setContentSearchPanelOpen(false);
      setSideChatsPanelOpen(false);
@@ -7255,7 +7298,7 @@ index c2c1b69..b5399fd 100644
      setFilesPanelShowHidden(true);
      setFileNavigation(undefined);
      if (!conversationId) {
-@@ -1834,6 +1861,9 @@ function AppShellImpl() {
+@@ -1842,6 +1869,9 @@ function AppShellImpl() {
      }
    }, [agentTerminal, agentsPanelRequested, conversationId, searchParams, terminalFirst]);
 
@@ -7265,7 +7308,7 @@ index c2c1b69..b5399fd 100644
    // Validate the latest selection, including a tab queued by session restoration.
    useEffect(() => {
      setRightRailTab((tab) => {
-@@ -1845,10 +1875,19 @@ function AppShellImpl() {
+@@ -1853,10 +1883,19 @@ function AppShellImpl() {
        // A space tab is a dynamic mode too; the rail falls back itself when it goes away.
        if (tab === "sidechat" || tab === "space") return tab;
        if (tab === "content-search" && serverInfo === "loading") return tab;
@@ -7286,7 +7329,7 @@ index c2c1b69..b5399fd 100644
 
    // Closing a file must not reveal an unpinned scope that was never opened.
    useEffect(() => {
-@@ -2549,6 +2588,40 @@ function AppShellImpl() {
+@@ -2569,6 +2608,40 @@ function AppShellImpl() {
      },
      [selectedFilePath, selectedTerminalKey, clearFileViewerUrl, selectRightRailTab],
    );
@@ -7327,7 +7370,7 @@ index c2c1b69..b5399fd 100644
    const closeWorkspacePanel = useCallback(
      (tab: DefaultWorkspaceTab) => {
        // Functional updates, so closing several panels in one pass drops them all.
-@@ -3066,6 +3139,7 @@ function AppShellImpl() {
+@@ -3086,6 +3159,7 @@ function AppShellImpl() {
      setTasksPanelOpen(false); // close mobile tasks drawer
      setSideChatsPanelOpen(false); // close mobile side-chats drawer
      setContentSearchPanelOpen(false); // close mobile content-search drawer
@@ -7335,11 +7378,21 @@ index c2c1b69..b5399fd 100644
      setGithubPanelOpen(true);
    }, [clearFileViewerUrl, setPanelInitialKey]);
 
-@@ -3523,6 +3597,27 @@ function AppShellImpl() {
+@@ -3568,6 +3642,37 @@ function AppShellImpl() {
      focusWorkspaceTabs();
    }, [workspacePanelVisible, focusWorkspaceTabs]);
 
 +  const factoryDrawerOpen = showSendOffs && factoryDrawerSession === conversationId;
++  useEffect(() => {
++    if (!mobileViewport || tabsSidebar || !factoryDrawerOpen) return;
++    const onKeyDown = (event: KeyboardEvent) => {
++      if (event.key !== "Escape" || event.defaultPrevented) return;
++      event.preventDefault();
++      closeFactoryRail();
++    };
++    document.addEventListener("keydown", onKeyDown);
++    return () => document.removeEventListener("keydown", onKeyDown);
++  }, [mobileViewport, tabsSidebar, factoryDrawerOpen, closeFactoryRail]);
 +  const factoryRailMount = tabsSidebar
 +    ? factoryTabsMount
 +    : mobileViewport
@@ -7363,7 +7416,7 @@ index c2c1b69..b5399fd 100644
    return (
      <AppShellRootProviders
        command={{
-@@ -3532,6 +3627,7 @@ function AppShellImpl() {
+@@ -3577,6 +3682,7 @@ function AppShellImpl() {
          filePath: selectedFilePath,
        }}
        fileViewer={fileViewerContextValue}
@@ -7371,7 +7424,7 @@ index c2c1b69..b5399fd 100644
      >
        <AppShellListObservers conversationId={conversationId} />
        {/* Covers the page until the user chooses to stay in the browser. */}
-@@ -3598,6 +3694,7 @@ function AppShellImpl() {
+@@ -3643,6 +3749,7 @@ function AppShellImpl() {
              data-ios-native={isIOSShell() ? "true" : undefined}
              data-android-native={isAndroidShell() ? "true" : undefined}
            >
@@ -7379,7 +7432,7 @@ index c2c1b69..b5399fd 100644
              <TasksTabOnOpen
                conversationId={serverConversationId}
                skip={canvasMode || hasWorkspaceUrlSignal(searchParams)}
-@@ -3817,6 +3914,7 @@ function AppShellImpl() {
+@@ -3864,6 +3971,7 @@ function AppShellImpl() {
                          : openSubagentsPanel,
                        onOpenGithub: tabsSidebar ? () => showTabsPage("github") : openGithubPanel,
                        showTasks: railTabsAvailable.tasks,
@@ -7387,7 +7440,7 @@ index c2c1b69..b5399fd 100644
                        onOpenTasks: tabsSidebar ? () => showTabsPage("tasks") : openTasksPanel,
                        showContentSearch: railTabsAvailable["content-search"],
                        onOpenContentSearch: tabsSidebar
-@@ -3846,7 +3944,9 @@ function AppShellImpl() {
+@@ -3893,7 +4001,9 @@ function AppShellImpl() {
                        <ShellCommandContext.Provider value={shellCommandAction}>
                          {/* A lazy page loading its chunk must not suspend the whole shell. */}
                          <Suspense fallback={<PaneLoading />}>
@@ -7398,7 +7451,7 @@ index c2c1b69..b5399fd 100644
                          </Suspense>
                        </ShellCommandContext.Provider>
                      </RenderErrorBoundary>
-@@ -3918,6 +4018,8 @@ function AppShellImpl() {
+@@ -3965,6 +4075,8 @@ function AppShellImpl() {
                          showFilesPanel={showFilesPanel}
                          showGithubTab={railTabsAvailable.github}
                          showTasksTab={railTabsAvailable.tasks}
@@ -7407,7 +7460,7 @@ index c2c1b69..b5399fd 100644
                          showContentSearch={railTabsAvailable["content-search"]}
                          showBrowserTab={railTabsAvailable.browser}
                          onReveal={revealRightPanel}
-@@ -3970,6 +4072,8 @@ function AppShellImpl() {
+@@ -4017,6 +4129,8 @@ function AppShellImpl() {
                      animateVisibility={rightPanelVisibilityAnimating}
                      handleProps={inlinePanelHandleProps}
                      rightRailTab={rightRailTab}
@@ -7416,7 +7469,7 @@ index c2c1b69..b5399fd 100644
                      tabListRef={workspaceTabListRef}
                      onRightRailTabChange={handleRightRailTabChange}
                      openPanels={openPanels}
-@@ -4048,6 +4152,16 @@ function AppShellImpl() {
+@@ -4095,6 +4209,16 @@ function AppShellImpl() {
                    <div ref={setTabsDrawerTarget} className="contents" />
                  </MobilePanelDrawer>
                )}
@@ -8011,10 +8064,10 @@ index 0cef1cd..5dcc512 100644
          return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 diff --git a/omnigent/tools/factory_orbit.py b/omnigent/tools/factory_orbit.py
 new file mode 100644
-index 0000000..2b28791
+index 0000000..b1f0117
 --- /dev/null
 +++ b/omnigent/tools/factory_orbit.py
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,197 @@
 +"""Orbit's session-bound plan tool for Omnigent runners."""
 +
 +import json
@@ -8036,6 +8089,18 @@ index 0000000..2b28791
 +
 +
 +def orbit_turn_instruction(mode: object, draft_id: object = None) -> str | None:
++    if mode == "mayhem":
++        return (
++            "Orbit Mayhem mode. Let the owner describe their project and ask clarifying questions "
++            "where needed. Agree a bounded goal and meaningful PR milestones, with dependencies "
++            "for work that must land in order. For a new project, consider scaffolding, CI, and "
++            "a first feature. Include verification and repository-relative write paths for each milestone. "
++            "Save the agreed plan with sys_factory_plan and mayhem=true. Summarize its milestones and "
++            "dependencies and ask once for Start Mayhem in Send offs. This owner action approves the "
++            "saved revision. While waiting for approval, report its status without repeating the request. "
++            "For a material scope change, save a revised or separate plan and ask for "
++            "fresh approval. Use the control view for progress. Factory owns implementation and publication."
++        )
 +    if mode == "control":
 +        instruction = (
 +            'Orbit Control mode. Call sys_factory_plan with {"view":"control"} for fresh cockpit status '
@@ -8080,7 +8145,8 @@ index 0000000..2b28791
 +                if text.lstrip().startswith(("/", "!")):
 +                    return None
 +                break
-+    mode = "control" if data.get("factory_orbit_mode") == "control" else "plan"
++    selected = data.get("factory_orbit_mode")
++    mode = selected if selected in ("control", "mayhem") else "plan"
 +    project_id = data.get("factory_orbit_project_id", data.get("factory_orbit_draft_id"))
 +    return orbit_turn_instruction(mode, project_id)
 +
@@ -8102,7 +8168,8 @@ index 0000000..2b28791
 +            "by ID, then send its ID and current revision with the complete revised plan. "
 +            "If the intended draft is ambiguous, ask which one. If the revision conflicts, "
 +            "read the draft again and preserve the other editor's changes. The user reviews "
-+            "and starts work in the Send offs panel."
++            "and starts work in the Send offs panel. In Mayhem, use mayhem=true to save explicit "
++            "non-stacked milestones after agreeing the scope with the owner."
 +        ),
 +        "parameters": {
 +            "type": "object",
@@ -8118,6 +8185,7 @@ index 0000000..2b28791
 +                "after_event": {"type": "integer", "minimum": 0, "description": "Event history continuation cursor."},
 +                "revision": {"type": "integer", "description": "Existing draft revision."},
 +                "stack": {"type": "boolean", "description": "Choose stacked PRs when creating a draft."},
++                "mayhem": {"type": "boolean", "description": "Save dependent, non-stacked Mayhem milestones."},
 +                "request_id": {
 +                    "type": "string",
 +                    "pattern": "^[0-9a-f-]{16,48}$",
@@ -8830,14 +8898,14 @@ index 5c9cabb..c775175 100644
            <span
              className={cn(
 diff --git a/web/src/lib/messageQueue.ts b/web/src/lib/messageQueue.ts
-index b7169e8..72e72d5 100644
+index b7169e8..68d0df7 100644
 --- a/web/src/lib/messageQueue.ts
 +++ b/web/src/lib/messageQueue.ts
 @@ -1,10 +1,18 @@
  import type { SessionStatus } from "@/lib/types";
  import type { QueuedMessage } from "@/store/chatStore";
 
-+export type OrbitComposerMode = "plan" | "control";
++export type OrbitComposerMode = "plan" | "control" | "mayhem";
 +
 +export interface OrbitComposerContext {
 +  mode: OrbitComposerMode;
@@ -9475,10 +9543,10 @@ index 30b3c2e..541aee2 100644
 +    assert observed.model_override == "requested-model"
 diff --git a/web/src/components/factory/FactoryChatRuns.test.tsx b/web/src/components/factory/FactoryChatRuns.test.tsx
 new file mode 100644
-index 0000000..2b44a9a
+index 0000000..8ad67ff
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.test.tsx
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,264 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 +import type { ReactNode } from "react";
@@ -9489,6 +9557,7 @@ index 0000000..2b44a9a
 +import { useChatStore } from "@/store/chatStore";
 +
 +import { FactoryChatRun, FactoryReviewLink } from "./FactoryChatRuns";
++import { projectAllowsPublication } from "./factoryChatApi";
 +import type { ChatProject, FactoryChatState, FactoryRun } from "./factoryChatApi";
 +
 +const mocks = vi.hoisted(() => ({
@@ -9520,6 +9589,15 @@ index 0000000..2b44a9a
 +  workspaceRoot: null,
 +  workspaceHome: null,
 +};
++
++it("allows exact publication after Mayhem exit only while admitted work can finish", () => {
++  const complete = snapshot(runFor()).projects[0];
++  expect(projectAllowsPublication({ ...complete, status: "complete" })).toBe(false);
++  expect(projectAllowsPublication({ ...complete, status: "complete", mayhem_draining: true })).toBe(true);
++  expect(projectAllowsPublication({
++    ...complete, status: "complete", mayhem_draining: true, time_window_expired: true,
++  })).toBe(false);
++});
 +
 +function runFor(state: "draft" | "merged" = "draft"): FactoryRun {
 +  return {
@@ -10175,10 +10253,10 @@ index 06f7aa4..5c5c831 100644
 +    if harness == "openai-agents":
 +        assert json.loads(calls[1].content)["output"] == output
 diff --git a/tests/test_sessions_native_messages.py b/tests/test_sessions_native_messages.py
-index 3f23522..2f82e98 100644
+index 3f23522..8a70aab 100644
 --- a/tests/test_sessions_native_messages.py
 +++ b/tests/test_sessions_native_messages.py
-@@ -82,6 +82,39 @@ def test_kiro_native_session_uses_kiro_harness_for_web_messages() -> None:
+@@ -82,6 +82,40 @@ def test_kiro_native_session_uses_kiro_harness_for_web_messages() -> None:
      }
 
 
@@ -10192,6 +10270,7 @@ index 3f23522..2f82e98 100644
 +            "check this",
 +            '"project_id":"bbbbbbbbbbbb"',
 +        ),
++        ({"factory_orbit_mode": "mayhem"}, "Build an order service", "ask once for Start Mayhem"),
 +        ({"factory_orbit_mode": "plan"}, "/model", None),
 +        ({"factory_orbit_mode": "control"}, "!ls", None),
 +    ],
@@ -10421,10 +10500,10 @@ index 396b3a9..ea6a18f 100644
        if (conv?.inferenceConfigured) return "configured";
 diff --git a/web/src/components/factory/OrbitCockpit.tsx b/web/src/components/factory/OrbitCockpit.tsx
 new file mode 100644
-index 0000000..9339395
+index 0000000..a2d0010
 --- /dev/null
 +++ b/web/src/components/factory/OrbitCockpit.tsx
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,511 @@
 +import {
 +  ArrowLeftIcon,
 +  ArrowRightIcon,
@@ -10759,10 +10838,12 @@ index 0000000..9339395
 +
 +export function OrbitDraftList({
 +  drafts,
++  mayhem = false,
 +  onOpen,
 +  onNew,
 +}: {
 +  drafts: ChatProject[];
++  mayhem?: boolean;
 +  onOpen: (id: string) => void;
 +  onNew: () => void;
 +}) {
@@ -10812,7 +10893,7 @@ index 0000000..9339395
 +        <div className="rounded-lg border border-border bg-muted/35 p-4">
 +          <h3 className="text-sm font-medium">No drafts yet</h3>
 +          <p className="mt-1 text-sm text-muted-foreground">
-+            Ask your agent to draft a Send off in Plan mode.
++            {mayhem ? "Describe your project to agree on Mayhem milestones." : "Ask your agent to draft a Send off in Plan mode."}
 +          </p>
 +        </div>
 +      )}
@@ -10892,6 +10973,14 @@ index 0000000..9339395
 +      <header className="space-y-2">
 +        <h3 className="break-words text-xl font-medium leading-tight">{project.title}</h3>
 +        {output && <p className="text-xs text-muted-foreground">{output}</p>}
++        {project.mode === "mayhem" && project.chat_snapshot && (
++          <div className="space-y-1 break-words text-sm text-muted-foreground">
++            <p>{project.chat_snapshot.label} · Base {project.chat_snapshot.base_branch}</p>
++            <p>Revision {project.revision} · Non-stacked PRs</p>
++            <p>{project.policy_snapshot?.merge === "auto" ? "Merge automatically after required checks" :
++              project.policy_snapshot?.merge === "ask" ? "Ask before merging" : "Merge manually in GitHub"}</p>
++          </div>
++        )}
 +        <ProseMarkdown key={`${project.id}:${project.revision}`} className="min-w-0 break-words text-sm leading-6 text-foreground">
 +          {project.goal}
 +        </ProseMarkdown>

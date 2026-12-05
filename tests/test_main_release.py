@@ -193,6 +193,22 @@ class ReleaseLifecycleTests(unittest.TestCase):
             release.activate(self.config, services, self.directory, self.github)
         services.stop.assert_not_called()
 
+    def test_exited_mayhem_review_keeps_release_waiting(self):
+        with sqlite3.connect(self.factory / "factory.sqlite3") as db:
+            db.executescript("""
+                CREATE TABLE projects (id TEXT, status TEXT, issue_intake INTEGER, mayhem_exited INTEGER);
+                CREATE TABLE runs (project_id TEXT, state TEXT);
+                INSERT INTO projects VALUES ('mayhem', 'complete', 0, 1);
+                INSERT INTO runs VALUES ('mayhem', 'review');
+            """)
+        services = Mock()
+        with self.assertRaisesRegex(ValueError, "active dispatch"):
+            release.activate(self.config, services, self.directory, self.github)
+        services.stop.assert_not_called()
+        with sqlite3.connect(self.factory / "factory.sqlite3") as db:
+            db.execute("UPDATE runs SET state='ready_to_publish'")
+        release.ensure_idle(self.factory)
+
     def test_enrollment_fetches_real_zip_and_only_switches_on_promotion(self):
         from hashlib import sha256
         from zipfile import ZipFile

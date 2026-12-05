@@ -111,6 +111,8 @@ def workers_for(events):
                 active.pop("model_requests")
                 active.pop("usage_reports", None)
             active.update(fields(data, ("model", "route_id", "provider", "model_requests", "usage_reports")))
+            if isinstance(model := active.get("model"), str) and model.startswith("neon/"):
+                active.setdefault("provider", "neon")
             active["usage"] = reported_usage(data.get("usage"))
             active["elapsed_ms"] = elapsed(active["opened_at"], at)
             active["completed_at"] = at

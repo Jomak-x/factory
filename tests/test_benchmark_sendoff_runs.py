@@ -77,6 +77,17 @@ class SendoffRunBenchmarkTests(TestCase):
         self.assertEqual(worker["usage"], usage)
         self.assertFalse(complete_usage(worker))
 
+    def test_legacy_neon_research_without_activity_has_unknown_coverage(self):
+        scope = {"attempt": 0, "round": 1}
+        research, = workers_for([
+            event("account_route", 0, role="builder", route_id="test-pi", provider="neon", **scope),
+            event("session", 1, role="researcher", stage="build", **scope),
+            event("model_usage", 2, stage="build", route_id="test-pi", model="neon/fixture",
+                  usage={"input_tokens": 20}, **scope),
+        ])
+        self.assertIsNone(research["route_to_session_ms"])
+        self.assertFalse(complete_usage(research))
+
     def test_gateway_terminal_ledger_receipt_survives_missing_activity(self):
         with TemporaryDirectory() as scratch:
             controller = Controller(scratch)

@@ -66,10 +66,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..deab6b1
+index 0000000..e944935
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1455 @@
+@@ -0,0 +1,1485 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -552,11 +552,13 @@ index 0000000..deab6b1
 +  const [orbitMode, setOrbitMode] = useState<OrbitComposerMode>("plan");
 +  const [orbitTab, setOrbitTab] = useState<OrbitTab>(explicit ? "flight" : "draft");
 +  const [inspecting, setInspecting] = useState(explicit);
-+  const [deletingDraft, setDeletingDraft] = useState<Pick<ChatProject, "id" | "title" | "revision"> | null>(null);
++  const [deletingProject, setDeletingProject] = useState<(
++    Pick<ChatProject, "id" | "title" | "revision"> & { action: "delete_draft" | "delete_sendoff" }
++  ) | null>(null);
 +  const deleteDraftButton = useRef<HTMLButtonElement>(null);
 +  if (previousRoute !== route) {
 +    setPreviousRoute(route);
-+    setDeletingDraft(null);
++    setDeletingProject(null);
 +    // Explicit selection follows the router. Preserve the existing drawer and
 +    // opener for an intentional selection, including a close during navigation.
 +    setSelected(target);
@@ -896,16 +898,23 @@ index 0000000..deab6b1
 +    );
 +  }
 +
-+  function deleteDraft() {
-+    if (!deletingDraft || command.isPending) return;
-+    const { id, revision } = deletingDraft;
++  function deleteProject() {
++    if (!deletingProject || command.isPending) return;
++    const { id, revision, action } = deletingProject;
 +    const started = interaction.current;
-+    command.mutate({ action: "delete_draft", project_id: id, revision }, {
-+      onError: () => void queryClient.invalidateQueries({ queryKey, exact: true }),
++    command.mutate({ action, project_id: id, revision }, {
++      onSettled: (_data, error) => {
++        if (error) void queryClient.invalidateQueries({ queryKey, exact: true });
++        if (action === "delete_sendoff") {
++          for (const key of ["conversations", "project-sessions", "pinned-conversations"]) {
++            void queryClient.invalidateQueries({ queryKey: [key] });
++          }
++        }
++      },
 +      onSuccess: () => {
-+        setDeletingDraft((current) => current?.id === id ? null : current);
++        setDeletingProject((current) => current?.id === id ? null : current);
 +        if (!sameInteraction(started)) return;
-+        chooseOrbitTab("draft");
++        chooseOrbitTab(action === "delete_draft" ? "draft" : "review");
 +        setSelected(undefined);
 +        setRunId(undefined);
 +        if (target === id) {
@@ -917,6 +926,21 @@ index 0000000..deab6b1
 +        }
 +      },
 +    });
++  }
++
++  function sendoffLifecycle(project: ChatProject, size: "sm" | "lg") {
++    if (project.status === "active" || project.status === "paused") {
++      return <Button type="button" size={size} variant="ghost" disabled={command.isPending}
++        onClick={() => act({ action: "stop", project_id: project.id })}>Stop Sendoff</Button>;
++    }
++    if (project.can_delete_sendoff) {
++      return <Button ref={deleteDraftButton} type="button" size={size} variant="ghost" disabled={command.isPending}
++        className="hover:text-destructive" onClick={() => {
++          command.reset();
++          setDeletingProject({ ...project, action: "delete_sendoff" });
++        }}>Delete Sendoff</Button>;
++    }
++    return null;
 +  }
 +
 +  function selectSection(next: "plan" | "board") {
@@ -1306,6 +1330,7 @@ index 0000000..deab6b1
 +                        {project.status === "active" ? "Pause queue" : "Resume queue"}
 +                      </Button>
 +                    )}
++                    {sendoffLifecycle(project, "lg")}
 +                    <Button
 +                      type="button"
 +                      size="lg"
@@ -1383,10 +1408,10 @@ index 0000000..deab6b1
 +              <OrbitWorkList projects={sendOffs} tab={visibleTab} onOpen={inspectOrbit} chatId={demo ? undefined : chatId} />
 +            )}
 +          </FactoryChatEditorBody>
-+          {error && !deletingDraft && <p role="alert" className="border-t border-border px-4 py-2 text-sm text-destructive wrap-anywhere">{error.message}</p>}
++          {error && !deletingProject && <p role="alert" className="border-t border-border px-4 py-2 text-sm text-destructive wrap-anywhere">{error.message}</p>}
 +          {orbitDetail ? (
-+            (["queued", "queue_blocked", "paused"].includes(orbitDetail.status) ||
-+              (orbitDetail.status === "active" && runs.some(isActiveRun))) && (
++            (["queued", "queue_blocked", "paused", "active"].includes(orbitDetail.status) ||
++              orbitDetail.can_delete_sendoff) && (
 +              <footer className="flex flex-wrap gap-2 border-t border-border p-3">
 +                {["queued", "queue_blocked"].includes(orbitDetail.status) ? (
 +                  <>
@@ -1398,12 +1423,13 @@ index 0000000..deab6b1
 +                        act({ action: "cancel_queue", project_id: orbitDetail.id });
 +                      }}>Cancel queued Send off</Button>
 +                  </>
-+                ) : (
++                ) : (["active", "paused"].includes(orbitDetail.status) && (
 +                  <Button type="button" size="sm" variant="outline" loading={command.isPending}
 +                    onClick={() => act({ action: orbitDetail.status === "paused" ? "resume" : "pause", project_id: orbitDetail.id })}>
 +                    {orbitDetail.status === "paused" ? "Resume" : "Pause"}
 +                  </Button>
-+                )}
++                ))}
++                {sendoffLifecycle(orbitDetail, "sm")}
 +              </footer>
 +            )
 +          ) : visibleTab === "draft" && (editing || orbitDraft) && (
@@ -1427,7 +1453,7 @@ index 0000000..deab6b1
 +                    className="ml-auto hover:text-destructive" aria-label="Delete draft" title="Delete draft"
 +                    disabled={command.isPending} onClick={() => {
 +                      command.reset();
-+                      setDeletingDraft(orbitDraft);
++                      setDeletingProject({ ...orbitDraft, action: "delete_draft" });
 +                    }}>
 +                    <Trash2Icon className="size-4" strokeWidth={1.6} aria-hidden />
 +                  </Button>
@@ -1437,9 +1463,9 @@ index 0000000..deab6b1
 +          )}
 +        </>
 +      )}
-+      <Dialog open={!!deletingDraft} onOpenChange={(next) => {
++      <Dialog open={!!deletingProject} onOpenChange={(next) => {
 +        if (!next && !command.isPending) {
-+          setDeletingDraft(null);
++          setDeletingProject(null);
 +          command.reset();
 +        }
 +      }}>
@@ -1449,9 +1475,11 @@ index 0000000..deab6b1
 +          (deleteDraftButton.current ?? fallback)?.focus();
 +        }}>
 +          <DialogHeader>
-+            <DialogTitle>Delete draft?</DialogTitle>
++            <DialogTitle>{deletingProject?.action === "delete_sendoff" ? "Delete Sendoff?" : "Delete draft?"}</DialogTitle>
 +            <DialogDescription className="wrap-anywhere">
-+              “{deletingDraft?.title}” will be permanently deleted.
++              {deletingProject?.action === "delete_sendoff"
++                ? `“${deletingProject.title}” and its worker chats will be permanently deleted. Open pull requests stay on GitHub.`
++                : `“${deletingProject?.title}” will be permanently deleted.`}
 +            </DialogDescription>
 +          </DialogHeader>
 +          {command.error && <p role="alert" className="text-sm text-destructive">{command.error.message}</p>}
@@ -1459,7 +1487,9 @@ index 0000000..deab6b1
 +            <DialogClose asChild>
 +              <Button type="button" variant="ghost" disabled={command.isPending}>Cancel</Button>
 +            </DialogClose>
-+            <Button type="button" variant="destructive" loading={command.isPending} onClick={deleteDraft}>Delete draft</Button>
++            <Button type="button" variant="destructive" loading={command.isPending} onClick={deleteProject}>
++              {deletingProject?.action === "delete_sendoff" ? "Delete Sendoff" : "Delete draft"}
++            </Button>
 +          </DialogFooter>
 +        </DialogContent>
 +      </Dialog>
@@ -4299,14 +4329,15 @@ index 0000000..fa81aa8
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..dd88744
+index 0000000..401e4ed
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,908 @@
+@@ -0,0 +1,922 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
 +import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
++import { useExtensions } from "@/extensions/ExtensionProvider";
 +import { FactoryBoardRequestError, factoryBoard } from "@/extensions/services/factoryBoard";
 +import {
 +  Select,
@@ -4492,6 +4523,11 @@ index 0000000..dd88744
 +  board: boolean;
 +  methods: Readonly<Record<string, Method>>;
 +}) {
++  const extensions = useExtensions();
++  const otherFactoryPage = extensions.some(({ id, pages }) => {
++    const destination = board ? "jomak.factory" : "jomak.factory-board";
++    return id === destination && pages.some(({ route }) => route === "home");
++  });
 +  const [params, setParams] = useSearchParams();
 +  const replaceParams = useReplaceSearchParams();
 +  const filterInput = useRef<HTMLInputElement>(null);
@@ -4835,45 +4871,53 @@ index 0000000..dd88744
 +        onClick={() => void snapshot.refetch({ cancelRefetch: false })}>Retry refresh</Button>
 +    </>
 +  );
++  const surfaceId = board ? "factory-board-surface" : "factory-monitor-surface";
++  const surfaceClass = "h-full min-h-0 w-full min-w-0 overflow-y-auto bg-background pt-16 text-foreground [scrollbar-gutter:stable] md:pt-14";
++  const contentClass = `mx-auto px-4 pb-12 [overflow-wrap:anywhere] md:px-8 ${board ? "max-w-6xl" : "max-w-4xl"}`;
 +  if (unavailable || (snapshotFailed && !suspension)) {
 +    return (
-+      <main data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
-+        className="mx-auto h-full min-h-0 w-full min-w-0 max-w-4xl space-y-3 overflow-y-auto px-4 pt-16 [overflow-wrap:anywhere]">
-+        <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
-+        {snapshotFailed ? (
-+          <>
-+            {!denied && selected && <p>{selected.title}</p>}
-+            {!denied && pickedRun && <h2>{pickedRun.title}</h2>}
-+            {retryStatus}
-+          </>
-+        ) : <p role="status">{snapshot.isPending ? "Loading Factory work…" : unavailable}</p>}
-+        <Link className="inline-flex min-h-9 items-center underline" to={
-+          board ? "/extensions/jomak.factory-board/home" : "/extensions/jomak.factory/home"
-+        }>Back to overview</Link>
++      <main data-testid={surfaceId} className={surfaceClass}>
++        <div className={contentClass + " space-y-3"}>
++          <h1 className="flex min-h-9 items-center text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
++          {snapshotFailed ? (
++            <>
++              {!denied && selected && <p>{selected.title}</p>}
++              {!denied && pickedRun && <h2>{pickedRun.title}</h2>}
++              {retryStatus}
++            </>
++          ) : <p role="status">{snapshot.isPending ? "Loading Factory work…" : unavailable}</p>}
++          <Link className="inline-flex min-h-9 items-center underline" to={
++            board ? "/extensions/jomak.factory-board/home" : "/extensions/jomak.factory/home"
++          }>Back to overview</Link>
++        </div>
 +      </main>
 +    );
 +  }
 +  return (
-+    <main
-+      data-testid={board ? "factory-board-surface" : "factory-monitor-surface"}
-+      className="h-full min-h-0 w-full min-w-0 overflow-y-auto bg-background pt-16 text-foreground md:pt-14"
-+    >
-+      <div className={`mx-auto space-y-5 px-4 pb-12 [overflow-wrap:anywhere] md:px-8 ${viewClaims ? "max-w-6xl" : "max-w-4xl"}`}>
++    <main data-testid={surfaceId} className={surfaceClass}>
++      <div className={contentClass + " space-y-5"}>
 +        <header className="flex flex-wrap items-center justify-between gap-3">
-+          <h1 className="text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
-+          {board && (
-+            <Link className="inline-flex min-h-9 items-center text-sm underline underline-offset-4"
-+              to="/extensions/jomak.factory-board/policies">Policies</Link>
-+          )}
-+          {!board && (
-+            <Button
-+              onClick={() =>
-+                void methods["navigation.openNewSession"](undefined, new AbortController().signal)
-+              }
-+            >
-+              New planning session
-+            </Button>
-+          )}
++          <h1 className="flex min-h-9 items-center text-xl font-semibold">{board ? "Factory board" : "Factory"}</h1>
++          <div className="flex flex-wrap items-center gap-x-3">
++            {otherFactoryPage && (
++              <Link className="inline-flex min-h-9 items-center text-sm underline underline-offset-4"
++                to={board ? "/extensions/jomak.factory/home" : "/extensions/jomak.factory-board/home"}>
++                {board ? "Recent sessions" : "Factory board"}
++              </Link>
++            )}
++            {board ? (
++              <Link className="inline-flex min-h-9 items-center text-sm underline underline-offset-4"
++                to="/extensions/jomak.factory-board/policies">Policies</Link>
++            ) : (
++              <Button
++                onClick={() =>
++                  void methods["navigation.openNewSession"](undefined, new AbortController().signal)
++                }
++              >
++                New planning session
++              </Button>
++            )}
++          </div>
 +        </header>
 +        {suspension && retryStatus}
 +        {board && !suspension && (
@@ -5213,10 +5257,10 @@ index 0000000..dd88744
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..7d9f480
+index 0000000..7d5b75c
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,391 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5315,6 +5359,7 @@ index 0000000..7d9f480
 +      patches?: number;
 +      tool_calls?: number;
 +      subagents_started?: number;
++      subagents_completed?: number;
 +      model_requests?: number;
 +      usage_reports?: number;
 +      active_tool?: string;
@@ -5410,6 +5455,7 @@ index 0000000..7d9f480
 +  approved_revision: number | null;
 +  approved_profile?: ProfilePreview | null;
 +  status: string;
++  can_delete_sendoff?: boolean;
 +  time_window_expired?: boolean;
 +  queue_error?: string | null;
 +  neon_remaining_cents?: number;
@@ -5477,10 +5523,10 @@ index 0000000..7d9f480
 +      revision?: number;
 +      request_id?: string;
 +    }
-+  | { action: "send" | "queue" | "delete_draft"; project_id: string; revision: number }
++  | { action: "send" | "queue" | "delete_draft" | "delete_sendoff"; project_id: string; revision: number }
 +  | { action: "follow_up"; project_id: string; plan: PlanDraft; request_id?: string }
 +  | { action: "intake"; project_id: string; intake: TaskIntake }
-+  | { action: "pause" | "resume" | "cancel_queue"; project_id: string }
++  | { action: "pause" | "resume" | "stop" | "cancel_queue"; project_id: string }
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
 +  | { action: "retry_claim"; project_id: string; run_id: string; attempt: number; candidate_sha: string }
 +  | { action: "release"; project_id: string; run_id: string; attempt: number }
@@ -7474,57 +7520,200 @@ index 61d97b4..527c5ec 100644
                      <MobileHeaderControlPortal sessionId={null} popoverSlot="host">
                        <DropdownMenu
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index c754bc3..e29f4ed 100644
+index 061d0dc..a87f1f3 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
-@@ -6063,6 +6063,9 @@ def create_runner_app(
+@@ -881,6 +881,7 @@ class TurnDispatch:
+     spawn_env: dict[str, str] | None = None
+     spec_entry: _SpecEntry | None = None
+     client_side_tool_names: frozenset[str] = frozenset()
++    factory_orbit_planning: bool = False
+
+
+ @dataclasses.dataclass(frozen=True)
+@@ -6078,7 +6079,12 @@ def create_runner_app(
              server_client=server_client,
              session_labels=session_labels,
          )
+-        if relay_spec is not None and relay_spec.mcp_servers:
 +        from omnigent.tools.factory_orbit import orbit_relay_tools
 +
-+        relay_schemas.extend(await orbit_relay_tools(session_id, server_client, session_labels))
-         if relay_spec is not None and relay_spec.mcp_servers:
++        orbit_tools = await orbit_relay_tools(session_id, server_client, session_labels)
++        if orbit_tools:
++            relay_schemas = orbit_tools
++        elif relay_spec is not None and relay_spec.mcp_servers:
              # Native terminals consume the persistent relay, not per-turn schemas.
              mcp = await ProxyMcpManager(session_id, server_client).schemas_for(relay_spec)
-@@ -6740,6 +6743,10 @@ def create_runner_app(
-         from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
+             relay_schemas.extend(mcp.schemas)
+@@ -6564,12 +6570,14 @@ def create_runner_app(
+                             extra={"session_id": conv},
+                         )
+
++        is_orbit = msg_body.get("factory_orbit_planning") is True
+         ctx = TurnDispatch(
+             agent_id=_dispatched_agent_id,
++            factory_orbit_planning=is_orbit,
+             harness=harness_name,
+             spawn_env=spawn_env,
+             spec_entry=cached_spec_entry,
+-            has_mcp_servers=(
++            has_mcp_servers=not is_orbit and (
+                 (cached_spec is not None and bool(cached_spec.mcp_servers))
+                 or msg_body.get("has_mcp_servers") is True
+             ),
+@@ -6702,7 +6710,7 @@ def create_runner_app(
+             _session_tool_schemas[conv] = all_tools + kept_mcp
+             _session_tool_schemas_routing[conv] = routing_now
+
+-        if cached_spec and cached_spec.mcp_servers:
++        if not is_orbit and cached_spec and cached_spec.mcp_servers:
+             from omnigent.runner.mcp_manager import compute_spec_hash
+
+             _mcp_hash = compute_spec_hash(list(cached_spec.mcp_servers))
+@@ -6756,6 +6764,11 @@ def create_runner_app(
 
          _spec_tools = filter_turn_browser_tools(_spec_tools, msg_body)
-+        if msg_body.get("factory_orbit_planning") is True:
+         _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
++        if is_orbit:
 +            from omnigent.tools.factory_orbit import orbit_tool_schema
 +
-+            _spec_tools = [*_spec_tools, {"type": "function", "function": orbit_tool_schema()}]
-         _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
++            _spec_tools = [{"type": "function", "function": orbit_tool_schema()}]
++            _client_tools = []
          merged_tools = _merge_request_client_tools(_spec_tools, _client_tools)
          if merged_tools:
+             harness_body["tools"] = merged_tools
+@@ -7863,6 +7876,10 @@ def create_runner_app(
+                                                     filesystem_registry=filesystem_registry,
+                                                     effective_harness=harness_name,
+                                                     wake_on_async_result=_wake_on_async_result,
++                                                    factory_orbit_planning=bool(
++                                                        dispatch is not None
++                                                        and dispatch.factory_orbit_planning
++                                                    ),
+                                                     caller_user_id=(
+                                                         _caller_user_id
+                                                         if isinstance(_caller_user_id, str)
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index c19d3e8..4b021a2 100644
+index 7737925..9ba03e8 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
-@@ -3044,6 +3044,10 @@ async def _auto_create_pi_terminal(
+@@ -835,6 +835,7 @@ class _CodexNativeLaunchConfig:
+     turn_routing: bool = False
+     reasoning_effort: str | None = None
+     bridge_id: str | None = None
++    factory_orbit_planning: bool = False
+     #: The session is a child whose replies its parent receives, so one-time user
+     #: offers are left to top-level sessions.
+     has_parent: bool = False
+@@ -1363,9 +1364,17 @@ def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] |
+         PROJECT_IDENTITY_LABEL_KEY,
+         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+     )
++    from omnigent.tools.factory_orbit import ORBIT_TOOL, orbit_mode
+
+     labels = snapshot.get("labels")
+     launch_args = snapshot.get("terminal_launch_args")
++    if isinstance(labels, dict) and orbit_mode(labels, snapshot.get("parent_session_id")):
++        if harness == "codex-native":
++            return ["--sandbox", "read-only", "--ask-for-approval", "never"]
++        if harness == "pi-native":
++            return ["--no-extensions", "--no-skills", "--no-context-files", "--tools", ORBIT_TOOL]
++        if harness == "claude-native":
++            return ["--tools", "", "--strict-mcp-config", "--setting-sources", ""]
+     if not isinstance(labels, dict) or not (
+         PROJECT_IDENTITY_LABEL_KEY in labels or ROLE_APPROVAL_REQUIRED_LABEL_KEY in labels
+     ):
+@@ -1631,6 +1640,8 @@ async def _codex_native_launch_config(
+
+     fork_source_id: str | None = None
+     fork_source_external_id: str | None = None
++    from omnigent.tools.factory_orbit import orbit_mode
++
+     fork_carry_history = False
+     bridge_id: str | None = None
+     _harness_override = snapshot.get("harness_override")
+@@ -1641,6 +1652,7 @@ async def _codex_native_launch_config(
+     bypass_sandbox = False
+     plan_mode = False
+     labels = snapshot.get("labels")
++    is_orbit = isinstance(labels, dict) and orbit_mode(labels, snapshot.get("parent_session_id"))
+     if isinstance(labels, dict):
+         _fsi = labels.get(FORK_SOURCE_LABEL_KEY)
+         if isinstance(_fsi, str) and _fsi:
+@@ -1671,13 +1683,14 @@ async def _codex_native_launch_config(
+         fork_source_id=fork_source_id,
+         fork_source_external_id=fork_source_external_id,
+         fork_carry_history=fork_carry_history,
+-        bypass_sandbox=bypass_sandbox,
++        bypass_sandbox=bypass_sandbox and not is_orbit,
+         plan_mode=plan_mode,
+-        auto_harness=routing_class.auto_harness,
+-        routing_enabled=routing_class.routing_enabled,
++        auto_harness=routing_class.auto_harness and not is_orbit,
++        routing_enabled=routing_class.routing_enabled and not is_orbit,
+         turn_routing=routing_class.turn_routing,
+         reasoning_effort=reasoning_effort,
+         bridge_id=bridge_id,
++        factory_orbit_planning=is_orbit,
+         has_parent=bool(snapshot.get("parent_session_id")),
+     )
+
+@@ -3044,6 +3057,12 @@ async def _auto_create_pi_terminal(
          pi_tools = await filter_native_relay_browser_tools(
              relay_tools, session_id=session_id, server_client=server_client
          )
 +        from omnigent.tools.factory_orbit import orbit_relay_tools
 +
-+        pi_tools.extend(await orbit_relay_tools(session_id, server_client))
++        orbit_tools = await orbit_relay_tools(session_id, server_client)
++        if orbit_tools:
++            pi_tools = orbit_tools
 +
      except Exception:  # tool registration is additive
          _logger.warning(
              "Failed to build pi-native tool schemas for session %s; "
+@@ -6120,8 +6139,20 @@ async def _auto_create_codex_terminal(
+         _codex_routing_note = smart_routing_spawn_note("codex-native")
+     # Decided before the instructions are composed, since the offer goes into them.
+     _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
+-        agent_spec, server_client, offer=not launch_config.has_parent
+-    )
++        agent_spec, server_client,
++        offer=not launch_config.has_parent and not launch_config.factory_orbit_planning,
++    )
++    orbit_overrides = []
++    if launch_config.factory_orbit_planning:
++        orbit_overrides = [
++            'default_permissions=":read-only"',
++            'approval_policy="never"',
++            "features.shell_tool=false",
++            "features.unified_exec=false",
++            "features.multi_agent=false",
++            "features.multi_agent_v2=false",
++            'web_search="disabled"',
++        ]
+     _codex_developer_instructions = await _native_startup_instructions(
+         agent_spec,
+         server_client,
+@@ -6145,6 +6176,7 @@ async def _auto_create_codex_terminal(
+             *_codex_launch.config_overrides,
+             *mcp_overrides,
+             *_codex_memory_overrides,
++            *orbit_overrides,
+         ],
+         bridge_dir=bridge_dir,
+         ap_server_url=launch_config.policy_server_url,
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
-index 5d1ff4d..db346b2 100644
+index 5d1ff4d..c004e5d 100644
 --- a/omnigent/runner/tool_dispatch.py
 +++ b/omnigent/runner/tool_dispatch.py
-@@ -123,6 +123,7 @@ from omnigent.tools.builtins.session_projects import (
-     SysSessionUpdateTool,
+@@ -158,6 +158,7 @@ from omnigent.tools.builtins.upload_file import (
+     safe_open,
+     safe_resolve,
  )
- from omnigent.tools.builtins.session_rename import SysSessionRenameTool
-+from omnigent.tools.factory_orbit import ORBIT_TOOL, execute_orbit_plan
- from omnigent.tools.builtins.spawn import (
-     # Shared contract values with the in-process sys_session_* tools. Imported
-     # (not duplicated) so the runner's REST-backed peek clamps to the same
++from omnigent.tools.factory_orbit import ORBIT_TOOL, ORBIT_TOOL_DENIAL, execute_orbit_plan
+ from omnigent.util.reasoning_effort import validate_effort_for_harness
+ from omnigent.util.session_lifecycle import (
+     CLOSED_LABEL_KEY,
 @@ -1088,6 +1089,7 @@ _ALL_LOCAL_TOOLS = (
      | _SESSION_CREATE_TOOLS
      | _SESSION_QUERY_TOOLS
@@ -7533,7 +7722,24 @@ index 5d1ff4d..db346b2 100644
      | _PROJECT_TOOLS
      | _UI_TOOLS
      | _WEB_FETCH_TOOLS
-@@ -8619,8 +8621,9 @@ async def execute_tool(
+@@ -8570,6 +8572,7 @@ async def execute_tool(
+     invocation_id: str | None = None,
+     caller_user_id: str | None = None,
+     session_workspace: Path | UnknownSessionWorkspace | None = None,
++    factory_orbit_planning: bool = False,
+ ) -> str:
+     """
+     Execute a tool and return the output string.
+@@ -8612,6 +8615,8 @@ async def execute_tool(
+         back to the runner's.
+     :returns: Tool output string.
+     """
++    if factory_orbit_planning and tool_name != ORBIT_TOOL:
++        return json.dumps({"error": ORBIT_TOOL_DENIAL})
+     if not arguments.strip():
+         return json.dumps({"error": "malformed JSON arguments"})
+     args, error = parse_json_object_arguments(arguments)
+@@ -8619,8 +8624,9 @@ async def execute_tool(
          return json.dumps({"error": error})
      assert args is not None
      # MCP dispatch resolves the target against the spec inside the MCP
@@ -7545,7 +7751,7 @@ index 5d1ff4d..db346b2 100644
          refusal = _ungranted_tool_reason(tool_name, agent_spec, effective_harness)
          if refusal is not None:
              return json.dumps({"error": refusal})
-@@ -8766,6 +8769,8 @@ async def execute_tool(
+@@ -8766,6 +8772,8 @@ async def execute_tool(
              )
          elif tool_name in _UI_TOOLS:
              output = await _open_file_via_rest(args, conversation_id, server_client)
@@ -7554,8 +7760,30 @@ index 5d1ff4d..db346b2 100644
          elif tool_name in _SESSION_SELF_WRITE_TOOLS:
              output = await _rename_current_session_via_rest(
                  args,
+@@ -9052,6 +9060,7 @@ async def dispatch_tool_locally(
+     wake_on_async_result: AsyncResultWake | None = None,
+     caller_user_id: str | None = None,
+     invocation_id: str | None = None,
++    factory_orbit_planning: bool = False,
+ ) -> str:
+     """Execute a tool once and POST its result to the harness.
+
+@@ -9110,11 +9119,12 @@ async def dispatch_tool_locally(
+         call_id=call_id,
+         invocation_id=invocation_id,
+         caller_user_id=caller_user_id,
++        factory_orbit_planning=factory_orbit_planning,
+     )
+
+     # A file-mutating tool just ran — nudge the web to refetch the
+     # changed-files list (throttled, coalesced client-side).
+-    if tool_name in _CHANGED_FILES_TOOLS:
++    if not factory_orbit_planning and tool_name in _CHANGED_FILES_TOOLS:
+         _maybe_signal_changed_files(
+             conversation_id,
+             publish_event,
 diff --git a/omnigent/server/routes/_sessions/helpers.py b/omnigent/server/routes/_sessions/helpers.py
-index 2d7b94e..99bf85b 100644
+index d5181c2..d6eee1c 100644
 --- a/omnigent/server/routes/_sessions/helpers.py
 +++ b/omnigent/server/routes/_sessions/helpers.py
 @@ -9003,6 +9003,7 @@ async def _dispatch_skill_slash_command_to_runner(
@@ -7570,15 +7798,15 @@ index 2d7b94e..99bf85b 100644
          # the turn when no renderer is subscribed to the session stream.
          "browser_renderer_available": session_stream.has_subscribers(session_id),
          **browser_agent_tools_turn_flag(conv.labels),
-+        "factory_orbit_planning": conv.parent_conversation_id is None and orbit_mode(conv.labels),
++        "factory_orbit_planning": orbit_mode(conv.labels, conv.parent_conversation_id),
          # The forwarded message carries ``meta_content`` — i.e. the
          # META item (persisted_items[1]), not the user-visible item.
          # Hand the runner that id so a cold-cache reload drops the
 diff --git a/omnigent/server/routes/_sessions/orchestration.py b/omnigent/server/routes/_sessions/orchestration.py
-index 7dcfe9f..057c53e 100644
+index 0cef1cd..5dcc512 100644
 --- a/omnigent/server/routes/_sessions/orchestration.py
 +++ b/omnigent/server/routes/_sessions/orchestration.py
-@@ -1860,6 +1860,7 @@ def _build_session_response(
+@@ -1866,6 +1866,7 @@ def _build_session_response(
          parent_session_id=conv.parent_conversation_id,
          root_conversation_id=conv.root_conversation_id,
          llm_model=llm_model,
@@ -7586,7 +7814,7 @@ index 7dcfe9f..057c53e 100644
          harness=harness,
          permission_mode=session_permission_mode(conv, harness) if harness else None,
          model_override=conv.model_override,
-@@ -7879,10 +7880,22 @@ def _build_native_terminal_message_event(
+@@ -7885,10 +7886,19 @@ def _build_native_terminal_message_event(
              f"{display_name} terminal sessions accept only user message events",
              code=ErrorCode.INVALID_INPUT,
          )
@@ -7594,11 +7822,8 @@ index 7dcfe9f..057c53e 100644
 +    from omnigent.tools.factory_orbit import orbit_message_instruction, orbit_mode
 +
 +    content = data.content
-+    if (
-+        harness in {"claude-native", "codex-native"}
-+        and conv.parent_conversation_id is None
-+        and orbit_mode(conv.labels)
-+    ):
++    is_orbit = orbit_mode(conv.labels, conv.parent_conversation_id)
++    if is_orbit and harness in {"claude-native", "codex-native"}:
 +        instruction = orbit_message_instruction(body.data)
 +        if instruction:
 +            content = [*content, framework_instruction_block(instruction)]
@@ -7610,7 +7835,16 @@ index 7dcfe9f..057c53e 100644
          "model": model,
          "harness": harness,
          # The runner resolves the harness from the agent spec keyed by
-@@ -8638,6 +8651,9 @@ async def _forward_event_to_runner(
+@@ -7900,6 +7910,8 @@ def _build_native_terminal_message_event(
+         # which always includes it.
+         "agent_id": conv.agent_id,
+     }
++    if is_orbit:
++        event["factory_orbit_planning"] = True
+     if agent_revision is not None:
+         event["agent_revision"] = agent_revision
+     # The web's stable id for this message rides along so the runner can name
+@@ -8646,6 +8658,9 @@ async def _forward_event_to_runner(
      # harness don't have access to the server's file store — the
      # LLM endpoint needs the actual content, not an internal ID.
      forwarded_data = dict(body.data)
@@ -7620,13 +7854,13 @@ index 7dcfe9f..057c53e 100644
      if (
          file_store is not None
          and artifact_store is not None
-@@ -8676,6 +8692,15 @@ async def _forward_event_to_runner(
+@@ -8686,6 +8701,15 @@ async def _forward_event_to_runner(
                  )
 
      from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
 +    from omnigent.tools.factory_orbit import orbit_message_instruction, orbit_mode
 +
-+    is_orbit = conv.parent_conversation_id is None and orbit_mode(conv.labels)
++    is_orbit = orbit_mode(conv.labels, conv.parent_conversation_id)
 +    if is_orbit and body.type == "message" and forwarded_data.get("role") == "user":
 +        instruction = orbit_message_instruction(body.data)
 +        content = forwarded_data.get("content")
@@ -7636,7 +7870,7 @@ index 7dcfe9f..057c53e 100644
 
      # Flatten SessionEventInput {type, data} into the runner's
      # discriminated-union shape {type, ...data_fields}. The runner's
-@@ -8705,6 +8730,7 @@ async def _forward_event_to_runner(
+@@ -8715,6 +8739,7 @@ async def _forward_event_to_runner(
          # — no worse than the pre-hint behavior.
          "browser_renderer_available": session_stream.has_subscribers(session_id),
          **browser_agent_tools_turn_flag(conv.labels),
@@ -7644,12 +7878,35 @@ index 7dcfe9f..057c53e 100644
      }
      if agent_revision is not None:
          runner_body["agent_revision"] = agent_revision
+@@ -11976,6 +12001,10 @@ async def _evaluate_tool_call_policy(
+             "function_call event with evaluate_policy requires a non-empty 'name' field in data",
+             code=ErrorCode.INVALID_INPUT,
+         )
++    from omnigent.tools.factory_orbit import ORBIT_TOOL, ORBIT_TOOL_DENIAL, orbit_mode
++
++    if orbit_mode(conv.labels, conv.parent_conversation_id) and tool_name != ORBIT_TOOL:
++        return {"verdict": "deny", "reason": ORBIT_TOOL_DENIAL}
+     arguments_str = body.data.get("arguments", "{}")
+
+     # Resolve agent spec + build engine off the event loop (blocking
+@@ -14931,6 +14960,11 @@ async def _handle_mcp_tools_call(
+             rpc_id, -32000, f"Session not found or has no agent: {session_id!r}"
+         )
+
++    from omnigent.tools.factory_orbit import ORBIT_TOOL, ORBIT_TOOL_DENIAL, orbit_mode
++
++    if orbit_mode(conv.labels, conv.parent_conversation_id) and namespaced_name != ORBIT_TOOL:
++        return _mcp_error_response(rpc_id, -32000, ORBIT_TOOL_DENIAL)
++
+     spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
+     if spec is None:
+         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 diff --git a/omnigent/tools/factory_orbit.py b/omnigent/tools/factory_orbit.py
 new file mode 100644
-index 0000000..35bb3e3
+index 0000000..2b28791
 --- /dev/null
 +++ b/omnigent/tools/factory_orbit.py
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,182 @@
 +"""Orbit's session-bound plan tool for Omnigent runners."""
 +
 +import json
@@ -7661,10 +7918,13 @@ index 0000000..35bb3e3
 +
 +ORBIT_LABEL = "factory_chat_mode"
 +ORBIT_TOOL = "sys_factory_plan"
++ORBIT_TOOL_DENIAL = (
++    "Orbit can draft plans and report status. Repository work runs in an approved Send off."
++)
 +
 +
-+def orbit_mode(labels: Mapping[str, str] | None) -> bool:
-+    return (labels or {}).get(ORBIT_LABEL) == "orbit"
++def orbit_mode(labels: Mapping[str, str] | None, parent_session_id: str | None = None) -> bool:
++    return parent_session_id is None and (labels or {}).get(ORBIT_LABEL) == "orbit"
 +
 +
 +def orbit_turn_instruction(mode: object, draft_id: object = None) -> str | None:
@@ -8364,7 +8624,7 @@ index 5c9cabb..c775175 100644
 +import { CHAT_MODE_LABEL } from "@/shell/ChatModePicker";
  // A project's sessions as cards in the sidebar's Status columns. Columns follow
  // live status; dragging a card between Unread and Done marks it read or unread.
- 
+
 @@ -256,6 +258,7 @@ export function ProjectKanbanBoard({
        projectName={projectName}
        column={column}
@@ -10527,10 +10787,10 @@ index 0000000..9339395
 +}
 diff --git a/web/src/components/factory/FactoryClaims.tsx b/web/src/components/factory/FactoryClaims.tsx
 new file mode 100644
-index 0000000..1df5169
+index 0000000..20476d7
 --- /dev/null
 +++ b/web/src/components/factory/FactoryClaims.tsx
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,176 @@
 +import { ArrowUpRightIcon, FolderIcon } from "lucide-react";
 +import {
 +  Select,
@@ -10615,11 +10875,8 @@ index 0000000..1df5169
 +
 +  return (
 +    <section aria-label="Edit claims" className="@container space-y-6">
-+      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-4">
-+        <div className="space-y-1">
-+          <h2 className="text-2xl font-medium">Edit claims</h2>
-+          <p className="text-sm leading-5 text-muted-foreground">See which paths runs hold and what is waiting for access</p>
-+        </div>
++      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
++        <h2 className="font-semibold">Edit claims</h2>
 +        <p className="inline-flex items-center gap-2 text-xs text-muted-foreground">
 +          <span className="size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" aria-hidden="true" />
 +          Updates every 5s
@@ -11930,10 +12187,10 @@ index 825a291..02e3c72 100644
              if result.get("status") == "busy":
                  busy_id = result.get("login_id")
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index 2542946..105dfbc 100644
+index eed97d9..4bee1fe 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
-@@ -1656,6 +1656,7 @@ def register_core_routes(
+@@ -1664,6 +1664,7 @@ def register_core_routes(
                  ),
                  # The session had no runner bound, so nothing is superseded.
                  superseded_runner_ids=(),
@@ -11941,6 +12198,19 @@ index 2542946..105dfbc 100644
              )
          )
          launch_timeout_s = resolve_launch_timeout_s()
+@@ -4370,6 +4371,12 @@ def register_core_routes(
+                     code=ErrorCode.FORBIDDEN,
+                 )
+         if body.labels:
++            from omnigent.tools.factory_orbit import ORBIT_LABEL
++
++            if ORBIT_LABEL in body.labels:
++                raise OmnigentError(
++                    "Choose the chat mode when starting a new chat.", code=ErrorCode.INVALID_INPUT
++                )
+             _reject_server_reserved_label_seed(body.labels)
+             # Advisor-owned cost_control.* labels are written only by the
+             # session's bound runner; gate them on runner proof BEFORE any
 diff --git a/tests/server/integration/test_hosts_install_harness.py b/tests/server/integration/test_hosts_install_harness.py
 index 5be9dc1..5f5ccbd 100644
 --- a/tests/server/integration/test_hosts_install_harness.py
@@ -14969,3 +15239,216 @@ index 022e695..2544eb8 100644
                ))}
              </ul>
            )}
+diff --git a/omnigent/server/routes/sessions/routes_events.py b/omnigent/server/routes/sessions/routes_events.py
+index 299b93e..5e78c74 100644
+--- a/omnigent/server/routes/sessions/routes_events.py
++++ b/omnigent/server/routes/sessions/routes_events.py
+@@ -1684,16 +1684,17 @@ def register_events_routes(
+                 forwarding_source_id = source.id
+             body = orchestration_message(source.id, body.data.get("message"), context=context)
+         native_shell_authorized = False
+-        if (
+-            body.type == "message"
+-            and shell_command_from_input(body.data.get("content")) is not None
+-            and native_harness == "codex-native"
+-        ):
+-            # Direct native shell bypasses tool policies, like the environment shell route.
+-            await _require_access_and_level(
+-                user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+-            )
+-            native_shell_authorized = True
++        if body.type == "message" and shell_command_from_input(body.data.get("content")) is not None:
++            from omnigent.tools.factory_orbit import ORBIT_TOOL_DENIAL, orbit_mode
++
++            if orbit_mode(conv.labels, conv.parent_conversation_id):
++                raise OmnigentError(ORBIT_TOOL_DENIAL, code=ErrorCode.FORBIDDEN)
++            if native_harness == "codex-native":
++                # Direct native shell bypasses tool policies, like the environment shell route.
++                await _require_access_and_level(
++                    user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
++                )
++                native_shell_authorized = True
+         if body.type == "message" and _is_native_terminal_session(conv):
+             _logger.info(
+                 "Native input received before runner initialization",
+diff --git a/omnigent/server/routes/sessions/routes_hooks.py b/omnigent/server/routes/sessions/routes_hooks.py
+index 673dde8..b164a42 100644
+--- a/omnigent/server/routes/sessions/routes_hooks.py
++++ b/omnigent/server/routes/sessions/routes_hooks.py
+@@ -960,6 +960,15 @@ def register_hooks_routes(
+                 f"Session {session_id!r} not found.",
+                 code=ErrorCode.NOT_FOUND,
+             )
++        from omnigent.tools.factory_orbit import ORBIT_TOOL_DENIAL, orbit_mode
++
++        is_orbit = orbit_mode(conv.labels, conv.parent_conversation_id)
++        if is_orbit and phase == Phase.TOOL_CALL:
++            # The Factory tool runs through MCP, which checks the Orbit allowlist separately.
++            return Response(
++                content=json.dumps({"result": "POLICY_ACTION_DENY", "reason": ORBIT_TOOL_DENIAL}),
++                media_type="application/json",
++            )
+         # Dedup the native request-phase gate. A native session's
+         # ``UserPromptSubmit`` hook posts ``PHASE_REQUEST`` here for *every*
+         # prompt, but a web-UI prompt was already gated server-side by
+@@ -1021,7 +1030,7 @@ def register_hooks_routes(
+         ):
+             return Response(
+                 content=json.dumps(
+-                    _no_policy_allow_body(
++                    {"result": "POLICY_ACTION_ALLOW"} if is_orbit else _no_policy_allow_body(
+                         _caps, session_id, policy_store, conv.root_conversation_id
+                     )
+                 ),
+diff --git a/tests/server/integration/test_factory_orbit_boundary.py b/tests/server/integration/test_factory_orbit_boundary.py
+new file mode 100644
+index 0000000..ec3e3df
+--- /dev/null
++++ b/tests/server/integration/test_factory_orbit_boundary.py
+@@ -0,0 +1,117 @@
++"""Orbit drafts stay available while native and relayed worker tools are denied."""
++
++import json
++from unittest.mock import AsyncMock
++
++import httpx
++import pytest
++
++from omnigent.runner.tool_dispatch import execute_tool
++from omnigent.server.routes import sessions
++from omnigent.tools.factory_orbit import ORBIT_LABEL, ORBIT_TOOL, ORBIT_TOOL_DENIAL
++from tests.server.helpers import create_test_agent
++
++pytestmark = pytest.mark.asyncio
++
++
++async def test_orbit_tool_boundary(auth_client, monkeypatch):
++    owner = "orbit-owner@example.com"
++    headers = {"X-Forwarded-Email": owner}
++    agent = await create_test_agent(auth_client, user=owner)
++
++    async def create_chat(labels):
++        response = await auth_client.post(
++            "/v1/sessions", headers=headers, json={"agent_id": agent["id"], "labels": labels}
++        )
++        assert response.status_code == 201, response.text
++        return f"/v1/sessions/{response.json()['id']}"
++
++    orbit = await create_chat({ORBIT_LABEL: "orbit"})
++    worker = await create_chat({"factory_worker_role": "builder"})
++    ready = "run ready for review"
++
++    def runner_call(request):
++        assert request.url.path == f"{orbit}/mcp/execute"
++        params = json.loads(request.content)["params"]
++        assert params["name"] == ORBIT_TOOL and params["arguments"] == {"view": "control"}
++        return httpx.Response(200, json={"result": {"output": ready}})
++
++    def tool_call(name):
++        return {
++            "jsonrpc": "2.0",
++            "id": 1,
++            "method": "tools/call",
++            "params": {"name": name, "arguments": {"view": "control"}},
++        }
++
++    for tool_name in ("Bash", "spawn_agent", "write"):
++        call = {"event": {"type": "PHASE_TOOL_CALL", "data": {"name": tool_name, "arguments": {}}}}
++        denied = await auth_client.post(f"{orbit}/policies/evaluate", headers=headers, json=call)
++        assert denied.json() == {"result": "POLICY_ACTION_DENY", "reason": ORBIT_TOOL_DENIAL}
++        allowed = await auth_client.post(f"{worker}/policies/evaluate", headers=headers, json=call)
++        assert allowed.json()["result"] == "POLICY_ACTION_ALLOW", allowed.text
++
++    refused_change = await auth_client.patch(
++        orbit, headers=headers, json={"labels": {ORBIT_LABEL: "chat"}}
++    )
++    assert refused_change.status_code == 400, refused_change.text
++    denied_shell = await auth_client.post(
++        f"{orbit}/events",
++        headers=headers,
++        json={
++            "type": "message",
++            "data": {
++                "role": "user",
++                "content": [
++                    {"type": "input_text", "text": "!echo should-not-run"},
++                ],
++            },
++        },
++    )
++    assert denied_shell.status_code == 403, denied_shell.text
++
++    async with httpx.AsyncClient(
++        transport=httpx.MockTransport(runner_call), base_url="http://runner.test"
++    ) as runner:
++        monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner))
++        for tool_name in ("sys_os_write", "sys_session_create", "files__delete"):
++            response = await auth_client.post(
++                f"{orbit}/mcp", headers=headers, json=tool_call(tool_name)
++            )
++            assert response.json()["error"]["message"] == ORBIT_TOOL_DENIAL, response.text
++        response = await auth_client.post(
++            f"{orbit}/mcp", headers=headers, json=tool_call(ORBIT_TOOL)
++        )
++        assert response.json()["result"]["content"][0]["text"] == ready, response.text
++
++
++async def test_orbit_request_runner_does_not_dispatch_unadvertised_tool():
++    transport = httpx.MockTransport(
++        lambda request: pytest.fail(f"Unexpected request to {request.url}")
++    )
++    async with httpx.AsyncClient(transport=transport, base_url="http://runner.test") as runner:
++        result = await execute_tool(
++            tool_name="sys_os_write",
++            arguments='{"path":"fixture.txt","content":"changed"}',
++            server_client=runner,
++            factory_orbit_planning=True,
++        )
++    assert json.loads(result) == {"error": ORBIT_TOOL_DENIAL}
++
++
++async def test_orbit_codex_launch_drops_writable_session_options(monkeypatch):
++    from omnigent.runner.native.orchestration import _codex_native_launch_config
++    from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
++
++    monkeypatch.setenv("RUNNER_SERVER_URL", "http://runner.test")
++    snapshot = {
++        "labels": {ORBIT_LABEL: "orbit", CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"},
++        "terminal_launch_args": ["--dangerously-bypass-approvals-and-sandbox"],
++        "workspace": "/tmp/factory-orbit",
++    }
++    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=snapshot))
++    async with httpx.AsyncClient(transport=transport, base_url="http://runner.test") as runner:
++        config = await _codex_native_launch_config(session_id="conv_orbit", server_client=runner)
++    assert config.factory_orbit_planning
++    assert not config.bypass_sandbox
++    assert config.terminal_launch_args == ["--sandbox", "read-only", "--ask-for-approval", "never"]
+diff --git a/web/src/extensions/ExtensionPrimaryNavigation.tsx b/web/src/extensions/ExtensionPrimaryNavigation.tsx
+index 3125a0c..7016430 100644
+--- a/web/src/extensions/ExtensionPrimaryNavigation.tsx
++++ b/web/src/extensions/ExtensionPrimaryNavigation.tsx
+@@ -35,7 +35,14 @@ export function ExtensionPrimaryNavigation({
+         left.navigation.id.localeCompare(right.navigation.id),
+     );
+
++  const board = entries.find(({ extension, navigation }) =>
++    extension.id === "jomak.factory-board" && extension.distribution === "omnigent-factory-board" &&
++    navigation.id === "jomak.factory-board.primary-nav" &&
++    extension.pages.some(({ id }) => id === navigation.page),
++  );
++
+   return entries.map(({ extension, navigation }) => {
++    if (board && navigation.id === "jomak.factory.primary-nav") return null;
+     const page = extension.pages.find((item) => item.id === navigation.page);
+     if (!page) return null;
+     return (
+@@ -44,7 +51,8 @@ export function ExtensionPrimaryNavigation({
+         to={`/extensions/${extension.id}/${page.route}`}
+         label={navigation.label}
+         icon={ICONS[navigation.icon ?? ""] ?? PuzzleIcon}
+-        active={activePageId === page.id}
++        active={activePageId === page.id ||
++          (board?.navigation === navigation && activePageId === "jomak.factory.home")}
+         onClick={onNavigate}
+         componentId={`sidebar.extension.${navigation.id}`}
+         testId={`extension-nav-${navigation.id}`}

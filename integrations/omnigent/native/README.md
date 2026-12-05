@@ -12,11 +12,15 @@ Choose **Start workspace chat**, keep the session in Orbit without a project, an
 
 In the new-session composer, including the one inside a project, choose **Orbit** from the **Chat** menu. Ask your agent to write or revise the plan as you discuss the work. The agent has a session-scoped plan tool in Orbit and each save creates a new draft revision. Open **Review plan**, inspect the tasks and repository, and select **Send off** to approve that revision. **Chat** starts an ordinary session.
 
-Open **Send offs** for task status, worker links, questions, and approval to publish. When the draft points to the verified commit and its required GitHub checks pass, Orbit shows a **Ready to review** handback above the composer. Managed workers inherit the originating Omnigent project's membership when the Factory service account can read the source. The Factory Board groups plans by the source chat's project. Worker token usage and context appear when the native session reports them.
+Orbit's model tools are limited to drafting and status. Approved Sendoffs dispatch research, implementation, and review in separate workers with the tools for their assigned role.
+
+Open **Send offs** for task status, worker links, questions, and approval to publish. When the draft points to the verified commit and its required GitHub checks pass, Orbit shows a **Ready to review** handback above the composer. Managed workers inherit the originating Omnigent project's membership when the Factory service account can read the source. In the sidebar and project conversations, expand the source chat and then a Sendoff to find its workers. Sendoffs waiting for their first worker are listed in **Send offs** and Factory Board. Worker token usage and context appear when the native session reports them.
 
 Each worker shows cumulative model usage, its latest context estimate when available, and the instructions supplied at launch. Cached input is included in cumulative input. The run shows when Factory is executing independent checks or reproducing a failed check. A repair opens a fresh worker on the saved candidate with the actionable review findings.
 
 Use **Send answer** for a worker question or **Retry from saved candidate** when a repair's edit claim was rejected and its candidate is recoverable. Renew the time window if the run asks for more time. The Claims board shows a waiting path while another worker owns it. Workers can request additional paths within the approved plan. Approve a follow-up plan to edit files outside that scope.
+
+Choose **Stop Sendoff** in the selected Sendoff to stop its work. Once workers have stopped, choose **Delete Sendoff** and confirm to remove the Sendoff and its managed chats. The original Orbit chat and any published PR remain available.
 
 Use **Edit plan → Model account** to select a configured included Codex subscription for the build, review, and repair stages. The selection is recorded in the plan revision. Project defaults can use separate routes by role. Account enrollment and execution profiles remain in operator configuration. [Account setup](../../../docs/accounts.md)
 

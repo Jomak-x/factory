@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -14,11 +15,11 @@ except ImportError:
 
 if RequestError:
     from omnigent_factory_extension.codex_credentials import (
-        CODEX_BINARY, FILE_STORE_CONFIG, CodexCredentialsBusy, credential_store_lease,
+        CODEX_BINARY, DISABLED_OAUTH_ENDPOINT, FILE_STORE_CONFIG, CodexCredentialsBusy, credential_store_lease,
     )
     from omnigent_factory_extension.codex_split_acp import Binding, FactoryCodexAgent
     from omnigent_factory_extension.codex_split_appserver import (
-        CodexAccountExpectation, CodexAccountPreflightFailed, CodexToolEvent, CodexTurnResult, _tool_event,
+        CodexAccountExpectation, CodexAccountPreflightFailed, CodexToolEvent, CodexTurnFailed, CodexTurnResult, _tool_event,
     )
     from omnigent_factory_extension.codex_split_pause import read_account_pause, read_public_search
 
@@ -291,3 +292,23 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((directory / "codex/auth.json").readlink(), auth)
             with credential_store_lease(store):
                 self.client.__exit__.assert_called_once()
+
+    async def test_snapshot_refresh_refusal_pauses_without_retaining_error_text(self):
+        self.agent.binding = Binding(
+            "d" * 32, self.digest, 90, "http://127.0.0.1:3128",
+            CodexAccountExpectation("workspace", "user", 90),
+        )
+        failure = CodexTurnFailed("failed", {
+            "codexErrorInfo": "other", "message": f"error sending request for url ({DISABLED_OAUTH_ENDPOINT}/)",
+        })
+        self.client.turn.side_effect = failure
+        for snapshot, expected in ((Path("/fixture-snapshot"), CodexAccountPreflightFailed), (None, CodexTurnFailed)):
+            with (
+                self.subTest(snapshot=snapshot),
+                patch("omnigent_factory_extension.codex_split_acp.codex_turn_lease",
+                      return_value=nullcontext(Mock(snapshot=snapshot))),
+                self.assertRaises(expected) as raised,
+            ):
+                self.agent._run(self.prompt, lambda event: None)
+            self.assertNotIn(DISABLED_OAUTH_ENDPOINT, str(raised.exception))
+            self.assertEqual(raised.exception.code, "authorization" if snapshot else None)

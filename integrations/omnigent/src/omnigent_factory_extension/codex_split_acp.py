@@ -247,7 +247,12 @@ class FactoryCodexAgent:
                             report()
                             on_event(event)
 
-                        result = client.turn(text, on_event=tool_update, on_usage=usage_update)
+                        try:
+                            result = client.turn(text, on_event=tool_update, on_usage=usage_update)
+                        except CodexTurnFailed as error:
+                            if lease is not None and lease.snapshot is not None and error.refresh_refused:
+                                raise CodexAccountPreflightFailed("authorization") from None
+                            raise
                 finally:
                     if process.poll() is None:
                         process.kill()

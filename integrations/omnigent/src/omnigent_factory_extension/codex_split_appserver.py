@@ -17,6 +17,8 @@ from subprocess import Popen, TimeoutExpired
 import time
 from typing import Literal
 
+from .codex_credentials import DISABLED_OAUTH_ENDPOINT
+
 WORKSPACE = "/workspace"
 MAX_LINE = 1024 * 1024
 MAX_PROMPT = 128 * 1024
@@ -86,6 +88,10 @@ class CodexTurnFailed(CodexProtocolError):
         self.status = status if isinstance(status, str) and status in {"failed", "interrupted"} else "unknown"
         reported = error.get("codexErrorInfo") if isinstance(error, dict) else None
         self.code = reported if isinstance(reported, str) and reported in ERROR_CODES else None
+        self.refresh_refused = (
+            self.status == "failed" and reported == "other"
+            and error.get("message") == f"error sending request for url ({DISABLED_OAUTH_ENDPOINT}/)"
+        )
         super().__init__(f"Codex turn did not complete ({self.status})")
 
 

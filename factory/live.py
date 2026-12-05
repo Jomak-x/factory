@@ -1021,6 +1021,7 @@ class FactoryLive:
         self.check_publish_scope(workspace, verified_base, candidate_sha)
         token = self.github.token("publish")
         marker = f"<!-- factory-run:{run_id} -->"
+        candidate_marker = f"<!-- factory-candidate:{candidate_sha} -->"
         query = urlencode({"state": "all", "head": f"{self.github.owner}:{branch}", "per_page": 100})
         endpoint = f"{self.github.repo_api}/pulls"
         found = self.github.request("GET", f"{endpoint}?{query}", token)
@@ -1042,7 +1043,8 @@ class FactoryLive:
             if (entry["state"] != "open" or not entry.get("draft") or old_head not in owned_heads
                     or expected_number is not None and entry["number"] != expected_number):
                 raise RuntimeError("Existing draft changed outside Factory. Review it before publishing.")
-            if old_head == candidate_sha and entry["base"]["ref"] == base_branch:
+            if (old_head == candidate_sha and entry["base"]["ref"] == base_branch
+                    and candidate_marker in (entry.get("body") or "").splitlines()):
                 return {**self.github.pr(entry), "base_sha": verified_base}
         elif previous_sha is not None or expected_number is not None:
             raise RuntimeError("The previously recorded Factory draft could not be found")
@@ -1063,7 +1065,7 @@ class FactoryLive:
             on_intent({
                 "repository": self.repository, "branch": branch, "candidate_sha": candidate_sha,
                 "base": base_branch, "base_sha": verified_base, "observed_head": actual_head,
-                "number": entry["number"] if found else None,
+                "number": entry["number"] if found else None, "description_pinned": True,
                 **({"owner_publish": owner_publish} if owner_publish else {}),
             })
         def authorize_write(expected_head):
@@ -1090,7 +1092,7 @@ class FactoryLive:
                 self.remote, f"{candidate_sha}:refs/heads/{branch}",
                 env=publish_env,
             )
-        metadata = {"title": title[:250], "base": base_branch, "body": f"{body}\n\n{marker}"}
+        metadata = {"title": title[:250], "base": base_branch, "body": f"{body}\n\n{marker}\n{candidate_marker}"}
         authorize_write(candidate_sha)
         try:
             if found:
@@ -1104,7 +1106,7 @@ class FactoryLive:
             for entry in self.github.request("GET", f"{endpoint}?{query}", token):
                 if (entry["state"] == "open" and entry.get("draft")
                         and (not owner_publish or self.github.matches_pr(entry))
-                        and marker in (entry.get("body") or "").splitlines() and
+                        and {marker, candidate_marker}.issubset((entry.get("body") or "").splitlines()) and
                         entry["head"]["sha"] == candidate_sha and entry["base"]["ref"] == base_branch):
                     result = entry
                     break
@@ -1112,6 +1114,8 @@ class FactoryLive:
                 raise
         if result["head"]["sha"] != candidate_sha or result["base"]["ref"] != base_branch:
             raise RuntimeError("GitHub did not report the verified head and requested base")
+        if candidate_marker not in (result.get("body") or "").splitlines():
+            raise RuntimeError("GitHub did not report the description for the verified head")
         if owner_publish and (not self.github.matches_pr(result) or result.get("draft") is not True
                 or result.get("state") != "open" or result["head"].get("ref") != branch
                 or marker not in (result.get("body") or "").splitlines()):
@@ -1154,6 +1158,9 @@ class FactoryLive:
                 return None
             body = draft.get("body")
             if not isinstance(body, str) or marker not in body.splitlines():
+                return None
+            if (intent.get("description_pinned") is True
+                    and f"<!-- factory-candidate:{candidate} -->" not in body.splitlines()):
                 return None
             actual_number = draft.get("number")
             if type(actual_number) is not int or actual_number < 1 or (number is not None and number != actual_number):

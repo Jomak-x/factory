@@ -482,6 +482,32 @@ class LivePublishTest(TestCase):
         self.assertEqual(published["commit"], newer)
         self.assertEqual(self.remote.created, 1)
 
+    def test_repair_is_incomplete_until_the_description_matches_the_new_head(self):
+        first = self.publish()
+        self.source.write_text("print(3)\n")
+        newer = self.commit("repaired candidate")
+        intents = []
+        remote_request = self.remote.request
+
+        def interrupt_patch(method, *args):
+            if method == "PATCH":
+                self.assertEqual(self.remote.head, newer)
+                self.remote.entries[0]["head"]["sha"] = newer
+                raise RuntimeError("Connection dropped before updating the description")
+            return remote_request(method, *args)
+
+        with patch.object(self.remote, "request", side_effect=interrupt_patch):
+            with self.assertRaisesRegex(RuntimeError, "before updating the description"):
+                self.publish(newer, previous_sha=first["commit"], on_intent=intents.append)
+        self.assertIsNone(self.live.recover_published_draft(intents[-1], "run-1"))
+        updated = self.publish(newer, previous_sha=first["commit"], prior_intent=intents[-1])
+        self.assertEqual(updated["number"], first["number"])
+        self.assertEqual(updated["commit"], newer)
+        self.assertIn(f"<!-- factory-candidate:{newer} -->", self.remote.entries[0]["body"].splitlines())
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), updated)
+        self.assertEqual(self.remote.created, 1)
+        self.assertEqual(self.remote.patched, 1)
+
     def test_recover_saved_draft_after_the_base_moves_during_post(self):
         intents = []
         old_base = self.base

@@ -6,6 +6,7 @@ import re
 import secrets
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -68,7 +69,6 @@ def smoke(checkout, output, port):
     owner = "factory-smoke"
     factory_password = secrets.token_urlsafe(28)
     login_password = secrets.token_urlsafe(28)
-    stage_token = secrets.token_urlsafe(28)
     output.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="omnigent-factory-smoke-") as tmp:
@@ -80,12 +80,12 @@ def smoke(checkout, output, port):
         factory_env = {
             **os.environ,
             "FACTORY_PASSWORD": factory_password,
-            "FACTORY_STAGE_TOKEN": stage_token,
             "FACTORY_DATA": str(root / "factory"),
+            "FACTORY_CONFIG": str(FACTORY_ROOT / "profiles.example.json"),
         }
-        factory_env.pop("FACTORY_CONFIG", None)
         omni_env = {
             **os.environ,
+            "PYTHONPATH": str(FACTORY_ROOT / "integrations/omnigent/native/src"),
             "OMNIGENT_AUTH_PROVIDER": "accounts",
             "OMNIGENT_ACCOUNTS_COOKIE_SECRET": secrets.token_hex(32),
             "OMNIGENT_ACCOUNTS_BASE_URL": base,
@@ -131,86 +131,146 @@ def smoke(checkout, output, port):
                     assert catalog_reply.ok, f"Extension catalog returned {catalog_reply.status}"
                     ids = [entry["id"] for entry in catalog_reply.json()["data"] if entry["status"] == "enabled"]
                     assert "jomak.factory-board" in ids, "Factory board not enabled in the actual extension catalog"
+                    project = context.request.post("/v1/projects", headers={"Origin": base},
+                                                   data={"name": "Orders"})
+                    assert project.ok, project.status
+                    project_id = project.json()["id"]
                     page = context.new_page()
                     page.goto("/")
                     nav = page.get_by_role("link", name="Factory board", exact=True)
                     expect(nav).to_be_visible(timeout=20_000)
                     nav.click()
-                    expect(page).to_have_url(base + "/extensions/jomak.factory-board/home")
-                    frame = page.frame_locator('iframe[title="Factory board"]')
-                    expect(frame.get_by_role("heading", name="Factory cockpit")).to_be_visible(timeout=20_000)
-                    expect(frame.get_by_text("Connected", exact=True)).to_be_visible()
-                    page.screenshot(path=output / "omnigent-factory-board.png")
-                    frame.get_by_role("button", name="Load demo project").click()
-                    expect(frame.get_by_role("heading", name="Order processing improvements", level=1)).to_be_visible()
-                    expect(page).to_have_url(re.compile(r"[?&]project=[0-9a-f]{12}"))
-                    frame.get_by_role("button", name="Review and approve").click()
-                    frame.get_by_role("button", name="Approve and start").click()
-                    frame.get_by_role("button", name="Handle empty order totals").click()
-                    drawer = frame.locator("#inspector")
-                    expect(drawer.get_by_role("heading", name="Simulated draft PR", exact=False)).to_be_visible(timeout=30_000)
-                    expect(drawer.get_by_text("Reviewer challenge", exact=True)).to_have_count(2)
-                    expect(drawer.get_by_text("2/2 checks passed", exact=True)).to_be_visible()
-                    page.screenshot(path=output / "omnigent-factory-evidence.png")
-                    drawer.get_by_role("button", name="Close", exact=True).click()
-                    frame.get_by_role("button", name="Replay lab", exact=True).click()
-                    frame.get_by_role("button", name="Run demo replay").click()
-                    expect(frame.get_by_role("heading", name="Proposed · 2/2 passed")).to_be_visible()
-                    frame.get_by_role("button", name="Draft improvement plan").click()
-                    expect(frame.get_by_role("heading", name="Preserve the verified improvement", level=1)).to_be_visible()
-                    frame.get_by_role("button", name="Health", exact=True).click()
-                    expect(frame.get_by_role("heading", name="Worker", exact=True)).to_be_visible()
-                    agents = context.request.get("/v1/agents")
-                    assert agents.ok and agents.json()["data"], "No registered Omnigent agents"
-                    source = context.request.post("/v1/sessions", headers={"Origin": base}, data={
-                        "agent_id": agents.json()["data"][0]["id"], "title": "Factory smoke planning session",
-                    })
-                    assert source.ok, f"Native planning session create returned {source.status}"
-                    session_id = source.json()["id"]
-                    with httpx.Client(trust_env=False) as local:
-                        staged = local.post(factory_url + "/api/stage", headers={
-                            "Authorization": f"Bearer {stage_token}",
-                        }, json={
-                            "mode": "plan", "title": "Native planning handoff",
-                            "goal": "Verify the board deep link and return to the source chat",
-                            "source_session": session_id,
-                        })
-                        staged.raise_for_status()
-                    page.goto(f"/extensions/jomak.factory-board/home?project={staged.json()['id']}")
-                    expect(frame.get_by_role("heading", name="Native planning handoff", level=1)).to_be_visible()
-                    frame.get_by_role("button", name="Approve revision", exact=True).click()
-                    frame.locator("#dialog").get_by_role("button", name="Approve revision", exact=True).click()
-                    expect(frame.locator("#dialog")).not_to_be_visible()
-                    headers = {"Origin": base, "X-Omnigent-Factory-Board": "1"}
-                    state = context.request.post("/v1/extensions/factory-board", headers=headers, data={
-                        "operation": "state",
-                    })
-                    plan = next(item for item in state.json()["projects"] if item["id"] == staged.json()["id"])
-                    assert plan["approved_revision"] == 1 and all(task["run"] is None for task in plan["tasks"])
-                    frame.get_by_role("button", name="Open source session").click()
-                    expect(page).to_have_url(re.compile(rf"/c/{re.escape(session_id)}(?:\?|$)"))
+                    expect(page.get_by_test_id("factory-board-surface")).to_be_visible()
+                    page.get_by_role("link", name="Policies", exact=True).click()
+                    expect(page).to_have_url(base + "/extensions/jomak.factory-board/policies")
+                    policies = page.get_by_test_id("factory-native-policies")
+                    expect(policies.get_by_role("heading", name="Send off policies")).to_be_visible()
+                    expect(page.locator('iframe[title="Policies"]')).to_have_count(0)
 
-                    nav.click()
-                    frame.get_by_role("button", name="New project", exact=True).first.click()
-                    form = frame.locator("#dialog")
-                    form.get_by_label("Mode", exact=True).select_option("pr")
-                    form.get_by_label("Allow stacked draft PRs", exact=False).check()
-                    form.get_by_label("Project name", exact=True).fill("Native stacked PR run")
-                    form.get_by_label("Goal", exact=True).fill("Verify independent evidence across stacked draft PRs.")
-                    form.get_by_label("Project name", exact=True).press("Enter")
-                    expect(frame.get_by_role("heading", name="Native stacked PR run", level=1)).to_be_visible()
-                    frame.get_by_role("button", name="Review and approve").click()
-                    frame.get_by_role("button", name="Approve and start").click()
-                    frame.get_by_role("button", name="Ignore case in order tags").click(timeout=20_000)
-                    expect(drawer.get_by_role("heading", name="Simulated draft PR", exact=False)).to_be_visible(timeout=30_000)
-                    state = context.request.post("/v1/extensions/factory-board", headers=headers, data={
-                        "operation": "state",
+                    expect(policies.get_by_text("Factory checks UI changes with Unslop", exact=False)).to_be_visible()
+                    expect(policies.get_by_role("heading", name=re.compile("change rules|by change type", re.I))).to_have_count(0)
+                    def select(label, option):
+                        policies.get_by_role("combobox", name=label, exact=True).click()
+                        page.get_by_role("option", name=option, exact=True).click()
+
+                    policies.get_by_role("checkbox", name="Dependency planning", exact=True).check()
+                    evidence = policies.get_by_role("checkbox", name="Evidence first", exact=True)
+                    evidence.check()
+                    expect(policies.get_by_text("put prerequisites first", exact=False)).to_be_visible()
+                    policies.get_by_role("button", name="Add skill", exact=True).click()
+                    skill = page.get_by_role("dialog", name="Add skill")
+                    skill.locator('input[type="file"]').set_input_files({
+                        "name": "SKILL.md", "mimeType": "text/markdown",
+                        "buffer": (b"---\nname: ui-review\ndescription: Review layout and interaction changes.\n---\n\n"
+                                   b"Review layout, labels, and keyboard focus in the changed view.\n"),
                     })
-                    project = next(item for item in state.json()["projects"] if item["title"] == "Native stacked PR run")
-                    parent, child = (task["run"] for task in project["tasks"])
-                    assert child["pr"]["base"] == parent["pr"]["head"]
-                    assert child["base_sha"] == parent["candidate_sha"]
-                    print("Actual Omnigent native board passed Plan-only, stacked PR and Auto workflows, plus review, replay, Health and source chat.")
+                    expect(skill.get_by_label("Skill name")).to_have_value("UI review")
+                    expect(skill.get_by_label("What it does")).to_have_value("Review layout and interaction changes.")
+                    skill.get_by_role("checkbox", name="Review", exact=False).check()
+                    skill.get_by_role("button", name="Add skill", exact=True).click()
+                    expect(skill).not_to_be_visible()
+                    added_skill = policies.get_by_role("checkbox", name="UI review", exact=True)
+                    expect(added_skill).to_be_checked()
+                    added_skill.uncheck()
+                    select("Time limit", "Set a limit")
+                    policies.get_by_label("Time limit (minutes)").fill("45")
+                    select("Task limit", "Unlimited")
+                    policies.get_by_role("button", name="Save policy").click()
+                    expect(policies.get_by_text("Policy saved", exact=True)).to_be_visible()
+
+                    select("Apply to", "Orders")
+                    expect(policies.get_by_role("combobox", name="Task limit")).to_contain_text("Inherit · Unlimited")
+                    expect(policies.get_by_role("combobox", name="Time limit")).to_contain_text("Inherit · 45 minutes")
+                    evidence.uncheck()
+                    expect(policies.get_by_text("Custom selection for this project", exact=True)).to_be_visible()
+                    policies.get_by_role("button", name="Use global selection").click()
+                    expect(evidence).to_be_checked()
+                    policies.get_by_role("button", name="Edit Evidence first").click()
+                    editor = page.get_by_role("dialog", name="Edit Evidence first")
+                    instructions = editor.get_by_label("Instructions")
+                    expect(instructions).to_have_value(re.compile(r"Tie each claim to the approved task"))
+                    editor.get_by_label("What it does").fill("Show the failing test and report how it passed after the fix.")
+                    instructions.fill("Record one failing check and its passing result after the fix.")
+                    page.screenshot(path=output / "omnigent-edit-skill.png", animations="disabled")
+                    editor.get_by_role("button", name="Save version").click()
+                    expect(editor).not_to_be_visible()
+                    expect(evidence).to_be_checked()
+                    expect(policies.get_by_text("Show the failing test", exact=False)).to_be_visible()
+                    select("Open draft PR", "Ask me first")
+                    select("Merge PR", "Ask me in Factory")
+                    policies.get_by_role("button", name="Save policy").click()
+                    expect(policies.get_by_text("Policy saved", exact=True)).to_be_visible()
+                    page.reload()
+                    select("Apply to", "Orders")
+                    expect(policies.get_by_role("combobox", name="Open draft PR")).to_contain_text("Ask me first")
+                    expect(policies.get_by_role("combobox", name="Merge PR")).to_contain_text("Ask me in Factory")
+                    expect(policies.get_by_role("checkbox", name="Evidence first", exact=False)).to_be_checked()
+                    expect(policies.get_by_text("Show the failing test", exact=False)).to_be_visible()
+                    policies.get_by_role("button", name="Edit Evidence first").click()
+                    editor.get_by_role("combobox", name="Skill version").click()
+                    page.get_by_role("option", name="Original", exact=True).click()
+                    expect(instructions).to_have_value(re.compile(r"Tie each claim to the approved task"))
+                    editor.get_by_role("button", name="Use this version").click()
+                    expect(policies.get_by_text("Reproduce the problem", exact=False)).to_be_visible()
+                    expect(policies.get_by_role("button", name="Save policy")).to_be_enabled()
+                    page.reload()
+                    select("Apply to", "Orders")
+
+                    agents = context.request.get("/v1/agents")
+                    source = context.request.post("/v1/sessions", headers={"Origin": base}, data={
+                        "agent_id": agents.json()["data"][0]["id"], "title": "Policy smoke", "project_id": project_id,
+                        "labels": {"factory_chat_mode": "orbit"},
+                    })
+                    assert source.ok, source.status
+                    session = source.json()["id"]
+                    chat_url = f"/v1/extensions/factory-chat/{session}"
+                    chat_headers = {"Origin": base, "X-Omnigent-Factory-Chat": "1"}
+                    staged = context.request.post(f"/v1/extensions/factory-orbit/{session}/draft",
+                        headers={"Origin": base, "X-Omnigent-Factory-Orbit": "1"}, data={
+                            "plan": {"title": "Order totals", "goal": "Preserve valid totals", "tasks": [
+                                {"key": "totals", "title": "Handle empty order totals",
+                                 "description": "Return a valid total when an order has no items."},
+                            ]},
+                        })
+                    assert staged.ok, staged.text()
+                    state = context.request.post(chat_url, headers=chat_headers, data={"action": "state"})
+                    assert state.ok, state.text()
+                    plan = state.json()["projects"][0]
+                    assert plan["id"] == staged.json()["id"]
+                    snapshot = plan["policy_snapshot"]
+                    assert snapshot["max_tasks"] is None and snapshot["max_minutes"] == 45
+                    assert len(snapshot["skills"]) == 2 and snapshot["publish"] == snapshot["merge"] == "ask"
+
+                    policies.get_by_role("heading", name="Send off policies").click()
+                    page.set_viewport_size({"width": 1540, "height": 1180})
+                    page.screenshot(path=output / "omnigent-factory-policies.png", animations="disabled")
+                    for width in (390, 320):
+                        page.set_viewport_size({"width": width, "height": 850})
+                        assert policies.evaluate("(main) => main.scrollWidth <= main.clientWidth")
+
+                    sent = context.request.post(chat_url, headers=chat_headers, data={
+                        "action": "send", "project_id": plan["id"], "revision": plan["revision"],
+                    })
+                    assert sent.ok, sent.text()
+                    original = sent.json()["projects"][0]["tasks"][0]["run"]
+                    with contextlib.closing(sqlite3.connect(root / "factory/factory.sqlite3")) as database, database:
+                        database.execute("UPDATE projects SET approved_at=0 WHERE id=?", (plan["id"],))
+                    page.set_viewport_size({"width": 1540, "height": 1050})
+                    page.goto(f"/c/{session}?project={plan['id']}")
+                    timeout = page.get_by_role("region", name="Project time window")
+                    expect(timeout.get_by_text("Time limit reached", exact=True)).to_be_visible()
+                    expect(page.get_by_test_id("factory-orbit-cockpit").get_by_text("Waiting for more time", exact=False)).to_be_visible()
+                    page.screenshot(path=output / "omnigent-factory-time-limit.png")
+                    timeout.get_by_label("Extra minutes").fill("60")
+                    timeout.get_by_role("button", name="Approve more time").click()
+                    expect(timeout).not_to_be_visible()
+                    current = context.request.post(chat_url, headers=chat_headers, data={"action": "state"}).json()["projects"][0]
+                    assert current["max_minutes"] == 60 and current["policy_snapshot"]["max_minutes"] == 45
+                    assert current["tasks"][0]["run"]["id"] == original["id"]
+                    with httpx.Client(trust_env=False) as local:
+                        assert local.get(factory_url + "/").status_code == 404
+                        assert local.get(factory_url + "/assets/app.css").status_code == 404
+                    print("Native Omnigent passed skill imports, version edits, direct selection, policy inheritance, Orbit renewal, and mobile checks.")
                 finally:
                     browser.close()
 

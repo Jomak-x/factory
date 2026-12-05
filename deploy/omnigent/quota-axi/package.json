@@ -1,0 +1,7 @@
+{
+  "name": "factory-harness-quota",
+  "private": true,
+  "dependencies": {
+    "quota-axi": "0.1.70"
+  }
+}

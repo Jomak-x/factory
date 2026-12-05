@@ -2,12 +2,26 @@
 import hashlib
 import json
 import re
+from fnmatch import fnmatchcase
 from pathlib import Path
+from typing import Literal
 
-ROLES = {"planner", "builder", "reviewer"}
+SkillRole = Literal["planner", "builder", "reviewer"]
+ROLES = {"planner", "researcher", "builder", "reviewer"}
 PROFILE_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 MAX_SKILL_BYTES = 24_000
+BUNDLED_SKILLS = Path(__file__).resolve().parent.parent / "skills"
+FRONT_MATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*\r?\n", re.S)
+
+
+def skill_identity(skill):
+    identity = json.dumps([skill["name"], skill["digest"], skill["roles"]], separators=(",", ":"))
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def skill_instructions(document):
+    return FRONT_MATTER.sub("", document, count=1).strip()
 
 
 def select_checks(definitions, names):
@@ -35,7 +49,11 @@ class Profiles:
         if not isinstance(custom, dict) or len(custom) > 20:
             raise ValueError("Configure no more than 20 Factory profiles")
         root = Path(config["skills_dir"]).resolve() if config.get("skills_dir") else None
-        for name, profile in custom.items():
+        manifest = json.loads((BUNDLED_SKILLS / "ponytail-pstack" / "profiles.json").read_text())
+        bundled = manifest["profiles"]["ponytail-pstack"]
+        definitions = [("ponytail-pstack", bundled, BUNDLED_SKILLS)]
+        definitions.extend((name, profile, root) for name, profile in custom.items())
+        for name, profile, skills_root in definitions:
             if not PROFILE_ID.fullmatch(name) or not isinstance(profile, dict):
                 raise ValueError("Invalid Factory profile")
             title = profile.get("title", name)
@@ -44,9 +62,11 @@ class Profiles:
             entries = profile.get("skills", [])
             if not isinstance(entries, list) or len(entries) > 6:
                 raise ValueError("Configure no more than six skills per profile")
-            if entries and root is None:
+            if entries and skills_root is None:
                 raise ValueError("Configure skills_dir to load profile skills")
-            skills = [self.load_skill(root, entry) for entry in entries]
+            skills = [self.load_skill(skills_root, entry) for entry in entries]
+            if name == "ponytail-pstack" and skills_root == BUNDLED_SKILLS:
+                self.ui_review_skill = next(skill for skill in skills if skill["name"] == "unslop-ui-review")
             if len({skill["name"] for skill in skills}) != len(skills):
                 raise ValueError("Profile skill names must be unique")
             checks = profile.get("checks")
@@ -74,7 +94,15 @@ class Profiles:
         if not isinstance(roles, list) or not roles or any(
             not isinstance(role, str) or role not in ROLES for role in roles
         ):
-            raise ValueError("Choose planner, builder or reviewer for each skill")
+            raise ValueError("Choose planner, researcher, builder or reviewer for each skill")
+        paths = entry.get("paths", [])
+        if "paths" in entry and (
+            set(roles) != {"reviewer"} or not isinstance(paths, list) or not 1 <= len(paths) <= 32
+            or any(not isinstance(pattern, str) or not 1 <= len(pattern) <= 200
+                   or pattern.startswith("/") or ".." in pattern.split("/")
+                   or any(char in pattern for char in "\0\r\n\\") for pattern in paths)
+        ):
+            raise ValueError("Use repository-relative path patterns for reviewer skills")
         relative = Path(entry.get("file", ""))
         if relative.is_absolute() or ".." in relative.parts or relative.name != "SKILL.md":
             raise ValueError("Use a relative path to a SKILL.md inside skills_dir")
@@ -89,11 +117,16 @@ class Profiles:
         if digest != entry["sha256"]:
             raise ValueError(f"Skill changed after approval: {relative}")
         document = content.decode("utf-8")
-        meta = re.match(r"\A---\s*\n(.*?)\n---\s*\n", document, re.S)
+        meta = FRONT_MATTER.match(document)
         name = re.search(r"^name:\s*([a-z][a-z0-9-]{0,63})\s*$", meta[1], re.M) if meta else None
         if not name:
             raise ValueError("Skill must declare a valid name in its front matter")
-        return {"name": name[1], "digest": digest, "roles": sorted(set(roles)), "content": document}
+        description = re.search(r"^description:[ \t]*(.+)$", meta[1], re.M)
+        summary = entry.get("summary", description[1].strip().strip("\"'")[:240] if description else "")
+        if not isinstance(summary, str) or len(summary) > 240:
+            raise ValueError("Use up to 240 characters for a skill summary")
+        return {"name": name[1], "digest": digest, "roles": sorted(set(roles)), "content": document,
+                "description": summary, **({"paths": paths} if paths else {})}
 
     def public(self):
         return [
@@ -118,11 +151,42 @@ class Profiles:
 
     def signature(self, profile):
         record = self.require(profile)
-        payload = json.dumps([[skill["name"], skill["digest"], skill["roles"]]
-                              for skill in record["skills"]], separators=(",", ":"))
+        identity = [[skill["name"], skill["digest"], skill["roles"],
+                     *([skill["paths"]] if "paths" in skill else [])] for skill in record["skills"]]
+        payload = json.dumps(identity, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()
 
-    def instructions(self, profile, role):
-        return "\n\n".join(
-            skill["content"] for skill in self.require(profile)["skills"] if role in skill["roles"]
-        )
+    def skill_catalog(self, registered=()):
+        catalog = {skill_identity(skill): skill for skill in registered}
+        for profile in self.items.values():
+            for skill in profile["skills"]:
+                if "paths" not in skill and "researcher" not in skill["roles"]:
+                    catalog[skill_identity(skill)] = skill
+        return catalog
+
+    def policy_catalog(self, registered=()):
+        return {key: {field: value for field, value in skill.items() if field != "content"}
+                for key, skill in self.skill_catalog(registered).items()}
+
+    def policy_skills(self, ids, registered=()):
+        if not ids:
+            return []
+        catalog = self.skill_catalog(registered)
+        if any(key not in catalog for key in ids):
+            raise ValueError("A selected skill is unavailable. Update the Send off policy.")
+        return [catalog[key] for key in ids]
+
+    def instructions(self, profile, role, skills=(), *, registered=(), changed_paths=(),
+                     paths_incomplete=False, ui_changed=None):
+        selected = {skill_identity(skill): skill for skill in self.require(profile)["skills"]}
+        for skill in self.policy_skills(skills, registered):
+            selected[skill.get("original_id") or skill_identity(skill)] = skill
+        documents = [skill["content"] for skill in selected.values() if role in skill["roles"]
+                     and not (skill["name"] == "unslop-ui-review" and ui_changed is not None) and (
+            "paths" not in skill or paths_incomplete or any(
+                fnmatchcase(path, pattern) for path in changed_paths for pattern in skill["paths"]
+            )
+        )]
+        if role == "reviewer" and ui_changed:
+            documents.append(self.ui_review_skill["content"])
+        return "\n\n".join(dict.fromkeys(documents))

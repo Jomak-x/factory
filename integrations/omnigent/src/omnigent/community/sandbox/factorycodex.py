@@ -167,7 +167,7 @@ stream_max_retries = 0
 """.encode()
 
 
-def _codex_subscription_config(account, model=None):
+def _codex_subscription_config(account, model=None, *, public_research=False):
     return f"""model = {json.dumps(model or account.model)}
 model_provider = "openai"
 chatgpt_base_url = "https://chatgpt.com/backend-api/"
@@ -177,6 +177,7 @@ forced_chatgpt_workspace_id = {json.dumps(account.workspace_id)}
 approval_policy = "never"
 allow_login_shell = false
 project_doc_max_bytes = 0
+web_search = {json.dumps("live" if public_research else "disabled")}
 [features]
 respect_system_proxy = true
 system_proxy_fallback = false
@@ -221,6 +222,11 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
             raise ValueError("The Factory Codex job is missing its pinned prompt digest")
         route = state.get("route_id")
         credentials = models = None
+        public_research = state.get("public_research", False)
+        if type(public_research) is not bool or (
+            public_research and (state.get("read_only") is not True or "subscription" not in state)
+        ):
+            raise PermissionError("Public search requires a read-only subscription job")
         if "subscription" in state:
             account = self.config.subscriptions.get(route)
             expected = state["subscription"]
@@ -229,7 +235,7 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
                 raise PermissionError("No approved Codex subscription matches this Factory job")
             credentials = self.control.check_credential_directory(account.credential_directory)
             self.control.check_account_network(self.config.account_network, account.egress_proxy)
-            codex_config = _codex_subscription_config(account, selected_model)
+            codex_config = _codex_subscription_config(account, selected_model, public_research=public_research)
         else:
             account = self.config.accounts.get(route)
             if account is None:

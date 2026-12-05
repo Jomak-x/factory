@@ -702,31 +702,101 @@ def check_owner_publish(context, origin, output):
         page.close()
 
 
-def check_orbit(browser, context, origin, checkout, output):
+def check_quiet_orbit_handback(context, origin, output):
+    source = chat(context.request, origin, "Quiet Orbit handback", labels={"factory_chat_mode": "orbit"})
+    path = f"/v1/extensions/factory-chat/{source}"
+    base_sha, head_sha = "a" * 40, "b" * 40
+    project_id, run_id = "7" * 12, "8" * 12
+    pr_url = "https://github.com/example/repo/pull/42"
+    question = "Which rule should apply to a missing order?"
+    run = {"id": run_id, "title": "Check example output", "round": 1, "state": "build",
+           "base_sha": base_sha, "candidate_sha": head_sha, "events": []}
+    project = {"id": project_id, "title": "Review example output", "goal": "Check output",
+               "revision": 1, "approved_revision": 1, "status": "active", "mode": "pr",
+               "profile": "default", "stack": False, "max_tasks": 1, "max_rounds": 2, "max_minutes": 15,
+               "tasks": [{"key": "example", "title": run["title"], "depends": [], "run": run}]}
+    writes = []
+
+    def factory_state(route):
+        action = route.request.post_data_json
+        if action.get("action") != "state":
+            writes.append(action)
+            assert action == {"action": "publish_as_user", "project_id": project_id,
+                              "run_id": run_id, "candidate_sha": head_sha}, action
+            del run["publish_review"]
+            run.update(state="awaiting_ci", pr={"number": 42, "url": pr_url, "state": "open",
+                       "is_draft": True, "base_sha": base_sha, "commit": head_sha,
+                       "author_login": "Jomak-x", "ci_required": True, "ci": "pending"})
+        route.fulfill(json={"backend": "live", "projects": [project]})
+
     page = context.new_page()
-    page.goto("/")
-    picker = page.get_by_role("button", name="Chat mode: Chat")
-    try:
-        picker.click(timeout=10_000)
-    except Exception:
-        screenshot(page, output / "orbit-selector-unavailable.png")
-        raise
-    page.get_by_role("menuitemradio", name="Orbit", exact=True).click()
-    expect(page.get_by_role("button", name="Chat mode: Orbit")).to_be_visible()
-    screenshot(page, output / "orbit-new-chat.png")
-
-    normal = chat(context.request, origin, "Regular chat")
-    source = chat(context.request, origin, "Orbit totals", labels={
-        "factory_chat_mode": "orbit", "omni_project": "Orbit sample",
-    })
-    page.goto(f"/c/{source}")
-    page.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
+    page.route("**" + path, factory_state)
+    cockpit = page.get_by_test_id("factory-chat-cockpit")
+    handback = cockpit.get_by_test_id("factory-orbit-handback")
     panel = page.get_by_test_id("factory-orbit-cockpit")
-    expect(panel.get_by_role("heading", name="No drafts yet")).to_be_visible()
-    expect(panel.get_by_role("button", name="Send off")).to_have_count(0)
+    chat_url = f"/c/{source}"
+    run_url = f"{chat_url}?project={project_id}&run={run_id}"
 
-    def tool(session, payload):
-        script = """
+    def expect_quiet():
+        expect(cockpit.get_by_role("button", name="Send offs", exact=True)).to_be_visible()
+        expect(handback).to_have_count(0)
+        expect(cockpit.get_by_role("button", name=re.compile(r"Check status|Discuss run"))).to_have_count(0)
+
+    try:
+        page.goto(chat_url)
+        expect_quiet()
+        run.update(state="needs_you", events=[{"kind": "question", "message": question,
+                   "data": {"question_id": "9" * 12, "question": question}}])
+        page.goto(run_url)
+        expect_quiet()
+        expect(panel.get_by_text(question, exact=True)).to_be_visible()
+        expect(cockpit.get_by_text(question, exact=True)).to_have_count(0)
+
+        run.update(state="ready_to_publish", publish_review={"login": "Jomak-x", "base_sha": base_sha,
+                   "candidate_sha": head_sha, "changed_files": ["example.py"], "truncated": False,
+                   "diff": "diff --git a/example.py b/example.py\n@@ -1 +1 @@\n-old_value\n+new_value\n"},
+                   events=[{"kind": "verification", "message": "Independent checks passed",
+                            "data": {"base_sha": base_sha, "candidate_sha": head_sha, "passed": True,
+                                     "candidate": [{"name": "Test application", "code": 0}]}}])
+        page.reload()
+        expect_quiet()
+        publish = panel.get_by_role("button", name="Publish as Jomak-x", exact=True)
+        expect(publish).to_be_enabled()
+        publish.click()
+        expect(panel.get_by_text("Awaiting required CI", exact=True)).to_be_visible()
+        expect_quiet()
+        assert len(writes) == 1
+
+        run.update(state="draft")
+        page.goto(chat_url)
+        expect_quiet()  # A draft URL with pending CI still cannot return.
+        run["pr"].update(ci="passed", ci_checks=[{"name": "Application", "app_id": 15368,
+                                                "run_id": 17, "state": "passed"}], commit="c" * 40)
+        page.reload()
+        expect_quiet()  # CI must be attached to the candidate that was reviewed.
+
+        run["pr"]["commit"] = head_sha
+        expect(handback.get_by_text("Ready to review", exact=True)).to_be_visible(timeout=15_000)
+        expect(handback.get_by_role("link", name="GitHub")).to_have_attribute("href", pr_url)
+        expect(handback).to_have_count(1)
+        expect(page.get_by_text("Send off ready for review", exact=True)).to_have_count(0)
+        page.reload()
+        expect(handback).to_have_count(1)
+        screenshot(page, output / "orbit-verified-handback.png")
+        page.set_viewport_size({"width": 390, "height": 844})
+        expect(handback.get_by_role("link", name="GitHub")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+        screenshot(page, output / "orbit-verified-handback-mobile.png")
+
+        run.update(state="stale")
+        page.reload()
+        expect_quiet()
+    finally:
+        page.close()
+
+
+def call_orbit_tool(context, origin, checkout, session, payload):
+    script = """
 import asyncio
 import json
 import sys
@@ -750,13 +820,40 @@ async def main():
 
 asyncio.run(main())
 """
-        token = next(cookie["value"] for cookie in context.cookies(origin)
-                     if cookie["name"] in {"ap_session", "__Host-ap_session"})
-        data = {"origin": origin, "session": session, "payload": payload,
-                "token": token}
-        result = subprocess.run([str(checkout / ".venv/bin/python"), "-c", script], cwd=checkout,
-                                input=json.dumps(data), capture_output=True, text=True, check=True, timeout=25)
-        return json.loads(result.stdout)
+    token = next(cookie["value"] for cookie in context.cookies(origin)
+                 if cookie["name"] in {"ap_session", "__Host-ap_session"})
+    data = {"origin": origin, "session": session, "payload": payload, "token": token}
+    result = subprocess.run([str(checkout / ".venv/bin/python"), "-c", script], cwd=checkout,
+                            input=json.dumps(data), capture_output=True, text=True, check=True, timeout=25)
+    return json.loads(result.stdout)
+
+
+def check_orbit(browser, context, origin, checkout, output):
+    page = context.new_page()
+    page.goto("/")
+    picker = page.get_by_role("button", name="Chat mode: Chat")
+    try:
+        picker.click(timeout=10_000)
+    except Exception:
+        screenshot(page, output / "orbit-selector-unavailable.png")
+        raise
+    page.get_by_role("menuitemradio", name="Orbit", exact=True).click()
+    expect(page.get_by_role("button", name="Chat mode: Orbit")).to_be_visible()
+    screenshot(page, output / "orbit-new-chat.png")
+
+    normal = chat(context.request, origin, "Regular chat")
+    project = context.request.post("/v1/projects", headers={"Origin": origin}, data={"name": "Orbit sample"})
+    assert project.ok, (project.status, project.text())
+    source = chat(context.request, origin, "Orbit totals", project_id=project.json()["id"],
+                  labels={"factory_chat_mode": "orbit"})
+    page.goto(f"/c/{source}")
+    page.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
+    panel = page.get_by_test_id("factory-orbit-cockpit")
+    expect(panel.get_by_role("heading", name="No drafts yet")).to_be_visible()
+    expect(panel.get_by_role("button", name="Send off")).to_have_count(0)
+
+    def tool(session, payload):
+        return call_orbit_tool(context, origin, checkout, session, payload)
 
     regular = tool(normal, {})
     assert regular["schemas"] == [] and "error" in regular["result"]
@@ -807,14 +904,21 @@ asyncio.run(main())
     drawer = phone.get_by_test_id("factory-orbit-cockpit")
     drawer.get_by_role("button", name="Fix order totals", exact=True).click()
     expect(drawer.get_by_role("button", name="Send off", exact=True)).to_be_visible()
+    delete_button = drawer.get_by_role("button", name="Delete draft", exact=True)
+    delete_button.click()
+    confirmation = phone.get_by_role("dialog", name="Delete draft?")
+    expect(confirmation).to_contain_text(plan["title"])
+    confirmation.get_by_role("button", name="Cancel", exact=True).click()
+    expect(confirmation).to_be_hidden()
+    expect(delete_button).to_be_focused()
     screenshot(phone, output / "orbit-mobile-plan.png")
     phone_context.close()
 
     panel.get_by_role("button", name="Send off").click()
-    expect(page.get_by_test_id("factory-chat-phase")).to_have_text("Draft ready", timeout=45_000)
+    expect(page.get_by_test_id("factory-chat-phase")).to_have_text("Ready to review", timeout=45_000)
     composer = page.get_by_test_id("factory-chat-cockpit")
     composer.get_by_role("button", name="Control", exact=True).click()
-    expect(composer.get_by_role("button", name=re.compile(r"Check status|Discuss run"))).to_be_visible()
+    expect(composer.get_by_role("button", name=re.compile(r"Check status|Discuss run"))).to_have_count(0)
     panel.get_by_role("button", name=re.compile(r"^Review")).click()
     panel.get_by_role("button", name=re.compile(r"^Fix order totals")).click()
     expect(panel.get_by_role("heading", name="Fix order totals")).to_be_visible()
@@ -845,8 +949,25 @@ asyncio.run(main())
     expect(panel.get_by_text("Output", exact=True)).to_be_hidden()
     panel.get_by_role("button", name="Save draft", exact=True).click()
     expect(panel.get_by_role("heading", name="Manual shipping draft")).to_be_visible()
-    panel.get_by_role("button", name="All drafts", exact=True).click()
-    expect(panel.get_by_role("button", name="Manual shipping draft", exact=True)).to_be_visible()
+    manual = next(item for item in tool(source, {})["result"]["drafts"]
+                  if item["title"] == "Manual shipping draft")
+    delete_button = panel.get_by_role("button", name="Delete draft", exact=True)
+    delete_button.click()
+    confirmation = page.get_by_role("dialog", name="Delete draft?")
+    expect(confirmation).to_contain_text("Manual shipping draft")
+    edited = tool(source, {"project_id": manual["id"], "revision": manual["revision"], "plan": {
+        **plan, "title": manual["title"], "goal": "Cover longer shipping labels."
+    }})["result"]
+    assert edited["revision"] == manual["revision"] + 1, edited
+    confirmation.get_by_role("button", name="Delete draft", exact=True).click()
+    expect(confirmation.get_by_role("alert")).to_be_visible()
+    confirmation.get_by_role("button", name="Cancel", exact=True).click()
+    expect(panel.get_by_text("Cover longer shipping labels.", exact=True)).to_be_visible()
+    delete_button.click()
+    confirmation.get_by_role("button", name="Delete draft", exact=True).click()
+    expect(confirmation).to_be_hidden()
+    expect(panel.get_by_role("button", name="Manual shipping draft", exact=True)).to_have_count(0)
+    assert {item["id"] for item in tool(source, {})["result"]["drafts"]} == {follow_up["id"]}
     panel.get_by_role("button", name="Check order formatting", exact=True).click()
     expect(panel.get_by_role("heading", name="Check order formatting")).to_be_visible()
     panel.get_by_role("button", name="Queue", exact=True).click()
@@ -867,11 +988,11 @@ asyncio.run(main())
     expect(board.get_by_role("heading", name="Orbit sample", exact=True)).to_be_visible()
     expect(board.get_by_role("link", name=plan["title"], exact=True)).to_be_visible()
     screenshot(page, output / "orbit-factory-board.png")
-    print("Orbit selector, two isolated drafts, manual draft creation, mobile draft selection, Control, and automatic queue passed.")
+    print("Orbit selector, isolated drafts, draft deletion, mobile cancel, Control, and automatic queue passed.")
 
 
 def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profile_routing_only=False,
-          owner_publish_only=False, orbit_only=False):
+          owner_publish_only=False, orbit_only=False, orbit_routing_only=False):
     output.mkdir(parents=True, exist_ok=True)
     demo_port, omni_port = free_port(), free_port()
     base = f"http://127.0.0.1:{omni_port}"
@@ -904,8 +1025,9 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
         }
         omni_env.pop("OMNIGENT_OIDC_ISSUER", None)
         fixture_app = ["factory.app:app"]
-        if profile_routing_only:
-            fixture_app = ["--app-dir", str(Path(__file__).parent), "--factory", "smoke_profile_builder:fixture_app"]
+        if profile_routing_only or orbit_routing_only:
+            factory_fixture = "orbit_quota_fixture_app" if orbit_routing_only else "fixture_app"
+            fixture_app = ["--app-dir", str(Path(__file__).parent), "--factory", f"smoke_profile_builder:{factory_fixture}"]
         factory = stack.enter_context(service(
             [sys.executable, "-m", "uvicorn", *fixture_app, "--host", "127.0.0.1", "--port", str(demo_port)],
             cwd=FACTORY_ROOT, env=factory_env, log=output / "factory-chat.log",
@@ -928,7 +1050,13 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
             auth = request.post("/auth/login", data={"username": owner, "password": login_password})
             assert auth.ok, auth.status
             if orbit_only:
+                check_quiet_orbit_handback(context, base, output)
                 check_orbit(browser, context, base, checkout, output)
+                browser.close()
+                return
+            if orbit_routing_only:
+                from smoke_profile_builder import check_orbit_routing
+                check_orbit_routing(browser, context, base, checkout, output)
                 browser.close()
                 return
             if profile_routing_only:
@@ -1099,7 +1227,8 @@ if __name__ == "__main__":
     filters.add_argument("--profile-routing-only", action="store_true")
     filters.add_argument("--owner-publish-only", action="store_true")
     filters.add_argument("--orbit-only", action="store_true")
+    filters.add_argument("--orbit-routing-only", action="store_true")
     args = parser.parse_args()
     smoke(args.checkout.resolve(), args.output.resolve(), mutations_only=args.mutations_only,
           work_list_only=args.work_list_only, profile_routing_only=args.profile_routing_only,
-          owner_publish_only=args.owner_publish_only, orbit_only=args.orbit_only)
+          owner_publish_only=args.owner_publish_only, orbit_only=args.orbit_only, orbit_routing_only=args.orbit_routing_only)

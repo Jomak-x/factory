@@ -236,6 +236,7 @@ class FactoryCodexProviderTests(unittest.TestCase):
         self.assertEqual(settings["forced_chatgpt_workspace_id"], SUBSCRIPTION["workspace_id"])
         self.assertEqual(settings["chatgpt_base_url"], "https://chatgpt.com/backend-api/")
         self.assertEqual(settings["cli_auth_credentials_store"], "file")
+        self.assertEqual(settings["web_search"], "disabled")
         self.assertIs(settings["features"]["respect_system_proxy"], True)
         self.assertIs(settings["skills"]["bundled"]["enabled"], False)
         environments = tomllib.loads((job / "account/codex/environments.toml").read_text())
@@ -250,6 +251,23 @@ class FactoryCodexProviderTests(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, "No approved Codex subscription"):
                 self.start()
         docker.assert_not_called()
+
+    def test_public_search_is_bound_to_a_read_only_subscription_job(self):
+        self.configure_live()
+        for options in ({"split_subscription": SUBSCRIPTION}, {"read_only": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "read-only subscription"):
+                self.launcher.control.create(HOST, expires=time.time() + 90, split_route="live-codex",
+                                             prompt_sha256=PROMPT_DIGEST, public_research=True, **options)
+        job = self.launcher.control.create(HOST, expires=time.time() + 90, split_route="live-codex",
+                                           prompt_sha256=PROMPT_DIGEST, read_only=True, public_research=True,
+                                           split_subscription=SUBSCRIPTION)
+        with patch.object(self.launcher.control, "check_account_network"):
+            self.launcher._prepare_job(job, self.launcher.control.state(job))
+        config = tomllib.loads((job / "account/codex/config.toml").read_text())
+        self.assertEqual(config["web_search"], "live")
+        binding = json.loads((job / "account/factory-job.json").read_text())
+        self.assertEqual(binding, {"job_id": HOST, "prompt_sha256": PROMPT_DIGEST, "timeout_seconds": 180,
+                                   "subscription": SUBSCRIPTION, "egress_proxy": "http://10.213.77.2:3128"})
 
     def test_subscription_model_allowlist_reaches_per_job_config_and_account_binding(self):
         self.configure_live(allowed_models=["fixture-repair"])

@@ -12,19 +12,18 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from .accounts import AccountRoutes
 from .board_workflow import BoardWorkflow
 from .chat import ChatFactory
 from .collaboration import Collaboration
-from .engine import Conflict, Controller, plan_tasks
+from .engine import SEND_OFF_OPTIONS, Conflict, Controller, plan_tasks
+from .policies import PolicyEdit, Scope, SkillLookup, SkillRegistration
 from .profiles import Profiles
 
-WEB = Path(__file__).parent / "web"
 MODE = Literal["plan", "pr", "auto"]
 LOGGER = logging.getLogger(__name__)
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
@@ -41,6 +40,7 @@ class Task(BaseModel):
     title: Title
     description: Goal
     depends: list[Key] = Field(default_factory=list, max_length=12)
+    write_paths: list[str] | None = Field(None, max_length=16)
 
 
 class Plan(BaseModel):
@@ -67,6 +67,8 @@ class Project(Plan):
 
 class StagedProject(Project):
     source_session: str | None = Field(None, max_length=200)
+    request_id: RequestId | None = None
+    expected_base: str | None = Field(None, pattern=r"^[0-9a-f]{40}$")
 
 
 class OrbitDraft(BaseModel):
@@ -91,14 +93,37 @@ class OrbitDraft(BaseModel):
         return self
 
 
+class SendOffModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    route: Key
+    model: str = Field(min_length=1, max_length=124)
+
+
+class ChatPlan(Project):
+    send_off_account: Key | None = None
+    send_off_account_pool: list[Key] | None = Field(None, min_length=1, max_length=8)
+    send_off_models: dict[Literal["builder", "reviewer", "repair"], SendOffModel] | None = None
+    neon_cap_cents: int | None = Field(None, ge=1, strict=True)
+
+
 class ProjectAction(BaseModel):
     action: Literal["approve", "pause", "resume", "renew", "stop"]
     revision: int | None = Field(None, ge=1)
     minutes: int | None = Field(None, ge=1, le=1440)
+    only_if_expired: bool = False
 
 
 class RunAction(BaseModel):
-    action: Literal["takeover", "cancel", "retry", "merge", "sync", "reverify"]
+    action: Literal["takeover", "cancel", "retry", "merge", "sync", "reverify", "release", "publish", "approve_merge"]
+    attempt: int | None = Field(None, ge=0, strict=True)
+
+    candidate_sha: str | None = Field(None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+
+    @model_validator(mode="after")
+    def release_attempt(self):
+        if (self.action == "release") != (self.attempt is not None):
+            raise ValueError("Provide the current attempt only when releasing the repository")
+        return self
 
 
 class Intake(BaseModel):
@@ -113,18 +138,20 @@ class Replay(BaseModel):
 class ChatAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["state", "stage", "queue", "send", "follow_up", "pause", "resume", "takeover",
-                    "sync", "reverify", "stop", "cancel_queue", "renew", "account_resume", "answer",
-                    "intake", "publish_as_user"]
-    plan: Project | None = None
+    action: Literal["state", "stage", "delete_draft", "queue", "send", "follow_up", "pause", "resume",
+                    "takeover", "sync", "reverify", "release", "stop", "cancel_queue", "renew",
+                    "account_resume", "answer", "intake", "publish_as_user", "approve_merge"]
+    plan: ChatPlan | None = None
     intake: Intake | None = None
     project_id: RecordId | None = None
     run_id: RecordId | None = None
     revision: int | None = Field(None, ge=1)
+    attempt: int | None = Field(None, ge=0, strict=True)
     request_id: RequestId | None = None
     route_id: Key | None = None
     approved_cap_cents: int | None = Field(None, gt=0)
     minutes: int | None = Field(None, ge=1, le=1440)
+    only_if_expired: bool = False
     question_id: RecordId | None = None
     answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2500)] | None = None
     candidate_sha: str | None = Field(None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -134,6 +161,7 @@ class ChatAction(BaseModel):
         required = {
             "state": set(),
             "stage": {"plan", "project_id", "revision"} if self.project_id else {"plan"},
+            "delete_draft": {"project_id", "revision"},
             "follow_up": {"plan", "project_id"},
             "intake": {"project_id", "intake"},
             "queue": {"project_id", "revision"},
@@ -146,14 +174,17 @@ class ChatAction(BaseModel):
             "takeover": {"project_id", "run_id"},
             "sync": {"project_id", "run_id"},
             "reverify": {"project_id", "run_id"},
+            "release": {"project_id", "run_id", "attempt"},
             "account_resume": {"project_id", "run_id"},
             "answer": {"project_id", "run_id", "question_id", "answer"},
             "publish_as_user": {"project_id", "run_id", "candidate_sha"},
+            "approve_merge": {"project_id", "run_id", "candidate_sha"},
         }[self.action]
         optional = {
             "stage": {"request_id"} if not self.project_id else set(),
             "follow_up": {"request_id"},
             "account_resume": {"route_id", "approved_cap_cents"},
+            "renew": {"only_if_expired"},
         }.get(self.action, set())
         supplied = self.model_fields_set - {"action"}
         if not required <= supplied <= required | optional or any(
@@ -175,6 +206,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     profiles = Profiles(config)
     password = os.getenv("FACTORY_PASSWORD", "")
     stage_token = os.getenv("FACTORY_STAGE_TOKEN", "")
+    upstream_token = os.getenv("FACTORY_UPSTREAM_STAGE_TOKEN", "")
+    upstream_chat = os.getenv("FACTORY_UPSTREAM_SOURCE_SESSION", "")
     username = os.getenv("FACTORY_USER", "factory")
     if live_config and len(password) < 20:
         raise RuntimeError("Live mode requires a strong FACTORY_PASSWORD and private HTTPS")
@@ -218,6 +251,13 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 if not live or not live.omnigent:
                     raise ValueError("Named account routes require a managed Omnigent deployment")
                 service.accounts = AccountRoutes(config["accounts"], broker_probe=broker_probe)
+                if "send_off_neon_gateway" in config["accounts"]:
+                    from .neon_budget import NeonBudget
+
+                    budget = NeonBudget(root, config["accounts"]["send_off_neon_gateway"])
+                    if not budget.config.socket_path:
+                        raise ValueError("Configure the private Neon gateway socket path")
+                    service.accounts.neon_budget = budget
                 if getattr(live, "owner_publish_login", None):
                     for route in service.accounts.routes.values():
                         if route.broker:
@@ -228,6 +268,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 service.recover_fences(("docker", "omnigent") if live.omnigent else ("docker",))
                 service.prepare_verification_storage()
                 service.record_worker_runtime(worker_runtime, clean=False)
+            service.recover_repository_writer()
             app.state.service = service
             app.state.collaboration = collaboration = Collaboration(service)
             app.state.board_workflow = board_workflow = BoardWorkflow(collaboration)
@@ -306,10 +347,6 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     Auth = [Depends(authenticated)]
     Service = Depends(service)
 
-    @app.get("/", dependencies=Auth)
-    def index():
-        return FileResponse(WEB / "index.html")
-
     @app.get("/healthz")
     def health():
         return {"ok": True}
@@ -337,6 +374,22 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
             raise HTTPException(422, "The planner returned tasks outside the requested plan shape") from exc
         return {"tasks": validated}
 
+    @app.get("/api/policies", dependencies=Auth)
+    def policy_state(svc: Controller = Service):
+        return svc.policy_state()
+
+    @app.patch("/api/policies", dependencies=Auth)
+    def save_policy(body: PolicyEdit, svc: Controller = Service):
+        return svc.save_policy(body.scope, body.revision, body.settings.model_dump(exclude_unset=True))
+
+    @app.post("/api/policies/skills", status_code=201, dependencies=Auth)
+    def register_policy_skill(body: SkillRegistration, svc: Controller = Service):
+        return svc.register_skill(**body.model_dump())
+
+    @app.post("/api/policies/skill-details", dependencies=Auth)
+    def policy_skill_details(body: SkillLookup, svc: Controller = Service):
+        return svc.policy_skill(body.id)
+
     @app.post("/api/projects", status_code=201, dependencies=Auth)
     def create(body: Project, svc: Controller = Service):
         return svc.create(body.model_dump())
@@ -344,20 +397,36 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     @app.post("/api/stage", status_code=201)
     def stage(body: StagedProject, authorization: Annotated[str | None, Header()] = None,
               svc: Controller = Service):
-        if len(stage_token) < 20 or not match_secret(authorization or "", f"Bearer {stage_token}"):
+        supplied = authorization or ""
+        maintenance = len(upstream_token) >= 20 and match_secret(supplied, f"Bearer {upstream_token}")
+        if maintenance:
+            if (not re.fullmatch(NATIVE_CHAT_PATTERN, upstream_chat) or body.source_session != upstream_chat
+                    or body.mode != "pr" or body.stack or body.issue_intake or not body.expected_base
+                    or not body.request_id or len(body.tasks or []) != 1):
+                raise HTTPException(403, "The maintenance credential can stage one draft in its configured chat")
+        elif len(stage_token) < 20 or not match_secret(supplied, f"Bearer {stage_token}"):
             raise HTTPException(401, "A valid stage token is required")
-        plan = body.model_dump(exclude={"source_session"})
+        plan = body.model_dump(exclude={"source_session", "request_id", "expected_base"})
         snapshot = None
         if body.source_session and re.fullmatch(NATIVE_CHAT_PATTERN, body.source_session):
             plan = svc.prepare_plan(plan)
             snapshot = svc.plan_receipt(plan)
-        return svc.create(plan, body.source_session, snapshot=snapshot)
+        elif body.request_id is not None or body.expected_base is not None:
+            raise HTTPException(422, "Use a native chat for a pinned staging request")
+        if body.expected_base is not None and snapshot["base_sha"] != body.expected_base:
+            raise Conflict("The maintenance scan base changed. Run a fresh scan.")
+        return svc.create(plan, body.source_session, snapshot=snapshot, request_id=body.request_id)
 
     @app.post("/api/factory-chat/{chat_id}", dependencies=Auth)
-    def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service):
-        chat = ChatFactory(svc, chat_id)
+    def factory_chat(chat_id: ChatId, body: ChatAction, svc: Controller = Service,
+                     policy_scope: Annotated[Scope | None, Header(alias="X-Factory-Policy-Scope")] = None):
+        if policy_scope is not None and not policy_scope.startswith("native:"):
+            raise ValueError("Invalid chat project policy scope")
+        chat = ChatFactory(svc, chat_id, policy_scope)
         if body.action in {"stage", "follow_up"}:
-            receipt = chat.stage(body.plan.model_dump(), body.project_id, body.revision, body.request_id,
+            plan = body.plan.model_dump(exclude={key for key in SEND_OFF_OPTIONS
+                                                 if getattr(body.plan, key) is None})
+            receipt = chat.stage(plan, body.project_id, body.revision, body.request_id,
                                  follow_up=body.action == "follow_up")
             return {**chat.state(), "draft_receipt": {"id": receipt["id"], "revision": receipt["revision"]}}
         elif body.action == "intake":
@@ -366,13 +435,16 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         elif body.action != "state":
             chat.action(body.action, body.project_id, body.revision, body.run_id,
                         route_id=body.route_id, approved_cap_cents=body.approved_cap_cents,
-                        minutes=body.minutes, question_id=body.question_id, answer=body.answer,
-                        candidate_sha=body.candidate_sha)
+                        minutes=body.minutes, only_if_expired=body.only_if_expired, question_id=body.question_id, answer=body.answer,
+                        candidate_sha=body.candidate_sha, attempt=body.attempt)
         return chat.state()
 
     @app.post("/api/factory-chat/{chat_id}/orbit-draft", dependencies=Auth)
-    def orbit_draft(chat_id: ChatId, body: OrbitDraft, svc: Controller = Service):
-        chat = ChatFactory(svc, chat_id)
+    def orbit_draft(chat_id: ChatId, body: OrbitDraft, svc: Controller = Service,
+                    policy_scope: Annotated[Scope | None, Header(alias="X-Factory-Policy-Scope")] = None):
+        if policy_scope is not None and not policy_scope.startswith("native:"):
+            raise ValueError("Invalid chat project policy scope")
+        chat = ChatFactory(svc, chat_id, policy_scope)
         if body.view == "control":
             return chat.control_status(body.project_id)
         if body.plan is None:
@@ -384,6 +456,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 "mode", "stack", "issue_intake", "profile", "model_account", "model_accounts",
                 "max_tasks", "max_rounds", "max_minutes",
             )}
+            snapshot = existing["chat_snapshot"] or {}
+            plan.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})
         else:
             plan = Project(**fields, mode="pr", stack=body.stack).model_dump()
         receipt = chat.stage({**plan, **fields}, body.project_id, body.revision, body.request_id)
@@ -392,7 +466,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
 
     @app.post("/api/factory-chat/{chat_id}/board", dependencies=Auth)
     def factory_chat_board(chat_id: ChatId, body: dict, request: Request,
-                           actor: Annotated[str, Header(alias="X-Factory-Actor")]):
+                           actor: Annotated[str, Header(alias="X-Factory-Actor")],
+                           policy_scope: Annotated[Scope | None, Header(alias="X-Factory-Policy-Scope")] = None):
         board = request.app.state.collaboration
         if body.get("action") == "state":
             if not set(body) <= {"action", "task_id"}:
@@ -401,7 +476,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         if body.get("action") == "stage_task":
             if set(body) != {"action", "task_id"}:
                 raise ValueError("Choose one task to plan in this chat")
-            return request.app.state.board_workflow.stage_task(actor, chat_id, actor, body["task_id"])
+            return request.app.state.board_workflow.stage_task(actor, chat_id, actor, body["task_id"],
+                                                               policy_scope=policy_scope)
         return board.act(actor, chat_id, actor, body, operator=True)
 
     @app.patch("/api/projects/{project_id}/plan", dependencies=Auth)
@@ -410,7 +486,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
 
     @app.post("/api/projects/{project_id}/action", dependencies=Auth)
     def project_action(project_id: str, body: ProjectAction, svc: Controller = Service):
-        return svc.project_action(project_id, body.action, body.revision, body.minutes)
+        return svc.project_action(project_id, body.action, body.revision, body.minutes,
+                                  only_if_expired=body.only_if_expired)
 
     @app.post("/api/projects/{project_id}/intake", dependencies=Auth)
     def intake(project_id: str, body: Intake, svc: Controller = Service):
@@ -422,7 +499,14 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
 
     @app.post("/api/runs/{run_id}/action", dependencies=Auth)
     def run_action(run_id: str, body: RunAction, svc: Controller = Service):
-        return svc.run_action(run_id, body.action)
+        if body.action in {"publish", "approve_merge"}:
+            if body.candidate_sha is None:
+                raise ValueError("Review the exact candidate commit before approving")
+            if body.action == "approve_merge":
+                return svc.merge_with_policy(run_id, candidate=body.candidate_sha)
+            return svc.approve_user_publication(None, svc.detail(run_id)["run"]["project_id"], run_id,
+                                                body.candidate_sha)
+        return svc.run_action(run_id, body.action, attempt=body.attempt)
 
     @app.get("/api/drafts/{run_id}", dependencies=Auth)
     def draft(run_id: str, svc: Controller = Service):
@@ -439,7 +523,6 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
     def replay_proposal(replay_id: str, svc: Controller = Service):
         return svc.propose_improvement(replay_id)
 
-    app.mount("/assets", StaticFiles(directory=WEB), name="assets")
     return app
 
 

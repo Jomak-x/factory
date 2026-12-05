@@ -15,6 +15,7 @@ import uuid
 
 from .accounts import AccountPause, CODEX_QUOTA_ERROR, reported_usage
 from .gitops import Interrupted, WorkerFenceError
+from .neon_budget import BudgetDenied
 
 
 class OmnigentFenceError(WorkerFenceError):
@@ -171,6 +172,9 @@ class OmnigentRunner:
         if split is True and not allow_split_fixture:
             raise ValueError("The split Codex provider is available only to the credential-free fixture")
         self.split_codex = self.subscription_split or split is True
+        self.public_research = config.get("public_research", self.subscription_split)
+        if type(self.public_research) is not bool or (self.public_research and not self.subscription_split):
+            raise ValueError("Public research requires the split Codex subscription route")
         self.spool = Path(config["spool"]).expanduser().resolve(strict=True)
         data_root = live.repo_path.parent.resolve()
         if self.spool.is_relative_to(data_root) or data_root.is_relative_to(self.spool):
@@ -303,8 +307,12 @@ class OmnigentRunner:
     def uses_split_codex(self, account):
         return bool(self.split_codex and account and account.route.kind == "subscription")
 
+    @staticmethod
+    def uses_neon(account):
+        return account is not None and getattr(account.route, "provider", None) == "neon"
+
     def subscription_marker(self, account):
-        if not self.subscription_split:
+        if not self.subscription_split or self.uses_neon(account):
             return None
         if not self.uses_split_codex(account) or not account.route.broker:
             raise ValueError("Select a verified broker subscription for the split Codex worker")
@@ -314,7 +322,7 @@ class OmnigentRunner:
             marker["model"] = account.model
         return marker
 
-    async def confirm_split_profile(self, session_id, agent_id, headers):
+    async def session_agent(self, session_id, headers):
         import httpx
 
         # The agent resource preserves the concrete profile that the session
@@ -325,6 +333,10 @@ class OmnigentRunner:
             response = await http.get(route)
             response.raise_for_status()
             profile = response.json()
+        return profile
+
+    async def confirm_split_profile(self, session_id, agent_id, headers):
+        profile = await self.session_agent(session_id, headers)
         if (not isinstance(profile, dict) or profile.get("id") != agent_id
                 or profile.get("harness") != "acp:factory-codex-split"):
             raise RuntimeError("Omnigent did not confirm the approved split Codex agent profile")
@@ -347,6 +359,7 @@ class OmnigentRunner:
             if not info.get("request_managed_sandbox_host_id"):
                 raise RuntimeError("This Omnigent server cannot choose an exact managed host ID")
             split = self.uses_split_codex(account)
+            neon = self.uses_neon(account)
             agent_id = account.route.agent_id if account else self.agent_id
             if interrupted():
                 raise Interrupted()
@@ -408,6 +421,11 @@ class OmnigentRunner:
                 raise RuntimeError("The trusted account runner did not attest this Codex job")
             if split:
                 await self.confirm_split_profile(session.id, agent_id, headers)
+            if neon:
+                profile = await self.session_agent(session.id, headers)
+                if (not isinstance(profile, dict) or profile.get("id") != agent_id or profile.get("harness") != "pi-native"
+                        or profile.get("mcp_servers") or state.get("neon", {}).get("model") != account.model[5:]):
+                    raise RuntimeError("The managed worker did not confirm the approved Pi and Neon profile")
             if interrupted():
                 raise Interrupted()
             if project_id:
@@ -457,7 +475,8 @@ class OmnigentRunner:
                     await task
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
-              role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None):
+              role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
+              public_research=False):
         if interrupted():
             raise Interrupted()
         host_id = uuid.uuid4().hex
@@ -468,17 +487,33 @@ class OmnigentRunner:
         marker = self.subscription_marker(account)
         if marker:
             binding["split_subscription"] = marker
+        if public_research:
+            if not (self.public_research and marker and read_only and role == "researcher"):
+                raise ValueError("Public search belongs to the approved read-only research worker")
+            binding["public_research"] = True
         lock = account.broker_turn_lock() if marker else nullcontext()
         with lock:
+            if self.uses_neon(account):
+                budget = account.policy.neon_budget
+                try:
+                    with budget.lease(account.budget_scope, account.model, account.neon_cap_cents,
+                                      time.time() + self.timeout) as lease:
+                        return self._build(host_id, workspace, instructions, interrupted, on_session, account,
+                                           role, read_only, capture_interrupted, binding, source_chat, task_title,
+                                           lease=lease)
+                except BudgetDenied:
+                    raise AccountPause("paid_cap", account.snapshot) from None
             return self._build(host_id, workspace, instructions, interrupted, on_session, account,
                                role, read_only, capture_interrupted, binding, source_chat, task_title)
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
-               role, read_only, capture_interrupted, binding, source_chat, task_title):
+               role, read_only, capture_interrupted, binding, source_chat, task_title, *, lease=None):
         from .live import copy_tree
 
         if interrupted():
             raise Interrupted()
+        if lease:
+            binding = {**binding, "neon": lease.worker_config()}
         job = self.control.create(host_id, expires=time.time() + self.timeout, read_only=read_only, **binding)
         pause = None
         failure = None
@@ -492,17 +527,22 @@ class OmnigentRunner:
                 if source_chat:
                     options.update(source_chat=source_chat, task_title=task_title)
                 result = asyncio.run(self.cancellable(host_id, instructions, interrupted, on_session, **options))
+                if lease and not account.policy.neon_budget.used(lease):
+                    raise RuntimeError("The Pi worker did not use its approved Neon gateway")
             except AccountPause as error:
                 pause = error
             except Interrupted:
                 stopped = True
             except Exception as error:
                 reason = None
-                if binding:
+                if binding.get("split_route"):
                     from omnigent_factory_extension.codex_split_pause import read_account_pause
 
                     reason = read_account_pause(job / "account", host_id)
-                if reason:
+                if lease and not account.policy.neon_budget.affords(account.budget_scope, account.model,
+                                                                   account.neon_cap_cents):
+                    pause = AccountPause("paid_cap", account.snapshot)
+                elif reason:
                     changes = {"authorization": {"status": "unexpected_account"},
                                "account_busy": {"status": "busy"},
                                "quota": {"limit_status": "low"}, "quota_unknown": {"limit_status": "unknown"}}
@@ -524,6 +564,10 @@ class OmnigentRunner:
             if read_only:
                 if pause:
                     raise pause
+                if binding.get("public_research"):
+                    from omnigent_factory_extension.codex_split_pause import read_public_search
+
+                    result["public_search_used"] = read_public_search(job / "account", host_id)
                 return result
             sealed = job / "sealed"
             if not sealed.is_dir():

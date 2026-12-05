@@ -103,6 +103,19 @@ class AppServerProbeTests(unittest.TestCase):
                 self.assertIsNone(snapshot["plan"])
                 self.assertEqual(methods(client), ["initialize", "account/read"])
 
+    def test_observation_preserves_a_weekly_only_account_in_either_slot(self):
+        weekly = {"usedPercent": 38, "resetsAt": 2_000_000_000, "windowDurationMins": 10080}
+        for slot, other in (("primary", "secondary"), ("secondary", "primary")):
+            with self.subTest(slot=slot):
+                limits = {**QUOTA, "rateLimitsByLimitId": {
+                    "codex": {"limitId": "codex", slot: weekly, other: None},
+                }}
+                snapshot = client_with(IDENTITY, limits).probe_account()
+                self.assertEqual(snapshot["limit_status"], "reported")
+                self.assertEqual(snapshot["limits"], [{
+                    "name": slot, "used_percent": 38, "resets_at": 2_000_000_000, "window_minutes": 10080,
+                }])
+
     def test_quota_requires_matching_workspace_and_confirmed_ordinary_usage(self):
         high = {
             **QUOTA,

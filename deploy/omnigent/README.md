@@ -2,6 +2,23 @@
 
 Run Omnigent and Factory as separate user services under the same dedicated VPS account. Omnigent listens on `127.0.0.1:3010`. Factory's authenticated board API stays on `127.0.0.1:3000`. Private HTTPS serves the Omnigent UI to your phone. Split Codex uses a private account network, an independent chat host, and a repository executor with networking disabled.
 
+## Harness accounts and limits
+
+On an owner-connected host with harness setup enabled, open **Settings → Harnesses → Codex** to add and name accounts through Codex device sign-in. The existing CLI sign-in is the initial default. A new default applies when a new chat starts on this host. Existing chats keep their account. Removing a named account removes its local credential and prevents new launches for chats assigned to it. The existing CLI sign-in is managed through the Codex CLI.
+
+Omnigent keeps named account credentials and host-local session bindings under its private data directory. Factory's separate [broker enrollment](../../docs/accounts.md#connect-a-split-codex-subscription) makes an account available in **Send off**.
+
+For Claude usage on the credential host, install the locked [Quota Axi package](quota-axi/package.json) with Node 22.19 or later. Run these commands from the Factory checkout as the Omnigent host owner.
+
+```sh
+quota_dir="$HOME/.local/share/omnigent-quota-axi"
+install -d -m 700 "$quota_dir"
+cp deploy/omnigent/quota-axi/package*.json "$quota_dir"
+npm ci --ignore-scripts --prefix "$quota_dir"
+```
+
+Set `OMNIGENT_QUOTA_AXI` in the Omnigent **host daemon** environment to the absolute path of `$quota_dir/node_modules/.bin/quota-axi`, and put Node on that daemon's `PATH`. The adapter uses the selected Claude profile's credential file with the upstream read-only profile selector. Accounts without a supported reading show **Quota unavailable**. [Quota Axi profile-only reads](https://github.com/kunchenguid/quota-axi#profile-only-quota-reads)
+
 ```mermaid
 flowchart LR
     Browser[Phone or browser] --> HTTPS[Private HTTPS]
@@ -22,7 +39,7 @@ Omnigent and Factory use the Docker socket and manage the private spool. Each wo
 ## Prepare the VPS
 
 1. Use a dedicated Linux account, systemd 249 or later, Git, Python 3.12, curl, and a dedicated Docker daemon. Prefer rootless Docker. Configure the same daemon in the three private configs. Confirm quota-limited storage for both data and spool and verify the worker can write to a shared bind mount.
-2. Put Factory in `~/factory` and the pinned Omnigent checkout in `~/omnigent` for these units. Prepare the [native board and matching frontend](../../integrations/omnigent/native/README.md#prepare-an-omnigent-instance). Also install the [Factory extension and managed provider](../../integrations/omnigent/README.md#use-omnigent-as-the-live-factory-builder) into that Omnigent Python environment. Check `omni extensions doctor jomak.factory` and `omni extensions doctor jomak.factory-board`. The native service overlay uses this same version-pinned Omnigent environment to run Factory, so both host services share the matching SDK and provider package. The ordinary standalone Factory setup continues to use its own environment.
+2. Put Factory in `~/factory` and the pinned Omnigent checkout in `~/omnigent` for these units. Prepare the [native board and matching frontend](../../integrations/omnigent/native/README.md#prepare-an-omnigent-instance). Also install the [Factory extension and managed provider](../../integrations/omnigent/README.md#use-omnigent-as-the-live-factory-builder) into that Omnigent Python environment. Check `omni extensions doctor jomak.factory` and `omni extensions doctor jomak.factory-board`. The native service overlay uses this same version-pinned Omnigent environment to run Factory, so both host services share the matching SDK and provider package.
 3. Build a pinned offline verifier image for the repository's trusted checks. For the subscription workflow, build the [split Codex image](../../integrations/omnigent/worker/README.md#optional-split-codex-worker-image), register its bundled Omnigent profile, and configure [the isolated account and its proxy](CODEX-EGRESS.md). Choose `live.omnigent.split_codex: "subscription"` in the private Factory config and configure the corresponding [named account routes](../../docs/accounts.md#connect-a-split-codex-subscription). For an existing Goose workflow, build the [Goose and verifier images](../README.md#provision-the-vps) and [managed worker](../../integrations/omnigent/worker/README.md#build) with the approved model gateway. Set the immutable image IDs in the operator configs.
 4. Install the repository-scoped GitHub App, keep its key outside the data and spool directories, and configure the private [Factory live settings](../../live.example.json). Put the dedicated Omnigent automation credential in `FACTORY_OMNIGENT_API_TOKEN` in the controller's private environment. Keep GitHub publication credentials with the controller and Codex account files with the broker. If the board and automation use distinct Omnigent accounts, verify the board operator can open both builder and review sessions. [Managed runner setup](../../integrations/omnigent/README.md#use-omnigent-as-the-live-factory-builder)
 

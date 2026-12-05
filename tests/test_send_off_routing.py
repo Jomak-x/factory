@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -11,9 +12,11 @@ from fastapi.testclient import TestClient
 
 from factory import demo
 from factory.accounts import AccountRoutes
-from factory.app import Project, make_app
+from factory.app import ChatPlan, Project, make_app
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
+from factory.gitops import git
+from factory.neon_budget import NeonBudget
 from factory.omnigent_runner import OmnigentRunner
 from factory.profiles import Profiles
 
@@ -107,6 +110,282 @@ class RoutingTests(unittest.TestCase):
             (event["data"]["route_id"], event["data"]["model"])
             for event in self.engine.detail(alternate_run)["events"] if event["kind"] == "account_route"
         ], [("alternate", "fixture-alternate")])
+
+    def test_send_off_account_is_saved_per_revision_and_probed_before_build(self):
+        self.add_alternate_profile()
+        chat, original = self.stage()
+        plan = ChatPlan(
+            title="Totals", goal="Fix missing orders", mode="pr", send_off_account="alternate",
+        ).model_dump()
+        chat.stage(plan, original["id"], original["revision"])
+        project = chat.state()["projects"][0]
+        self.assertEqual(project["chat_snapshot"]["send_off_account"], "alternate")
+        self.assertEqual(project["routing"]["roles"]["builder"], {"route": "alternate", "model": "fixture-builder"})
+        self.assertEqual(project["routing"]["roles"]["reviewer"]["route"], "codex")
+        with self.assertRaisesRegex(Conflict, "current plan revision"):
+            chat.action("send", project["id"], original["revision"])
+        chat.action("send", project["id"], project["revision"])
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        self.assertTrue(self.engine.step())
+        probes = []
+
+        def exhausted(route, _):
+            probes.append(route.id)
+            return {**self.report, "ordinary_usage_allowed": False, "limit_status": "low"}
+
+        self.engine.accounts.broker_probe = exhausted
+        self.assertTrue(self.engine.step())
+        self.assert_state(run_id, "needs_you")
+        self.assertIn("alternate", probes)
+        with self.assertRaisesRegex(Conflict, "pins"):
+            self.engine.resume_account(run_id, "codex")
+
+    def test_send_off_pins_a_named_account_without_role_routing(self):
+        self.add_alternate_profile()
+        self.config.pop("send_off_routing")
+        self.engine.profiles = Profiles()
+        self.configure()
+        chat = ChatFactory(self.engine, "conv_test")
+        chat.stage(ChatPlan(
+            title="Totals", goal="Fix missing orders", mode="pr", send_off_account="alternate",
+        ).model_dump())
+        project = chat.state()["projects"][0]
+        self.assertEqual(project["routing"]["account"], "alternate")
+        chat.action("send", project["id"], project["revision"])
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        for _ in range(12):
+            if not self.engine.step():
+                break
+        events = self.engine.detail(run_id)["events"]
+        routes = [event["data"]["route_id"] for event in events if event["kind"] == "account_route"]
+        self.assertGreaterEqual(len(routes), 2)
+        self.assertEqual(set(routes), {"alternate"})
+
+    def test_send_off_rejects_an_unconfigured_or_paid_account(self):
+        chat = ChatFactory(self.engine, "conv_test")
+        for route in ("missing", "paid"):
+            with self.subTest(route=route), self.assertRaisesRegex(ValueError, "configured Codex"):
+                chat.stage({"title": "Totals", "goal": "Fix totals", "mode": "pr", "send_off_account": route})
+
+    def test_neon_choice_is_capped_and_reviewer_uses_the_saved_codex_model(self):
+        neon = {"route": "paid", "model": "neon/fixture"}
+        reviewer = {"route": "codex", "model": "second-look"}
+        self.config["routes"][1]["provider"] = "neon"
+        self.config["send_off_neon_cap_cents"] = 5
+        defaults = self.config["send_off_routing"]
+        self.config["send_off_model_choices"] = {"builder": [defaults["builder"], neon],
+                                                 "reviewer": [defaults["reviewer"], reviewer]}
+        self.configure()
+        budget = NeonBudget(self.root, {
+            "worker_origin": "http://10.55.1.2:8783",
+            "upstream_origin": "https://br-fixture-api.ai.us-east-2.neon.tech",
+            "models": {"fixture": {"context_tokens": 1024, "output_tokens": 128,
+                                   "input_microdollars_per_million": 1_000_000,
+                                   "output_microdollars_per_million": 1_000_000}},
+        })
+        chat = ChatFactory(self.engine, "conv_test")
+        plan = {"title": "Totals", "goal": "Fix totals", "mode": "pr",
+                "send_off_models": {"builder": neon, "reviewer": reviewer}}
+        with self.assertRaisesRegex(ValueError, "configure the capped gateway"):
+            chat.stage({**plan, "neon_cap_cents": 5})
+        self.engine.accounts.neon_budget = budget
+        with self.assertRaisesRegex(ValueError, "Approve a Neon spend cap"):
+            chat.stage({**plan, "neon_cap_cents": 6})
+        with self.assertRaisesRegex(ValueError, "outside the Send off policy"):
+            chat.stage({**plan, "send_off_models": {"reviewer": neon}, "neon_cap_cents": 5})
+        chat.stage({**plan, "neon_cap_cents": 5})
+        saved = chat.state()["projects"][0]
+        self.assertEqual(saved["routing"]["neon_cap_cents"], 5)
+        self.assertEqual(saved["neon_remaining_cents"], 5)
+        self.assertEqual(saved["routing"]["roles"]["reviewer"], reviewer)
+        chat.action("send", saved["id"], saved["revision"])
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        for _ in range(4):
+            self.assertTrue(self.engine.step())
+        self.assertEqual([(event["data"]["route_id"], event["data"]["model"])
+                          for event in self.engine.detail(run_id)["events"] if event["kind"] == "account_route"],
+                         [("paid", "neon/fixture"), ("codex", "second-look")])
+
+    def configure_account_pool(self):
+        self.add_alternate_profile()
+        self.config["routes"][1]["provider"] = "neon"
+        self.config["send_off_neon_cap_cents"] = 5
+        defaults = self.config["send_off_routing"]
+        self.config["send_off_model_choices"] = {
+            role: [choice, {**choice, "route": "alternate"}]
+            for role, choice in defaults.items() if role != "planner"
+        }
+        self.config["send_off_model_choices"]["builder"].append({"route": "paid", "model": "neon/fixture"})
+        self.config["send_off_model_tiers"] = {"fixture-builder": "routine", "neon/fixture": "complex"}
+        self.config["send_off_helpers"] = {"inspect": {"route": "codex", "model": "fast-inspector"}}
+        self.configure()
+        self.engine.accounts.neon_budget = NeonBudget(self.root, {
+            "worker_origin": "http://10.55.1.2:8783",
+            "upstream_origin": "https://br-fixture-api.ai.us-east-2.neon.tech",
+            "models": {"fixture": {"context_tokens": 1024, "output_tokens": 128,
+                                   "input_microdollars_per_million": 1_000_000,
+                                   "output_microdollars_per_million": 1_000_000}},
+        })
+
+    def test_workloads_choose_different_models_from_the_same_approved_account_pool(self):
+        self.configure_account_pool()
+        for chat_id, title, expected in (
+            ("conv_routine", "Fix an empty order label", ("codex", "fixture-builder", "routine", "alternate")),
+            ("conv_complex", "Migrate the orders schema", ("paid", "neon/fixture", "complex", "codex")),
+        ):
+            with self.subTest(title=title):
+                chat = ChatFactory(self.engine, chat_id)
+                chat.stage({"title": title, "goal": "Preserve correct totals", "mode": "pr", "neon_cap_cents": 5,
+                            "send_off_account_pool": ["paid", "codex", "alternate"],
+                            "tasks": [{"key": "totals", "title": title, "description": title, "depends": []}]})
+                draft = chat.state()["projects"][0]
+                self.assertEqual(draft["routing"]["account_pool"], ["alternate", "codex", "paid"])
+                self.assertFalse(draft["routing"]["roles"])
+                chat.action("send", draft["id"], draft["revision"])
+                run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+                routed = []
+                for _ in range(8):
+                    self.assertTrue(self.engine.step())
+                    detail = self.engine.detail(run_id)
+                    routed = [event["data"] for event in detail["events"] if event["kind"] == "account_route"]
+                    if len(routed) == 2:
+                        break
+                self.assertEqual(len(routed), 2, detail["run"])
+                builder, reviewer = routed
+                self.assertEqual((builder["route_id"], builder["model"], builder["workload"], reviewer["route_id"]), expected)
+                self.engine.project_action(draft["id"], "stop")
+
+    def test_account_pool_limits_spend_fallbacks_and_helpers(self):
+        self.configure_account_pool()
+        with self.assertRaisesRegex(ValueError, "spend cap"):
+            self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "paid"]})
+        with self.assertRaisesRegex(ValueError, "build, review, and repair"):
+            self.engine.plan_routing("default", {"send_off_account_pool": ["paid"], "neon_cap_cents": 5})
+        with self.assertRaisesRegex(ValueError, "outside|only accounts"):
+            self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "other"]})
+        without_first = self.engine.plan_routing("default", {"send_off_account_pool": ["alternate"]})
+        self.assertNotIn("helpers", without_first)
+        self.assertEqual({choice["route"] for choices in without_first["candidates"].values() for choice in choices}, {"alternate"})
+
+        self.engine.accounts.broker_probe = lambda route, _: {
+            **self.report, "ordinary_usage_allowed": route.id != "codex",
+        }
+        receipt = self.engine.plan_routing("default", {"send_off_account_pool": ["codex", "alternate"]})
+        context = {"project_id": "plan", "revision": 1, "run_id": "run"}
+        account, tier = self.engine.accounts.bind_smart_role(receipt, "builder", {"title": "Fix label"}, **context)
+        self.assertEqual((account.route.id, tier), ("alternate", "routine"))
+        self.engine.accounts.broker_probe = lambda route, _: self.report
+        account, _ = self.engine.accounts.bind_smart_role(receipt, "builder", {"title": "Fix label"},
+            pinned={"route": "alternate", "model": "fixture-builder"}, **context)
+        self.assertEqual(account.route.id, "alternate")
+
+    def test_orbit_tool_keeps_the_approved_pool_model_overrides_and_cap(self):
+        self.configure_account_pool()
+        choice = {"route": "paid", "model": "neon/fixture"}
+        with patch.dict("os.environ", {"FACTORY_PASSWORD": ""}):
+            app = make_app(self.root / "pool-edit", config={}, worker=False)
+        with TestClient(app) as client:
+            app.state.service.accounts = self.engine.accounts
+            path = "/api/factory-chat/conv_pool_edit"
+            brief = {"title": "Fix totals", "goal": "Preserve valid totals", "tasks": [demo.TASKS[0]]}
+            options = {"send_off_account_pool": ["codex", "paid"], "send_off_models": {"builder": choice},
+                       "neon_cap_cents": 2}
+            response = client.post(path, json={"action": "stage", "plan": {**brief, **options, "mode": "pr"}})
+            self.assertEqual(response.status_code, 200, response.text)
+            initial = response.json()
+            self.assertIn(choice, initial["send_off_model_choices"]["builder"])
+            draft, = initial["projects"]
+            self.assertEqual(draft["routing"]["candidates"]["builder"], [choice])
+            self.assertEqual(draft["routing"]["model_overrides"], options["send_off_models"])
+            response = client.post(f"{path}/orbit-draft", json={
+                "project_id": draft["id"], "revision": 1,
+                "plan": {**brief, "title": "Protect valid order totals"},
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            approved = client.post(path, json={"action": "queue", "project_id": draft["id"], "revision": 2})
+            self.assertEqual(approved.status_code, 200, approved.text)
+            saved, = approved.json()["projects"]
+            self.assertEqual({key: saved[key] for key in options}, options)
+            self.assertEqual(saved["routing"], draft["routing"])
+
+    def test_explicit_neon_override_stops_before_dispatch_when_the_cap_is_spent(self):
+        self.configure_account_pool()
+        chat = ChatFactory(self.engine, "conv_capped_neon")
+        project = chat.stage({
+            "title": "Fix totals", "goal": "Preserve valid totals", "mode": "pr",
+            "send_off_account_pool": ["codex", "paid"], "neon_cap_cents": 1,
+            "send_off_models": {"builder": {"route": "paid", "model": "neon/fixture"}},
+        })
+        chat.action("send", project["id"], 1)
+        budget = self.engine.accounts.neon_budget
+        scope = f"{project['id']}:1"
+        with budget.lease(scope, "neon/fixture", 1, time.time() + 30) as lease:
+            while budget.affords(scope, "neon/fixture", 1):
+                budget.reserve(lease.key, "fixture", 128)
+        self.assertTrue(self.engine.step())
+        self.assertTrue(self.engine.step())
+        current, = chat.state()["projects"]
+        self.assertEqual(current["neon_remaining_cents"], 0)
+        run = current["tasks"][0]["run"]
+        self.assertEqual(run["state"], "needs_you")
+        self.assertIsNone(run["candidate_sha"])
+        self.assertEqual([event["data"]["reason"] for event in run["events"] if event["kind"] == "account_pause"],
+                         ["paid_cap"])
+        self.assertFalse(any(event["kind"] == "account_route" for event in run["events"]))
+        with self.assertRaisesRegex(Conflict, "within its spend cap"):
+            self.engine.resume_account(run["id"])
+
+    def test_adding_workload_policy_keeps_the_legacy_approved_account_receipt(self):
+        chat = ChatFactory(self.engine, "conv_original_receipt")
+        project = chat.stage({"title": "Fix totals", "goal": "Preserve valid totals", "mode": "pr",
+                              "model_accounts": ["codex"]})
+        saved, = chat.state()["projects"]
+        chat.action("queue", project["id"], 1)
+        self.configure_account_pool()
+        self.assertTrue(self.engine.routing_is_current(chat.project(project["id"])))
+        chat.action("send", project["id"], 1)
+        run, active, *_ = self.engine.next_run()
+        self.assertEqual(active["routing"], saved["routing"])
+        self.assertEqual(self.engine.account_binding(run).route.id, saved["routing"]["roles"]["builder"]["route"])
+
+    def test_helper_routes_one_read_only_lookup_then_returns_to_the_same_build(self):
+        self.config["send_off_helpers"] = {"inspect": {"route": "codex", "model": "fast-inspector"},
+                                          "verify": {"route": "codex", "model": "independent-review"}}
+        self.configure()
+        chat = ChatFactory(self.engine, "conv_helper")
+        project = chat.stage({"title": "Fix totals", "goal": "Preserve order totals", "mode": "pr",
+                              "send_off_account_pool": ["codex"]})
+        chat.action("send", project["id"], project["revision"])
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        self.assertTrue(self.engine.step())
+        with self.engine.connect() as db:
+            run = self.engine.row(db, "runs", run_id)
+            project = self.engine.row(db, "projects", run["project_id"])
+        task = project["tasks"][0]
+        def requested(work, *_args, **_kwargs):
+            (work / "retained.txt").write_text("builder progress")
+            return {"reply": {"helper": {"kind": "verify", "question": "Which check covers empty orders?"}}}
+
+        def child(work, _prompt, _cancel, account, role, **_kwargs):
+            self.assertEqual((account.model, role), ("independent-review", "helper"))
+            self.assertEqual((work / "retained.txt").read_text(), "builder progress")
+            return {"findings": "Run the existing empty orders check."}, None
+
+        def finish(work, _task, prompt, *_args, **_kwargs):
+            self.assertIn("Run the existing empty orders check.", prompt)
+            self.assertNotIn("optional_helper", prompt)
+            self.assertEqual((work / "retained.txt").read_text(), "builder progress")
+            return {"reply": {"helper": {"kind": "inspect", "question": "Try a second helper?"}}}
+
+        with patch.object(self.engine, "live", Mock(omnigent=None)) as live:
+            live.build.side_effect = requested
+            live.read_only_model.side_effect = child
+            self.engine.build(run, project, task)
+            self.engine.build(run, project, task)
+            live.build.side_effect = finish
+            self.engine.build(run, project, task)
+            live.read_only_model.assert_called_once()
+        self.assert_state(run_id, "verify")
 
     def test_profile_builder_model_change_requires_fresh_approval(self):
         self.add_alternate_profile()
@@ -359,6 +638,96 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(chat.editable_drafts(first["id"])[0]["revision"], 2)
         self.assertEqual(chat.editable_drafts(second["id"])[0]["goal"], "Cover positive totals")
         self.assertEqual(chat.editable_drafts(others[1]["id"])[0]["revision"], 1)
+
+    def test_delete_draft_is_chat_scoped_and_cannot_be_recreated_by_a_stage_retry(self):
+        root = self.root / "delete-draft"
+        with patch.dict("os.environ", {"FACTORY_PASSWORD": ""}):
+            app = make_app(root, config={}, worker=False)
+        chat_path = "/api/factory-chat/conv_delete_draft"
+        plan = {"title": "Totals", "goal": "Fix missing totals", "mode": "pr"}
+        stage = {"action": "stage", "plan": plan, "request_id": "a" * 16}
+        with TestClient(app) as client:
+            draft = client.post(chat_path, json=stage).json()["draft_receipt"]
+            second = client.post(chat_path, json={**stage, "request_id": "b" * 16}).json()["draft_receipt"]
+            project_id = draft["id"]
+            target = {"project_id": project_id, "revision": 1}
+            deletion = {"action": "delete_draft", **target}
+            updated = client.post(chat_path, json={"action": "stage", "plan": {**plan, "goal": "Check totals"}, **target})
+            self.assertEqual(updated.json()["draft_receipt"]["revision"], 2)
+            self.assertEqual(client.post(chat_path, json=deletion).status_code, 409)
+            self.assertEqual(client.post("/api/factory-chat/conv_other", json={**deletion, "revision": 2}).status_code, 404)
+            self.assertEqual(client.post(f"{chat_path}/orbit-draft", json=deletion).status_code, 422)
+            ref = f"refs/factory/plans/{project_id}/"
+            self.assertEqual(len(git(app.state.service.repo, "for-each-ref", ref).splitlines()), 2)
+
+            removed = client.post(chat_path, json={**deletion, "revision": 2})
+            self.assertEqual(removed.status_code, 200, removed.text)
+            self.assertEqual([project["id"] for project in removed.json()["projects"]], [second["id"]])
+            self.assertEqual(git(app.state.service.repo, "for-each-ref", ref), "")
+            self.assertTrue(git(app.state.service.repo, "for-each-ref", f"refs/factory/plans/{second['id']}/"))
+            with app.state.service.connect() as db:
+                self.assertIsNone(db.execute("SELECT id FROM projects WHERE id=?", (project_id,)).fetchone())
+                request, = db.execute("SELECT source_session,request_id FROM deleted_draft_requests")
+                self.assertEqual(tuple(request), ("conv_delete_draft", stage["request_id"]))
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(client.post(chat_path, json=stage).status_code, 409)
+            self.assertEqual(client.post(chat_path, json={**deletion, "revision": 2}).status_code, 404)
+
+        with TestClient(app) as client:
+            self.assertEqual(client.post(chat_path, json=stage).status_code, 409)
+            replacement = client.post(chat_path, json={**stage, "request_id": "c" * 16})
+            self.assertEqual(replacement.status_code, 200, replacement.text)
+            self.assertNotEqual(replacement.json()["draft_receipt"]["id"], project_id)
+
+    def test_delete_draft_preserves_queued_running_review_and_plan_only_approvals(self):
+        self.engine.accounts = AccountRoutes()
+        chat = ChatFactory(self.engine, "conv_protected_drafts")
+        plan = {"title": "Totals", "goal": "Fix missing totals", "mode": "pr"}
+        project = chat.stage(plan)["id"]
+        chat.action("queue", project, 1)
+        with self.assertRaisesRegex(Conflict, "Only unsent"):
+            chat.action("delete_draft", project, 1)
+        chat.action("send", project, 1)
+        self.assertTrue(self.engine.step())
+        with self.assertRaisesRegex(Conflict, "Only unsent"):
+            chat.action("delete_draft", project, 1)
+        for _ in range(20):
+            if not self.engine.step():
+                break
+        published, = chat.state()["projects"]
+        self.assertEqual(published["tasks"][0]["run"]["state"], "draft")
+        with self.assertRaisesRegex(Conflict, "Only unsent"):
+            chat.action("delete_draft", project, 1)
+        approved_plan = chat.stage({**plan, "mode": "plan"})["id"]
+        chat.action("send", approved_plan, 1)
+        self.assertEqual(chat.project(approved_plan)["status"], "planning")
+        with self.assertRaisesRegex(Conflict, "Only unsent"):
+            chat.action("delete_draft", approved_plan, 1)
+
+    def test_delete_and_send_of_one_draft_cannot_both_succeed(self):
+        chat = ChatFactory(self.engine, "conv_racing_draft")
+        plan = {"title": "Totals", "goal": "Fix missing totals", "mode": "pr"}
+        project = chat.stage(plan)["id"]
+        start = Barrier(2)
+
+        def submit(action):
+            start.wait(timeout=5)
+            try:
+                chat.action(action, project, 1)
+            except (KeyError, Conflict):
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as requests:
+            sent, deleted = requests.map(submit, ("send", "delete_draft"))
+        self.assertNotEqual(sent, deleted)
+        state = chat.state()["projects"]
+        if sent:
+            self.assertEqual(state[0]["approved_revision"], 1)
+            self.assertIsNotNone(state[0]["tasks"][0]["run"])
+        else:
+            self.assertEqual(state, [])
+            self.assertIsNone(self.engine.next_run())
 
     def test_model_choice_is_exact_and_rejects_paid_and_unknown_routes(self):
         for route in ("paid", "missing"):

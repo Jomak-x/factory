@@ -21,7 +21,7 @@ diff --git a/omnigent/server/app.py b/omnigent/server/app.py
 +        from omnigent_factory_board.routes import enabled_board_router
 +
 +        factory_board = enabled_board_router(
-+            auth_provider, permission_store, conversation_store
++            auth_provider, permission_store, conversation_store, project_store
 +        )
 +        if factory_board is not None:
 +            app.include_router(factory_board, prefix="/v1", tags=["factory-board"])
@@ -156,7 +156,7 @@ diff --git a/web/src/extensions/ExtensionViewHost.tsx b/web/src/extensions/Exten
              if (!withinBudget) {
 diff --git a/web/src/extensions/services/factoryBoard.ts b/web/src/extensions/services/factoryBoard.ts
 new file mode 100644
-index 0000000..bad6e03
+index 0000000..38e0dd5
 --- /dev/null
 +++ b/web/src/extensions/services/factoryBoard.ts
 @@ -0,0 +1,68 @@
@@ -164,12 +164,12 @@ index 0000000..bad6e03
 +import { ExtensionHostServiceError } from "./errors";
 +
 +const ACTIONS = new Set([
-+  "state", "metrics", "suggest", "createProject", "editPlan", "projectAction",
-+  "intake", "getRun", "runAction", "getDraft", "replay", "proposal",
++  "state", "metrics", "suggest", "createProject", "editPlan", "projectAction", "getPolicies", "savePolicy",
++  "getPolicySkill", "registerPolicySkill", "intake", "getRun", "runAction", "getDraft", "replay", "proposal",
 +]);
 +const HTTPS_PR = /^https:\/\/github\.com\/[a-z\d_.-]+\/[a-z\d_.-]+\/pull\/[1-9]\d*$/i;
 +const RECORD_ID = /^[0-9a-f]{12}$/;
-+const VIEWS = new Set(["overview", "projects", "runs", "replay", "health"]);
++const VIEWS = new Set(["overview", "projects", "runs", "replay", "health", "policies"]);
 +const isObject = (value: unknown): value is Record<string, unknown> =>
 +  typeof value === "object" && value !== null && !Array.isArray(value);
 +

@@ -1,0 +1,59 @@
+{
+  "skills_dir": "skills",
+  "profiles": {
+    "ponytail-pstack": {
+      "title": "Ponytail + P-Stack",
+      "skills": [
+        {
+          "file": "ponytail-pstack/research/SKILL.md",
+          "sha256": "628b49a02a583e8a83d76b9d5948a2f0c0ddc6e4cae61ff37017d409f3055519",
+          "roles": [
+            "researcher"
+          ]
+        },
+        {
+          "file": "ponytail-pstack/build/SKILL.md",
+          "sha256": "2e3e489f39f54ff1a58236ac109899a70029a5f8a03968003e4576185bf7b771",
+          "roles": [
+            "builder"
+          ]
+        },
+        {
+          "file": "ponytail-pstack/review/SKILL.md",
+          "sha256": "82571b3131bdbdcab6e70fb3bbcbd1e87ff08379e38e405817b65eb265f92214",
+          "roles": [
+            "reviewer"
+          ]
+        },
+        {
+          "file": "ponytail-pstack/ui/SKILL.md",
+          "sha256": "170bf09c5b4267b5d2bd8ae0f65a4bc3666fb511aaf8d3c53261b0daf58010de",
+          "roles": [
+            "reviewer"
+          ],
+          "paths": [
+            "factory/web/**",
+            "integrations/omnigent/native/chat-ui.patch",
+            "**/frontend/**",
+            "**/ui/**",
+            "*.css",
+            "*.scss",
+            "*.sass",
+            "*.less",
+            "*.html",
+            "*.jsx",
+            "*.tsx",
+            "*.vue",
+            "*.svelte",
+            "*.astro"
+          ]
+        }
+      ]
+    }
+  },
+  "upstreams": {
+    "ponytail": "7801d061243d7b753bad0e0b3c057cd250b11755",
+    "pstack": "eb55343ae3a4756eb49fee9367d1e870992414b4",
+    "unslop-design": "2195acdafd0e7a51280c5e1e552aceb3ca5df0a3"
+  }
+}

@@ -1,0 +1,1009 @@
+{
+  "components": [
+    {
+      "id": "omnigent-host",
+      "label": "Omnigent host, browser and SDKs",
+      "upstream": {
+        "kind": "release",
+        "name": "omnigent-ai/omnigent",
+        "commit": true
+      },
+      "mode": "overlay",
+      "pins": [
+        {
+          "file": "deploy/release/omnigent.ref",
+          "pattern": "^([0-9a-f]{40})$"
+        }
+      ],
+      "check": "Apply both overlays in order and run the packaged Chromium smoke. Test managed workers against the candidate host."
+    },
+    {
+      "id": "omnigent-worker",
+      "label": "Omnigent headless worker",
+      "upstream": {
+        "kind": "release",
+        "name": "omnigent-ai/omnigent",
+        "commit": true
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "integrations/omnigent/worker/build.sh",
+          "pattern": "^revision=([0-9a-f]{40})$"
+        }
+      ],
+      "check": "Update the worker revision, locked dependency export and derived image tags together. Rebuild and test against the selected host."
+    },
+    {
+      "id": "omnigent-fork",
+      "label": "Factory owner’s Omnigent fork",
+      "upstream": {
+        "kind": "fork",
+        "name": "omnigent-ai/omnigent",
+        "fork": "Jomak-x:main"
+      },
+      "mode": "observe",
+      "check": "Review main divergence and sync the fork separately."
+    },
+    {
+      "id": "firstmate-skill",
+      "label": "Firstmate diagnostic-reasoning",
+      "upstream": {
+        "kind": "ref",
+        "name": "kunchenguid/firstmate",
+        "ref": "main"
+      },
+      "mode": "vendored",
+      "pins": [
+        {
+          "file": "integrations/firstmate/README.md",
+          "pattern": "firstmate/blob/([0-9a-f]{40})/"
+        }
+      ],
+      "files": {
+        "integrations/firstmate/agent/skills/diagnostic-reasoning/SKILL.md": ".agents/skills/diagnostic-reasoning/SKILL.md",
+        "integrations/firstmate/agent/skills/diagnostic-reasoning/LICENSE": "LICENSE"
+      },
+      "check": "Check the complete skill bundle and attribution. Run Firstmate integration tests with the packaged Omnigent environment."
+    },
+    {
+      "id": "quota-axi",
+      "label": "Quota Axi",
+      "upstream": {
+        "kind": "npm",
+        "name": "quota-axi"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "deploy/omnigent/quota-axi/package.json",
+          "pattern": "\"quota-axi\"\\s*:\\s*\"([^\"]+)\""
+        }
+      ],
+      "check": "Update the Quota Axi manifest, integrity lock and the Omnigent adapter’s QUOTA_AXI_VERSION together. Run the harness-account and profile browser checks."
+    },
+    {
+      "id": "pi",
+      "label": "Pi connected-host harness and managed worker",
+      "upstream": {
+        "kind": "npm",
+        "name": "@earendil-works/pi-coding-agent"
+      },
+      "mode": "npm",
+      "pins": [
+        {
+          "file": "deploy/omnigent/pi-neon/package.json",
+          "pattern": "\"@earendil-works/pi-coding-agent\"\\s*:\\s*\"([^\"]+)\""
+        }
+      ],
+      "check": "Run Pi/Neon tests, rebuild the managed image, and verify the Pi command, the private gateway, and the capped deployment."
+    },
+    {
+      "id": "neon",
+      "label": "Neon AI Gateway model catalog",
+      "upstream": {
+        "kind": "neon",
+        "name": "neon.com/models.json"
+      },
+      "mode": "observe",
+      "check": "The existing VPS timer refreshes model metadata. Review explicit defaults, compatibility rules and paid routes separately."
+    },
+    {
+      "id": "goose",
+      "label": "Goose releases",
+      "upstream": {
+        "kind": "release",
+        "name": "aaif-goose/goose"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "deploy/build-images.sh",
+          "pattern": "^goose_version=([\\d.]+)$"
+        },
+        {
+          "file": "integrations/omnigent/worker/build.sh",
+          "pattern": "^goose_version=([\\d.]+)$"
+        }
+      ],
+      "check": "Update both architectures’ release checksums, the license hash and Codex base image tags. Run standalone and managed worker smokes."
+    },
+    {
+      "id": "codex",
+      "label": "OpenAI Codex, bundled Bubblewrap and ripgrep",
+      "upstream": {
+        "kind": "npm",
+        "name": "@openai/codex"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "integrations/omnigent/worker/build-codex.sh",
+          "pattern": "^codex_version=([\\d.]+)$"
+        },
+        {
+          "file": "integrations/omnigent/worker/build-codex-split.sh",
+          "pattern": "^codex_version=([\\d.]+)$"
+        }
+      ],
+      "check": "Verify the architecture-specific Codex distribution and license hashes, then rebuild and smoke the Codex and split images. Keep approved model policy separate."
+    },
+    {
+      "id": "acp",
+      "label": "Agent Client Protocol Python SDK",
+      "upstream": {
+        "kind": "pypi",
+        "name": "agent-client-protocol"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "integrations/omnigent/worker/build-codex-split.sh",
+          "pattern": "^acp_version=([\\d.]+)$"
+        }
+      ],
+      "check": "Update the extension requirement, wheel URL and hash and run the split-worker ACP smoke."
+    },
+    {
+      "id": "tmux",
+      "label": "Debian Bookworm tmux",
+      "upstream": {
+        "kind": "debian",
+        "name": "tmux",
+      "distribution": "bookworm"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "integrations/omnigent/worker/build-codex.sh",
+          "pattern": "tmux_([^_]+)_\\$\\{apt_arch\\}"
+        }
+      ],
+      "check": "Select the Bookworm-compatible release and verify both architecture hashes and the worker smoke."
+    },
+    {
+      "id": "libutempter",
+      "label": "Debian Bookworm libutempter0",
+      "upstream": {
+        "kind": "debian",
+        "name": "libutempter0",
+      "distribution": "bookworm"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "integrations/omnigent/worker/build-codex.sh",
+          "pattern": "libutempter0_([^_]+)_\\$\\{apt_arch\\}"
+        }
+      ],
+      "check": "Select the Bookworm-compatible release and verify both architecture hashes and the worker smoke."
+    },
+    {
+      "id": "python",
+      "label": "CPython 3.12",
+      "upstream": {
+        "kind": "release",
+        "name": "python/cpython",
+        "series": "3.12"
+      },
+      "mode": "observe",
+      "current": "3.12",
+      "check": "Python is selected by series in CI and supplied by the host or base image; report the current patch release."
+    },
+    {
+      "id": "python-image",
+      "label": "Standalone Python image",
+      "upstream": {
+        "kind": "docker",
+        "name": "library/python",
+        "tag": "3.12-slim-bookworm"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "deploy/images/goose.Dockerfile",
+          "pattern": "@(sha256:[0-9a-f]{64})"
+        }
+      ],
+      "check": "Confirm the tracked image channel and all digest references. Rebuild and run the relevant image or relay smoke."
+    },
+    {
+      "id": "worker-python-image",
+      "label": "Managed Python image",
+      "upstream": {
+        "kind": "docker",
+        "name": "library/python",
+        "tag": "3.12-slim-bookworm"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "integrations/omnigent/worker/Dockerfile",
+          "pattern": "@(sha256:[0-9a-f]{64})"
+        }
+      ],
+      "check": "Confirm the tracked image channel and all digest references. Rebuild and run the relevant image or relay smoke."
+    },
+    {
+      "id": "caddy",
+      "label": "Caddy relay",
+      "upstream": {
+        "kind": "docker",
+        "name": "library/caddy",
+        "tag": "2"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "deploy/omnigent/relay.sh",
+          "pattern": "@(sha256:[0-9a-f]{64})"
+        }
+      ],
+      "check": "Confirm the tracked image channel and all digest references. Rebuild and run the relevant image or relay smoke."
+    },
+    {
+      "id": "squid",
+      "label": "Ubuntu Squid proxy",
+      "upstream": {
+        "kind": "docker",
+        "name": "ubuntu/squid",
+        "tag": "latest"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "deploy/omnigent/CODEX-EGRESS.md",
+          "pattern": "@(sha256:[0-9a-f]{64})"
+        }
+      ],
+      "check": "Confirm the tracked image channel and all digest references. Rebuild and run the relevant image or relay smoke."
+    },
+    {
+      "id": "fastapi",
+      "label": "fastapi",
+      "upstream": {
+        "kind": "pypi",
+        "name": "fastapi"
+      },
+      "mode": "controller",
+      "pins": [
+        {
+          "file": "requirements.txt",
+          "pattern": "^fastapi==([\\d.]+)\\b"
+        }
+      ],
+      "check": "Run the Factory acceptance and packaged-release checks for the proposed lock or pin."
+    },
+    {
+      "id": "uvicorn",
+      "label": "uvicorn",
+      "upstream": {
+        "kind": "pypi",
+        "name": "uvicorn"
+      },
+      "mode": "controller",
+      "pins": [
+        {
+          "file": "requirements.txt",
+          "pattern": "^uvicorn==([\\d.]+)\\b"
+        }
+      ],
+      "check": "Run the Factory acceptance and packaged-release checks for the proposed lock or pin."
+    },
+    {
+      "id": "httpx",
+      "label": "httpx",
+      "upstream": {
+        "kind": "pypi",
+        "name": "httpx"
+      },
+      "mode": "text",
+      "pins": [
+        {
+          "file": "requirements-dev.txt",
+          "pattern": "^httpx==([\\d.]+)\\b"
+        }
+      ],
+      "check": "Run the Factory acceptance and packaged-release checks for the proposed lock or pin."
+    },
+    {
+      "id": "httpx2",
+      "label": "httpx2",
+      "upstream": {
+        "kind": "pypi",
+        "name": "httpx2"
+      },
+      "mode": "text",
+      "pins": [
+        {
+          "file": "requirements-dev.txt",
+          "pattern": "^httpx2==([\\d.]+)\\b"
+        }
+      ],
+      "check": "Run the Factory acceptance and packaged-release checks for the proposed lock or pin."
+    },
+    {
+      "id": "playwright",
+      "label": "playwright",
+      "upstream": {
+        "kind": "pypi",
+        "name": "playwright"
+      },
+      "mode": "text",
+      "pins": [
+        {
+          "file": "requirements-dev.txt",
+          "pattern": "^playwright==([\\d.]+)\\b"
+        }
+      ],
+      "check": "Run the Factory acceptance and packaged-release checks for the proposed lock or pin."
+    },
+    {
+      "id": "otel-sdk",
+      "label": "opentelemetry-sdk",
+      "upstream": {
+        "kind": "pypi",
+        "name": "opentelemetry-sdk"
+      },
+      "mode": "text",
+      "pins": [
+        {
+          "file": "requirements-observability.txt",
+          "pattern": "^opentelemetry-sdk==([\\d.]+)\\b"
+        }
+      ],
+      "check": "Run the Factory acceptance and packaged-release checks for the proposed lock or pin."
+    },
+    {
+      "id": "otel-otlp",
+      "label": "opentelemetry-exporter-otlp-proto-http",
+      "upstream": {
+        "kind": "pypi",
+        "name": "opentelemetry-exporter-otlp-proto-http"
+      },
+      "mode": "text",
+      "pins": [
+        {
+          "file": "requirements-observability.txt",
+          "pattern": "^opentelemetry-exporter-otlp-proto-http==([\\d.]+)\\b"
+        }
+      ],
+      "check": "Run the Factory acceptance and packaged-release checks for the proposed lock or pin."
+    },
+    {
+      "id": "mlflow",
+      "label": "mlflow",
+      "upstream": {
+        "kind": "pypi",
+        "name": "mlflow"
+      },
+      "mode": "text",
+      "pins": [
+        {
+          "file": "docs/observability.md",
+          "pattern": "mlflow==([\\d.]+)\\b"
+        }
+      ],
+      "check": "Run the Factory acceptance and packaged-release checks for the proposed lock or pin."
+    },
+    {
+      "id": "pydantic",
+      "label": "Pydantic and controller transitive resolution",
+      "upstream": {
+        "kind": "pypi",
+        "name": "pydantic"
+      },
+      "mode": "observe",
+      "pins": [
+        {
+          "file": "deploy/controller.requirements.lock",
+          "pattern": "^pydantic==([\\d.]+)"
+        }
+      ],
+      "check": "The controller lock is resolved with FastAPI and Uvicorn; review newer transitive versions with that lock."
+    },
+    {
+      "id": "mcp",
+      "label": "MCP Python SDK",
+      "upstream": {
+        "kind": "pypi",
+        "name": "mcp"
+      },
+      "mode": "observe",
+      "current": "1.29",
+      "check": "The extension range and the pinned Omnigent Python lock control resolution."
+    },
+    {
+      "id": "node",
+      "label": "Node.js 22 and npm",
+      "upstream": {
+        "kind": "release",
+        "name": "nodejs/node",
+        "series": "22"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": ".github/workflows/factory-ci.yml",
+          "pattern": "node-version:\\s*([\\d.]+)"
+        }
+      ],
+      "check": "Update the CI toolchain, verify the offline build, and review the digest of the official Node image configured for the managed Pi worker. npm is bundled with Node."
+    },
+    {
+      "id": "pnpm",
+      "label": "pnpm",
+      "upstream": {
+        "kind": "npm",
+        "name": "pnpm"
+      },
+      "mode": "inherited",
+      "owner": "omnigent-host",
+      "check": "The Omnigent packageManager entry and pnpm lock control the version."
+    },
+    {
+      "id": "esbuild",
+      "label": "esbuild",
+      "upstream": {
+        "kind": "npm",
+        "name": "esbuild"
+      },
+      "mode": "text",
+      "pins": [
+        {
+          "file": "integrations/omnigent/build.mjs",
+          "pattern": "esbuild@([\\d.]+)"
+        },
+        {
+          "file": "integrations/omnigent/native/build.mjs",
+          "pattern": "esbuild@([\\d.]+)"
+        }
+      ],
+      "check": "Build both Omnigent extension bundles and run packaged Chromium verification."
+    },
+    {
+      "id": "uv",
+      "label": "uv",
+      "upstream": {
+        "kind": "pypi",
+        "name": "uv"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": ".github/workflows/factory-ci.yml",
+          "pattern": "uv==([\\d.]+)"
+        }
+      ],
+      "check": "Update pinned CI tooling and check both worker and offline host builds."
+    },
+    {
+      "id": "pip",
+      "label": "pip offline bootstrap",
+      "upstream": {
+        "kind": "pypi",
+        "name": "pip"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "deploy/release/pip.requirements.lock",
+          "pattern": "^pip==([\\d.]+)"
+        }
+      ],
+      "check": "Regenerate the approved wheel hash in the bootstrap lock and verify an offline install."
+    },
+    {
+      "id": "setuptools",
+      "label": "setuptools",
+      "upstream": {
+        "kind": "pypi",
+        "name": "setuptools"
+      },
+      "mode": "observe",
+      "current": "77",
+      "check": "The extension build metadata sets a compatibility floor; review breaking build changes."
+    },
+    {
+      "id": "wheel",
+      "label": "wheel",
+      "upstream": {
+        "kind": "pypi",
+        "name": "wheel"
+      },
+      "mode": "observe",
+      "check": "Supplied by the build host."
+    },
+    {
+      "id": "chromium",
+      "label": "Playwright-managed Chromium",
+      "upstream": {
+        "kind": "ref",
+        "name": "chromium/chromium",
+        "ref": "main"
+      },
+      "mode": "inherited",
+      "owner": "playwright",
+      "check": "Playwright pins and installs the matching Chromium build."
+    },
+    {
+      "id": "action-checkout",
+      "label": "actions/checkout",
+      "upstream": {
+        "kind": "release",
+        "name": "actions/checkout"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": ".github/workflows/factory-ci.yml",
+          "pattern": "actions/checkout@[0-9a-f]{40} # v([\\d.]+)"
+        }
+      ],
+      "check": "Verify the immutable action commit and test the workflow configuration."
+    },
+    {
+      "id": "action-setup-python",
+      "label": "actions/setup-python",
+      "upstream": {
+        "kind": "release",
+        "name": "actions/setup-python"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": ".github/workflows/factory-ci.yml",
+          "pattern": "actions/setup\\-python@[0-9a-f]{40} # v([\\d.]+)"
+        }
+      ],
+      "check": "Verify the immutable action commit and test the workflow configuration."
+    },
+    {
+      "id": "action-setup-node",
+      "label": "actions/setup-node",
+      "upstream": {
+        "kind": "release",
+        "name": "actions/setup-node"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": ".github/workflows/factory-ci.yml",
+          "pattern": "actions/setup\\-node@[0-9a-f]{40} # v([\\d.]+)"
+        }
+      ],
+      "check": "Verify the immutable action commit and test the workflow configuration."
+    },
+    {
+      "id": "action-upload-artifact",
+      "label": "actions/upload-artifact",
+      "upstream": {
+        "kind": "release",
+        "name": "actions/upload-artifact"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": ".github/workflows/factory-ci.yml",
+          "pattern": "actions/upload\\-artifact@[0-9a-f]{40} # v([\\d.]+)"
+        }
+      ],
+      "check": "Verify the immutable action commit and test the workflow configuration."
+    },
+    {
+      "id": "action-download-artifact",
+      "label": "actions/download-artifact",
+      "upstream": {
+        "kind": "release",
+        "name": "actions/download-artifact"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": ".github/workflows/factory-upstream.yml",
+          "pattern": "actions/download\\-artifact@[0-9a-f]{40} # v([\\d.]+)"
+        }
+      ],
+      "check": "Verify the immutable action commit and test the workflow configuration."
+    },
+    {
+      "id": "docker",
+      "label": "Docker Engine / Moby",
+      "upstream": {
+        "kind": "release",
+        "name": "moby/moby"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "buildx",
+      "label": "Docker Buildx",
+      "upstream": {
+        "kind": "release",
+        "name": "docker/buildx"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "rootlesskit",
+      "label": "RootlessKit",
+      "upstream": {
+        "kind": "release",
+        "name": "rootless-containers/rootlesskit"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "slirp4netns",
+      "label": "slirp4netns",
+      "upstream": {
+        "kind": "release",
+        "name": "rootless-containers/slirp4netns"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "gh",
+      "label": "GitHub CLI",
+      "upstream": {
+        "kind": "release",
+        "name": "cli/cli"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "git",
+      "label": "Git",
+      "upstream": {
+        "kind": "ref",
+        "name": "git/git",
+        "ref": "master"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "systemd",
+      "label": "systemd",
+      "upstream": {
+        "kind": "release",
+        "name": "systemd/systemd"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "ubuntu",
+      "label": "Ubuntu on the VPS",
+      "upstream": {
+        "kind": "ubuntu",
+        "name": "releases.ubuntu.com"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "tailscale",
+      "label": "Tailscale",
+      "upstream": {
+        "kind": "release",
+        "name": "tailscale/tailscale"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "sqlite",
+      "label": "SQLite",
+      "upstream": {
+        "kind": "ref",
+        "name": "sqlite/sqlite",
+        "ref": "master"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "openssl",
+      "label": "OpenSSL",
+      "upstream": {
+        "kind": "release",
+        "name": "openssl/openssl"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "curl",
+      "label": "curl",
+      "upstream": {
+        "kind": "release",
+        "name": "curl/curl"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "bash",
+      "label": "Bash",
+      "upstream": {
+        "kind": "gnu",
+        "name": "bash"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "coreutils",
+      "label": "GNU coreutils",
+      "upstream": {
+        "kind": "gnu",
+        "name": "coreutils"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "tar",
+      "label": "GNU tar",
+      "upstream": {
+        "kind": "gnu",
+        "name": "tar"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "bzip2",
+      "label": "bzip2",
+      "upstream": {
+        "kind": "ref",
+        "name": "libarchive/bzip2",
+        "ref": "master"
+      },
+      "mode": "observe",
+      "current": "operator",
+      "check": "The host, OS or base image controls the installed version. Report upstream availability for operator review."
+    },
+    {
+      "id": "ponytail",
+      "label": "Ponytail builder skill",
+      "upstream": {
+        "kind": "release",
+        "name": "DietrichGebert/ponytail",
+        "commit": true
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "skills/ponytail-pstack/profiles.json",
+          "pattern": "\"ponytail\": \"([0-9a-f]{40})\""
+        }
+      ],
+      "check": "Compare the reuse-first instruction and run paired builder checks before refreshing the profile."
+    },
+    {
+      "id": "pstack",
+      "label": "Cursor P-Stack research and reviewer guidance",
+      "upstream": {
+        "kind": "ref",
+        "name": "cursor/plugins",
+        "ref": "main"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "skills/ponytail-pstack/profiles.json",
+          "pattern": "\"pstack\": \"([0-9a-f]{40})\""
+        }
+      ],
+      "check": "Review only P-Stack source changes and rerun the research handoff and evidence tests."
+    },
+    {
+      "id": "unslop-design",
+      "label": "Unslop Design web reviewer",
+      "upstream": {
+        "kind": "ref",
+        "name": "marcosnovo/unslop-design",
+        "ref": "main"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "skills/ponytail-pstack/profiles.json",
+          "pattern": "\"unslop-design\": \"([0-9a-f]{40})\""
+        }
+      ],
+      "check": "Compare the web playbook and verify that every live profile runs the bundled UI review and requires browser evidence on UI candidates."
+    }
+  ],
+  "skills": [
+    {
+      "file": "skills/dependency-planning/SKILL.md",
+      "owner": "factory",
+      "used_by": [
+        "profiles.example.json"
+      ]
+    },
+    {
+      "file": "skills/evidence-first/SKILL.md",
+      "owner": "factory",
+      "used_by": [
+        "profiles.example.json"
+      ]
+    },
+    {
+      "file": "integrations/firstmate/agent/skills/diagnostic-reasoning/SKILL.md",
+      "owner": "firstmate-skill",
+      "used_by": [
+        "integrations/firstmate/agent/config.yaml"
+      ]
+    },
+    {
+      "file": "skills/ponytail-pstack/build/SKILL.md",
+      "owner": "ponytail",
+      "used_by": [
+        "skills/ponytail-pstack/profiles.json"
+      ]
+    },
+    {
+      "file": "skills/ponytail-pstack/research/SKILL.md",
+      "owner": "pstack",
+      "used_by": [
+        "skills/ponytail-pstack/profiles.json"
+      ]
+    },
+    {
+      "file": "skills/ponytail-pstack/review/SKILL.md",
+      "owner": "pstack",
+      "used_by": [
+        "skills/ponytail-pstack/profiles.json"
+      ]
+    },
+    {
+      "file": "skills/ponytail-pstack/ui/SKILL.md",
+      "owner": "unslop-design",
+      "used_by": [
+        "skills/ponytail-pstack/profiles.json"
+      ]
+    }
+  ],
+  "manifests": {
+    ".github/workflows/factory-ci.yml": [
+      "action-checkout",
+      "action-setup-python",
+      "action-setup-node",
+      "action-upload-artifact",
+      "node",
+      "python",
+      "uv",
+      "playwright"
+    ],
+    ".github/workflows/factory-upstream.yml": [
+      "action-checkout",
+      "action-setup-python",
+      "action-setup-node",
+      "action-upload-artifact",
+      "action-download-artifact",
+      "node",
+      "python",
+      "uv"
+    ],
+    "requirements.txt": [
+      "fastapi",
+      "uvicorn"
+    ],
+    "requirements-dev.txt": [
+      "httpx",
+      "httpx2",
+      "playwright"
+    ],
+    "requirements-observability.txt": [
+      "otel-sdk",
+      "otel-otlp"
+    ],
+    "deploy/controller.requirements.lock": [
+      "pydantic",
+      "fastapi",
+      "uvicorn"
+    ],
+    "deploy/release/pip.requirements.lock": [
+      "pip"
+    ],
+    "integrations/omnigent/pyproject.toml": [
+      "setuptools",
+      "mcp",
+      "acp"
+    ],
+    "integrations/omnigent/native/pyproject.toml": [
+      "setuptools",
+      "httpx"
+    ],
+    "deploy/omnigent/pi-neon/package.json": [
+      "pi"
+    ],
+    "deploy/omnigent/pi-neon/package-lock.json": [
+      "pi"
+    ],
+    "deploy/omnigent/quota-axi/package.json": [
+      "quota-axi"
+    ],
+    "deploy/omnigent/quota-axi/package-lock.json": [
+      "quota-axi"
+    ],
+    "deploy/images/goose.Dockerfile": [
+      "python-image",
+      "goose"
+    ],
+    "deploy/images/verifier.Dockerfile": [
+      "python-image"
+    ],
+    "integrations/omnigent/worker/Dockerfile": [
+      "worker-python-image",
+      "omnigent-worker",
+      "goose"
+    ],
+    "integrations/omnigent/worker/Dockerfile.pi": [
+      "node",
+      "omnigent-host",
+      "pi",
+      "tmux",
+      "libutempter"
+    ],
+    "integrations/omnigent/worker/Dockerfile.codex": [
+      "omnigent-worker",
+      "goose",
+      "codex",
+      "tmux",
+      "libutempter"
+    ],
+    "integrations/omnigent/worker/Dockerfile.codex-split": [
+      "omnigent-worker",
+      "codex",
+      "acp"
+    ],
+    "deploy/release/omnigent.ref": [
+      "omnigent-host"
+    ]
+  }
+}

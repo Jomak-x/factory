@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 1 ]]; then
-    printf '%s\n' 'Usage: build.sh /path/to/official-omnigent-checkout' >&2
+if [[ $# != 1 && ( $# != 2 || $2 != --release-host ) ]]; then
+    printf '%s\n' 'Usage: build.sh /path/to/official-omnigent-checkout [--release-host]' >&2
     exit 2
 fi
 upstream="$1"
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 revision=b4d8705dd968b128a50344d66ca866643fd9ef5b
+if [[ $# == 2 ]]; then
+    revision="$(< "$here/../../../deploy/release/omnigent.ref")"
+fi
 goose_version=1.61.1
 base=python@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
 tag="factory-omnigent-worker:${revision:0:7}-goose-$goose_version"

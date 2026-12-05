@@ -20,7 +20,7 @@ if RequestError:
     from omnigent_factory_extension.codex_split_appserver import (
         CodexAccountExpectation, CodexAccountPreflightFailed, CodexTurnResult,
     )
-    from omnigent_factory_extension.codex_split_pause import read_account_pause
+    from omnigent_factory_extension.codex_split_pause import read_account_pause, read_public_search
 
 
 @unittest.skipUnless(RequestError, "Install the pinned codex-split extra")
@@ -77,6 +77,22 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RequestError, "did not finish"):
             await self.agent.prompt(self.session, self.text(self.prompt))
         self.process.assert_not_called()
+
+    async def test_public_research_attests_only_the_completed_search_tool(self):
+        self.agent.binding = Binding("d" * 32, self.digest, 90, None,
+                                     CodexAccountExpectation("workspace", "user", 90))
+        for search in (False, True):
+            with self.subTest(search=search), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                self.agent.consumed = False
+                events = (SimpleNamespace(kind="webSearch", event="completed", status=None),) if search else ()
+                result = CodexTurnResult("thread", "turn", '{"approach":"reuse","public_search_used":true}', {}, events)
+                with patch.object(self.agent, "_run", return_value=result), patch(
+                    "omnigent_factory_extension.codex_split_acp.CONTROL", directory,
+                ):
+                    await self.agent.prompt(self.session, self.text(self.prompt))
+                self.assertIs(read_public_search(directory, "d" * 32), search)
+                self.assertFalse(read_public_search(directory, "e" * 32))
 
     async def test_session_cannot_override_paths_or_register_mcp(self):
         agent = FactoryCodexAgent(Binding("d" * 32, self.digest, 90, None))

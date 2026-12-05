@@ -1,12 +1,12 @@
 # Factory inside Omnigent
 
-Start from an owned Omnigent chat. Select **Plan work** above the composer. Save the plan next to the chat, inspect its exact revision and repository receipt, and select **Send off**. The chat receives structured background status, evidence, and the draft when ready. The separate **Factory board** sidebar remains available to inspect projects and replay.
+Start from an owned Omnigent chat. Select **Plan work** above the composer. Save the plan next to the chat, inspect its exact revision and repository receipt, and select **Send off**. The **Factory board** sidebar is available to inspect projects and replay.
 
 ## Work in Orbit
 
 In the new-session composer, including the one inside a project, choose **Orbit** from the **Chat** menu. Ask your agent to write or revise the plan as you discuss the work. The agent has a session-scoped plan tool in Orbit and each save creates a new draft revision. Open **Review plan**, inspect the tasks and repository, and select **Send off** to approve that revision. **Chat** starts an ordinary session.
 
-Open **Run details** in the source chat to see task status and worker links. Managed workers inherit the originating Omnigent project's membership when the Factory service account can read the source. The Factory Board groups plans by the source chat's project. Worker token usage and context appear when the native session reports them.
+Open **Send offs** for task status, worker links, questions, and approval to publish. When the draft points to the verified commit and its required GitHub checks pass, Orbit shows a **Ready to review** handback above the composer. Managed workers inherit the originating Omnigent project's membership when the Factory service account can read the source. The Factory Board groups plans by the source chat's project. Worker token usage and context appear when the native session reports them.
 
 Use **Edit plan → Model account** to select a configured included Codex subscription for the build, review, and repair stages. The selection is recorded in the plan revision. Project defaults can use separate routes by role. Account enrollment and execution profiles remain in operator configuration. [Account setup](../../../docs/accounts.md)
 
@@ -40,7 +40,7 @@ uv pip install --python "$OMNI_CHECKOUT/.venv/bin/python" integrations/omnigent/
 
 The upstream web assets are built first and served from `$OMNI_CHECKOUT/omnigent/server/static/web-ui`. The environment variable on the Python install skips a duplicate web build. Use the same explicit checkout and `OMNIGENT_WEB_UI_DIST` when starting the service. For chat staging and optional managed runners, install [the Factory integration package](../README.md) too. Its existing sidebar entry focuses on recent sessions. **Factory board** is the project and evidence cockpit.
 
-The checked-in board bundle is built from the shared Factory frontend. Rebuild and reinstall the board wheel after changing that frontend or the upstream SDK.
+Factory board and Policies render from the native Omnigent overlay. The board wheel packages the authenticated API bridge and the extension registration.
 
 Before upgrading, fetch the target Omnigent revision into a separate local clone. Check the ordered overlays against that revision using a disposable Git index. The command reports the first failing patch and Git hunk, or the exact combined tree ID on success.
 
@@ -110,7 +110,7 @@ python3 integrations/omnigent/native/tests/smoke_chat_factory.py "$OMNI_CHECKOUT
   --orbit-only --output /tmp/factory-orbit-smoke
 ```
 
-The checks create local fixture credentials and stop their own processes. The chat check exercises plan editing, exact-revision send-off, independent review history and evidence in the source chat, mobile layout, all four plan choices, and board task replies. The sidebar check covers history, replay, health, and source-chat navigation. The profile check uses synthetic broker telemetry to verify the saved builder selection and independent approvals in two chats. The legacy `smoke_real_omnigent.py` expects the earlier iframe Board and is intended for builds that mount that interface.
+The checks create local fixture credentials and stop their own processes. The chat check exercises plan editing, exact-revision send-off, independent review history, mobile layout, all four plan choices, and board task replies. The Orbit check keeps questions and publishing in **Send offs** and verifies the handback against pending CI, a mismatched commit, a verified draft, and stale evidence. The sidebar check covers history, replay, health, and source-chat navigation. The profile check uses synthetic broker telemetry to verify the saved builder selection and independent approvals in two chats. The legacy `smoke_real_omnigent.py` expects the earlier iframe Board and is intended for builds that mount that interface.
 
 To check the packaged PR-review path, install Omnigent with `uv sync --frozen --no-dev --no-editable` after building its web assets. Install both Factory integration wheels in the same environment, then run:
 

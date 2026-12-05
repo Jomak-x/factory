@@ -7,6 +7,7 @@
         {
           "file": "evidence-first/SKILL.md",
           "sha256": "cd1eb804a0769441f1b90bf1769e5fbb12b4dd660d7ac72b0f26ed9746706e2f",
+          "summary": "Reproduce the problem and show which checks fail before the fix and pass afterward.",
           "roles": [
             "builder",
             "reviewer"
@@ -15,6 +16,7 @@
         {
           "file": "dependency-planning/SKILL.md",
           "sha256": "1794efb10e30d0763052c4078b41264d05c7e5aac1f3cb8c2676ce631fdb23a7",
+          "summary": "Break work into tasks, put prerequisites first, and explain how to check that each task is done.",
           "roles": [
             "planner"
           ]

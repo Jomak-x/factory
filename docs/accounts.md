@@ -1,8 +1,8 @@
 # Model accounts and quota checkpoints
 
-Factory can require named Codex subscriptions for managed Omnigent model stages. The account panel shows the plan name, reported usage, reset time, and last observation. Missing values display as unknown. Neon credits appear separately and remain unknown until a Neon telemetry source is connected.
+Factory can require named Codex subscriptions for managed Omnigent model stages. In **Send off**, review the configured accounts' remaining allowance, reset times, and last observation. Missing readings display as **Quota unavailable**. With role routing enabled, choose the accounts a plan can use and Factory selects the models for the work. The saved revision pins the pool and the broker checks the selected route before model work. Deployments without role routing use a single account for build and review. [Send off routing policy](send-off-neon.md)
 
-Factory runs the builder, planner, and reviewer through the selected account. Planning and review mount the pinned repository read-only. The account broker starts the exact approved prompt after AppServer verifies the ChatGPT user, workspace and included usage. Factory reads the matching native transcript and provider-reported token counts when available.
+Planning and review mount the pinned repository read-only. The account broker starts the exact approved prompt after AppServer verifies the ChatGPT user, workspace and included usage. Factory reads the matching native transcript and provider-reported token counts when available.
 
 ## Connect a split Codex subscription
 

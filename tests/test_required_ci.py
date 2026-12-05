@@ -11,6 +11,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from fastapi.testclient import TestClient
 
+from evidence_fixture import write_fixture_evidence
+
 from factory.accounts import AccountPause, AccountRoutes
 from factory.app import make_app
 from factory.board_workflow import BoardWorkflow
@@ -170,6 +172,7 @@ class RequiredCILifecycleTests(TestCase):
             else:
                 source = source.replace("return sum(items)", "return 0 if items is None else len(items)")
             path.write_text(source)
+            write_fixture_evidence(work, prompt)
             return {}
 
         def verify(work, task, cancel):
@@ -505,6 +508,7 @@ class RequiredCILifecycleTests(TestCase):
         }
         profiles = Profiles({"profiles": {key: {"builder": choice} for key, choice in choices.items()}})
         self.live.parallel_builds = self.live.parallel_verification = True
+        self.live.repository_write_reservations = False
         self.controller.telemetry.close()
         self.controller = Controller(self.controller.root, self.live, profiles=profiles)
         self.controller.prepare_verification_storage()
@@ -524,6 +528,7 @@ class RequiredCILifecycleTests(TestCase):
             if not release_builds.wait(10):
                 raise RuntimeError("Fixture builders were not released")
             demo.apply_patch(work, key, 99)
+            write_fixture_evidence(work, prompt)
             return {}
 
         self.live.build = build
@@ -616,8 +621,9 @@ class RequiredCILifecycleTests(TestCase):
         self.live.prepare = FactoryLive.prepare.__get__(self.live)
         self.live.verify = self.controller.demo_checks
 
-        def build(work, task, *args, **kwargs):
+        def build(work, task, prompt, *args, **kwargs):
             demo.apply_patch(work, task["key"], 99)
+            write_fixture_evidence(work, prompt)
             return {}
 
         self.live.build = build

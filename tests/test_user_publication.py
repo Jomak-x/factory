@@ -15,6 +15,7 @@ from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import DraftBaseMoved, git
 from factory.live import FactoryLive
+from evidence_fixture import write_fixture_evidence
 from test_send_off_routing import configuration
 
 
@@ -48,6 +49,7 @@ class OwnerPublicationTest(unittest.TestCase):
             source.write_text(original + "\n# Repair fixture\n")
         else:
             source.write_text("def total(items):\n    return sum(items or [])\n")
+        write_fixture_evidence(work, prompt)
         return {}
 
     def verify(self, work, task, interrupted):
@@ -61,7 +63,7 @@ class OwnerPublicationTest(unittest.TestCase):
         comparison = evidence["controller_comparison"]
         self.assertEqual(comparison["base_sha"], evidence["base_sha"])
         self.assertEqual(comparison["candidate_sha"], evidence["candidate_sha"])
-        self.assertEqual(comparison["changed_files"], ["orders.py"])
+        self.assertIn("orders.py", comparison["changed_files"])
         self.assertIn("+    return sum(items or [])", comparison["diff"])
         return {"verdict": "accept", "finding": "The exact patch preserves the expected behavior"}
 
@@ -104,7 +106,7 @@ class OwnerPublicationTest(unittest.TestCase):
         self.assertEqual(preview["login"], "ExampleOwner")
         self.assertEqual(preview["candidate_sha"], candidate["candidate_sha"])
         self.assertEqual(preview["base_sha"], self.base)
-        self.assertEqual(preview["changed_files"], ["orders.py"])
+        self.assertIn("orders.py", preview["changed_files"])
         self.assertIn("+    return sum(items or [])", preview["diff"])
         self.assertFalse(preview["truncated"])
 

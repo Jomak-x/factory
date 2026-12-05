@@ -36,13 +36,14 @@ class RouterTests(unittest.TestCase):
         self.headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Board": "1"}
         self.client.cookies.set("actor", OWNER)
 
-    def bridge_client(self, transport):
+    def bridge_client(self, transport, **options):
         bridge = FastAPI()
         bridge.include_router(create_board_router(
             self.settings, AuthFixture(), transport=transport,
             owns_chat=lambda actor, chat: actor == OWNER and chat in self.owned_chats,
             owns_orbit=lambda actor, chat: actor == OWNER and chat == "conv_first",
             runner_origin=RUNNER_ORIGIN,
+            **options,
         ), prefix="/v1")
         return self.enterContext(TestClient(bridge))
 
@@ -74,6 +75,43 @@ class RouterTests(unittest.TestCase):
             content=b"x" * (64 * 1024 + 1),
         )
         self.assertEqual(reply.status_code, 413)
+
+    def test_skill_library_requires_the_owner_and_keeps_native_project_choices(self):
+        self.client = self.bridge_client(httpx.ASGITransport(app=self.factory),
+                                         list_projects=lambda actor: [{"id": "orders", "name": "Orders"}])
+        body = {"name": "ui-review", "description": "Review the changed view.", "roles": ["reviewer"],
+                "instructions": "Verify the changed controls and accessible labels."}
+        self.client.cookies.set("actor", "second-user")
+        self.assertEqual(self.call("registerPolicySkill", body=body).status_code, 403)
+        self.client.cookies.set("actor", OWNER)
+        added = self.call("registerPolicySkill", body=body)
+        self.assertEqual(added.status_code, 201, added.text)
+        self.assertEqual(added.json()["native_projects"], [{"id": "orders", "name": "Orders"}])
+        skill_id = added.json()["skill_id"]
+        self.assertNotIn("content", added.json()["skills"][skill_id])
+        self.assertIn(body["instructions"], self.call("getPolicySkill", body={"id": skill_id}).json()["content"])
+        self.client.cookies.clear()
+        self.assertEqual(self.call("getPolicySkill", body={"id": skill_id}).status_code, 401)
+
+    def test_native_policy_uses_the_server_project_and_rejects_foreign_settings(self):
+        self.client = self.bridge_client(
+            httpx.ASGITransport(app=self.factory),
+            chat_project=lambda chat: "owned-project" if chat == "conv_first" else None,
+            list_projects=lambda actor: [{"id": "owned-project", "name": "Orders"}],
+        )
+        self.client.cookies.set("actor", OWNER)
+        body = {"revision": 0, "settings": {"max_minutes": 12}}
+        reply = self.call("savePolicy", body={**body, "scope": "native:foreign-project"})
+        self.assertEqual(reply.status_code, 404, reply.text)
+        reply = self.call("savePolicy", body={**body, "scope": "native:owned-project"})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json()["native_projects"], [{"id": "owned-project", "name": "Orders"}])
+        reply = self.client.post("/v1/extensions/factory-chat/conv_first", headers={
+            "Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1",
+            "X-Factory-Policy-Scope": "native:foreign-project",
+        }, json={"action": "stage", "plan": {"title": "Totals", "goal": "Fix totals", "mode": "pr"}})
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json()["projects"][0]["max_minutes"], 12)
 
     def test_no_redirect_or_error_secret(self):
         seen = []
@@ -235,6 +273,62 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(agent({"project_id": project}).status_code, 404)
         self.assertEqual(agent({"plan": plan, "request_id": request_id}).json()["state"], "active")
         self.assertEqual({draft["id"] for draft in agent({}).json()["drafts"]}, {second, third})
+
+    def test_delete_draft_requires_owned_orbit_and_same_origin(self):
+        chat = "/v1/extensions/factory-chat/conv_first"
+        agent = self.client.post(
+            "/v1/extensions/factory-orbit/conv_first/draft",
+            headers={"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"},
+            json={"plan": {
+                "title": "Delete this plan", "goal": "Verify the expected draft is removed.",
+                "tasks": [{"key": "totals", "title": "Check totals", "description": "Check the draft list."}],
+            }},
+        )
+        self.assertEqual(agent.status_code, 200, agent.text)
+        draft = agent.json()
+        body = {"action": "delete_draft", "project_id": draft["id"], "revision": draft["revision"]}
+        headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        self.assertEqual(self.client.post(
+            chat, headers={**headers, "Origin": RUNNER_ORIGIN}, json=body
+        ).status_code, 403)
+        self.assertEqual(self.client.post(
+            "/v1/extensions/factory-chat/" + "d" * 32, headers=headers, json=body
+        ).status_code, 404)
+        deleted = self.client.post(chat, headers=headers, json=body)
+        self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(deleted.json()["projects"], [])
+
+    def test_orbit_uses_the_native_project_policy_and_rechecks_it_before_dispatch(self):
+        self.client = self.bridge_client(
+            httpx.ASGITransport(app=self.factory),
+            chat_project=lambda chat: "orders" if chat == "conv_first" else None,
+            list_projects=lambda actor: [{"id": "orders", "name": "Orders"}],
+        )
+        self.client.cookies.set("actor", OWNER)
+        scope = "native:orders"
+        saved = self.call("savePolicy", body={"scope": scope, "revision": 0, "settings": {"max_minutes": 12}})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        plan = {"title": "Fix totals", "goal": "Preserve valid totals", "tasks": [
+            {"key": "totals", "title": "Check totals", "description": "Cover empty orders."}
+        ]}
+        created = self.client.post("/v1/extensions/factory-orbit/conv_first/draft", headers={
+            "Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1", "X-Factory-Policy-Scope": "native:elsewhere",
+        }, json={"plan": plan})
+        self.assertEqual(created.status_code, 200, created.text)
+        project_id = created.json()["id"]
+        queued = self.client.post("/v1/extensions/factory-chat/conv_first", headers={
+            "Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1",
+        }, json={"action": "queue", "project_id": project_id, "revision": created.json()["revision"]})
+        self.assertEqual(queued.status_code, 200, queued.text)
+        project = queued.json()["projects"][0]
+        self.assertEqual((project["status"], project["max_minutes"], project["policy_snapshot"]),
+                         ("queued", 12, {"max_minutes": 12}))
+        changed = self.call("savePolicy", body={"scope": scope, "revision": 1, "settings": {"max_minutes": 15}})
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertTrue(self.factory.state.service.promote_queued(None))
+        after = self.call("state").json()["projects"][0]
+        self.assertEqual((after["status"], after["deadline_at"]), ("queue_blocked", None))
+        self.assertIn("policy changed", after["queue_error"])
 
     def test_orbit_tool_defaults_to_one_pr_and_uses_deliberate_stacks(self):
         orbit = "/v1/extensions/factory-orbit/conv_first/draft"

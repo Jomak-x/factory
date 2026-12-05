@@ -1,20 +1,30 @@
-"""Check saved profile builder choices in two authenticated native chat approvals."""
+"""Check saved profile and Orbit routing choices in authenticated native chats."""
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
+import re
+import time
 
 from playwright.sync_api import expect
 
-from factory.accounts import AccountRoutes
-from factory.app import make_app
-from factory.profiles import Profiles
-
 
 def fixture_app():
+    return routed_fixture_app(with_quota=False)
+
+
+def orbit_quota_fixture_app():
+    return routed_fixture_app(with_quota=True)
+
+
+def routed_fixture_app(*, with_quota):
     """Use the real controller and revision checks with offline account telemetry."""
+    from factory.accounts import AccountRoutes
+    from factory.app import make_app
+    from factory.profiles import Profiles
+
     app = make_app(config={}, worker=False)
     lifespan = app.router.lifespan_context
-    route_ids = ("standard", "research")
+    route_ids = ("standard", "research", "reserve") if with_quota else ("standard", "research")
     routes = [{
         "id": key, "label": key.title() + " account", "kind": "subscription",
         "agent_id": "fixture-" + key, "workspace_id": "workspace-" + key, "user_id": key,
@@ -25,14 +35,34 @@ def fixture_app():
     } for key in route_ids]
     roles = {role: {"route": "standard", "model": "fixture-" + role}
              for role in ("builder", "planner", "reviewer", "repair")}
+    account_config = {"default": "standard", "routes": routes, "send_off_routing": roles}
+    if with_quota:
+        account_config["send_off_model_choices"] = {
+            role: [choice] + [
+                {"route": route, "model": f"fixture-{route}" if role == "builder" else choice["model"]}
+                for route in ("research", "reserve")
+            ]
+            for role, choice in roles.items() if role != "planner"
+        }
+
+    def quota(route, _threshold):
+        now = int(time.time())
+        weekly = {"standard": (28, 4), "research": (37, 2), "reserve": (9, 3)}
+        used, days = weekly[route.id]
+        limits = [{"name": "secondary", "used_percent": used, "window_minutes": 10_080,
+                   "resets_at": now + days * 86_400}]
+        if route.id == "standard":
+            limits.insert(0, {"name": "primary", "used_percent": 12, "window_minutes": 300,
+                              "resets_at": now + 3_600})
+        return {"status": "connected", "observed_at": now, "ordinary_usage_allowed": True,
+                "limit_status": "reported", "limits": limits}
 
     @asynccontextmanager
     async def routed(application):
         async with lifespan(application):
             service = application.state.service
             service.accounts = AccountRoutes(
-                {"default": "standard", "routes": routes, "send_off_routing": roles},
-                broker_probe=lambda *_: {},
+                account_config, broker_probe=quota if with_quota else lambda *_: {},
             )
             root = Path(__file__).resolve().parents[4]
             example = json.loads((root / "profiles.example.json").read_text())
@@ -185,3 +215,129 @@ def check_profile_builders(context, origin, output):
             for page in tabs:
                 page.close()
     print("Verified saved builder routes across profile changes and independent chat approvals at 1540px and 390px.")
+
+
+def check_orbit_routing(browser, context, origin, checkout, output):
+    from smoke_chat_factory import call_orbit_tool, chat, receipt, screenshot
+
+    account_pool = ["research", "standard"]
+    model = {"route": "research", "model": "fixture-research"}
+
+    def routing_receipt(saved):
+        snapshot, routing = saved["chat_snapshot"], saved["routing"]
+        assert snapshot["send_off_account_pool"] == account_pool, snapshot
+        assert snapshot["send_off_models"] == {"builder": model}, snapshot
+        assert saved["send_off_account_pool"] == account_pool and saved["send_off_models"] == {"builder": model}, saved
+        assert routing["account_pool"] == account_pool, routing
+        assert routing["candidates"]["builder"] == [model], routing
+        for role in ("reviewer", "repair"):
+            assert sorted(choice["route"] for choice in routing["candidates"][role]) == account_pool, routing
+        return routing
+
+    def show_routing(panel):
+        section = panel.get_by_role("region", name="Accounts and models", exact=True)
+        expect(section).to_contain_text("Standard account")
+        expect(section).to_contain_text("Research account")
+        expect(section).not_to_contain_text("Reserve account")
+        expect(section).to_contain_text("fixture-research")
+        assert section.evaluate("element => element.scrollWidth <= element.clientWidth + 1")
+        return section
+
+    def check_width(browser_context, width):
+        title = f"Orbit routing at {width}px"
+        source = chat(browser_context.request, origin, title, labels={"factory_chat_mode": "orbit"})
+        page = browser_context.new_page()
+        try:
+            page.goto(f"/c/{source}")
+            page.get_by_test_id("factory-chat-cockpit").get_by_role("button", name="Send offs").click()
+            panel = page.get_by_test_id("factory-orbit-cockpit")
+            panel.get_by_role("button", name="New draft", exact=True).click()
+            panel.get_by_role("textbox", name="Title", exact=True).fill(title)
+            panel.get_by_role("textbox", name="Brief", exact=True).fill("Review the selected account and keep current totals valid.")
+
+            routes = panel.get_by_role("region", name="Accounts and models", exact=True)
+            allowed = routes.get_by_role("group", name="Allowed accounts", exact=True)
+            standard = allowed.get_by_role("checkbox", name="Standard account", exact=True)
+            research = allowed.get_by_role("checkbox", name="Research account", exact=True)
+            reserve = allowed.get_by_role("checkbox", name="Reserve account", exact=True)
+            standard.check()
+            research.check()
+            reserve.uncheck()
+            expect(standard).to_be_checked()
+            expect(research).to_be_checked()
+            expect(reserve).not_to_be_checked()
+            standard_windows = standard.locator("xpath=ancestor::label/..")
+            research_windows = research.locator("xpath=ancestor::label/..")
+            expect(standard_windows.get_by_text("5-hour window", exact=True)).to_be_visible(timeout=15_000)
+            expect(standard_windows.get_by_text("88% remaining", exact=True)).to_be_visible()
+            expect(standard_windows.get_by_text("Weekly", exact=True)).to_be_visible()
+            expect(standard_windows.get_by_text("72% remaining", exact=True)).to_be_visible()
+            expect(research_windows.get_by_text("Weekly", exact=True)).to_be_visible()
+            expect(research_windows.get_by_text("63% remaining", exact=True)).to_be_visible()
+            expect(research_windows.get_by_text("5-hour window", exact=True)).to_have_count(0)
+            expect(standard_windows.get_by_text(re.compile(r"^Resets "))).to_have_count(2)
+            expect(research_windows.get_by_text(re.compile(r"^Resets "))).to_have_count(1)
+
+            build = routes.get_by_role("combobox", name="Build model", exact=True)
+            for label in ("Build model", "Review model", "Repair model"):
+                expect(routes.get_by_role("combobox", name=label, exact=True)).to_contain_text("Automatic")
+            build.click()
+            expect(page.get_by_role("option", name="fixture-reserve · Reserve account", exact=True)).to_have_count(0)
+            page.get_by_role("option", name="fixture-research · Research account", exact=True).click()
+            expect(build).to_contain_text("fixture-research · Research account")
+            assert routes.evaluate("element => element.scrollWidth <= element.clientWidth + 1")
+            routes.get_by_role("combobox", name="Repair model", exact=True).scroll_into_view_if_needed()
+            screenshot(page, output / f"orbit-routing-editor-{width}.png")
+
+            panel.get_by_role("button", name="Save draft", exact=True).click()
+            expect(panel.get_by_role("heading", name=title, exact=True)).to_be_visible()
+            show_routing(panel)
+            saved = receipt(browser_context.request, origin, source)
+            assert saved["revision"] == 1 and saved["approved_revision"] is None, saved
+            saved_routing = routing_receipt(saved)
+            updated_goal = "Keep empty lists safe and preserve all previously valid totals."
+            updated = call_orbit_tool(browser_context, origin, checkout, source, {
+                "project_id": saved["id"], "revision": saved["revision"], "plan": {
+                    "title": title, "goal": updated_goal,
+                    "tasks": [{key: task[key] for key in ("key", "title", "description", "depends")}
+                              for task in saved["tasks"]],
+                },
+            })
+            assert updated["schemas"] == ["sys_factory_plan"], updated
+            assert updated["result"]["id"] == saved["id"] and updated["result"]["revision"] == 2, updated
+            expect(panel.get_by_text(updated_goal, exact=True)).to_be_visible(timeout=15_000)
+            show_routing(panel)
+            edited = receipt(browser_context.request, origin, source)
+            assert edited["id"] == saved["id"] and edited["approved_revision"] is None, edited
+            assert routing_receipt(edited) == saved_routing
+
+            queued = width == 390
+            panel.get_by_role("button", name="Queue" if queued else "Send off", exact=True).click()
+            flight = panel.get_by_role("navigation", name="Send offs").get_by_role("button", name=re.compile(r"^In flight"))
+            expect(flight).to_have_attribute("aria-pressed", "true")
+            panel.get_by_role("button", name=re.compile(r"^" + re.escape(title))).click()
+            show_routing(panel).scroll_into_view_if_needed()
+            screenshot(page, output / f"orbit-routing-approved-{width}.png")
+            approved = receipt(browser_context.request, origin, source)
+            assert (approved["id"], approved["status"], approved["approved_revision"]) == (
+                saved["id"], "queued" if queued else "active", 2,
+            ), approved
+            assert routing_receipt(approved) == saved_routing
+            if queued:
+                panel.get_by_role("button", name="Run now", exact=True).click()
+                panel.get_by_role("button", name=re.compile(r"^" + re.escape(title))).click()
+                show_routing(panel)
+                started = receipt(browser_context.request, origin, source)
+                assert (started["status"], started["approved_revision"]) == ("active", 2), started
+                assert routing_receipt(started) == saved_routing
+        finally:
+            page.close()
+
+    check_width(context, 1540)
+    mobile = browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                 viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    try:
+        check_width(mobile, 390)
+    finally:
+        mobile.close()
+    print("Orbit preserved allowed accounts and a pinned builder through agent edits, Send off, and Queue at desktop and mobile widths.")

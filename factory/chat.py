@@ -1,12 +1,14 @@
 """Chat-scoped plan editing and structured run updates."""
 import time
 
+from . import repository_writes
 from .accounts import reported_usage
-from .engine import Conflict, deadline, decode
+from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, task_paths
+from .policies import effective_policy, policy_settings
 
 RUN_FIELDS = (
     "id", "task_key", "title", "state", "round", "base_sha", "candidate_sha", "base_branch",
-    "session_url", "attempt", "created_at", "worker_fence", "processing_ms",
+    "session_url", "attempt", "created_at", "worker_fence", "processing_ms", "budget_stage",
 )
 PR_FIELDS = (
     "url", "number", "title", "state", "is_draft", "base", "base_sha", "head", "commit", "ci",
@@ -17,12 +19,14 @@ PR_FIELDS = (
 EVENT_FIELDS = (
     "candidate_sha", "base_sha", "base_branch", "plan_revision", "round", "attempt", "passed", "url",
     "finding", "rebuttal", "stage", "reason", "check", "reset_at", "route_id", "role", "model", "route_pinned", "resume",
-    "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage",
+    "question", "question_id", "workspace_sha", "workspace", "checks_passed", "next_action", "usage", "research",
+    "previous_paths", "kept_paths",
+    "helper_kind", "workload",
 )
 PROJECT_FIELDS = (
     "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
     "max_rounds", "max_minutes", "issue_intake", "profile", "source_session", "created_at",
-    "parent_project_id", "chat_snapshot", "routing", "model_account", "model_accounts", "queued_at", "queue_error",
+    "parent_project_id", "chat_snapshot", "routing", "model_account", "model_accounts", "queued_at", "queue_error", "policy_snapshot",
 )
 
 
@@ -66,9 +70,10 @@ def approved_profile_receipt(project):
 
 
 class ChatFactory:
-    def __init__(self, controller, chat_id):
+    def __init__(self, controller, chat_id, policy_scope=None):
         self.svc = controller
         self.chat_id = chat_id
+        self.policy_scope = policy_scope
 
     def project(self, project_id, run_id=None):
         with self.svc.connect() as db:
@@ -80,18 +85,22 @@ class ChatFactory:
         return project
 
     def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False):
+        scope = self.policy_scope
         if project_id:
             project = self.project(project_id)
+            if not follow_up and not scope:
+                scope = "plan:" + project_id
             if follow_up and project["approved_revision"] is None:
                 raise Conflict("Send the current plan before starting a follow-up")
             if not follow_up and project["approved_revision"] is not None:
                 raise Conflict("This plan was sent. Start a follow-up to revise it.")
-        plan = self.svc.prepare_plan(plan)
+        plan, policy = self.svc.prepare_policy_plan(plan, scope)
         snapshot = self.svc.plan_receipt(plan)
         if project_id and not follow_up:
-            return self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot)
+            return self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot,
+                                          policy_scope=scope, staged_policy=policy)
         return self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
-                               request_id=request_id)
+                               request_id=request_id, policy_scope=scope, staged_policy=policy)
 
     def editable_drafts(self, project_id=None):
         with self.svc.connect() as db:
@@ -203,27 +212,45 @@ class ChatFactory:
         return self.svc.receive(project_id, source, task)
 
     def action(self, action, project_id, revision=None, run_id=None, **options):
+        if action == "delete_draft":
+            return self.svc.delete_chat_draft(self.chat_id, project_id, revision)
         project = self.project(project_id, run_id)
+        if action in {"queue", "send", "publish_as_user", "approve_merge"}:
+            bound_scope = project.get("policy_scope") or ""
+            if self.policy_scope != bound_scope:
+                if bound_scope.startswith("native:"):
+                    raise Conflict("The chat project changed. Save the plan in its current project.")
+                if self.policy_scope:
+                    # Plans saved before the native project binding are safe only under the same effective policy.
+                    with self.svc.connect() as db:
+                        if effective_policy(db, self.policy_scope) != policy_settings(project.get("policy_snapshot")):
+                            raise Conflict("The chat project has a different Send off policy. Save the plan again.")
         if action in {"queue", "send"}:
             if not project["chat_snapshot"]:
                 raise Conflict("Save the plan in this chat to review the exact base and checks before sending")
-            self.svc.project_action(project_id, "approve", revision, repeat=True, hold=action == "queue")
+            self.svc.project_action(project_id, "approve", revision, repeat=True, hold=action == "queue",
+                                    policy_scope=self.policy_scope)
         elif action in {"pause", "resume", "stop", "cancel_queue"}:
             self.svc.project_action(project_id, action)
         elif action == "renew":
-            self.svc.project_action(project_id, action, minutes=options["minutes"])
+            self.svc.project_action(project_id, action, minutes=options["minutes"],
+                                    only_if_expired=options.get("only_if_expired", False))
         elif action == "account_resume":
             self.svc.resume_account(run_id, options["route_id"], options["approved_cap_cents"])
         elif action == "answer":
             self.svc.answer_question(run_id, options["question_id"], options["answer"])
         elif action == "publish_as_user":
             self.svc.approve_user_publication(self.chat_id, project_id, run_id, options["candidate_sha"])
+        elif action == "release":
+            self.svc.run_action(run_id, action, attempt=options["attempt"])
+        elif action == "approve_merge":
+            self.svc.merge_with_policy(run_id, candidate=options["candidate_sha"], chat_id=self.chat_id)
         elif action in {"takeover", "sync", "reverify"}:
             self.svc.run_action(run_id, action)
 
-    def run_receipt(self, db, row, project):
+    def run_receipt(self, db, row, project, writers):
         run = self.svc.run_with_duration(db, row)
-        output = pick(run, RUN_FIELDS)
+        output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
         output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
         if run["pr"]:
             output["review_session_id"] = run["pr"].get("review_session_id")
@@ -233,11 +260,17 @@ class ChatFactory:
             SELECT idx FROM events WHERE run_id=? AND kind!='queued' ORDER BY idx DESC LIMIT 8
         ) OR idx IN (
             SELECT MAX(idx) FROM events WHERE run_id=? AND kind IN (
-                'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume'
+                'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume',
+                'repository_narrowed',
+                'budget_checkpoint', 'delivery_evidence'
             ) GROUP BY kind
         ) OR idx IN (
-            SELECT idx FROM events WHERE run_id=? AND kind='session' ORDER BY idx DESC LIMIT 16
-        ) ORDER BY idx""", (run["id"], run["id"], run["id"])).fetchall()
+            SELECT idx FROM events WHERE run_id=? AND kind IN ('session','helper_session') ORDER BY idx DESC LIMIT 16
+        ) OR idx IN (
+            SELECT MAX(idx) FROM events WHERE run_id=? AND kind='account_route'
+            AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.workload') IS NOT NULL
+            GROUP BY json_extract(data,'$.role')
+        ) ORDER BY idx""", (run["id"], run["id"], run["id"], run["id"], run["attempt"])).fetchall()
         output["events"] = [event_receipt(self.svc.run_event(run["id"], event)) for event in rows]
         totals = {}
         for row in db.execute("SELECT data FROM events WHERE run_id=? AND kind='model_usage'", (run["id"],)):
@@ -248,24 +281,38 @@ class ChatFactory:
             output["model_usage"] = {name: count for name, count in totals.items() if count < 2**53}
         if run["state"] == "ready_to_publish":
             output["publish_review"] = self.svc.user_publication_preview(db, run, project)
+        if (run["state"] == "draft" and self.svc.policy_choice(project, "merge") == "ask"
+                and run["pr"] and run["candidate_sha"] == run["pr"].get("commit")
+                and (not self.svc.live or (project["required_ci"] and run["pr"].get("ci") == "passed"))
+                and not project["stack"] and self.svc.policy_current(db, project)):
+            output["merge_approval"] = {"candidate_sha": run["candidate_sha"]}
         return output
 
     def state(self):
         projects = []
         now = time.time()
         with self.svc.connect() as db:
+            db.execute("BEGIN")
+            writers = self.svc.repository_writers(db, now=now)
             rows = db.execute("""SELECT * FROM projects WHERE source_session=?
                 ORDER BY rowid DESC""", (self.chat_id,))
             for row in rows:
                 project = decode(row, "tasks", "chat_snapshot", "routing", "model_accounts")
                 expires = deadline(project)
-                runs = {run["task_key"]: self.run_receipt(db, run, project) for run in db.execute(
+                runs = {run["task_key"]: self.run_receipt(db, run, project, writers) for run in db.execute(
                     "SELECT * FROM runs WHERE project_id=?", (project["id"],))}
                 project = {
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],
                     "approved_profile": approved_profile_receipt(project),
                     "time_window_expired": expires is not None and expires <= now,
                 }
+                snapshot = project["chat_snapshot"] or {}
+                project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})
+                budget = self.svc.accounts.neon_budget
+                cap = (project["routing"] or {}).get("neon_cap_cents")
+                if budget and cap:
+                    scope = f"{project['id']}:{project['revision']}"
+                    project["neon_remaining_cents"] = budget.remaining(scope, cap) // 10_000
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
                 projects.append(project)
@@ -278,4 +325,13 @@ class ChatFactory:
             "repository": self.svc.repository_receipt(), "profiles": self.svc.public_profiles(),
             "accounts": self.svc.account_catalog(active_run_id),
             "model_accounts": self.svc.accounts.selectable_model_accounts(),
+            "send_off_accounts": {
+                "default_route": self.svc.accounts.default,
+                "builder_only": bool(self.svc.accounts.role_routes),
+                "routes": [route.id for route in self.svc.accounts.routes.values()
+                           if route.kind == "subscription" and (not self.svc.accounts.role_routes or route.broker)],
+            },
+            "send_off_account_pool": self.svc.accounts.public_account_pool(),
+            "send_off_neon_cap_cents": self.svc.accounts.neon_cap_cents,
+            "send_off_model_choices": self.svc.accounts.public_model_choices(),
         }

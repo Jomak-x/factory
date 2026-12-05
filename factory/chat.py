@@ -3,7 +3,7 @@ import time
 
 from . import repository_writes
 from .accounts import reported_usage
-from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, sendoff_can_delete, task_paths
+from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links, sendoff_can_delete, task_paths
 from .policies import effective_policy, policy_settings
 
 RUN_FIELDS = (
@@ -31,6 +31,7 @@ PROJECT_FIELDS = (
     "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
     "max_rounds", "max_minutes", "issue_intake", "profile", "source_session", "created_at",
     "parent_project_id", "chat_snapshot", "routing", "model_account", "model_accounts", "queued_at", "queue_error", "policy_snapshot",
+    "worker_cleanup_started_at",
 )
 
 
@@ -162,7 +163,8 @@ class ChatFactory:
         else:
             action = "resume_checkpoint"
         return {**pick(pause, ("reason", "message", "route_id", "stage", "round", "attempt",
-                              "workspace_sha", "checks_passed", "worker_session_url")),
+                              "workspace_sha", "checks_passed")),
+                **(pick(pause, ("worker_session_url",)) if not project["worker_cleanup_started_at"] else {}),
                 "account": account_receipt(pause.get("snapshot")), "action": action,
                 "routing_pinned": bool(routing), **additional}
 
@@ -179,10 +181,13 @@ class ChatFactory:
             fields = PR_FIELDS if self.svc.live else ("number", "state", "ci")
             output["pr"] = pick(run["pr"], fields) if run["pr"] else None
             checkpoint = self.account_checkpoint(db, run, project)
+            events = [event_receipt(self.svc.run_event(run_id, row)) for row in rows[:25]]
+            if project["worker_cleanup_started_at"]:
+                hide_worker_chat_links(output, events)
             return {
                 "backend": "live" if self.svc.live else "demo", "project_id": project_id,
                 "run": output, "account_pause": checkpoint,
-                "events": [event_receipt(self.svc.run_event(run_id, row)) for row in rows[:25]],
+                "events": events, "worker_cleanup_started_at": project["worker_cleanup_started_at"],
                 "next_after_event": rows[24]["idx"] if len(rows) > 25 else None,
             }
 
@@ -196,7 +201,7 @@ class ChatFactory:
             counts = {"drafts": drafts[0]["total"] if drafts else 0, "in_flight": 0, "review": 0}
             for draft in drafts:
                 draft.pop("total")
-            projects = db.execute("""SELECT projects.id,title,status,approved_revision,queue_error,queued_at,
+            projects = db.execute("""SELECT projects.id,title,status,approved_revision,queue_error,queued_at,worker_cleanup_started_at,
                 (status IN ('queued','queue_blocked','paused') OR EXISTS (
                     SELECT 1 FROM runs WHERE project_id=projects.id AND state NOT IN (
                         'ready_to_publish','draft','merged','stopped','failed','taken_over','cancelled','stale'
@@ -372,6 +377,8 @@ class ChatFactory:
             GROUP BY json_extract(data,'$.role')
         ) ORDER BY idx""", (run["id"], run["id"], run["id"], run["id"], run["id"], run["attempt"])).fetchall()
         output["events"] = [event_receipt(self.svc.run_event(run["id"], event)) for event in rows]
+        if project["worker_cleanup_started_at"]:
+            hide_worker_chat_links(output, output["events"])
         totals = {}
         for row in db.execute("SELECT data FROM events WHERE run_id=? AND kind='model_usage'", (run["id"],)):
             usage = reported_usage(decode(row, "data")["data"].get("usage"))

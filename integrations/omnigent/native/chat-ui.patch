@@ -66,10 +66,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..b85aae5
+index 0000000..bd60a7a
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,127 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -129,7 +129,7 @@ index 0000000..b85aae5
 +  }));
 +});
 +
-+it.each([false, true])("confirms deletion in a regular chat (mobile=%s)", async (mobile) => {
++it.each([false, true])("confirms and retries deletion in a regular chat (mobile=%s)", async (mobile) => {
 +  vi.mocked(useIsMobileViewport).mockReturnValue(mobile);
 +  const projectId = "000000000001";
 +  let project: ChatProject | undefined = {
@@ -150,7 +150,11 @@ index 0000000..b85aae5
 +  vi.mocked(factoryChatRequest).mockImplementation(async (_chat, request) => {
 +    if (request.action === "stop" && project) {
 +      project = { ...project, status: "stopped", can_delete_sendoff: true };
-+    } else if (request.action === "delete_sendoff") {
++    } else if (request.action === "delete_sendoff" && project) {
++      if (!project.worker_cleanup_started_at) {
++        project = { ...project, worker_cleanup_started_at: "2026-12-05T12:00:00+00:00" };
++        throw new Error("Omnigent did not finish deleting the worker chats. Try deleting this Sendoff again.");
++      }
 +      project = undefined;
 +    }
 +    return { backend: "live", projects: project ? [project] : [] };
@@ -177,20 +181,28 @@ index 0000000..b85aae5
 +  await user.click(trigger);
 +  const confirmation = await screen.findByRole("dialog", { name: "Delete Sendoff?" });
 +  await user.click(within(confirmation).getByRole("button", { name: "Delete Sendoff" }));
++  expect(await within(confirmation).findByRole("alert")).toHaveTextContent("Try deleting this Sendoff again");
++  await user.click(within(confirmation).getByRole("button", { name: "Cancel" }));
++  expect(await screen.findByText(/worker chat cleanup started/i)).toBeVisible();
++  await user.click(await screen.findByRole("button", { name: "Delete Sendoff" }));
++  const retry = await screen.findByRole("dialog", { name: "Delete Sendoff?" });
++  await user.click(within(retry).getByRole("button", { name: "Delete Sendoff" }));
 +  await waitFor(() => expect(screen.getByRole("button", { name: "Plan and runs" })).toHaveFocus());
-+  expect(factoryChatRequest).toHaveBeenCalledWith("ordinary", {
++  const exactDelete = {
 +    action: "delete_sendoff",
 +    project_id: projectId,
 +    revision: 3,
-+  });
++  };
++  expect(vi.mocked(factoryChatRequest).mock.calls.filter(([, request]) => request.action === "delete_sendoff"))
++    .toEqual([["ordinary", exactDelete], ["ordinary", exactDelete]]);
 +  expect(screen.queryByRole("button", { name: "Delete Sendoff" })).toBeNull();
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..b564dd2
+index 0000000..a6b32e5
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1525 @@
+@@ -0,0 +1,1530 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -1071,18 +1083,23 @@ index 0000000..b564dd2
 +  }
 +
 +  function sendoffLifecycle(project: ChatProject, size: "sm" | "lg") {
++    const cleanup = project.worker_cleanup_started_at && (
++      <p role="status" className="basis-full text-sm text-muted-foreground">
++        Worker chat cleanup started. Confirm Delete Sendoff again to finish removing it.
++      </p>
++    );
 +    if (projectAllowsStopping(project)) {
-+      return <Button type="button" size={size} variant="ghost" disabled={command.isPending}
-+        onClick={() => act({ action: "stop", project_id: project.id })}>Stop Sendoff</Button>;
++      return <>{cleanup}<Button type="button" size={size} variant="ghost" disabled={command.isPending}
++        onClick={() => act({ action: "stop", project_id: project.id })}>Stop Sendoff</Button></>;
 +    }
 +    if (project.can_delete_sendoff) {
-+      return <Button ref={deleteButton} type="button" size={size} variant="ghost" disabled={command.isPending}
++      return <>{cleanup}<Button ref={deleteButton} type="button" size={size} variant="ghost" disabled={command.isPending}
 +        className="hover:text-destructive" onClick={() => {
 +          command.reset();
 +          setDeletingProject({ ...project, action: "delete_sendoff" });
-+        }}>Delete Sendoff</Button>;
++        }}>Delete Sendoff</Button></>;
 +    }
-+    return null;
++    return cleanup;
 +  }
 +
 +  function selectSection(next: "plan" | "board") {
@@ -1587,7 +1604,7 @@ index 0000000..b564dd2
 +          {error && !deletingProject && <p role="alert" className="border-t border-border px-4 py-2 text-sm text-destructive wrap-anywhere">{error.message}</p>}
 +          {orbitDetail ? (
 +            (["queued", "queue_blocked"].includes(orbitDetail.status) || projectAllowsStopping(orbitDetail) ||
-+              orbitDetail.can_delete_sendoff) && (
++              orbitDetail.can_delete_sendoff || orbitDetail.worker_cleanup_started_at) && (
 +              <footer className="flex flex-wrap gap-2 border-t border-border p-3">
 +                {["queued", "queue_blocked"].includes(orbitDetail.status) ? (
 +                  <>
@@ -5431,10 +5448,10 @@ index 0000000..64fcf68
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..fbf21c4
+index 0000000..78a322c
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,415 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5638,6 +5655,7 @@ index 0000000..fbf21c4
 +  policy_snapshot?: { publish?: "ask" | "auto"; merge?: "manual" | "ask" | "auto" };
 +  status: string;
 +  can_delete_sendoff?: boolean;
++  worker_cleanup_started_at?: string | null;
 +  time_window_expired?: boolean;
 +  mayhem_draining?: boolean;
 +  queue_error?: string | null;

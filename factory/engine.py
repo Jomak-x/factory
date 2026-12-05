@@ -60,6 +60,14 @@ def sendoff_can_delete(status, runs):
     )
 
 
+def hide_worker_chat_links(run, events=()):
+    run["session_url"] = None
+    for event in events:
+        if event["kind"] in {"session", "helper_session", "worker_context_resumed"}:
+            event["data"].pop("url", None)
+        event["data"].pop("worker_session_url", None)
+
+
 class Conflict(Exception):
     pass
 
@@ -277,6 +285,7 @@ class Controller:
                 ("parent_project_id", "TEXT REFERENCES projects(id)"),
                 ("chat_request_id", "TEXT"),
                 ("chat_intent_sha", "TEXT"),
+                ("worker_cleanup_started_at", "TEXT"),
             ):
                 if field not in project_cols:
                     db.execute(f"ALTER TABLE projects ADD COLUMN {field} {declaration}")
@@ -1088,10 +1097,11 @@ class Controller:
         return project, runs
 
     def _delete_chat_sendoff(self, chat_id, project_id, revision):
+        runner = getattr(self.live, "omnigent", None)
         if not self.execution_guard.acquire(blocking=False):
             raise Conflict("Factory is finishing a worker stage. Try deleting again shortly.")
         try:
-            with self.connect() as db:
+            with self.connect(True) as db:
                 deleted = db.execute("SELECT source_session FROM deleted_sendoffs WHERE id=?", (project_id,)).fetchone()
                 if deleted and deleted["source_session"] == chat_id:
                     return {"id": project_id}
@@ -1105,19 +1115,24 @@ class Controller:
                 launches = {row[0]: row[1] for row in db.execute("""SELECT json_extract(events.data,'$.host_id'), runs.id
                     FROM events JOIN runs ON runs.id=events.run_id WHERE runs.project_id=?
                     AND events.kind='worker_launch'""", (project_id,))}
+                if session_urls or launches:
+                    if runner is None:
+                        raise Conflict("Reconnect the original Omnigent server to delete this Sendoff's worker chats.")
+                    # Record the intent before the first destructive request, including across a process restart.
+                    db.execute("""UPDATE projects SET worker_cleanup_started_at=?
+                        WHERE id=? AND worker_cleanup_started_at IS NULL""", (iso(), project_id))
         finally:
             self.execution_guard.release()
 
-        runner = getattr(self.live, "omnigent", None)
-        if runner is not None and (session_urls or launches):
+        if session_urls or launches:
             try:
                 runner.delete_sendoff_sessions(chat_id, project_id, launches, session_urls)
                 if getattr(runner, "continuity_enabled", False) is True:
                     runner.delete_worker_contexts(run["id"] for run in runs)
             except (RuntimeError, ValueError) as exc:
                 raise Conflict(str(exc)) from None
-        elif session_urls or launches:
-            raise Conflict("Reconnect the original Omnigent server to delete this Sendoff's worker chats.")
+            except OSError:
+                raise Conflict("Factory did not finish deleting the saved worker context. Try deleting this Sendoff again.") from None
 
         with self.publish_guard, self.connect(True) as db:
             project, _ = self._deletable_sendoff(db, chat_id, project_id, revision)
@@ -1190,6 +1205,9 @@ class Controller:
                     for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],))
                 }
                 project["mayhem_draining"] = self.mayhem_has_drain(db, project, runs.values())
+                if project["worker_cleanup_started_at"]:
+                    for run in runs.values():
+                        hide_worker_chat_links(run)
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
             replays = [decode(row, "baseline", "proposed", "control", "provenance") for row in db.execute(
@@ -1326,6 +1344,8 @@ class Controller:
     def detail(self, run_id):
         record = self.run_record(run_id)
         run = record["run"]
+        if record["project"]["worker_cleanup_started_at"]:
+            hide_worker_chat_links(run, record["events"])
         diff = ""
         truncated = False
         if run["base_sha"] and run["candidate_sha"]:

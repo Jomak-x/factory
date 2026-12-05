@@ -2,6 +2,18 @@
 
 This inventory records the upstream projects Factory builds, bundles, installs, or uses on the host or in CI. The files linked under **Where it is tracked** control the versions and integrity checks. For the running host, read the [release manifest](../deploy/release/README.md). The operator configuration selects the worker and verifier image IDs separately.
 
+The [maintenance manifest](../deploy/upstream/inventory.json) records machine-readable coverage. The [weekly workflow](../deploy/upstream/README.md) resolves candidate versions, groups verified edits in one PR, and stages blocked code changes for review.
+
+## Agent skills
+
+| Skill | Source and registration | Upgrade check |
+| --- | --- | --- |
+| [dependency-planning](../skills/dependency-planning/SKILL.md) | Factory-authored. The [example profile](../profiles.example.json) assigns it to the planner and pins the digest. | Review instructions and validate the registered digest. |
+| [evidence-first](../skills/evidence-first/SKILL.md) | Factory-authored. The [example profile](../profiles.example.json) assigns it to the builder and reviewer and pins the digest. | Review instructions and validate the registered digest. |
+| [diagnostic-reasoning](../integrations/firstmate/agent/skills/diagnostic-reasoning/SKILL.md) | Copied from Firstmate and registered in the [Firstmate agent bundle](../integrations/firstmate/agent/config.yaml). | Review the skill and license diff and run the installed Firstmate checks. |
+
+Omnigent and the managed harness images ship their own skills. Their source pins and release checks are tracked below. The scheduled report lists the skills in the pinned Omnigent source tree.
+
 ## Integrations and bundled tools
 
 | Upstream | Factory use | Where it is tracked | Upgrade check |

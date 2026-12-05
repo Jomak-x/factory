@@ -75,4 +75,7 @@ verify=(verify-bundle "$output" "$revision")
 if [[ "${FACTORY_RELEASE_BROWSER:-0}" == 1 ]]; then
     verify+=(--browser)
 fi
+if [[ "${FACTORY_RELEASE_FIRSTMATE:-0}" == 1 ]]; then
+    verify+=(--firstmate)
+fi
 python "$factory/deploy/release/main_release.py" "${verify[@]}"

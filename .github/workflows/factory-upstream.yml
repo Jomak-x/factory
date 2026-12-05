@@ -1,0 +1,130 @@
+name: Factory upstream maintenance
+
+'on':
+  schedule:
+    - cron: '17 9 * * 1'
+      timezone: America/New_York
+  workflow_dispatch:
+    inputs:
+      report_only:
+        description: Run discovery without opening a PR or staging work
+        type: boolean
+        default: true
+
+concurrency:
+  group: factory-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      publish: ${{ steps.patch.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.20.0
+          package-manager-cache: false
+      - name: Discover changes and assemble the candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.report_only }}
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/upstream"
+          args=()
+          if [ "$REPORT_ONLY" = true ]; then
+            args+=(--report-only)
+          else
+            python -m pip install uv==0.13.4
+          fi
+          python -m deploy.upstream.upkeep scan --report "$RUNNER_TEMP/upstream/report.json" "${args[@]}"
+      - name: Record the candidate patch before running checks
+        id: candidate
+        run: |
+          git diff --binary HEAD > "$RUNNER_TEMP/upstream-candidate.patch"
+          if [ -s "$RUNNER_TEMP/upstream-candidate.patch" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify the combined update
+        id: verify
+        if: steps.candidate.outputs.changed == 'true'
+        continue-on-error: true
+        env:
+          FACTORY_RELEASE_BROWSER: '1'
+          FACTORY_RELEASE_FIRSTMATE: '1'
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m deploy.upstream.upkeep check
+          python -m unittest discover -s tests -v
+          PYTHONPATH=integrations/omnigent/native/src python -m unittest discover -s integrations/omnigent/native/tests -p 'test_*.py' -v
+          if ! git diff --quiet HEAD -- deploy/omnigent/pi-neon/package.json; then
+            npm ci --prefix deploy/omnigent/pi-neon --ignore-scripts --no-audit --no-fund
+            test "$(deploy/omnigent/pi-neon/node_modules/.bin/pi --version)" = \
+              "$(node -p 'require("./deploy/omnigent/pi-neon/package.json").dependencies["@earendil-works/pi-coding-agent"]')"
+            rm -rf deploy/omnigent/pi-neon/node_modules
+          fi
+          if ! git diff --quiet HEAD -- requirements-observability.txt; then
+            python -m pip install -r requirements-observability.txt
+            python -m unittest discover -s tests -p test_replay_telemetry.py -v
+          fi
+          python -m playwright install --with-deps chromium
+          git -c user.name='Factory CI' -c user.email='factory-ci@users.noreply.github.com' commit -am 'Verify candidate update'
+          GITHUB_SHA="$(git rev-parse HEAD)" bash deploy/release/build.sh "$RUNNER_TEMP/upstream-release.tar.gz"
+          git diff --binary "$GITHUB_SHA" > "$RUNNER_TEMP/upstream-verified.patch"
+          test -z "$(git status --porcelain)"
+          cmp "$RUNNER_TEMP/upstream-candidate.patch" "$RUNNER_TEMP/upstream-verified.patch"
+      - name: Record the verified patch and blocked upgrades
+        id: patch
+        env:
+          VERIFIED: ${{ steps.verify.outcome == 'success' }}
+        run: |
+          args=()
+          if [ "$VERIFIED" = true ]; then args+=(--passed); fi
+          python -m deploy.upstream.upkeep finalize --report "$RUNNER_TEMP/upstream/report.json" \
+            --patch "$RUNNER_TEMP/upstream/updates.patch" "${args[@]}"
+          python -m deploy.upstream.publish summary "$RUNNER_TEMP/upstream/report.json" >> "$GITHUB_STEP_SUMMARY"
+          if [ -s "$RUNNER_TEMP/upstream/updates.patch" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload maintenance results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: factory-upstream-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/upstream/
+          if-no-files-found: error
+          retention-days: 15
+
+  publish:
+    if: needs.check.outputs.publish == 'true'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: factory-upstream-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/upstream/
+      - name: Open or update the maintenance PR
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_UPSTREAM_PR_TOKEN || github.token }}
+        run: python -m deploy.upstream.publish pr "$RUNNER_TEMP/upstream/report.json" "$RUNNER_TEMP/upstream/updates.patch"

@@ -205,6 +205,8 @@ class ChatFactory:
         return self.svc.receive(project_id, source, task)
 
     def action(self, action, project_id, revision=None, run_id=None, **options):
+        if action == "delete_draft":
+            return self.svc.delete_chat_draft(self.chat_id, project_id, revision)
         project = self.project(project_id, run_id)
         if action in {"queue", "send"}:
             if not project["chat_snapshot"]:

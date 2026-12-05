@@ -165,6 +165,10 @@ class Controller:
                     tasks TEXT NOT NULL, source_session TEXT, created_at TEXT NOT NULL,
                     issue_intake INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS deleted_draft_requests (
+                    source_session TEXT NOT NULL, request_id TEXT NOT NULL,
+                    PRIMARY KEY (source_session, request_id)
+                );
                 CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
                     task_key TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
@@ -348,6 +352,9 @@ class Controller:
                         raise Conflict("This request ID already belongs to an existing plan. Reload or start a new draft.")
                     return {"id": previous["id"], "revision": previous["revision"],
                             "url": f"/?project={previous['id']}"}
+                if db.execute("""SELECT 1 FROM deleted_draft_requests WHERE source_session=? AND request_id=?""",
+                              (source_session, request_id)).fetchone():
+                    raise Conflict("This request belonged to a deleted draft. Start a new draft.")
             if snapshot and snapshot.get("base_sha"):
                 self.retain_plan_base(project_id, 1, snapshot["base_sha"])
             db.execute("""
@@ -401,6 +408,35 @@ class Controller:
                  self.draft_routing(payload), payload.get("model_account"),
                  json_dump(payload["model_accounts"]) if payload["model_accounts"] else None, project_id))
             return {"id": project_id, "revision": revision + 1}
+
+    def delete_chat_draft(self, chat_id, project_id, revision):
+        with self.connect(True) as db:
+            project = self.row(db, "projects", project_id)
+            if project["source_session"] != chat_id:
+                raise KeyError("Plan is not in this chat")
+            if project["status"] != "planning" or project["approved_revision"] is not None:
+                raise Conflict("Only unsent drafts can be deleted")
+            if project["revision"] != revision:
+                raise Conflict("The draft changed. Reload it before deleting.")
+            try:
+                db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+            except sqlite3.IntegrityError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY:
+                    raise
+                raise Conflict("This draft is linked to other Factory work") from None
+            if project["chat_request_id"] is not None:
+                db.execute("INSERT INTO deleted_draft_requests VALUES (?, ?)",
+                           (chat_id, project["chat_request_id"]))
+        # A deleted draft is no longer editable, even if removing a retained Git ref fails.
+        prefix = f"refs/factory/plans/{project_id}/"
+        try:
+            refs = git(self.repo, "for-each-ref", "--format=%(refname)", prefix)
+            for ref in refs.splitlines():
+                if ref.startswith(prefix):
+                    git(self.repo, "update-ref", "-d", ref)
+        except RuntimeError:
+            LOGGER.warning("Could not remove Git refs for deleted draft %s", project_id, exc_info=True)
+        return {"id": project_id}
 
     def retain_plan_base(self, project_id, revision, commit):
         git(self.repo, "update-ref", f"refs/factory/plans/{project_id}/{revision}", commit)

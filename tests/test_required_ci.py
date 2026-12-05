@@ -646,6 +646,31 @@ class RequiredCILifecycleTests(TestCase):
         self.assertTrue(self.forge.pull["draft"])
         self.assertEqual(self.forge.writes, ["POST"])
 
+    def test_mayhem_exit_cannot_resume_a_build_account_checkpoint(self):
+        self.configure_independent_subscriptions(pin_roles=True)
+        source = "conv_mayhem_build_account"
+        self.controller.set_mayhem(source, True)
+        chat = ChatFactory(self.controller, source)
+        staged = chat.stage({"title": "Order totals", "goal": "Verify empty orders",
+                             "mode": "mayhem", "tasks": demo.TASKS[:1]})
+        project_id = staged["id"]
+        chat.action("start_mayhem", project_id, staged["revision"])
+        self.advance("build")
+
+        def build(work, task, prompt, cancel, *, account, **options):
+            raise AccountPause("quota", account.snapshot)
+
+        with patch.object(self.live, "build", side_effect=build):
+            self.advance("needs_you")
+        self.controller.set_mayhem(source, False)
+        project, = chat.state()["projects"]
+        run = project["tasks"][0]["run"]
+        self.assertFalse(project["mayhem_draining"])
+        self.assertEqual((run["account_pause"]["stage"], run["account_pause"]["action"]), ("build", "approve_new_plan"))
+        with self.assertRaisesRegex(Conflict, "no resumable account checkpoint"):
+            chat.action("account_resume", project_id, run_id=run["id"], route_id=None, approved_cap_cents=None)
+        self.assertFalse(self.controller.step())
+
     def test_github_worker_recovers_an_outstanding_mayhem_merge_after_exit(self):
         self.controller.save_policy("global", 0, {"publish": "auto", "merge": "auto"})
         source = "conv_mayhem_lost_receipt"

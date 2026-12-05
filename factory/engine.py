@@ -2107,10 +2107,15 @@ class Controller:
             return False
         running = self.active_side_stages()
         side = running[0] if running and not self.parallel_workers else None
-        pooled = running if self.parallel_workers else ()
-        item = self.next_run(side=side, running=pooled)
+        if self.parallel_workers:
+            next_item = partial(self.next_run, running=running)
+        elif side is not None:
+            next_item = partial(self.next_run, side=side)
+        else:
+            next_item = self.next_run
+        item = next_item()
         if not item and self.promote_queued(side):
-            item = self.next_run(side=side, running=pooled)
+            item = next_item()
             if not item:
                 return True
         if not item:
@@ -2167,7 +2172,7 @@ class Controller:
                 except Interrupted:
                     outcome = "interrupted"
                 except AccountPause as exc:
-                    if self.parallel_workers and exc.reason == "account_busy":
+                    if self.parallel_workers and exc.reason == "account_busy" and exc.workspace_sha is None:
                         outcome = "account_wait"
                         self.wait_for_capacity(run, project, exc, delay=2,
                                                message="Waiting for the approved Codex account to become available")

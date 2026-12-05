@@ -1426,11 +1426,13 @@ class Controller:
         receipt = project["routing"]
         scope = {"project_id": project["id"], "revision": project["approved_revision"], "run_id": run["id"]}
         detail = {"role": role, "round": run["round"]}
-        continuity = self.keeps_worker_context()
         ci_repair = bool(project["required_ci"] and run["pr"] and run["pr"].get("ci") == "failed"
                          and run["pr"].get("commit") == run["candidate_sha"])
-        approved_role = "builder" if role == "repair" and continuity and not ci_repair else role
+        approved_role = role
         if not receipt.get("smart"):
+            builder_route = self.accounts.routes.get(receipt["roles"]["builder"]["route"])
+            if role == "repair" and not ci_repair and self.retains_split_context(builder_route):
+                approved_role = "builder"
             account = self.accounts.bind_approved_role(receipt, approved_role, **scope)
             return account, {**detail, "model": account.model}
         task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
@@ -1441,8 +1443,13 @@ class Controller:
             """, (run["id"], run["attempt"]))]
         same_round = [choice for choice in choices if choice.get("round") == run["round"]]
         prior = next((choice for choice in same_round if choice.get("role") == role), None)
-        if not prior and continuity and approved_role != "repair":
-            prior = next((choice for choice in choices if choice.get("role") == approved_role), None)
+        retained_role = "builder" if role == "repair" and not ci_repair else role
+        retained = next((choice for choice in choices if choice.get("role") == retained_role), None)
+        if (retained_role != "repair" and retained
+                and self.retains_split_context(self.accounts.routes.get(retained["route_id"]))
+                and (not prior or all(prior[key] == retained[key] for key in ("route_id", "model")))):
+            approved_role = retained_role
+            prior = retained
         pinned = {"route": prior["route_id"], "model": prior["model"]} if prior else None
         builder = next((choice for choice in same_round if choice.get("role") in {"builder", "repair"}), {})
         repair_exclude = next((choice["model"] for choice in choices if choice.get("role") == "builder"), None)
@@ -2398,8 +2405,11 @@ class Controller:
     def keeps_worker_context(self):
         return getattr(getattr(self.live, "omnigent", None), "continuity_enabled", False) is True
 
+    def retains_split_context(self, route):
+        return self.keeps_worker_context() and route is not None and route.kind == "subscription" and route.provider == "codex"
+
     def worker_continuity(self, run, account, role, *, ci_repair=False):
-        if not account or not self.keeps_worker_context():
+        if not account or not self.retains_split_context(account.route):
             return {}
         context_role = "ci-repair" if ci_repair else "reviewer" if role == "reviewer" else "builder"
 
@@ -3134,8 +3144,7 @@ class Controller:
                         message = reason
                     else:
                         fields.update(repair_attempt=run["attempt"], repair_round=run["round"] + 1)
-                        message = ("Reviewer returned the candidate to its approved builder" if self.keeps_worker_context()
-                                   else "Reviewer requested the approved repair model for one round")
+                        message = "Reviewer returned the candidate for one approved repair round"
             else:
                 fields = {"state": "needs_you", "error": finding["finding"]}
                 message += " and the review budget was exhausted"

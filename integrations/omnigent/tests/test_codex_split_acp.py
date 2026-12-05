@@ -167,6 +167,7 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
                 Binding.load(directory).start_app_server()
             self.assertEqual(spawn.call_args.args[0],
                              [CODEX_BINARY, "-c", "agents.enabled=false", "app-server", "--listen", "stdio://"])
+            self.assertEqual(spawn.call_args.kwargs["umask"], 0o077)
             binding["no_delegation"] = "true"
             (directory / "factory-job.json").write_text(json.dumps(binding))
             with self.assertRaisesRegex(ValueError, "Invalid Codex job binding"):

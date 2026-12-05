@@ -540,8 +540,26 @@ class RoutingTests(unittest.TestCase):
         detail = self.engine.detail(run_id)
         self.assertEqual([event["data"]["model"] for event in detail["events"] if event["kind"] == "account_route"],
                          ["fixture-builder", "fixture-reviewer", "fixture-builder", "fixture-reviewer"])
-        self.assertTrue(any("returned the candidate to its approved builder" in event["message"]
+        self.assertTrue(any("returned the candidate for one approved repair round" in event["message"]
                             for event in detail["events"]))
+
+    def test_split_context_leaves_approved_pi_builder_repair_route_intact(self):
+        self.configure_account_pool()
+        chat = ChatFactory(self.engine, "conv_neon_continuity")
+        chat.stage({"title": "Migrate the order schema", "goal": "Protect totals", "mode": "pr",
+                    "send_off_account_pool": ["paid", "codex"], "neon_cap_cents": 5,
+                    "tasks": [{"key": "totals", "title": "Migrate the order schema",
+                               "description": "Preserve empty order totals.", "depends": []}]})
+        project, = chat.state()["projects"]
+        chat.action("send", project["id"], 1)
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        with patch.object(Controller, "keeps_worker_context", return_value=True):
+            for _ in range(5):
+                self.assertTrue(self.engine.step())
+        routes = [(event["data"]["role"], event["data"]["route_id"], event["data"]["model"])
+                  for event in self.engine.detail(run_id)["events"] if event["kind"] == "account_route"]
+        self.assertEqual(routes, [("builder", "paid", "neon/fixture"), ("reviewer", "codex", "fixture-reviewer"),
+                                  ("repair", "codex", "fixture-repair")])
 
     def test_chat_receipt_keeps_the_worker_model_after_newer_events(self):
         run_id = self.send()

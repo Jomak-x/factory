@@ -118,7 +118,7 @@ class Binding:
             env=codex_process_env(CONTROL / "codex", egress_proxy=self.egress_proxy,
                                   refreshless=credential_lease is not None and credential_lease.snapshot is not None),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-            pass_fds=lease_descriptors,
+            pass_fds=lease_descriptors, umask=0o077,
         )
 
 

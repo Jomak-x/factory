@@ -355,6 +355,56 @@ class OperationsTest(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.controller.run_action(self.current()["id"], "retry")
 
+    def test_stopping_and_deleting_a_sendoff_require_explicit_operator_claim_release(self):
+        chat_id = "conv_control"
+        chat = ChatFactory(self.controller, chat_id)
+        project = self.controller.create({"title": "Retain operator handback", "goal": "Preserve totals",
+                                          "mode": "pr"}, chat_id)
+        project_id = project["id"]
+        self.controller.project_action(project_id, "approve", project["revision"])
+        self.assertTrue(self.controller.step())
+        run_id = self.current()["id"]
+        self.controller.run_action(run_id, "takeover")
+        self.controller.project_action(project_id, "stop")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "taken_over")
+        self.controller.project_action(project_id, "stop")
+        self.assertTrue(self.current()["repository_reserved"])
+        self.assertFalse(chat.state()["projects"][0]["can_delete_sendoff"])
+        with self.assertRaisesRegex(Conflict, "Release editing access"):
+            self.controller.delete_chat_sendoff(chat_id, project_id, 1)
+        self.assertTrue(self.controller.takeover_path(run_id).exists())
+        self.controller.run_action(run_id, "release", attempt=0)
+        self.assertTrue(chat.state()["projects"][0]["can_delete_sendoff"])
+        self.controller.delete_chat_sendoff(chat_id, project_id, 1)
+        self.assertEqual(chat.state()["projects"], [])
+        self.assertTrue(self.controller.takeover_path(run_id).exists())
+
+    def test_simultaneous_sendoff_delete_does_not_break_chat_state_poll(self):
+        chat_id = "conv_control"
+        chat = ChatFactory(self.controller, chat_id)
+        project = self.controller.create({"title": "Delete the completed draft", "goal": "Preserve totals",
+                                          "mode": "pr"}, chat_id)
+        project_id = project["id"]
+        self.controller.project_action(project_id, "approve", project["revision"])
+        for _ in range(22):
+            if not self.controller.step():
+                break
+        run = self.current()
+        self.assertEqual(run["state"], "draft")
+        self.controller.project_action(project_id, "stop")
+        other = self.controller.create({"title": "Keep this draft", "goal": "Extend totals", "mode": "pr"}, chat_id)
+        original_catalog = self.controller.account_catalog
+
+        def delete_after_read(run_id):
+            self.assertEqual(run_id, run["id"])
+            self.controller.delete_chat_sendoff(chat_id, project_id, 1)
+            return original_catalog(run_id)
+
+        with patch.object(self.controller, "account_catalog", side_effect=delete_after_read):
+            self.assertEqual(chat.state()["accounts"], original_catalog())
+        self.assertEqual([item["id"] for item in chat.state()["projects"]], [other["id"]])
+
     def test_sendoff_delete_retries_native_cleanup_and_keeps_unrelated_chats(self):
         chat_id, review_id = "conv_control", "conv_pr_observer"
         project = self.controller.create({"title": "Disposable Sendoff", "goal": "Preserve order totals", "mode": "pr"},

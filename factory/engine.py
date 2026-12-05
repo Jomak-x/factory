@@ -54,7 +54,7 @@ _UNCHECKED_RUNTIME = object()
 
 def sendoff_can_delete(status, runs):
     return status == "complete" and not any(
-        run["worker_fence"] or run["state"] in WORKING for run in runs
+        run["worker_fence"] or run["state"] in WORKING or run.get("repository_reserved") for run in runs
     )
 
 
@@ -1016,7 +1016,7 @@ class Controller:
             if project["status"] not in {"queued", "queue_blocked", "active", "paused", "complete"}:
                 raise Conflict("Only queued, active or paused projects may be stopped")
             db.execute("UPDATE projects SET status='complete',queue_error=NULL WHERE id=?", (project_id,))
-            for entry in db.execute("SELECT id,state,stop_action,worker_fence FROM runs WHERE project_id=?", (project_id,)):
+            for entry in db.execute("SELECT id,state,worker_fence FROM runs WHERE project_id=?", (project_id,)):
                 if entry["worker_fence"]:
                     continue
                 if entry["state"] in {"queued", "ready_to_publish"}:
@@ -1025,10 +1025,8 @@ class Controller:
                 elif entry["state"] in (WORKING - {"stopping"}) | {"needs_you"}:
                     db.execute("UPDATE runs SET state='stopping',stop_action='cancel' WHERE id=?", (entry["id"],))
                     self.event(db, entry["id"], "stop", "Operator stopped the project")
-                elif entry["state"] == "stopping" and entry["stop_action"] == "takeover":
-                    db.execute("UPDATE runs SET stop_action='cancel' WHERE id=?", (entry["id"],))
             db.execute("""DELETE FROM repository_reservations WHERE run_id IN (
-                SELECT id FROM runs WHERE project_id=? AND state IN ('cancelled','taken_over') AND worker_fence IS NULL
+                SELECT id FROM runs WHERE project_id=? AND state='cancelled' AND worker_fence IS NULL
             )""", (project_id,))
         self.wakeup.set()
         return {"id": project_id}
@@ -1060,6 +1058,9 @@ class Controller:
                     stage.project_id == project_id for stage in stages
                 ):
                     raise Conflict("Stop the Sendoff and wait for its workers to finish before deleting it.")
+                if db.execute("""SELECT 1 FROM repository_reservations claim JOIN runs ON runs.id=claim.run_id
+                    WHERE runs.project_id=? AND claim.kind='takeover' LIMIT 1""", (project_id,)).fetchone():
+                    raise Conflict("Release editing access for the handed-back workspace before deleting this Sendoff.")
                 session_urls = {run["session_url"] for run in runs if run["session_url"]}
                 session_urls.update(row[0] for row in db.execute("""SELECT json_extract(events.data,'$.url')
                     FROM events JOIN runs ON runs.id=events.run_id WHERE runs.project_id=?
@@ -1459,7 +1460,8 @@ class Controller:
         selected = None
         if run_id:
             with self.connect() as db:
-                history = self.account_history(db, self.row(db, "runs", run_id))
+                run = db.execute("SELECT id,attempt FROM runs WHERE id=?", (run_id,)).fetchone()
+                history = self.account_history(db, run) if run else {}
             if history:
                 selected = max(history.values(), key=lambda event: event["event_id"])["route_id"]
         if self.accounts.fixture and self.live:

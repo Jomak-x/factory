@@ -15,8 +15,10 @@ from unittest.mock import AsyncMock, call, patch
 from fastapi.testclient import TestClient
 import httpx
 
-from factory.neon_budget import BudgetDenied, Lease, NeonBudget
+from factory.accounts import AccountPause
+from factory.neon_budget import BudgetDenied, Lease, NeonBudget, NeonGatewayUnavailable
 from factory.neon_gateway import create_gateway
+from factory.omnigent_runner import OmnigentRunner
 
 
 CONFIG = {
@@ -61,7 +63,7 @@ class NeonGatewayTests(unittest.TestCase):
         self.addCleanup(root.cleanup)
         self.budget = NeonBudget(root.name, CONFIG)
 
-    def test_only_matching_socket_health_can_attest_gateway_retries_for_a_lease(self):
+    def test_matching_socket_health_attests_capabilities_independently(self):
         budget = NeonBudget(self.budget.path.parent, {**CONFIG, "socket_path": "/private/tmp/neon-test.sock"})
         app = create_gateway(budget, "fictional-neon-token")
         with TestClient(app) as client:
@@ -70,13 +72,21 @@ class NeonGatewayTests(unittest.TestCase):
         config = b"x-factory-neon-config: " + health.headers["x-factory-neon-config"].encode()
         capability = b"x-factory-neon-retry: " + health.headers["x-factory-neon-retry"].encode()
         self.assertEqual(capability, b"x-factory-neon-retry: pre-stream-429-v1")
-        for headers, expected in (([config, capability], True), ([capability, config], True),
-                                  ([config], False), ([config, b"x-factory-neon-retry: unknown"], False),
-                                  ([capability, b"x-factory-neon-config: wrong"], None)):
+        extension = b"x-factory-neon-cap-extension: " + health.headers["x-factory-neon-cap-extension"].encode()
+        self.assertEqual(extension, b"x-factory-neon-cap-extension: per-lease-v1")
+        for headers, expected, extended in (
+            ([config, capability, extension], True, True),
+            ([extension, capability, config], True, True),
+            ([config, capability], True, False),
+            ([config, b"x-factory-neon-cap-extension: unknown"], False, False),
+            ([config], False, False),
+            ([extension, capability, b"x-factory-neon-config: wrong"], None, False),
+        ):
             with self.subTest(headers=headers), patch("factory.neon_budget.socket.socket") as sock:
                 connection = sock.return_value.__enter__.return_value
                 wire = b"HTTP/1.0 204 No Content\r\n" + b"\r\n".join(headers) + b"\r\n\r\n"
-                connection.makefile.return_value = BytesIO(wire)
+                connection.makefile.side_effect = lambda *_: BytesIO(wire)
+                self.assertEqual(budget.supports_cap_extension(), extended)
                 if expected is None:
                     with self.assertRaises(BudgetDenied), budget.lease("health", "neon/fixture", 1, time.time() + 30):
                         self.fail("Mismatched gateway configuration admitted a lease")
@@ -86,7 +96,36 @@ class NeonGatewayTests(unittest.TestCase):
                             self.assertIs(lease.worker_config()["gateway_retries_429"], True)
                         else:
                             self.assertNotIn("gateway_retries_429", lease.worker_config())
-                connection.connect.assert_called_once_with(budget.config.socket_path)
+                connection.connect.assert_called_with(budget.config.socket_path)
+
+    def test_older_gateway_allows_base_budget_but_pauses_before_minting_raised_lease(self):
+        budget = NeonBudget(self.budget.path.parent, {**CONFIG, "socket_path": "/private/tmp/neon-test.sock"})
+        wire = (f"HTTP/1.0 204 No Content\r\nx-factory-neon-config: {budget.config_digest}\r\n"
+                "x-factory-neon-retry: pre-stream-429-v1\r\n\r\n").encode()
+        account = SimpleNamespace(route=SimpleNamespace(provider="neon"), policy=SimpleNamespace(neon_budget=budget),
+                                  budget_scope="plan:1", model="neon/fixture", neon_cap_cents=2,
+                                  original_neon_cap_cents=1, snapshot={})
+        runner = object.__new__(OmnigentRunner)
+        runner.split_codex = runner.subscription_split = False
+        runner.timeout = 10
+        with patch("factory.neon_budget.socket.socket") as sock:
+            sock.return_value.__enter__.return_value.makefile.side_effect = lambda *_: BytesIO(wire)
+            self.assertTrue(budget.ready())
+            self.assertFalse(budget.supports_cap_extension())
+            with budget.lease("plan:1", account.model, 1, time.time() + 30) as original:
+                budget.reserve(original.key, "fixture", 128)
+                self.assertTrue(budget.affords("plan:1", account.model, 2, original_cap_cents=1))
+                with self.assertRaises(NeonGatewayUnavailable), budget.lease(
+                    "plan:1", account.model, 2, time.time() + 30, original_cap_cents=1,
+                ):
+                    self.fail("An older gateway admitted a raised lease")
+                with patch.object(runner, "_build") as build, self.assertRaises(AccountPause) as paused:
+                    runner.build(None, "Approved task", lambda: False, account=account)
+                self.assertEqual(paused.exception.reason, "neon_gateway")
+                build.assert_not_called()
+                with budget.write() as db:
+                    self.assertEqual(db.execute("SELECT cap, reserved FROM budget").fetchall(), [(10_000, 6_272)])
+                    self.assertEqual(db.execute("SELECT approved_cap FROM leases").fetchall(), [(10_000,)])
 
     def test_parallel_requests_and_restart_share_one_plan_cap(self):
         restarted = NeonBudget(self.budget.path.parent, CONFIG)
@@ -113,26 +152,35 @@ class NeonGatewayTests(unittest.TestCase):
             calls.append(request)
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content="data: [DONE]\n\n")
 
-        app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+        budget = NeonBudget(self.budget.path.parent, {**CONFIG, "socket_path": "/private/tmp/neon-test.sock"})
+        app = create_gateway(budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
         scope = "plan:1"
         expires = time.time() + 30
-        with self.budget.lease(scope, "neon/fixture", 1, expires) as original:
-            # A live lease issued by the previous controller lacks the new column.
-            with self.budget.write() as db:
-                db.execute("UPDATE leases SET approved_cap=NULL")
-            with TestClient(app) as client:
+        with TestClient(app) as client:
+            health = client.get("/healthz")
+            wire = b"HTTP/1.0 204 No Content\r\n" + b"".join(
+                name + b": " + value + b"\r\n" for name, value in health.headers.raw
+            ) + b"\r\n"
+            with patch("factory.neon_budget.socket.socket") as sock:
+                sock.return_value.__enter__.return_value.makefile.side_effect = lambda *_: BytesIO(wire)
+
                 def request(key):
                     return client.post(PROXY_PATH, json=REQUEST, headers={"Authorization": "Bearer " + key}).status_code
-                self.assertEqual(request(original.key), 200)
-                with self.budget.lease(scope, "neon/fixture", 2, expires, original_cap_cents=1) as raised:
-                    self.assertEqual(request(original.key), 429)
-                    with ThreadPoolExecutor(3) as pool:
-                        results = list(pool.map(request, [raised.key] * 3))
-                    self.assertEqual(sorted(results), [200, 200, 429])
-                    self.assertEqual(request(original.key), 429)
-            self.assertEqual(self.budget.remaining(scope, 1), 0)
-            self.assertEqual(self.budget.remaining(scope, 2), 20_000 - 3 * 6_272)
-            self.assertEqual(len(calls), 3)
+
+                with budget.lease(scope, "neon/fixture", 1, expires) as original:
+                    # A live lease issued by the previous controller lacks the new column.
+                    with budget.write() as db:
+                        db.execute("UPDATE leases SET approved_cap=NULL")
+                    self.assertEqual(request(original.key), 200)
+                    with budget.lease(scope, "neon/fixture", 2, expires, original_cap_cents=1) as raised:
+                        self.assertEqual(request(original.key), 429)
+                        with ThreadPoolExecutor(3) as pool:
+                            results = list(pool.map(request, [raised.key] * 3))
+                        self.assertEqual(sorted(results), [200, 200, 429])
+                        self.assertEqual(request(original.key), 429)
+        self.assertEqual(budget.remaining(scope, 1), 0)
+        self.assertEqual(budget.remaining(scope, 2), 20_000 - 3 * 6_272)
+        self.assertEqual(len(calls), 3)
 
     def test_proxy_prevents_extra_models_and_settles_reported_usage(self):
         calls = []

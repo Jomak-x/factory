@@ -13,7 +13,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
-from .neon_budget import BudgetDenied, NeonBudget
+from .neon_budget import CAP_EXTENSION_HEADER, CAP_EXTENSION_VERSION, BudgetDenied, NeonBudget
 
 MAX_BODY = 2 * 1024 * 1024
 RATE_LIMIT_BACKOFF = (1, 2)
@@ -189,7 +189,8 @@ def create_gateway(budget, token, *, transport=None):
     @app.get("/healthz", status_code=204)
     async def health():
         return Response(status_code=204, headers={"X-Factory-Neon-Config": budget.config_digest,
-                                                  "X-Factory-Neon-Retry": "pre-stream-429-v1"})
+                                                  "X-Factory-Neon-Retry": "pre-stream-429-v1",
+                                                  CAP_EXTENSION_HEADER: CAP_EXTENSION_VERSION})
 
     @app.post("/v1/chat/completions")
     async def completions(request: Request):

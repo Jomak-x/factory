@@ -14,6 +14,10 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 
 
+CAP_EXTENSION_HEADER = "X-Factory-Neon-Cap-Extension"
+CAP_EXTENSION_VERSION = "per-lease-v1"
+
+
 class Model(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     context_tokens: int = Field(ge=1024, le=2_000_000)
@@ -37,6 +41,10 @@ class GatewayConfig(BaseModel):
 
 class BudgetDenied(ValueError):
     """No model request was admitted."""
+
+
+class NeonGatewayUnavailable(BudgetDenied):
+    """The matching gateway did not attest the required lease protocol."""
 
 
 @dataclass(frozen=True)
@@ -95,9 +103,9 @@ class NeonBudget:
         return model.startswith("neon/") and model[5:] in self.config.models
 
     def gateway_health(self):
-        """Return readiness and retry support from the configured private socket."""
+        """Return readiness, retry support, and cap extension support."""
         if not self.config.socket_path:
-            return True, False   # In-process fixtures have no gateway attestation.
+            return True, False, False  # In-process fixtures have no gateway attestation.
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
                 connection.settimeout(0.5)
@@ -106,25 +114,33 @@ class NeonBudget:
                 with connection.makefile("rb") as response:
                     status = response.readline(128).split()
                     if len(status) < 2 or status[1] != b"204":
-                        return False, False
+                        return False, False, False
                     expected = b"x-factory-neon-config: " + self.config_digest.encode()
-                    matched = retries = False
+                    cap_extension = f"{CAP_EXTENSION_HEADER.lower()}: {CAP_EXTENSION_VERSION}".encode()
+                    matched = retries = extension = False
                     for _ in range(16):
-                        line = response.readline(512).lower()
+                        line = response.readline(512)
                         if line == b"\r\n":
-                            return matched, matched and retries
+                            return matched, matched and retries, matched and extension
                         if not line or not line.endswith(b"\r\n"):
                             break
-                        if line.rstrip() == expected:
+                        name, separator, value = line.rstrip().partition(b":")
+                        header = name.lower() + separator + value
+                        if header == expected:
                             matched = True
-                        elif line.rstrip() == b"x-factory-neon-retry: pre-stream-429-v1":
+                        elif header == b"x-factory-neon-retry: pre-stream-429-v1":
                             retries = True
+                        elif header == cap_extension:
+                            extension = True
         except OSError:
             pass
-        return False, False
+        return False, False, False
 
     def ready(self):
         return self.gateway_health()[0]
+
+    def supports_cap_extension(self):
+        return self.gateway_health()[2]
 
     def signature(self, roles, routes):
         if any(not self.has_model(item["model"]) for item in roles.values() if routes[item["route"]].provider == "neon"):
@@ -144,8 +160,10 @@ class NeonBudget:
 
     @contextmanager
     def lease(self, scope, model, cents, expires, *, original_cap_cents=None):
-        ready, retries = self.gateway_health()
-        if not ready or not self.affords(scope, model, cents, original_cap_cents=original_cap_cents):
+        ready, retries, extension = self.gateway_health()
+        if not ready or (original_cap_cents is not None and not extension):
+            raise NeonGatewayUnavailable("The managed Neon gateway does not support the requested lease")
+        if not self.affords(scope, model, cents, original_cap_cents=original_cap_cents):
             raise BudgetDenied("The approved Neon budget cannot cover another model request")
         raw_key = secrets.token_urlsafe(32)
         digest = sha256(raw_key.encode()).hexdigest()

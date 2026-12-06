@@ -17,7 +17,7 @@ import uuid
 
 from .accounts import AccountPause, CODEX_QUOTA_ERROR, reported_usage
 from .gitops import Interrupted, WorkerFenceError
-from .neon_budget import BudgetDenied
+from .neon_budget import BudgetDenied, NeonGatewayUnavailable
 
 
 class OmnigentFenceError(WorkerFenceError):
@@ -691,9 +691,10 @@ class OmnigentRunner:
                     return self._build(host_id, workspace, instructions, interrupted, on_session, account,
                                        role, read_only, capture_interrupted, binding, source_chat, task_title,
                                        lease=lease, on_activity=on_activity, sendoff_labels=sendoff_labels)
+            except NeonGatewayUnavailable:
+                raise AccountPause("neon_gateway", account.snapshot) from None
             except BudgetDenied:
-                reason = "paid_cap" if budget.ready() else "neon_gateway"
-                raise AccountPause(reason, account.snapshot) from None
+                raise AccountPause("paid_cap", account.snapshot) from None
         result = self._build(host_id, workspace, instructions, interrupted, on_session, account,
                              role, read_only, capture_interrupted, binding, source_chat, task_title,
                              on_activity=on_activity, sendoff_labels=sendoff_labels, context=context)

@@ -1012,6 +1012,25 @@ class RequiredCILifecycleTests(TestCase):
     def test_expired_budget_reports_edited_description_marking_the_repair_candidate(self):
         self.check_repair_description_conflict(expired=True)
 
+    def test_expiry_identifies_the_edited_first_draft_before_its_number_is_recorded(self):
+        _, project, candidate = self.stage_legacy_publication()
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.controller.step()
+        draft = self.forge.pull
+        edited = "Human edits after the first POST\n" + draft["body"]
+        draft["body"] = edited
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+        self.assertTrue(self.controller.step())
+        stopped = self.run_row()
+        self.assertEqual((stopped["state"], stopped["pr"]), ("needs_you", None))
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"reason": "draft_description", "branch": draft["head"],
+                                        "pull_number": draft["number"], "candidate_sha": candidate["candidate_sha"]})
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(draft["body"], edited)
+
     def test_stale_repair_approval_reports_the_exact_partially_updated_draft(self):
         profiles, project, previous, candidate = self.prepare_draft_repair()
         self.assertNotEqual(candidate["candidate_sha"], previous["commit"])

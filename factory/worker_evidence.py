@@ -125,21 +125,27 @@ def public_pr_summary(value, private_text=()):
            or not line.isprintable() or any(unicodedata.category(ch) in {"Pi", "Pf"} for ch in line)
            or re.search(r'[<>{}\[\]@#`"“”‘’\\]|https?://|(?:^|\s)[~/]|[A-Za-z0-9_-]{32,}', line)
            or re.search(r"(?i)\b(?:system prompt|operator instructions?|scratch directory|api[_ -]?key|"
-                        r"bearer|password|secret token|private key)\b", line)
+                        r"bearer|password|secret token|private key)\b|\b(?:gh[pousr]_|github_pat_|sk-(?:proj|live|test)-)", line)
            or re.search(r"(?:^|\W)'[^']+'(?:\W|$)", line) for line in lines):
         return None
-    # Short verbatim instructions and longer copied passages both stay in the private receipt.
+    # Screen recognizable copies. The owner reviews and approves the exact external text.
     for text in chain.from_iterable(text.splitlines() for text in private_text):
         words = re.findall(r"\w+", text)
         if not words:
             continue
+        credentials = re.findall(r"""(?ix)\b(?:(?:[\w-]*(?:password|secret|token)|api[_ -]?key)
+                                 ["']?\s*[:=]\s*["']?|bearer\s+)([^\s"',;}]{4,})""", text)
+        for credential in credentials:
+            credential = credential.rstrip(".")
+            if credential and any(credential in line for line in lines):
+                return None
         names = {(a.casefold(), b.casefold()) for a, b in pairwise(words) if a.istitle() and b.istitle()}
         private = " " + " ".join(words).casefold() + " "
         for line in lines:
             tokens = re.findall(r"\w+", line.casefold())
             if names.intersection(pairwise(tokens)):
                 return None
-            size = min(6, len(words), len(tokens))
+            size = min(4, len(words), len(tokens))
             if size and any(" " + " ".join(tokens[i:i + size]) + " " in private
                             for i in range(len(tokens) - size + 1)):
                 return None

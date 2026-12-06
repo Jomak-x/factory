@@ -11,6 +11,7 @@ Factory separates evidence preparation from judgment. The approved planner, buil
 | Delegation | Regular Codex workers can run up to five native subagents concurrently. Dedicated read-only helpers cannot spawn Codex agents. Pi delegates use the approved worker model and lease, reject repeated requests within a session, and share the existing delegation budget. |
 | Edit scope | The controller acquires the approved edit claim before starting the managed builder. It checks the resulting Git diff before retaining changes or accepting the candidate. |
 | Task acceptance | Applicable required regression and exact-output checks come from operator configuration. The independent verifier tests the pinned candidate. Publishing requires a matching passing receipt and an accepted review for that candidate. |
+| PR description | The owner sees the proposed public body and approves its digest before Factory publishes reviewer prose. Screening catches recognizable copied phrases and credentials. The owner judges whether the wording is suitable for GitHub. Automatic publication and clients without a description preview use the approved title, changed paths, and verification evidence. |
 
 Skill receipts identify the instructions chosen for a worker. The review still evaluates whether the implementation meets the task and whether the evidence supports that judgment.
 

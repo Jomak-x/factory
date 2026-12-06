@@ -415,7 +415,14 @@ class LivePublishTest(TestCase):
         original = self.remote.entries[0]["body"]
         self.remote.entries[0]["body"] = "Human edit\n" + original
         intent, = intents
+        self.assertIsNone(intent["number"])
+        self.assertEqual(self.live.recover_published_draft(intent, "run-1"), {
+            "pending_branch": recorded["head"], "pending_pull_number": recorded["number"],
+            "candidate_sha": self.candidate, "description_conflict": True,
+        })
+        self.remote.base = "a" * 40
         self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
+        self.remote.base = self.base
         with self.assertRaisesRegex(RuntimeError, "unconfirmed draft description changed"):
             self.publish(prior_intent=intent)
         receipt = self.publish(previous_sha=self.candidate, prior_intent=intent)

@@ -42,6 +42,7 @@ from .gitops import (DraftBaseMoved, Interrupted, RequiredOutputLines, Transient
 from .profiles import check_applies, check_identity, select_checks
 from .remote_verifier import RemoteVerifier
 from .required_ci import check_receipt, combined_state, required_checks
+from .review_feedback import github_timeout, read_feedback
 
 SHA = re.compile(r"[0-9a-f]{40}")
 IMAGE = re.compile(r"(?:[a-z0-9][a-zA-Z0-9_./:@-]*@)?sha256:[0-9a-f]{64}")
@@ -165,6 +166,18 @@ def _github_id(value, label, *, allow_unset=False):
     return canonical
 
 
+@contextmanager
+def github_auth_lock(lock, deadline):
+    if deadline is None:
+        lock.acquire()
+    elif not lock.acquire(timeout=github_timeout(deadline, float("inf"))):
+        raise TransientFailure("The GitHub review feedback request exceeded its time budget")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 class GitHubRepository:
     git_username = "x-access-token"
     git_auth_url = "https://github.com/"
@@ -185,7 +198,7 @@ class GitHubRepository:
         self.rate_limit_lock = Lock()
         self.rate_limit_until = 0
 
-    def request(self, method, path, token, data=None):
+    def request(self, method, path, token, data=None, *, deadline=None, include_link=False):
         with self.rate_limit_lock:
             delay = self.rate_limit_until - time.monotonic()
         if delay > 0:
@@ -202,8 +215,10 @@ class GitHubRepository:
             },
         )
         try:
-            with self.http.open(req, timeout=20) as response:
-                return json.load(response)
+            with self.http.open(req, timeout=github_timeout(deadline)) as response:
+                result = json.load(response)
+                github_timeout(deadline)
+                return (result, response.headers.get("Link", "")) if include_link else result
         except HTTPError as error:
             delay = self.note_rate_limit(error)
             if delay is not None:
@@ -288,29 +303,36 @@ class GitHubApp(GitHubRepository):
         self.tokens = {}
         self.token_locks = {purpose: Lock() for purpose in TOKEN_PERMISSIONS}
 
-    def jwt(self):
+    def jwt(self, *, deadline=None):
         now = int(time.time())
         header = b64url(b'{"alg":"RS256","typ":"JWT"}')
         payload = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": self.app}).encode())
         message = f"{header}.{payload}"
-        proc = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", str(self.key_path)],
-            input=message.encode(), capture_output=True, timeout=10,
-        )
+        try:
+            proc = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-sign", str(self.key_path)],
+                input=message.encode(), capture_output=True, timeout=github_timeout(deadline, 10),
+            )
+        except subprocess.TimeoutExpired:
+            if deadline is None:
+                raise
+            raise TransientFailure("The GitHub review feedback request exceeded its time budget") from None
         if proc.returncode:
             raise RuntimeError("Could not sign the GitHub App JWT")
         return f"{message}.{b64url(proc.stdout)}"
 
-    def token(self, purpose):
+    def token(self, purpose, *, deadline=None):
         if self.installation is None:
             raise ValueError("Configure a GitHub App installation ID before requesting a repository token")
-        with self.token_locks[purpose]:
+        with github_auth_lock(self.token_locks[purpose], deadline):
             cached = self.tokens.get(purpose)
             if cached and cached[0] > time.monotonic():
                 return cached[1]
+            limits = {} if deadline is None else {"deadline": deadline}
             result = self.request(
-                "POST", f"/app/installations/{self.installation}/access_tokens", self.jwt(),
+                "POST", f"/app/installations/{self.installation}/access_tokens", self.jwt(**limits),
                 {"repositories": [self.name], "permissions": TOKEN_PERMISSIONS[purpose]},
+                **limits,
             )
             token = result["token"]
             self.tokens[purpose] = (time.monotonic() + 35 * 60, token)
@@ -375,10 +397,10 @@ class GitHubUser(GitHubRepository):
                 and isinstance(repo.get("full_name"), str)
                 and repo["full_name"].casefold() == self.repository.casefold())
 
-    def token(self, purpose):
+    def token(self, purpose, *, deadline=None):
         if purpose not in TOKEN_PERMISSIONS:
             raise ValueError("Unknown GitHub operation")
-        with self.auth_lock:
+        with github_auth_lock(self.auth_lock, deadline):
             self.check_private_login()
             env = {**{key: os.environ[key] for key in PROXY_VARS if key in os.environ},
                    "PATH": os.defpath, "HOME": str(self.config_dir), "GH_CONFIG_DIR": str(self.config_dir),
@@ -386,17 +408,22 @@ class GitHubUser(GitHubRepository):
             try:
                 proc = subprocess.run(
                     [str(self.gh_binary), "auth", "token", "--hostname", "github.com", "--user", self.login],
-                    cwd=self.config_dir, env=env, capture_output=True, timeout=20,
+                    cwd=self.config_dir, env=env, capture_output=True, timeout=github_timeout(deadline),
                 )
-            except (OSError, subprocess.TimeoutExpired):
+            except subprocess.TimeoutExpired:
+                if deadline is not None:
+                    raise TransientFailure("The GitHub review feedback request exceeded its time budget") from None
+                raise RuntimeError("Could not read the dedicated GitHub CLI login") from None
+            except OSError:
                 raise RuntimeError("Could not read the dedicated GitHub CLI login") from None
             token = proc.stdout.strip()
             if proc.returncode or not re.fullmatch(rb"[A-Za-z0-9_]{20,512}", token):
                 raise RuntimeError("Sign in through the dedicated GitHub CLI login on the VPS")
             credential = token.decode("ascii")
-            if not self.matches_user(self.request("GET", "/user", credential)):
+            limits = {} if deadline is None else {"deadline": deadline}
+            if not self.matches_user(self.request("GET", "/user", credential, **limits)):
                 raise RuntimeError("GitHub CLI returned a different user from the pinned publisher")
-            repo = self.request("GET", self.repo_api, credential)
+            repo = self.request("GET", self.repo_api, credential, **limits)
             if not self.matches_repository(repo):
                 raise RuntimeError("GitHub returned a different repository from the pinned publisher target")
             permissions = repo.get("permissions")
@@ -1199,6 +1226,11 @@ class FactoryLive:
 
     def required_status(self, pr, rules, run_id):
         return self.verified_draft_status(pr, run_id, rules=rules)
+
+    def review_feedback(self, number, *, expected_commit=None, retrospective=False):
+        """Return bounded, untrusted review evidence for the selected pull request."""
+        return read_feedback(self, number, expected_commit=expected_commit, validate_sha=sha,
+                             login_pattern=GITHUB_LOGIN, retrospective=retrospective)
 
     def verified_draft_status(self, pr, run_id, *, rules=None, allow_ready=False):
         """Read checks between two observations of the owned draft and its refs."""

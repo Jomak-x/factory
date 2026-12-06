@@ -225,6 +225,9 @@ class Controller:
                     id TEXT PRIMARY KEY, original_id TEXT NOT NULL, version INTEGER NOT NULL, skill TEXT NOT NULL,
                     UNIQUE(original_id,version)
                 );
+                CREATE TABLE IF NOT EXISTS learning_skill_receipts (
+                    skill_id TEXT PRIMARY KEY
+                );
                 CREATE TABLE IF NOT EXISTS runs (
                     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
                     task_key TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
@@ -422,13 +425,23 @@ class Controller:
                                   UNION ALL SELECT skill,original_id,version FROM policy_skill_edits""")
         ]
 
-    def register_skill(self, name, description, roles, instructions, edit_of=None):
+    @staticmethod
+    def skill_document(name, description, roles, instructions):
         content = f"---\nname: {name}\ndescription: {json_dump(description)}\n---\n\n{instructions}\n"
         encoded = content.encode("utf-8")
         if len(encoded) > MAX_SKILL_BYTES:
             raise ValueError("The complete skill must fit in 24 KB")
-        skill = {"name": name, "description": description, "roles": roles, "content": content,
-                 "digest": hashlib.sha256(encoded).hexdigest()}
+        return {"name": name, "description": description, "roles": roles, "content": content,
+                "digest": hashlib.sha256(encoded).hexdigest()}
+
+    def learning_skill_receipt(self, name, description, roles, instructions):
+        key = skill_identity(self.skill_document(name, description, roles, instructions))
+        with self.connect() as db:
+            exists = db.execute("SELECT 1 FROM learning_skill_receipts WHERE skill_id=?", (key,)).fetchone()
+        return key if exists else None
+
+    def register_skill(self, name, description, roles, instructions, edit_of=None, *, learning=False):
+        skill = self.skill_document(name, description, roles, instructions)
         key = skill_identity(skill)
         with self.connect(True) as db:
             catalog = self.profiles.skill_catalog(self.registered_skills(db))
@@ -453,6 +466,8 @@ class Controller:
                 if any(existing["name"] == name for existing in catalog.values()):
                     raise Conflict("A skill with this name already exists. Choose a new name.")
                 db.execute("INSERT INTO policy_skills VALUES (?,?,?)", (key, name, json_dump(skill)))
+            if learning:
+                db.execute("INSERT OR IGNORE INTO learning_skill_receipts VALUES (?)", (key,))
         return {**self.policy_state(), "skill_id": key}
 
     def policy_skill(self, key):
@@ -572,8 +587,22 @@ class Controller:
             prepared["send_off_account_pool"] = sorted(prepared["send_off_account_pool"])
         return prepared
 
+    @staticmethod
+    def chat_request_receipt(db, source_session, request_id, intent):
+        previous = db.execute("""SELECT id,revision,chat_intent_sha FROM projects
+            WHERE source_session=? AND chat_request_id=?""", (source_session, request_id)).fetchone()
+        if previous:
+            if previous["chat_intent_sha"] != intent:
+                raise Conflict("This request ID already belongs to an existing plan. Reload or start a new draft.")
+            return {"id": previous["id"], "revision": previous["revision"],
+                    "url": f"{FACTORY_PROJECTS_PATH}&project={previous['id']}"}
+        if db.execute("""SELECT 1 FROM deleted_draft_requests WHERE source_session=? AND request_id=?""",
+                      (source_session, request_id)).fetchone():
+            raise Conflict("This request belonged to a deleted plan. Start a new draft.")
+        return None
+
     def create(self, payload, source_session=None, *, snapshot=None, parent_id=None, request_id=None,
-               policy_scope=None, staged_policy=None):
+               policy_scope=None, staged_policy=None, request_intent=None):
         project_id = uuid4().hex[:12]
         policy_scope = policy_scope or "plan:" + project_id
         payload, policy = self.prepare_policy_plan(payload, policy_scope)
@@ -581,26 +610,20 @@ class Controller:
             raise ValueError("Save the selected Send off routing in its source chat")
         if staged_policy is not None and policy != staged_policy:
             raise Conflict("The Send off policy changed. Save the plan again.")
-        intent = hashlib.sha256(json.dumps(
-            [parent_id, {key: value for key, value in payload.items()
-                         if key not in {"model_account", "model_accounts", *SEND_OFF_OPTIONS} or value is not None}],
-            sort_keys=True, ensure_ascii=False, separators=(",", ":"),
-        ).encode()).hexdigest() if request_id is not None else None
+        intent = request_intent
+        if request_id is not None and intent is None:
+            intent = hashlib.sha256(json.dumps(
+                [parent_id, {key: value for key, value in payload.items()
+                             if key not in {"model_account", "model_accounts", *SEND_OFF_OPTIONS} or value is not None}],
+                sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+            ).encode()).hexdigest()
         with self.connect(True) as db:
             if payload["mode"] == "mayhem":
                 if not snapshot or not self.mayhem_enabled(db, source_session):
                     raise Conflict("Stage Mayhem milestones in an owned chat with Mayhem selected")
             if request_id is not None:
-                previous = db.execute("""SELECT id,revision,chat_intent_sha FROM projects
-                    WHERE source_session=? AND chat_request_id=?""", (source_session, request_id)).fetchone()
-                if previous:
-                    if previous["chat_intent_sha"] != intent:
-                        raise Conflict("This request ID already belongs to an existing plan. Reload or start a new draft.")
-                    return {"id": previous["id"], "revision": previous["revision"],
-                            "url": f"{FACTORY_PROJECTS_PATH}&project={previous['id']}"}
-                if db.execute("""SELECT 1 FROM deleted_draft_requests WHERE source_session=? AND request_id=?""",
-                              (source_session, request_id)).fetchone():
-                    raise Conflict("This request belonged to a deleted plan. Start a new draft.")
+                if previous := self.chat_request_receipt(db, source_session, request_id, intent):
+                    return previous
             if effective_policy(db, policy_scope) != policy:
                 raise Conflict("The Send off policy changed. Save the plan again.")
             if snapshot is not None and policy:

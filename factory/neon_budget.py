@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 CAP_EXTENSION_HEADER = "X-Factory-Neon-Cap-Extension"
 CAP_EXTENSION_VERSION = "per-lease-v1"
-# Allow one 45s gateway I/O timeout and 10s SQLite write timeout for final settlement.
+# Quotes count recently expired holds for this long. Admitted streams may settle and refund later.
 SETTLEMENT_GRACE_SECONDS = 60
 
 

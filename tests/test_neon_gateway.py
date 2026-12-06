@@ -295,6 +295,43 @@ class NeonGatewayTests(unittest.TestCase):
                                  (final_required, final_required))
                 self.assertEqual(budget.remaining(case, 1), 9_380 if case == "reported" else 3_728)
 
+    def test_gateway_health_responds_while_settlement_waits_for_sqlite(self):
+        budget = self.budget
+
+        async def exercise(lease):
+            settling = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            settle = budget.settle
+            def record_settlement(*args, **kwargs):
+                loop.call_soon_threadsafe(settling.set)
+                return settle(*args, **kwargs)
+
+            lock = sqlite3.connect(budget.path)
+            def upstream(_request):
+                lock.execute("BEGIN IMMEDIATE")
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=(
+                    'data: {"usage":{"prompt_tokens":100,"completion_tokens":20}}\n\ndata: [DONE]\n\n'
+                ))
+
+            app = create_gateway(budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+            with patch.object(budget, "settle", side_effect=record_settlement) as attempted:
+                turn = asyncio.create_task(post_gateway(app, lease.key))
+                try:
+                    await asyncio.wait_for(settling.wait(), 2)
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
+                        health = await asyncio.wait_for(client.get("/healthz"), 2)
+                    self.assertEqual(health.status_code, 204)
+                    self.assertFalse(turn.done())
+                finally:
+                    lock.close()
+                    response = await turn
+                self.assertIn("data: [DONE]", response.text)
+                attempted.assert_called_once()
+
+        with budget.lease("plan", "neon/fixture", 1, time.time() + 30) as lease:
+            asyncio.run(exercise(lease))
+        self.assertEqual(budget.remaining("plan", 1), 9_380)
+
     def test_sqlite_settlement_failure_preserves_gateway_status_and_booked_charge(self):
         budget = self.budget
         with budget.write() as db:
@@ -340,6 +377,9 @@ class NeonGatewayTests(unittest.TestCase):
                         budget.reserve(lease.key, "fixture", 128)
                     self.assertEqual(budget.cap_requirements(case, "neon/fixture", original_cap_cents=1), (2, 1))
                     self.assertFalse(budget.affords(case, "neon/fixture", 1))
+                    if case == "expired":
+                        clock.return_value += SETTLEMENT_GRACE_SECONDS
+                        self.assertEqual(budget.cap_requirements(case, "neon/fixture", original_cap_cents=1), (2, 2))
                     budget.settle(scope, charge, "fixture", maximum, {"prompt_tokens": 100, "completion_tokens": 20},
                                   lease_key=lease.key)
                     self.assertEqual(budget.cap_requirements(case, "neon/fixture", original_cap_cents=1), (1, 1))

@@ -447,6 +447,43 @@ class RequiredCILifecycleTests(TestCase):
             self.controller.run_action(run["id"], "retry")
         self.assertEqual(self.forge.writes, [])
 
+    def test_stale_repair_approval_reports_the_exact_partially_updated_draft(self):
+        profiles, _, _ = self.stage_legacy_publication()
+        self.advance("awaiting_ci")
+        previous = self.run_row()["pr"]
+        self.fail_ci()
+        self.sync()
+        self.advance("publish")
+        candidate = self.run_row()
+        self.assertNotEqual(candidate["candidate_sha"], previous["commit"])
+        request = self.forge.request
+
+        def lose_controller_before_patch(method, path, *args):
+            if method == "PATCH":
+                raise SystemExit()
+            return request(method, path, *args)
+
+        with patch.object(self.forge, "request", side_effect=lose_controller_before_patch):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        branch = previous["head"]
+        self.assertEqual(self.forge.ref(branch), candidate["candidate_sha"])
+        self.assertIn(f"<!-- factory-candidate:{previous['commit']} -->", self.forge.pull["body"].splitlines())
+
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        self.assertTrue(self.controller.step())
+        blocked = self.run_row()
+        self.assertEqual((blocked["state"], blocked["budget_stage"], blocked["pr"]), ("needs_you", None, candidate["pr"]))
+        self.assertIn(f"Draft #{previous['number']}", blocked["error"])
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"branch": branch, "candidate_sha": candidate["candidate_sha"],
+                                        "reason": "draft_metadata", "pull_number": previous["number"]})
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(candidate["id"], "retry")
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 2)
+
     def test_stale_ready_candidate_tells_the_operator_how_to_replan(self):
         profiles, project, run = self.stage_legacy_publication(ask=True)
         self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))

@@ -3539,21 +3539,30 @@ class Controller:
             return self.block_publication_recovery(run, expected["branch"], reason="lookup_unavailable")
         if receipt is None:
             return False
-        if receipt.get("pending_branch") == expected["branch"] and receipt.get("candidate_sha") == run["candidate_sha"]:
-            if recovery == "budget":
+        if "pending_branch" in receipt:
+            number = receipt.get("pending_pull_number")
+            if (recovery == "budget" or receipt["pending_branch"] != expected["branch"]
+                    or receipt.get("candidate_sha") != run["candidate_sha"]
+                    or (number is not None and number != (run["pr"] or {}).get("number"))):
                 return False
-            return self.block_publication_recovery(run, expected["branch"], reason="branch_only")
+            return self.block_publication_recovery(run, expected["branch"],
+                                                   reason="draft_metadata" if number is not None else "branch_only",
+                                                   pull_number=number)
         return self.record_draft(run, project, receipt, recovery=recovery)
 
-    def block_publication_recovery(self, run, branch, *, reason):
+    def block_publication_recovery(self, run, branch, *, reason, pull_number=None):
         if reason == "branch_only":
             message = f"GitHub has the verified commit {run['candidate_sha']} on {branch} with no pull request."
+        elif reason == "draft_metadata":
+            message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
+                       "Its description still records the previous commit.")
         else:
             message = f"Factory could not confirm whether the approved draft for {branch} exists."
         message = f"{message} {PUBLICATION_RECOVERY_GUIDANCE}"
         return self.update(run, "publication_recovery_blocked", message,
                            fields={"state": "needs_you", "error": message, "budget_stage": None},
-                           reason=reason, branch=branch, candidate_sha=run["candidate_sha"])
+                           reason=reason, branch=branch, candidate_sha=run["candidate_sha"],
+                           **({"pull_number": pull_number} if pull_number is not None else {}))
 
     def native_review(self, receipt, previous):
         runner = getattr(self.live, "omnigent", None)

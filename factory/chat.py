@@ -59,7 +59,7 @@ def event_receipt(event):
     if event["kind"] == "infra_retry":
         public.pop("reason", None)
     if event["kind"] == "publication_recovery_blocked":
-        public.update(pick(data, ("branch",)))
+        public.update(pick(data, ("branch", "pull_number")))
     if event["kind"] == "verification":
         public["candidate"] = [check_receipt(item) for item in data.get("candidate", [])]
         public["base"] = [check_receipt(item) for item in data.get("base", [])]

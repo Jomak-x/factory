@@ -1139,7 +1139,7 @@ class FactoryLive:
         return {**self.github.pr(result), "base_sha": verified_base}
 
     def recover_published_draft(self, intent, run_id):
-        """Read the existing draft or confirm its pending branch without writes."""
+        """Read the existing draft or confirm a partial publication without writes."""
         if not isinstance(intent, dict) or intent.get("repository") != self.repository:
             return None
         if intent.get("owner_publish") != self.owner_publish_identity:
@@ -1174,10 +1174,10 @@ class FactoryLive:
             if self.owner_publish_login and not self.github.matches_pr(draft):
                 return None
             body = draft.get("body")
-            if not isinstance(body, str) or marker not in body.splitlines():
+            if not isinstance(body, str):
                 return None
-            if (intent.get("description_pinned") is True
-                    and f"<!-- factory-candidate:{candidate} -->" not in body.splitlines()):
+            body_lines = body.splitlines()
+            if marker not in body_lines:
                 return None
             actual_number = draft.get("number")
             if type(actual_number) is not int or actual_number < 1 or (number is not None and number != actual_number):
@@ -1192,6 +1192,13 @@ class FactoryLive:
                 if not isinstance(repo, dict) or str(repo.get("full_name")).casefold() != self.repository.casefold():
                     return None
             if self.branch_sha(branch, token) != candidate or self.branch_sha(base_branch, token) != verified_base:
+                return None
+            if (intent.get("description_pinned") is True
+                    and f"<!-- factory-candidate:{candidate} -->" not in body_lines):
+                previous = intent.get("observed_head")
+                if (number is not None and isinstance(previous, str) and SHA.fullmatch(previous)
+                        and f"<!-- factory-candidate:{previous} -->" in body_lines):
+                    return {"pending_branch": branch, "pending_pull_number": number, "candidate_sha": candidate}
                 return None
         except GitHubError as error:
             if error.status != 404:

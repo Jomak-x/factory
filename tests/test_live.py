@@ -502,7 +502,10 @@ class LivePublishTest(TestCase):
         with patch.object(self.remote, "request", side_effect=interrupt_patch):
             with self.assertRaisesRegex(RuntimeError, "before updating the description"):
                 self.publish(newer, previous_sha=first["commit"], on_intent=intents.append)
-        self.assertIsNone(self.live.recover_published_draft(intents[-1], "run-1"))
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), {
+            "pending_branch": first["head"], "pending_pull_number": first["number"], "candidate_sha": newer,
+        })
+        self.assertIsNone(self.live.recover_published_draft({**intents[-1], "observed_head": "b" * 40}, "run-1"))
         updated = self.publish(newer, previous_sha=first["commit"], prior_intent=intents[-1])
         self.assertEqual(updated["number"], first["number"])
         self.assertEqual(updated["commit"], newer)

@@ -11,7 +11,7 @@ from factory import demo
 from factory.accounts import AccountPause, Route
 from factory.chat import ChatFactory
 from factory.engine import CONTINUATION_PROJECT_HOLD, Conflict, Controller, deadline
-from factory.gitops import WorkerFenceError, git
+from factory.gitops import Interrupted, WorkerFenceError, git
 from factory.live import FactoryLive
 from factory.omnigent_runner import CODEX_TURN_RECEIPT_MARGIN_SECONDS, FencedBuildFailure, FencedTurnDeadline
 from test_parallel_verification import OfflineLive
@@ -67,13 +67,14 @@ class ContinuationTests(TestCase):
     def receipts(self, kind):
         return [event["data"] for event in self.current()["events"] if event["kind"] == kind]
 
-    def build(self, work, task, prompt, interrupted, *, account, continuation_deadline=None, **_):
+    def build(self, work, task, prompt, interrupted, *, account, continuation_deadline=None, capture_interrupted=None, **_):
         self.starts.append((git(work, "rev-parse", "HEAD"), account, continuation_deadline, prompt))
         if len(self.starts) == 1:
             if self.first_edit:
                 (work / self.first_edit).write_text("def total(items):\n    return sum(items or [])\n")
             self.after_first()
             raise self.first_error
+        self.capture_interrupted = capture_interrupted
         if self.controller.repository_write_reservations:
             with self.controller.connect() as db:
                 writer, = self.controller.repository_writers(db)
@@ -350,6 +351,30 @@ class ContinuationTests(TestCase):
         checkpoint, = self.receipts("build_deadline_checkpoint")
         self.assertEqual(git(workspace, "rev-parse", "HEAD"), checkpoint["workspace_sha"])
         self.assertFalse((workspace / "outside.py").exists())
+
+    def test_paused_continuation_saves_fenced_edits_before_any_takeover_request(self):
+        def pause(work):
+            self.controller.project_action(self.project, "pause")
+            if self.capture_interrupted():
+                with (work / "orders.py").open("a") as source:
+                    source.write("# fenced edits at plain project pause\n")
+            raise Interrupted()
+
+        self.continue_result = pause
+        self.advance("needs_you")
+        self.assertIn("# fenced edits at plain project pause", (self.takeover() / "orders.py").read_text())
+
+    def test_mayhem_exit_still_allows_admitted_verification_to_drain(self):
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE projects SET mode='mayhem', status='complete', mayhem_exited=1,
+                account_pause_owner=? WHERE id=?""", (CONTINUATION_PROJECT_HOLD, self.project))
+            db.execute("UPDATE runs SET state='verify' WHERE id=?", (self.run,))
+        item = self.controller.next_run()
+        self.assertIsNotNone(item)
+        self.assertEqual(item[0]["state"], "verify")
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET state='queued' WHERE id=?", (self.run,))
+        self.assertIsNone(self.controller.next_run())
 
     def test_generic_fenced_failure_does_not_continue(self):
         self.first_error = FencedBuildFailure("Fixture transport failed")

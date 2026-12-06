@@ -675,7 +675,7 @@ class OmnigentRunner:
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
               public_research=False, on_activity=None, sendoff_labels=None, worker_context=None,
-              on_context_resume=None, continuation_deadline=None, project_deadline=None):
+              on_context_resume=None, continuation_deadline=None, project_deadline=None, deadline_recovery=True):
         if interrupted():
             raise Interrupted()
         binding = {}
@@ -689,7 +689,8 @@ class OmnigentRunner:
                 binding["continuity"] = True
         marker = self.subscription_marker(account)
         deadline_receipt = (
-            binding.get("split_route") and marker and marker.get("model") and not marker.get("allow_prepaid_credits")
+            deadline_recovery and binding.get("split_route") and marker and marker.get("model")
+            and not marker.get("allow_prepaid_credits")
             and role == "builder" and not read_only
         )
         if continuation_deadline is not None and not deadline_receipt:
@@ -744,8 +745,10 @@ class OmnigentRunner:
         reserve_receipt_time = deadline_receipt and (
             continuation_deadline is not None or project_deadline is None or project_deadline > expires_at
         )
+        if deadline_receipt:
+            binding = {**binding, "deadline_receipt": True}
         if reserve_receipt_time:
-            binding = {**binding, "turn_deadline_at": expires_at - CODEX_TURN_RECEIPT_MARGIN_SECONDS}
+            binding["turn_deadline_at"] = expires_at - CODEX_TURN_RECEIPT_MARGIN_SECONDS
         job = self.control.create(host_id, expires=expires_at, read_only=read_only, **binding)
         worker = f"Omnigent {role}" if role in {"builder", "reviewer", "researcher", "helper"} else "Omnigent worker"
         last_activity = {}
@@ -865,13 +868,14 @@ class OmnigentRunner:
                     failure = RuntimeError(f"The {worker} failed. Inspect its session.")
             finally:
                 self.fence(host_id)
-            fenced = self.control.state(job).get("state") == "fenced"
+            worker_state = self.control.state(job)
+            fenced = worker_state.get("state") == "fenced"
             if fenced and continuation_deadline is not None:
                 if not pause and (stopped or failure):
                     pause = split_account_pause()
                 continuation_pause = pause
             deadline_attested = False
-            if fenced and failure is not None and deadline_receipt:
+            if fenced and failure is not None and deadline_receipt and worker_state.get("deadline_receipt") is True:
                 from omnigent_factory_extension.codex_split_pause import read_turn_deadline
 
                 deadline_attested = read_turn_deadline(job / "account", host_id)

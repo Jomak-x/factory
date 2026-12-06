@@ -63,6 +63,7 @@ class Binding:
     context: dict | None = None
     expires_at: float | None = None
     turn_deadline_at: float | None = None
+    deadline_receipt: bool = False
 
     @classmethod
     def load(cls, directory=CONTROL):
@@ -72,7 +73,7 @@ class Binding:
         data = json.loads(path.read_text())
         if not isinstance(data, dict) or set(data) - {
             "job_id", "prompt_sha256", "timeout_seconds", "egress_proxy", "subscription", "no_delegation",
-            "continuity", "context", "expires_at", "turn_deadline_at",
+            "continuity", "context", "expires_at", "turn_deadline_at", "deadline_receipt",
         }:
             raise ValueError("Invalid Codex job binding")
         job_id, digest = data.get("job_id"), data.get("prompt_sha256")
@@ -97,15 +98,19 @@ class Binding:
             if not proxy:
                 raise ValueError("A Codex subscription job requires approved account routing")
             account = CodexAccountExpectation(**subscription)
+        deadline_receipt = data.get("deadline_receipt", False)
+        if type(deadline_receipt) is not bool or (deadline_receipt and (
+            account is None or not account.model or account.allow_prepaid_credits
+        )):
+            raise ValueError("Invalid split Codex job deadline")
         expires_at, turn_deadline_at = data.get("expires_at"), data.get("turn_deadline_at")
         if expires_at is not None or turn_deadline_at is not None:
             if (any(type(value) not in {int, float} or not math.isfinite(value)
                     for value in (expires_at, turn_deadline_at))
-                    or not turn_deadline_at < expires_at
-                    or account is None or not account.model or account.allow_prepaid_credits):
+                    or not turn_deadline_at < expires_at or not deadline_receipt):
                 raise ValueError("Invalid split Codex job deadline")
         return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context,
-                   expires_at, turn_deadline_at)
+                   expires_at, turn_deadline_at, deadline_receipt)
 
     def start_app_server(self, *, credential_lease=None):
         # Codex reads a per-job config from its supported application-home setting.
@@ -326,7 +331,8 @@ class FactoryCodexAgent:
             raise RequestError(-32010, "Factory Codex did not complete the turn",
                                {"reason": error.code or "unknown"}) from None
         except CodexTurnDeadlineExceeded:
-            record_turn_deadline(CONTROL, self.binding.job_id)
+            if self.binding.deadline_receipt:
+                record_turn_deadline(CONTROL, self.binding.job_id)
             raise RequestError(-32010, "The approved Factory Codex turn reached its deadline") from None
         except CodexToolEventLimit as error:
             raise RequestError(-32010, str(error)) from None

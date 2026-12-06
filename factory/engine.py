@@ -2507,7 +2507,9 @@ class Controller:
                     )):
                         continue
                     return run, project, None, None
-                if fenced or project["account_pause_owner"] == CONTINUATION_PROJECT_HOLD:
+                held = project["account_pause_owner"] == CONTINUATION_PROJECT_HOLD
+                draining = project["mayhem_exited"] and run["state"] in MAYHEM_DRAIN_STAGES
+                if fenced or (held and not draining):
                     continue
                 if project["status"] != "active" and not self.mayhem_work_may_finish(project, run) and (
                     project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]
@@ -3633,6 +3635,14 @@ class Controller:
                 time_expired = time.time() >= min(deadline(current), deadline(project))
             return stopped
 
+        def capture_interrupted():
+            if time_expired or self.takeover_requested(run):
+                return True
+            if not continuation:
+                return False
+            with self.connect() as db:
+                return self.row(db, "runs", run["id"])["stop_action"] != "cancel"
+
         def retain_interrupted_work(work, checkpoint=None):
             if continuation:
                 try:
@@ -3774,6 +3784,7 @@ class Controller:
                 prompt = "\n\n".join(part for part in (skill_text, render_worker_brief(task, instructions)) if part)
                 role = ("repair" if run["repair_round"] == run["round"] and
                         run["repair_attempt"] == run["attempt"] else "builder")
+                ordinary_builder = project["mode"] != "mayhem" and role == "builder" and ci_repair_reservation is None
                 worker_url = None
 
                 def on_session(url):
@@ -3786,7 +3797,7 @@ class Controller:
                 try:
                     options = {"account": account} if account else {}
                     if managed:
-                        options["capture_interrupted"] = lambda: time_expired or self.takeover_requested(run)
+                        options["capture_interrupted"] = capture_interrupted
                         if role == "repair":
                             options["role"] = role
                         if self.reports_worker_activity(account):
@@ -3808,8 +3819,10 @@ class Controller:
                         if ci_repair_dispatch is None:
                             return
                     self.admit_mayhem_build(run, project)
-                    if isinstance(managed, OmnigentRunner) and role == "builder" and ci_repair_reservation is None:
-                        options["project_deadline"] = deadline(project)
+                    if isinstance(managed, OmnigentRunner):
+                        options["deadline_recovery"] = ordinary_builder
+                        if ordinary_builder:
+                            options["project_deadline"] = deadline(project)
                     if continuation:
                         managed.split_prompt_bytes(self.live.builder_instructions(task, prompt, role, account))
                         options["continuation_deadline"] = self.admit_build_continuation(
@@ -3860,8 +3873,8 @@ class Controller:
                         checkpoint = checkpoint or continuation[0]
                         if not self.build_continuation_checkpoint(work, run, continuation, checkpoint):
                             return
-                    elif (isinstance(error, FencedTurnDeadline) and ci_repair_reservation is None
-                          and role == "builder" and account and account.model and original_repo and original_repo[1]):
+                    elif (isinstance(error, FencedTurnDeadline) and ordinary_builder
+                          and account and account.model and original_repo and original_repo[1]):
                         try:
                             checkpoint = self.fenced_build_checkpoint(
                                 work, run, task_paths(project, run), "turn-deadline", ref=self.build_deadline_ref(run),

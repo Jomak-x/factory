@@ -41,6 +41,10 @@ CAPACITY_ERROR = "Out of compute capacity. Queued until a worker is available."
 CAPACITY_RETRY_SECONDS = 15
 STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
 STALE_PUBLICATION_ERROR = "The approved Sendoff configuration changed. Stop this Sendoff and approve a new plan."
+STALE_PUBLICATION_RENEW_ERROR = (
+    "Restore the approved Sendoff configuration and renew the time window to publish this candidate. "
+    "Stop this Sendoff and approve a new plan to use the current configuration."
+)
 PUBLICATION_RECOVERY_GUIDANCE = "Review the branch and any pull request on GitHub, then stop this Sendoff and approve a new plan."
 PUBLICATION_RECOVERY_MAX_DELAY = 60
 SEND_OFF_OPTIONS = ("send_off_account", "send_off_account_pool", "send_off_models", "neon_cap_cents")
@@ -1073,6 +1077,10 @@ class Controller:
                 cap = self.policy_choice(project, "max_minutes", minutes)
                 if not project["max_minutes"] or (not expired and (cap is None or minutes > cap)):
                     raise Conflict("The saved time limit does not allow this renewal")
+                publication = db.execute("""SELECT 1 FROM runs WHERE project_id=?
+                    AND (state='publish' OR (state='needs_you' AND budget_stage='publish')) LIMIT 1""", (project_id,)).fetchone()
+                if publication is not None and self.stage_approval_change(project):
+                    raise Conflict(STALE_PUBLICATION_RENEW_ERROR)
                 db.execute("UPDATE projects SET budget_renewed_at=?,max_minutes=? WHERE id=?", (now, minutes, project_id))
                 for run in db.execute("""SELECT id,state,budget_stage,worker_fence FROM runs WHERE project_id=?
                     AND state='needs_you' AND budget_stage IS NOT NULL""", (project_id,)):
@@ -1808,6 +1816,8 @@ class Controller:
                     raise Conflict(recovery["message"])
                 if repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db)).get("repository_reserved"):
                     raise Conflict("Release or submit the handed-back workspace before retrying the run")
+                if run["budget_stage"] == "publish" and state != "needs_you":
+                    raise Conflict("The saved publication was stopped. Approve a new plan to continue.")
                 if state == "needs_you" and run["budget_stage"]:
                     raise Conflict("Approve more time to continue this run from its saved stage")
                 history = self.account_history(db, run)
@@ -2506,6 +2516,11 @@ class Controller:
             if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="approval"):
                 return
             kind, message, error = change
+            if stage == "publish" and expired:
+                self.update(run, kind, message, require_expired=True, fields={
+                    "state": "needs_you", "error": STALE_PUBLICATION_RENEW_ERROR, "budget_stage": stage,
+                }, stage=stage, candidate_sha=run["candidate_sha"], base_sha=run["base_sha"], attempt=run["attempt"])
+                return
             self.update(run, kind, message,
                         fields={"state": "needs_you", "error": STALE_PUBLICATION_ERROR if stage == "publish" else error},
                         stage=stage)

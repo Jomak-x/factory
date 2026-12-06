@@ -338,6 +338,58 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.run_row()["pr"]["commit"], run["candidate_sha"])
         self.assertEqual(self.forge.writes, ["POST"])
 
+    def test_expired_publish_with_drift_resumes_only_after_exact_settings_and_renewal(self):
+        self.controller.project_action(self.project_id, "approve", 1)
+        self.advance("publish")
+        candidate = self.run_row()
+        update = self.controller.update
+
+        def stop_after_intent(run, kind, message, **kwargs):
+            result = update(run, kind, message, **kwargs)
+            if kind == "publish_intent":
+                raise SystemExit()
+            return result
+
+        with patch.object(self.controller, "update", side_effect=stop_after_intent):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?",
+                       (time.time() - 120, self.project_id))
+        checks = self.live.verify_checks
+        self.live.verify_checks = [{**check, "command": [sys.executable, "-c", "pass"]} for check in checks]
+        self.controller = Controller(self.root / "runtime", self.live)
+
+        with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
+            self.controller.project_action(self.project_id, "renew", minutes=5)
+        with patch.object(self.live, "publish", wraps=self.live.publish) as publish:
+            self.assertTrue(self.controller.step())
+        publish.assert_not_called()
+        paused = self.run_row()
+        self.assertEqual((paused["state"], paused["budget_stage"], paused["pr"]), ("needs_you", "publish", None))
+        checkpoint = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(checkpoint["kind"], "approval_changed")
+        self.assertEqual(checkpoint["data"], {"stage": "publish", "base_sha": candidate["base_sha"],
+                                             "candidate_sha": candidate["candidate_sha"], "attempt": candidate["attempt"]})
+        with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
+            self.controller.project_action(self.project_id, "renew", minutes=5)
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        self.assertEqual(self.forge.writes, [])
+
+        self.live.verify_checks = checks
+        self.assertFalse(self.controller.step())
+        with self.assertRaisesRegex(Conflict, "continue this run from its saved stage"):
+            self.controller.run_action(candidate["id"], "retry")
+        self.controller.project_action(self.project_id, "renew", minutes=5)
+        resumed = self.run_row()
+        self.assertEqual(resumed["state"], "publish")
+        for field in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(resumed[field], candidate[field])
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.run_row()["pr"]["commit"], candidate["candidate_sha"])
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
     def test_budget_only_renewal_reuses_the_branch_pushed_before_expiry(self):
         _, project, run = self.stage_legacy_publication()
         request = self.forge.request

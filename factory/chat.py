@@ -5,8 +5,9 @@ import time
 
 from . import repository_writes
 from .accounts import reported_usage
-from .engine import (PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS, STALE_PUBLICATION_ERROR, Conflict, deadline,
-                     decode, hide_worker_chat_links, sendoff_can_delete, task_paths)
+from .engine import (PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS, STALE_PUBLICATION_ERROR,
+                     STALE_PUBLICATION_RENEW_ERROR, Conflict, deadline, decode, hide_worker_chat_links,
+                     sendoff_can_delete, task_paths)
 from .gitops import TransientFailure
 from .live import GitHubError
 from .policies import SkillRegistration, effective_policy, policy_settings
@@ -516,7 +517,8 @@ class ChatFactory:
                 output["error"] = error
         error = run["error"] or ""
         if run["state"] == "needs_you" and (
-            error == STALE_PUBLICATION_ERROR or error.endswith(PUBLICATION_RECOVERY_GUIDANCE)
+            error in {STALE_PUBLICATION_ERROR, STALE_PUBLICATION_RENEW_ERROR}
+            or error.endswith(PUBLICATION_RECOVERY_GUIDANCE)
         ):
             output["error"] = error
         if run["state"] == "draft" and not self.svc.policy_merge_error(db, run, project, candidate=run["candidate_sha"]):

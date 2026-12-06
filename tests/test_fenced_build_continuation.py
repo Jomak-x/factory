@@ -13,7 +13,7 @@ from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller, deadline
 from factory.gitops import WorkerFenceError, git
 from factory.live import FactoryLive
-from factory.omnigent_runner import FencedBuildFailure, FencedTurnDeadline
+from factory.omnigent_runner import CODEX_TURN_RECEIPT_MARGIN_SECONDS, FencedBuildFailure, FencedTurnDeadline
 from test_parallel_verification import OfflineLive
 
 
@@ -174,8 +174,8 @@ class ContinuationTests(TestCase):
 
         original_save = self.controller.fenced_build_checkpoint
 
-        def stop_before_recording(work, run, paths, name):
-            saved = original_save(work, run, paths, name)
+        def stop_before_recording(work, run, paths, name, **options):
+            saved = original_save(work, run, paths, name, **options)
             if name == "continuation-result":
                 self.controller.run_action(self.run, "takeover")
             return saved
@@ -221,6 +221,42 @@ class ContinuationTests(TestCase):
         self.assertEqual(len(self.starts), 1)
         self.assertEqual(self.receipts("build_continuation_dispatch"), [])
         self.assertIn("sum(items or [])", (self.takeover() / "orders.py").read_text())
+
+    def test_receipt_time_margin_does_not_admit_a_hopeless_dispatch(self):
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET approved_at=? WHERE id=?",
+                       (time() - 30 * 60 + CODEX_TURN_RECEIPT_MARGIN_SECONDS, self.project))
+        self.advance("needs_you")
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+        self.assertIn("sum(items or [])", (self.takeover() / "orders.py").read_text())
+
+    def test_crash_between_git_save_and_ledger_reconciles_the_latest_checkpoint(self):
+        class LostController(BaseException):
+            pass
+
+        def add_more(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# saved to Git before the ledger write\n")
+            return {}
+
+        self.continue_result = add_more
+        with (patch.object(self.controller, "build_continuation_checkpoint", side_effect=LostController),
+              patch.object(self.controller, "finish_build_continuations"), self.assertRaises(LostController)):
+            self.controller.step()
+        self.assertEqual(self.receipts("build_continuation_checkpoint"), [])
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        self.controller.recover_repository_writer()
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertFalse(self.controller.step())
+        self.assertEqual(len(self.starts), 2)
+        outcome, = self.receipts("build_continuation_outcome")
+        legacy_checkpoint, = self.receipts("error")
+        self.assertEqual(legacy_checkpoint["workspace_sha"], outcome["workspace_sha"])
+        workspace = self.takeover()
+        self.assertEqual(git(workspace, "rev-parse", "HEAD"), outcome["workspace_sha"])
+        self.assertIn("# saved to Git before the ledger write", (workspace / "orders.py").read_text())
 
     def test_failed_stop_keeps_writer_quarantined(self):
         def no_fence(_):

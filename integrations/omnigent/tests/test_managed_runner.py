@@ -654,13 +654,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(list(self.spool.iterdir()), [])
 
     def test_continuation_uses_remaining_time_for_spool_and_runner(self):
-        runner = OmnigentRunner({**self.config, "split_codex": "subscription"}, self.live, client_factory=object)
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
+                                self.live, client_factory=object)
         account = SimpleNamespace(
             route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
                                   user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
             model="fixture-codex", policy=SimpleNamespace(low_percent=98),
         )
-        remaining = time.time() + 2
+        remaining = time.time() + 20
 
         async def complete(host_id, prompt, interrupted, on_session, *, expires_at, **_):
             state = runner.control.state(runner.control.job(host_id))
@@ -673,6 +674,10 @@ class RunnerTests(unittest.TestCase):
         with patch.object(runner, "cancellable", side_effect=complete), patch.object(runner.control, "call", return_value=absent):
             self.assertEqual(runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
                                           continuation_deadline=remaining), {})
+            with self.assertRaisesRegex(RuntimeError, "remaining project time"):
+                runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                             continuation_deadline=time.time() + 2)
+            self.assertEqual(list(self.spool.iterdir()), [])
 
     def test_split_codex_rejects_oversized_prompt_before_launch(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,

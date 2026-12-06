@@ -22,7 +22,7 @@ from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
-from .omnigent_runner import FencedBuildFailure, FencedTurnDeadline, OmnigentRunner
+from .omnigent_runner import CODEX_TURN_RECEIPT_MARGIN_SECONDS, FencedBuildFailure, FencedTurnDeadline, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
                        select_checks, skill_identity, skill_instructions)
@@ -3241,7 +3241,7 @@ class Controller:
                        base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
         self.wakeup.set()
 
-    def save_checkpoint(self, work, run, name, *, paths=None):
+    def save_checkpoint(self, work, run, name, *, paths=None, ref=None):
         git(work, "add", "--all")
         if self.repository_write_reservations:
             if paths is None:
@@ -3254,7 +3254,7 @@ class Controller:
             return None
         git(work, "commit", "-m", "Retain partial Factory workspace")
         commit = git(work, "rev-parse", "HEAD")
-        ref = f"refs/heads/evidence/{run['id']}/{name}-{commit}"
+        ref = ref or f"refs/heads/evidence/{run['id']}/{name}-{commit}"
         with self.git_guard:
             git(work, "push", str(self.repo), f"HEAD:{ref}")
         return commit
@@ -3416,13 +3416,18 @@ class Controller:
         repository_writes.check_changes(work, run["base_sha"], paths, commit,
             evidence_paths=change_evidence.attachment_paths(run["id"]).values())
 
-    def fenced_build_checkpoint(self, work, run, paths, name):
+    @staticmethod
+    def continuation_ref(run, receipt):
+        return f"refs/heads/evidence/{run['id']}/continuation-{receipt}"
+
+    def fenced_build_checkpoint(self, work, run, paths, name, *, continuation=None):
         git(work, "add", "--all")
         self.build_scope_check(work, run, paths)
         original = run["candidate_sha"] or run["base_sha"]
         if git(work, "write-tree") == git(work, "rev-parse", original + "^{tree}"):
             return None
-        return self.save_checkpoint(work, run, name, paths=paths) or git(work, "rev-parse", "HEAD")
+        ref = self.continuation_ref(run, continuation[1]) if continuation else None
+        return self.save_checkpoint(work, run, name, paths=paths, ref=ref) or git(work, "rev-parse", "HEAD")
 
     @staticmethod
     def continuation_identity(run):
@@ -3447,7 +3452,7 @@ class Controller:
         self.build_scope_check(work, run, paths, workspace)
         if git(work, "rev-parse", "HEAD") != workspace:
             raise Conflict("The retained build checkpoint changed before continuation")
-        if expires <= time.time() or self.stage_approval_change(project):
+        if expires <= time.time() + CODEX_TURN_RECEIPT_MARGIN_SECONDS or self.stage_approval_change(project):
             raise Conflict("The original build approval or time window changed before continuation")
         configured = self.accounts.routes.get(account.route.id)
         if (configured is None
@@ -3463,7 +3468,7 @@ class Controller:
                     or current["worker_fence"] or latest["status"] != "active"
                     or latest["revision"] != project["approved_revision"]
                     or latest["tasks"] != project["tasks"] or task_paths(latest, current) != paths
-                    or deadline(latest) != expires or time.time() >= expires
+                    or deadline(latest) != expires or time.time() + CODEX_TURN_RECEIPT_MARGIN_SECONDS >= expires
                     or repo != (self.repo, self.live.repository, self.live.base_branch)):
                 raise Conflict("The original build scope, repository, or approval changed before continuation")
             self.event(db, run["id"], "build_continuation_dispatch", "Approved one Codex continuation from the saved commit",
@@ -3508,9 +3513,16 @@ class Controller:
                 (run["id"], receipt["idx"])).fetchone()
             if latest:
                 saved["workspace_sha"] = json.loads(latest["data"])["workspace_sha"]
+            elif receipt["dispatched"]:
+                # The scoped Git ref is written after validation and before recording the save in SQLite.
+                ref = self.continuation_ref(run, receipt["idx"])
+                try:
+                    saved["workspace_sha"] = git(self.repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
+                except RuntimeError:
+                    pass
             outcome = "candidate" if candidate else "quarantined" if run["worker_fence"] else "operator_review"
-            if (not candidate and run["state"] == "build"
-                    and all(run[key] == saved[key] for key in self.continuation_identity(run))):
+            same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
+            if not candidate and same_build and run["state"] == "build":
                 if restarted and receipt["dispatched"]:
                     error = "Factory could not confirm the continuation outcome after restart."
                 elif restarted:
@@ -3519,6 +3531,10 @@ class Controller:
                     error = "The fenced Codex continuation did not produce a candidate."
                 db.execute("""UPDATE runs SET state='needs_you',error=?,budget_stage=NULL,retry_after=NULL
                     WHERE id=?""", (error + " Choose Take over to recover the saved work.", run["id"]))
+            if not candidate and same_build:
+                # Take over also accepts this checkpoint on releases that predate continuation events.
+                self.event(db, run["id"], "error", "Retained the fenced continuation checkpoint for Take over",
+                           **self.continuation_identity(run), stage="build", workspace_sha=saved["workspace_sha"])
             self.event(db, run["id"], "build_continuation_outcome", "Recorded the fenced Codex continuation outcome",
                        checkpoint_event_id=receipt["idx"], dispatched=bool(receipt["dispatched"]),
                        outcome=outcome, restarted=restarted, attempt=saved["attempt"], round=saved["round"],
@@ -3554,7 +3570,9 @@ class Controller:
         def retain_interrupted_work(work, checkpoint=None):
             if continuation:
                 try:
-                    checkpoint = checkpoint or self.fenced_build_checkpoint(work, run, paths, "continuation-stop")
+                    checkpoint = checkpoint or self.fenced_build_checkpoint(
+                        work, run, paths, "continuation-stop", continuation=continuation,
+                    )
                 except ValueError:
                     checkpoint = None
                 checkpoint = checkpoint or continuation[0]
@@ -3736,7 +3754,9 @@ class Controller:
                         raise Interrupted() from None
                     if continuation:
                         try:
-                            saved = self.fenced_build_checkpoint(work, run, paths, "continuation-pause")
+                            saved = self.fenced_build_checkpoint(
+                                work, run, paths, "continuation-pause", continuation=continuation,
+                            )
                         except ValueError:
                             saved = None
                         saved = saved or continuation[0]
@@ -3762,7 +3782,9 @@ class Controller:
                         raise Interrupted() from None
                     if continuation:
                         try:
-                            checkpoint = self.fenced_build_checkpoint(work, run, paths, "continuation-failure")
+                            checkpoint = self.fenced_build_checkpoint(
+                                work, run, paths, "continuation-failure", continuation=continuation,
+                            )
                         except ValueError:
                             checkpoint = None
                         checkpoint = checkpoint or continuation[0]
@@ -3804,7 +3826,9 @@ class Controller:
             reply = result.get("reply") or {}
             if continuation:
                 try:
-                    saved = self.fenced_build_checkpoint(work, run, paths, "continuation-result")
+                    saved = self.fenced_build_checkpoint(
+                        work, run, paths, "continuation-result", continuation=continuation,
+                    )
                 except ValueError as error:
                     message = f"The fenced Codex continuation was rejected. {error} Choose Take over to recover the saved work."
                     self.record_edit_claim_rejection(run, message, continuation[0], stage_project)

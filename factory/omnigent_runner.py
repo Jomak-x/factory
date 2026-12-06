@@ -20,6 +20,10 @@ from .gitops import Interrupted, WorkerFenceError
 from .neon_budget import BudgetDenied, NeonGatewayUnavailable
 
 
+# Account for AppServer termination before the broker publishes the receipt.
+CODEX_TURN_RECEIPT_MARGIN_SECONDS = 8
+
+
 class OmnigentFenceError(WorkerFenceError):
     """The managed worker could not be fenced and needs operator attention."""
 
@@ -688,8 +692,6 @@ class OmnigentRunner:
         )
         if continuation_deadline is not None and not deadline_receipt:
             raise ValueError("Continuation requires an included writable split Codex builder")
-        if deadline_receipt:
-            binding["deadline_receipt"] = True
         if role == "helper":
             if not (read_only and binding.get("split_route")):
                 raise ValueError("An approved helper requires a read-only split Codex worker")
@@ -716,14 +718,15 @@ class OmnigentRunner:
         result = self._build(host_id, workspace, instructions, interrupted, on_session, account,
                              role, read_only, capture_interrupted, binding, source_chat, task_title,
                              on_activity=on_activity, sendoff_labels=sendoff_labels, context=context,
-                             continuation_deadline=continuation_deadline)
+                             continuation_deadline=continuation_deadline, deadline_receipt=deadline_receipt)
         if on_context_resume and result.get("context_resumed"):
             on_context_resume(result["session_url"])
         return result
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
                role, read_only, capture_interrupted, binding, source_chat, task_title, *,
-               lease=None, on_activity=None, sendoff_labels=None, context=None, continuation_deadline=None):
+               lease=None, on_activity=None, sendoff_labels=None, context=None, continuation_deadline=None,
+               deadline_receipt=False):
         from .live import copy_tree, workspace_handoff
 
         if interrupted():
@@ -733,8 +736,10 @@ class OmnigentRunner:
         expires_at = time.time() + self.timeout
         if continuation_deadline is not None:
             expires_at = min(expires_at, continuation_deadline)
-            if expires_at <= time.time():
-                raise Interrupted()
+            if expires_at <= time.time() + CODEX_TURN_RECEIPT_MARGIN_SECONDS:
+                raise RuntimeError("The remaining project time cannot fit a Codex continuation.")
+        if deadline_receipt:
+            binding = {**binding, "turn_deadline_at": expires_at - CODEX_TURN_RECEIPT_MARGIN_SECONDS}
         job = self.control.create(host_id, expires=expires_at, read_only=read_only, **binding)
         worker = f"Omnigent {role}" if role in {"builder", "reviewer", "researcher", "helper"} else "Omnigent worker"
         last_activity = {}
@@ -806,7 +811,9 @@ class OmnigentRunner:
                         options["sendoff_labels"] = sendoff_labels
                 if monitor:
                     options["poll_activity"] = poll_activity
-                if binding.get("deadline_receipt"):
+                if deadline_receipt:
+                    if continuation_deadline is not None and time.time() >= binding["turn_deadline_at"]:
+                        raise TimeoutError("The remaining budget expired before Codex could start.")
                     options["expires_at"] = expires_at
                 result = asyncio.run(self.cancellable(host_id, instructions, interrupted, on_session, **options))
                 if lease:
@@ -849,7 +856,7 @@ class OmnigentRunner:
                 self.fence(host_id)
             fenced = self.control.state(job).get("state") == "fenced"
             deadline_attested = False
-            if fenced and failure is not None and binding.get("deadline_receipt"):
+            if fenced and failure is not None and deadline_receipt:
                 from omnigent_factory_extension.codex_split_pause import read_turn_deadline
 
                 deadline_attested = read_turn_deadline(job / "account", host_id)

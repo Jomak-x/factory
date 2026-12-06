@@ -1618,8 +1618,6 @@ class Controller:
     def can_retry_undispatched_builder(self, db, project, run, pause):
         routing = project["routing"] or {}
         if (not routing.get("smart") or pause["reason"] not in {"paid_cap", "neon_gateway"} or pause["stage"] != "build"
-                or (pause["reason"] == "neon_gateway" and not (
-                    self.accounts.neon_budget and self.accounts.neon_budget.ready()))
                 or project["status"] not in {"active", "paused"} or project["mayhem_exited"]
                 or (project["mode"] == "mayhem" and not self.mayhem_enabled(db, project["source_session"]))
                 or project["approved_revision"] != project["revision"] or project["worker_cleanup_started_at"]
@@ -1702,6 +1700,9 @@ class Controller:
         budget = self.accounts.neon_budget
         if not budget:
             return None
+        balance = budget.balance_snapshot(f"{project['id']}:{project['approved_revision']}", original_cap_cents=original)
+        if balance is None:
+            return None
         raised = budget.supports_cap_extension()
         active = original if current > original and not raised else current
         ceiling = active if draining or not raised else self.accounts.neon_cap_cents
@@ -1713,13 +1714,14 @@ class Controller:
         # approved choices on this route exceed the current allowance.
         for limit in dict.fromkeys((active, ceiling)):
             try:
-                account, _ = self.bind_workload(project, stage, cap=limit, required_route=route.id, quote=True)
+                account, _ = self.bind_workload(project, stage, cap=limit, required_route=route.id, quote_balance=balance)
             except AccountPause as exc:
                 if exc.reason != "paid_cap":
                     return None
-                if (exc.required_after_pending_cents is not None and exc.required_after_pending_cents <= active
+                if (exc.required_after_pending_cents is not None and exc.required_after_pending_cents <= limit
                         and (not draining or exc.model == admitted_model)):
-                    return {**fields, "waiting_for_funds": True, "model": exc.model}
+                    return {**fields, "waiting_for_funds": True, "model": exc.model,
+                            **({"wait_requires_increase": True} if exc.required_after_pending_cents > active else {})}
                 continue
             except ValueError:
                 return None
@@ -1736,14 +1738,14 @@ class Controller:
         offer = self.neon_checkpoint_offer(db, project, run, pause)
         return bool(offer and offer.get("increase_cents"))
 
-    def bind_workload(self, project, run, *, cap=None, required_route=None, quote=False):
+    def bind_workload(self, project, run, *, cap=None, required_route=None, quote_balance=None):
         role = "reviewer" if run["state"] == "review" else "builder"
         if role == "builder" and run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"]:
             role = "repair"
         receipt = project["routing"]
         scope = {"project_id": project["id"], "revision": project["approved_revision"], "run_id": run["id"]}
-        if quote:
-            scope["quote"] = True
+        if quote_balance is not None:
+            scope["quote_balance"] = quote_balance
         original = receipt.get("neon_cap_cents")
         if original is not None:
             if cap is not None and cap > original:

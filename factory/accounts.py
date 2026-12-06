@@ -541,11 +541,11 @@ class AccountRoutes:
         account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
         return replace(account, model=choice["model"])
 
-    def bind_approved_role(self, receipt, role, *, project_id, revision, run_id, require_raised=False, quote=False):
+    def bind_approved_role(self, receipt, role, *, project_id, revision, run_id, require_raised=False, quote_balance=None):
         return self.bind_choice(receipt, receipt["roles"][role], project_id=project_id, revision=revision, run_id=run_id,
-                                require_raised=require_raised, quote=quote)
+                                require_raised=require_raised, quote_balance=quote_balance)
 
-    def bind_choice(self, receipt, choice, *, project_id, revision, run_id, included_only=False, require_raised=False, quote=False):
+    def bind_choice(self, receipt, choice, *, project_id, revision, run_id, included_only=False, require_raised=False, quote_balance=None):
         route = self.routes[choice["route"]]
         if included_only and route.kind != "subscription":
             raise ValueError("Choose an included subscription")
@@ -556,13 +556,10 @@ class AccountRoutes:
                 raise AccountPause("neon_gateway", snapshot)
             budget = self.neon_budget
             cap, original = receipt["neon_cap_cents"], receipt.get("original_neon_cap_cents")
-            if quote:
+            if quote_balance is not None:
                 if original is not None and not budget.supports_cap_extension():
                     raise AccountPause("neon_gateway", snapshot)
-                requirements = budget.cap_requirements(budget_scope, choice["model"], original_cap_cents=original or cap)
-                if requirements is None:
-                    raise AccountPause("neon_gateway", snapshot)
-                required, after_pending = requirements
+                required, after_pending = quote_balance.cap_requirements(budget.config.models[choice["model"][5:]])
                 if required > cap:
                     blocked = AccountPause("paid_cap", snapshot)
                     blocked.model = choice["model"]
@@ -621,7 +618,7 @@ class AccountRoutes:
                 return self.bind_choice(receipt, choice, **scope), tier
             except AccountPause as pause:
                 first_pause = first_pause or pause
-                if (scope.get("quote") and waitable is None and pause.required_after_pending_cents is not None
+                if (scope.get("quote_balance") is not None and waitable is None and pause.required_after_pending_cents is not None
                         and pause.required_after_pending_cents <= receipt["neon_cap_cents"]):
                     waitable = pause
                 # A healthy old gateway may fund another approved model under the original cap.

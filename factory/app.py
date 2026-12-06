@@ -192,6 +192,7 @@ class ChatAction(BaseModel):
     attempt: int | None = Field(None, ge=0, strict=True)
     request_id: RequestId | None = None
     route_id: Key | None = None
+    previous_cap_cents: int | None = Field(None, gt=0, strict=True)
     approved_cap_cents: int | None = Field(None, gt=0, strict=True)
     checkpoint_event_id: int | None = Field(None, gt=0, strict=True)
     model: str | None = Field(None, min_length=1, max_length=124)
@@ -242,7 +243,7 @@ class ChatAction(BaseModel):
         optional = {
             "stage": {"request_id"} if not self.project_id else set(),
             "follow_up": {"request_id"},
-            "account_resume": {"route_id", "approved_cap_cents", "revision", "checkpoint_event_id"},
+            "account_resume": {"route_id", "previous_cap_cents", "approved_cap_cents", "revision", "checkpoint_event_id"},
             "renew": {"only_if_expired"},
             "collect_learning": {"retrospective"},
             "stage_learning": {"learning_source"},
@@ -520,7 +521,8 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
             return {**chat.state(), "intake_receipt": receipt}
         elif body.action != "state":
             chat.action(body.action, body.project_id, body.revision, body.run_id,
-                        route_id=body.route_id, approved_cap_cents=body.approved_cap_cents, model=body.model,
+                        route_id=body.route_id, previous_cap_cents=body.previous_cap_cents,
+                        approved_cap_cents=body.approved_cap_cents, model=body.model,
                         checkpoint_event_id=body.checkpoint_event_id,
                         minutes=body.minutes, only_if_expired=body.only_if_expired, question_id=body.question_id, answer=body.answer,
                         candidate_sha=body.candidate_sha, attempt=body.attempt)

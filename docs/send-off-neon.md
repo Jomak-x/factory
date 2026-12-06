@@ -54,7 +54,7 @@ Set `send_off_neon_default_cap_cents` to choose the default for new plans that a
 
 ### Resume at the spend limit
 
-When the cap cannot cover the next Neon request, open the paused run in its Orbit Send off. **Approve $20 more** shows the new total before you approve it and is available when the increase fits the operator ceiling. Factory keeps the original approval and charges on the same revision, records the added allowance, and resumes the saved stage. A saved candidate keeps its exact verification receipt. If the time window also expired, renew it before resuming.
+When the cap cannot cover the next Neon request, open the paused run in its Orbit Send off. **Approve $20 more** shows the new total before you approve it. If the request needs a larger increase, the approval shows that amount within the operator ceiling. Factory records the allowance on the same revision and ledger, then resumes the saved stage. If another run in the Send off already funded the request, choose **Resume saved stage** to use the available allowance. A saved candidate keeps its exact verification receipt. Renew an expired time window before resuming, and resume a manually paused queue separately.
 
 A paused review can offer an included reviewer from the plan’s approved choices. Choose the listed route and model to review the same verified commit in a separate reviewer session. The offer requires a passing verification receipt and an included model distinct from the one that built the candidate. Previous Neon spend stays on the same Send off.
 

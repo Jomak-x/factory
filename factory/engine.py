@@ -1887,6 +1887,12 @@ class Controller:
         return None
 
     def retry_publication_lookup(self, run_id, *, attempt=None, candidate_sha=None, ordinary_retry=False):
+        if ordinary_retry:
+            with self.connect() as db:
+                run = self.row(db, "runs", run_id)
+                project = self.row(db, "projects", run["project_id"])
+                if not self.publication_lookup_checkpoint(db, run, project):
+                    return False
         with self.draft_sync_lock(run_id):
             with self.connect() as db:
                 run = self.row(db, "runs", run_id)

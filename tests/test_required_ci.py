@@ -672,6 +672,43 @@ class RequiredCILifecycleTests(TestCase):
                          ("stopping", None, run["candidate_sha"]))
         self.assertEqual(self.forge.writes, ["POST"])
 
+    def test_ordinary_retry_does_not_wait_for_its_draft_sync_lock(self):
+        _, _, run = self.stage_legacy_publication()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET state='needs_you',error='Fixture stopped locally' WHERE id=?", (run["id"],))
+
+        with patch.object(self.forge, "request") as read, ThreadPoolExecutor(max_workers=1) as lane:
+            with self.controller.draft_sync_lock(run["id"]):
+                retry = lane.submit(self.controller.run_action, run["id"], "retry")
+                self.assertEqual(retry.result(timeout=3), {"id": run["id"]})
+        read.assert_not_called()
+        retried = self.run_row()
+        self.assertEqual((retried["state"], retried["attempt"]), ("queued", run["attempt"] + 1))
+
+    def test_ordinary_retry_rechecks_a_publication_hold_that_appears_after_preflight(self):
+        _, _, run = self.stage_legacy_publication()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET state='needs_you',error='Fixture stopped locally' WHERE id=?", (run["id"],))
+        checkpoint = self.controller.publication_lookup_checkpoint
+        message = "New publication hold requires a retry lookup"
+
+        def add_hold_after_read(db, checked_run, project):
+            observed = checkpoint(db, checked_run, project)
+            self.assertIsNone(observed)
+            with self.controller.connect(True) as writer:
+                writer.execute("UPDATE runs SET error=? WHERE id=?", (message, run["id"]))
+                self.controller.event(writer, run["id"], "publication_recovery_blocked", message,
+                                      reason="lookup_unavailable", candidate_sha=run["candidate_sha"])
+            return observed
+
+        with patch.object(self.controller, "publication_lookup_checkpoint", side_effect=add_hold_after_read) as read:
+            with self.assertRaisesRegex(Conflict, message):
+                self.controller.run_action(run["id"], "retry")
+        read.assert_called_once()
+        held = self.run_row()
+        self.assertEqual((held["state"], held["attempt"], held["candidate_sha"]),
+                         ("needs_you", run["attempt"], run["candidate_sha"]))
+
     def test_retry_lookup_requeues_only_after_confirming_no_publication_on_the_verified_base(self):
         profiles, project, run = self.stage_legacy_publication(ask=True)
         approved = self.controller.profiles

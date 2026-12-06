@@ -953,6 +953,40 @@ class RequiredCILifecycleTests(TestCase):
         self.advance("publish")
         return profiles, project, previous, self.run_row()
 
+    def check_lost_metadata_response_with_edited_body(self, method):
+        if method == "POST":
+            _, _, candidate = self.stage_legacy_publication()
+        else:
+            _, _, _, candidate = self.prepare_draft_repair()
+        request = self.forge.request
+
+        def lose_saved_response(verb, url, token, data=None):
+            result = request(verb, url, token, data)
+            if verb == method:
+                self.forge.pull["body"] += "\nOperator edit"
+                raise RuntimeError("Connection lost after saving")
+            return result
+
+        with patch.object(self.forge, "request", side_effect=lose_saved_response):
+            self.assertTrue(self.controller.step())
+        branch = self.forge.pull["head"]
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"reason": "draft_description", "branch": branch,
+                                        "pull_number": self.forge.pull["number"], "candidate_sha": candidate["candidate_sha"]})
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(candidate["id"], "retry")
+        self.assertEqual(self.run_row()["candidate_sha"], self.forge.ref(branch))
+        self.assertTrue(self.forge.pull["body"].endswith("\nOperator edit"))
+        self.assertEqual(self.forge.writes, ["POST"] if method == "POST" else ["POST", "PATCH"])
+
+    def test_lost_create_response_with_edited_body_preserves_candidate(self):
+        self.check_lost_metadata_response_with_edited_body("POST")
+
+    def test_lost_update_response_with_edited_body_preserves_candidate(self):
+        self.check_lost_metadata_response_with_edited_body("PATCH")
+
     def test_repair_retry_preserves_a_human_edit_made_before_the_branch_push(self):
         _, _, previous, candidate = self.prepare_draft_repair()
 

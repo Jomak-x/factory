@@ -340,6 +340,37 @@ class LivePublishTest(TestCase):
         self.assertEqual(self.remote.created, 1)
         self.assertEqual(self.live.status(draft, run_id="run-1")["ci"], "passed")
 
+    def test_lost_create_response_does_not_claim_an_unverified_draft(self):
+        self.use_owner_publisher()
+        self.remote.lose_response = True
+        request = self.live.github.request
+        for mismatch in ("owner", "run marker", "candidate marker", "head", "multiple"):
+            with self.subTest(mismatch=mismatch):
+                self.remote.entries.clear()
+                self.remote.head = None
+
+                def read_back(method, path, token, data=None):
+                    result = request(method, path, token, data)
+                    if method == "GET" and "/pulls?" in path and result:
+                        entry = deepcopy(result[0])
+                        entry["body"] += "\nOperator edit"
+                        if mismatch == "owner":
+                            entry["user"]["id"] += 1
+                        elif mismatch == "run marker":
+                            entry["body"] = entry["body"].replace("factory-run:run-1", "factory-run:other")
+                        elif mismatch == "candidate marker":
+                            entry["body"] = entry["body"].replace(self.candidate, "a" * 40)
+                        elif mismatch == "head":
+                            entry["head"]["sha"] = "a" * 40
+                        else:
+                            return [entry, {**entry, "number": 8}]
+                        return [entry]
+                    return result
+
+                with patch.object(self.live.github, "request", side_effect=read_back):
+                    with self.assertRaisesRegex(RuntimeError, "Connection dropped after saving"):
+                        self.publish(on_intent=lambda intent: None, before_write=lambda: None)
+
     def test_user_publisher_refuses_or_marks_a_foreign_draft_stale(self):
         self.use_owner_publisher()
         intents = []

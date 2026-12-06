@@ -1087,7 +1087,8 @@ class FactoryLive:
         def matches_draft(draft, expected_head):
             return (draft.get("draft") is True and draft["state"] == "open"
                     and (not owner_publish or self.github.matches_pr(draft))
-                    and type(draft.get("number")) is int and draft["number"] > 0 and draft["number"] == found[0]["number"]
+                    and type(draft.get("number")) is int and draft["number"] > 0
+                    and (not found or draft["number"] == found[0]["number"])
                     and marker in (draft.get("body") or "").splitlines()
                     and draft["base"]["ref"] == base_branch and draft["head"]["ref"] == branch
                     and draft["head"]["sha"] == expected_head
@@ -1192,14 +1193,13 @@ class FactoryLive:
                 })
         except (GitHubError, RuntimeError):
             # GitHub may have saved the update before its response was lost.
-            for entry in self.github.request("GET", f"{endpoint}?{query}", token):
-                if (entry["state"] == "open" and entry.get("draft")
-                        and (not owner_publish or self.github.matches_pr(entry))
-                        and entry.get("body") == wire_body and
-                        entry["head"]["sha"] == candidate_sha and entry["base"]["ref"] == base_branch):
-                    result = entry
-                    break
-            else:
+            observed = self.github.request("GET", f"{endpoint}?{query}", token)
+            if len(observed) != 1 or not matches_draft(observed[0], candidate_sha):
+                raise
+            result = observed[0]
+            if result.get("body") != wire_body:
+                if candidate_marker in (result.get("body") or "").splitlines() and self.branch_sha(branch, token) == candidate_sha:
+                    raise PublishedDraftEdited(branch, result["number"])
                 raise
         if result["head"]["sha"] != candidate_sha or result["base"]["ref"] != base_branch:
             raise RuntimeError("GitHub did not report the verified head and requested base")

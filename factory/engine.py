@@ -738,7 +738,13 @@ class Controller:
     def plan_receipt(self, plan):
         receipt = self.repository_receipt(refresh=True, profile=plan["profile"],
                                           task_keys=[task["key"] for task in plan["tasks"]])
-        receipt.update({key: plan[key] for key in SEND_OFF_OPTIONS if plan.get(key) is not None})
+        options = {key: plan[key] for key in SEND_OFF_OPTIONS if plan.get(key) is not None}
+        if options and "neon_cap_cents" not in options:
+            # Older controllers reconstruct approval from this snapshot alone.
+            routing = self.plan_routing(plan["profile"], options)
+            if routing and "neon_cap_cents" in routing:
+                options["neon_cap_cents"] = routing["neon_cap_cents"]
+        receipt.update(options)
         return receipt
 
     def public_profiles(self):

@@ -16,8 +16,13 @@ class TransientFailure(RuntimeError):
     retryable = True
 
 
-class LocalVerifierDeadline(TransientFailure):
+class LocalVerifierDeadline(RuntimeError):
     """A local verifier reached its runner deadline and was fenced."""
+
+    def __init__(self, message, signature):
+        super().__init__(message)
+        self.signature = signature
+        self.completed = ()
 
 
 class DraftBaseMoved(RuntimeError):

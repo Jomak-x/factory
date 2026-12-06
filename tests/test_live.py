@@ -17,7 +17,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from factory import live as live_module
-from factory.gitops import DraftBaseMoved, Interrupted, TransientFailure, WorkerFenceError, git
+from factory.gitops import DraftBaseMoved, Interrupted, LocalVerifierDeadline, TransientFailure, WorkerFenceError, git
 from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited, GitHubUser, bounded_runner, copy_tree
 
 
@@ -252,7 +252,7 @@ class LivePublishTest(TestCase):
         command = [sys.executable, "-c", "import time; time.sleep(30)"]
         with self.assertRaises(TimeoutError) as timeout:
             bounded_runner(command, 0.02, lambda: False)
-        self.live.stop_container = lambda _: None
+        self.live.stop_container = lambda *args, **kwargs: None
         check = self.live.verify_checks[0]
         with patch("factory.live.bounded_runner", return_value=(124, "Command timed out")):
             with self.assertRaisesRegex(RuntimeError, "Verifier could not complete") as check_failure:
@@ -270,6 +270,24 @@ class LivePublishTest(TestCase):
         ):
             self.live.run_verifier_check(self.repo, check, lambda: False)
         self.assertEqual(stop.call_args.args[0][1:3], ["rm", "--force"])
+
+        with (
+            patch("factory.live.bounded_runner", side_effect=deadline),
+            patch("factory.live.execute", return_value=(1, "No such container")),
+            self.assertRaises(WorkerFenceError),
+        ):
+            self.live.run_verifier_check(self.repo, check, lambda: False)
+
+    def test_verifier_timeout_carries_completed_check_failures(self):
+        self.live.verify_checks += [{"name": "later", "command": ["python", "later.py"]}]
+        failed = {"name": "test", "code": 1, "output": "fixture assertion failed"}
+        timeout = LocalVerifierDeadline("later check reached the deadline", "fixture")
+        with (
+            patch.object(self.live, "run_verifier_check", side_effect=[failed, timeout]),
+            self.assertRaises(LocalVerifierDeadline) as raised,
+        ):
+            self.live.verify(self.repo, {"key": "test"}, lambda: False)
+        self.assertEqual(raised.exception.completed, (failed,))
 
     def test_rejects_invalid_verifier_pids_limit(self):
         for value in (False, "256", 0, -1, 4097):

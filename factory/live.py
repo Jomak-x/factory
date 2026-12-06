@@ -701,12 +701,12 @@ class FactoryLive:
         if self.omnigent:
             self.omnigent.clean_orphans()
 
-    def stop_container(self, name):
+    def stop_container(self, name, *, require_removal=False):
         try:
             code, output = execute([*self.docker, "rm", "--force", name], timeout=20)
         except OSError:
             raise WorkerFenceError("Could not confirm the live container stopped") from None
-        if code and "No such container" not in output:
+        if code and (require_removal or "No such container" not in output):
             raise WorkerFenceError("Could not confirm the live container stopped")
 
     def run_container(self, workspace, image, args, *, interrupted, network="none",
@@ -734,6 +734,7 @@ class FactoryLive:
         ]
         if executable is not None:
             command += ["--entrypoint", executable]
+        timed_out = False
         try:
             code, output = bounded_runner([*command, image, *args], self.timeout, interrupted, output_lines)
             if code == 137:
@@ -742,8 +743,11 @@ class FactoryLive:
                 if inspected == 0 and state.strip() == "true":
                     return 125, "Container reached its configured memory limit"
             return code, output
+        except ContainerDeadline:
+            timed_out = True
+            raise
         finally:
-            self.stop_container(name)
+            self.stop_container(name, require_removal=timed_out)
 
     def goose(self, workspace, prompt, interrupted, *, read_only=False):
         if self.goose_image is None:
@@ -923,10 +927,24 @@ class FactoryLive:
 
     def verify(self, workspace: Path, task: dict, interrupted, *, check_names=None, worker=None):
         checks = self.verifier_checks_for(task, check_names)
-        if worker is None:
-            with self.local_slot("verifier"):
-                return [self.run_verifier_check(workspace, check, interrupted) for check in checks]
-        return [self.run_verifier_check(workspace, check, interrupted, worker=worker) for check in checks]
+        options = {"worker": worker} if worker is not None else {}
+        results = []
+        with self.local_slot("verifier") if worker is None else nullcontext():
+            try:
+                for check in checks:
+                    results.append(self.run_verifier_check(workspace, check, interrupted, **options))
+            except LocalVerifierDeadline as error:
+                error.completed = tuple(results)
+                raise
+        return results
+
+    def local_verifier_signature(self):
+        environment = {
+            "docker": self.docker, "image": self.verifier_image, "user": self.container_user,
+            "cpus": str(self.config.get("runner_cpus", 1)), "memory": self.config.get("runner_memory", "1536m"),
+            "pids": self.verifier_pids_limit, "timeout": self.timeout,
+        }
+        return hashlib.sha256(json.dumps(environment, sort_keys=True).encode()).hexdigest()
 
     def verifier_checks_for(self, task, check_names):
         if check_names and isinstance(check_names[0], tuple):
@@ -977,7 +995,10 @@ class FactoryLive:
                         interrupted=interrupted, **container_options, **output_options,
                     )
                 except ContainerDeadline:
-                    raise LocalVerifierDeadline(f"Verifier reached the local runner time limit for {check['name']}") from None
+                    raise LocalVerifierDeadline(
+                        f"Verifier reached the local runner time limit for {check['name']}",
+                        self.local_verifier_signature(),
+                    ) from None
         if code in (124, 125, 126, 127):
             raise RuntimeError(f"Verifier could not complete {check['name']}: {output[:500]}")
         evidence = {}

@@ -2929,15 +2929,18 @@ class Controller:
                         fields["pr"] = json_dump({**run["pr"], "ci": "stale", "ci_checks": []})
                     self.update(run, "stale", str(exc), fields=fields)
                 except Exception as exc:
-                    if getattr(exc, "retryable", False) and run["infra_retries"] < 2:
-                        count = run["infra_retries"] + 1
+                    local_timeout = run["state"] == "verify" and isinstance(exc, LocalVerifierDeadline)
+                    prior = self.local_verifier_retry(run) if local_timeout else None
+                    retries = max(run["infra_retries"], prior["retry"] if prior else 0)
+                    if (local_timeout or getattr(exc, "retryable", False)) and retries < 2:
+                        count = retries + 1
                         delay = (8, 25)[count - 1]
                         if isinstance(hint := getattr(exc, "retry_after", None), (int, float)):
                             delay = max(delay, hint)
                         placement = {}
-                        if run["state"] == "verify" and isinstance(exc, LocalVerifierDeadline):
+                        if local_timeout:
                             placement = {key: run[key] for key in ("attempt", "round", "base_sha", "candidate_sha")}
-                            placement["worker"] = "local"
+                            placement.update(worker="local", verifier_signature=exc.signature)
                         outcome = "retry"
                         self.update(run, "infra_retry", f"Temporary service failure. Retrying in {delay} seconds",
                                     fields={"infra_retries": count, "retry_after": time.time() + delay},
@@ -3731,18 +3734,25 @@ class Controller:
             options["worker"] = worker
         return partial(self.live.verify, **options) if options else self.live.verify
 
+    def local_verifier_retry(self, run):
+        with self.connect() as db:
+            row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='infra_retry'
+                AND json_extract(data,'$.stage')='verify' AND json_extract(data,'$.worker')='local'
+                AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
+                AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha')=?
+                ORDER BY idx DESC LIMIT 1""",
+                (run["id"], run["attempt"], run["round"], run["base_sha"], run["candidate_sha"])).fetchone()
+        return json.loads(row["data"]) if row else None
+
     def verify(self, run, project, task):
         slot = getattr(self.live, "verification_slot", None) if getattr(self.live, "capacity", None) else None
         selection = self.profiles.require(project["profile"])["checks"]
         preferred = {}
-        if slot and run["infra_retries"]:
-            with self.connect() as db:
-                if db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='infra_retry'
-                    AND json_extract(data,'$.stage')='verify' AND json_extract(data,'$.worker')='local'
-                    AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
-                    AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha')=? LIMIT 1""",
-                    (run["id"], run["attempt"], run["round"], run["base_sha"], run["candidate_sha"])).fetchone():
-                    preferred["preferred"] = "local"
+        if prior := self.local_verifier_retry(run):
+            signature = getattr(self.live, "local_verifier_signature", None)
+            if not signature or signature() != prior.get("verifier_signature"):
+                raise RuntimeError("Restore the original local verifier environment before retrying this candidate")
+            preferred["preferred"] = "local"
         placement = slot(task, selection, **preferred) if slot else nullcontext()
         started = time.monotonic()
         with placement as worker, TemporaryDirectory(dir=self.root) as scratch:
@@ -3764,8 +3774,32 @@ class Controller:
                 self.worktree(candidate, run["candidate_sha"])
             cancel = lambda: self.interrupted(run)
             baseline_options = {"check_names": names} if names is not None else {}
-            baseline = check(base, task, cancel, **baseline_options) if names != [] else []
-            observed = check(candidate, task, cancel)
+            baseline = []
+            checking_candidate = False
+            try:
+                baseline = check(base, task, cancel, **baseline_options) if names != [] else []
+                checking_candidate = True
+                observed = check(candidate, task, cancel)
+            except LocalVerifierDeadline as error:
+                controls = baseline if checking_candidate else error.completed
+                failed = []
+                for result in controls:
+                    expected_failure = result.get("expected_base_failure")
+                    exit_code = result.get("process_exit_code", result["code"])
+                    if expected_failure:
+                        if not exit_code or expected_failure not in result["output"]:
+                            failed.append(result["name"])
+                    elif result["code"]:
+                        failed.append(result["name"])
+                if checking_candidate:
+                    failed.extend(result["name"] for result in error.completed if result["code"])
+                if not failed:
+                    raise
+                message = f"{error}. Earlier verifier checks failed: {', '.join(failed)}"
+                if not self.update(run, "error", message, fields={"state": "needs_you", "error": message},
+                                   stage_project=project, failed_checks=failed, stage="verify"):
+                    raise Interrupted() from None
+                return
         expected = len(observed) if names is None else len(names)
         if not observed or expected != len(baseline):
             raise RuntimeError("Verifier did not return a complete check set")

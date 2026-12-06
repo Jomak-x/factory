@@ -15,7 +15,7 @@ from factory import demo
 from factory.capacity import Capacity
 from factory.chat import ChatFactory
 from factory.engine import BUDGET_ERROR, Conflict, Controller
-from factory.gitops import TransientFailure, WorkerFenceError, execute, git
+from factory.gitops import LocalVerifierDeadline, TransientFailure, WorkerFenceError, execute, git
 from factory.live import FactoryLive, bounded_runner
 
 
@@ -230,6 +230,7 @@ class ParallelVerificationTests(TestCase):
         verifier.repo_path = self.root / "fixture-mirror"
         verifier.docker, verifier.container_label, verifier.container_user = ["fixture-docker"], "fixture", "1000:1000"
         self.live.verify = verifier.verify
+        self.live.local_verifier_signature = verifier.local_verifier_signature
         self.live.verification_slot = verifier.verification_slot
         self.live.verifier_checks_for = verifier.verifier_checks_for
         self.live.baseline_check_ids = verifier.baseline_check_ids
@@ -277,6 +278,21 @@ class ParallelVerificationTests(TestCase):
             remote.check.assert_not_called()
             blocked = self.row(run_id)
             self.assertEqual((blocked["state"], blocked["capacity_wait"], blocked["infra_retries"]), ("verify", 1, 1))
+            with patch("factory.engine.time.time", return_value=time() + 86400):
+                self.assertTrue(self.controller.step())
+            self.assertEqual(self.row(run_id)["budget_stage"], "verify")
+            self.controller.project_action(pinned["project_id"], "renew", minutes=5)
+            renewed = self.row(run_id)
+            self.assertEqual((renewed["state"], renewed["infra_retries"]), ("verify", 0))
+            with self.controller.connect() as db:
+                project = self.controller.row(db, "projects", pinned["project_id"])
+            with patch.dict(verifier.config, runner_cpus=3):
+                with self.assertRaisesRegex(RuntimeError, "Restore the original local verifier environment"):
+                    self.controller.verify(renewed, project, demo.TASKS[0])
+            self.assertTrue(self.controller.step())
+            blocked = self.row(run_id)
+            self.assertEqual((blocked["state"], blocked["capacity_wait"], blocked["infra_retries"]), ("verify", 1, 0))
+            remote.check.assert_not_called()
             self.assertEqual(heads, expected_heads[:2])
             available[0] = 2000
             with patch("factory.engine.time.time", return_value=blocked["retry_after"]):
@@ -299,6 +315,24 @@ class ParallelVerificationTests(TestCase):
                          (pinned["base_sha"], pinned["candidate_sha"], pinned["attempt"], pinned["round"]))
         self.assertEqual(self.live.built, [demo.TASKS[0]["key"]])
         self.assertEqual(draft["pr"]["commit"], pinned["candidate_sha"])
+
+    def test_local_verifier_timeout_stops_with_an_earlier_candidate_failure(self):
+        self.start(parallel=False)
+        self.live.baseline_check_ids = lambda *_: []
+        run_id, = self.send(demo.TASKS[0])
+        self.advance(run_id, "verify")
+        timeout = LocalVerifierDeadline("Verifier reached its deadline", "fixture")
+        timeout.completed = ({"name": "checks failed before timeout", "code": 1},)
+        with patch.object(self.live, "verify", side_effect=timeout) as check:
+            self.assertTrue(self.controller.step())
+            check.assert_called_once()
+            self.assertFalse(self.controller.step())
+        detail = self.controller.detail(run_id)
+        self.assertEqual((detail["run"]["state"], detail["run"]["infra_retries"]), ("needs_you", 0))
+        failure, = [event for event in detail["events"] if event["kind"] == "error"]
+        self.assertEqual(failure["data"]["failed_checks"], ["checks failed before timeout"])
+        self.assertEqual(self.proofs(run_id), [])
+        self.assertEqual(self.live.published, [])
 
     def test_project_deadline_takes_precedence_over_verifier_timeout_backoff(self):
         self.start(parallel=False)
@@ -466,9 +500,10 @@ class ParallelVerificationTests(TestCase):
 
         with patch.object(self.live, "run_verifier_check", side_effect=unavailable):
             candidate = self.advance(run_id, "review")
-        with patch.object(self.live, "reproduce_check", side_effect=RuntimeError("Verifier offline")):
+        with patch.object(self.live, "reproduce_check", side_effect=LocalVerifierDeadline("Verifier offline", "fixture")):
             self.assertTrue(self.controller.step())
         self.assertEqual(self.row(run_id)["error"], "Verifier offline")
+        self.assertEqual(self.row(run_id)["infra_retries"], 0)
 
         self.controller.project_action(project, "renew", minutes=5)
         self.assertEqual(self.row(run_id)["state"], "verify")

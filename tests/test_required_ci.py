@@ -1043,7 +1043,10 @@ class RequiredCILifecycleTests(TestCase):
     def test_stale_approval_reports_both_edits_and_moved_base_on_an_unrecorded_first_draft(self):
         self.check_edited_first_draft(moved_base=True)
 
-    def check_edited_first_draft(self, *, moved_base):
+    def test_current_approval_retries_an_edited_first_draft_without_losing_handoff(self):
+        self.check_edited_first_draft(moved_base=False, expired=False)
+
+    def check_edited_first_draft(self, *, moved_base, expired=True):
         profiles, project, candidate = self.stage_legacy_publication()
         with patch.object(self.controller, "record_draft", side_effect=SystemExit), self.assertRaises(SystemExit):
             self.controller.step()
@@ -1057,7 +1060,7 @@ class RequiredCILifecycleTests(TestCase):
             git(self.forge.bare, "update-ref", f"refs/heads/{candidate['base_branch']}", advanced)
             extra = {"base_sha": candidate["base_sha"], "observed_base_sha": advanced}
             self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
-        else:
+        elif expired:
             with self.controller.connect(True) as db:
                 db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
         self.assertTrue(self.controller.step())

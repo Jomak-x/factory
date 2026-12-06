@@ -15,7 +15,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from factory.gitops import DraftBaseMoved, Interrupted, TransientFailure, git
+from factory.gitops import DraftBaseMoved, Interrupted, PublishedDraftEdited, TransientFailure, git
 from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited, GitHubUser, copy_tree
 
 
@@ -427,7 +427,7 @@ class LivePublishTest(TestCase):
         with self.assertRaises(DraftBaseMoved):
             self.publish(prior_intent=intent)
         self.remote.base = self.base
-        with self.assertRaisesRegex(RuntimeError, "unconfirmed draft description changed"):
+        with self.assertRaises(PublishedDraftEdited):
             self.publish(prior_intent=intent)
         receipt = self.publish(previous_sha=self.candidate, prior_intent=intent)
         self.assertEqual(receipt["number"], recorded["number"])

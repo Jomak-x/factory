@@ -1084,10 +1084,10 @@ class FactoryLive:
             raise RuntimeError("Factory branch matches multiple pull requests")
         self.require_publish_base(base_branch, verified_base, token)
 
-        def matches_repair(draft, expected_head):
+        def matches_draft(draft, expected_head):
             return (draft.get("draft") is True and draft["state"] == "open"
                     and (not owner_publish or self.github.matches_pr(draft))
-                    and draft.get("number") == found[0]["number"]
+                    and type(draft.get("number")) is int and draft["number"] > 0 and draft["number"] == found[0]["number"]
                     and marker in (draft.get("body") or "").splitlines()
                     and draft["base"]["ref"] == base_branch and draft["head"]["ref"] == branch
                     and draft["head"]["sha"] == expected_head
@@ -1096,8 +1096,12 @@ class FactoryLive:
 
         def refuse_body_change(draft, message):
             lines = (draft.get("body") or "").splitlines()
-            if (strict_previous and matches_repair(draft, candidate_sha)
-                    and (candidate_marker in lines or f"<!-- factory-candidate:{previous_sha} -->" in lines)):
+            first_create = (previous_sha is None and prior_intent and prior_intent.get("number") is None
+                            and prior_intent.get("repository") == self.repository and prior_intent.get("branch") == branch
+                            and prior_intent.get("base") == base_branch and prior_intent.get("base_sha") == verified_base
+                            and prior_intent.get("candidate_sha") == candidate_sha and candidate_marker in lines)
+            repair = strict_previous and (candidate_marker in lines or f"<!-- factory-candidate:{previous_sha} -->" in lines)
+            if matches_draft(draft, candidate_sha) and (repair or first_create and self.branch_sha(branch, token) == candidate_sha):
                 raise PublishedDraftEdited(branch, draft["number"])
             raise RuntimeError(message)
 
@@ -1155,7 +1159,7 @@ class FactoryLive:
         def authorize_write(expected_head):
             if strict_previous:
                 current = self.github.request("GET", f"{endpoint}/{entry['number']}", token)
-                if not matches_repair(current, expected_head):
+                if not matches_draft(current, expected_head):
                     raise RuntimeError("CI repair draft changed before publication")
                 if current.get("body") != entry.get("body"):
                     refuse_body_change(current, "CI repair draft changed before publication")

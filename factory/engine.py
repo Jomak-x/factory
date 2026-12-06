@@ -4559,14 +4559,18 @@ class Controller:
                                if repair_source(receipt) == "review" else
                                "Required GitHub check failed. Repair the published candidate.")
                     changes["round"] = run["round"] + 1
-            if state == "awaiting_ci" and (review_message := external_review_message(receipt)):
+            if state == "awaiting_ci" and (review_message := external_review_message(receipt, repairable=repairable)):
                 message = review_message
                 error = error or review_message
             if receipt == previous and state == run["state"] and error == run["error"]:
                 return
             # A read hold preserves pinned work even if the budget separately pauses the parent.
-            was_ready = run["state"] == "draft" or (run["state"] == "awaiting_ci" and awaiting_review_read(previous))
-            read_hold = awaiting_review_read(receipt) or receipt["ci"] == "infra"
+            previous_review_hold = run["state"] == "awaiting_ci" and awaiting_review_read(previous)
+            was_ready = run["state"] == "draft" or previous_review_hold
+            read_hold = awaiting_review_read(receipt) or receipt["ci"] == "infra" or (
+                previous_review_hold and receipt["ci"] == "pending"
+                and all(check["state"] in {"pending", "passed"} for check in receipt["ci_checks"])
+            )
             failed = receipt["ci"] == "failed" or (
                 receipt["ci"] == "blocked" and (receipt.get("external_review") or {}).get("state") == "findings"
             )

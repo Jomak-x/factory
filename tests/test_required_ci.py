@@ -410,6 +410,13 @@ class RequiredCILifecycleTests(TestCase):
                 with self.subTest(declared=declared, claimed=claimed):
                     self.assertFalse(self.controller.repairable_observation({**record, "edit_paths": json.dumps(claimed)},
                         {**approved, "tasks": [{**task, "write_paths": declared}]}, finding))
+            self.forge.pull["draft"] = False
+            self.sync()
+            held = chat.state()["projects"][0]["tasks"][0]["run"]
+            self.assertEqual((held["state"], held["round"], held["pr"]["is_draft"]), ("awaiting_ci", 0, False))
+            self.assertIn("return this PR to draft on GitHub", held["error"])
+            self.assertEqual(self.forge.writes, ["POST"])
+            self.forge.pull["draft"] = True  # The owner explicitly restores eligibility.
             self.sync()
             self.assertEqual(self.run_row()["state"], "build")
             self.assertEqual([check["state"] for check in self.run_row()["pr"]["ci_checks"]], ["passed", "passed"])
@@ -514,6 +521,8 @@ class RequiredCILifecycleTests(TestCase):
             if review["state"] == "moved":
                 return {**receipt, "ci": "stale", "base_sha": "b" * 40}
             self.assertEqual(receipt["ci"], "passed")
+            if review["state"] == "ordinary_pending":
+                return {**receipt, "ci": "pending", "ci_checks": [{**RULE, "state": "pending", "run_id": 79}]}
             if review["state"] == "pending":
                 return {**receipt, "ci": "pending", "ci_checks": [{"name": "CodeRabbit", "app_id": 347564,
                                                                   "state": "pending", "run_id": 78}]}
@@ -521,7 +530,7 @@ class RequiredCILifecycleTests(TestCase):
                     "external_review": dict(review)}
 
         with patch.object(self.live, "verified_draft_status", side_effect=observe_with_review):
-            for state in ("backoff", "unknown", "clear", "skipped", "pending", "unknown"):
+            for state in ("backoff", "unknown", "ordinary_pending", "clear", "skipped", "pending", "unknown"):
                 review["state"] = state
                 chat.action("sync", project_id, run_id=parent)
                 self.assertEqual(run(parent)["state"], "draft" if state == "clear" else "awaiting_ci")

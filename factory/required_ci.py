@@ -143,15 +143,19 @@ def awaiting_review_read(pr):
             and all(pending[0].get(key) == value for key, value in CODERABBIT_RULE.items()))
 
 
-def external_review_message(pr):
+def external_review_message(pr, *, repairable=False):
     review = pr.get("external_review") or {}
     if pr.get("ci") != "blocked":
         return None
     state = review.get("state")
     if state == "findings":
+        action = "Resolve addressed inline threads on GitHub and sync. A body-only finding holds this head."
+        if repairable and pr.get("is_draft") is False:
+            action = ("Resolve addressed threads on GitHub and sync. To request a scoped repair, "
+                      "return this PR to draft on GitHub and sync.")
         return (f"CodeRabbit has unresolved findings for {pr['commit'][:12]}. "
                 f"Inspect {pr['url']}#pullrequestreview-{review['review_id']}. "
-                "Resolve addressed inline threads on GitHub and sync. A body-only finding holds this head.")
+                f"{action}")
     if state in {"skipped", "unknown"}:
         status = "skipped its review" if state == "skipped" else "has no confirmed review result"
         return f"CodeRabbit {status} for {pr['commit'][:12]}. Check or rerun its review, then sync {pr['url']}."

@@ -585,8 +585,11 @@ class ChatFactory:
             output["error"] = SPLIT_ANSWER_GUIDANCE
         if run["state"] == "awaiting_ci" and error == STALE_CI_REPAIR_ERROR:
             output["error"] = error
-        if run["state"] == "awaiting_ci" and (message := external_review_message(run["pr"] or {})):
-            output["error"] = " ".join(part for part in (output.get("error"), message) if part)
+        if run["state"] == "awaiting_ci" and run["pr"]:
+            pr = run["pr"]
+            repairable = pr.get("is_draft") is False and self.svc.repairable_observation(row, project, pr)
+            if message := external_review_message(pr, repairable=repairable):
+                output["error"] = " ".join(part for part in (output.get("error"), message) if part)
         if run["state"] == "draft" and not self.svc.policy_merge_error(db, run, project, candidate=run["candidate_sha"]):
             output["merge_approval"] = {"candidate_sha": run["candidate_sha"]}
         return output

@@ -694,6 +694,26 @@ class RouterTests(unittest.TestCase):
         browser({"action": "reverify", **target})
         verified = agent({"view": "control", **target}).json()["run"]
         self.assertEqual((verified["state"], verified["candidate_sha"]), ("verify", checkpoint))
+        replay = browser(request)["projects"][0]["tasks"][0]["run"]
+        self.assertEqual((replay["state"], replay["attempt"], replay["candidate_sha"]),
+                         ("verify", pins["attempt"] + 1, checkpoint))
+        for override in ({"attempt": verified["attempt"]}, {"revision": pins["revision"] + 1},
+                         {"checkpoint_event_id": pins["checkpoint_event_id"] + 1}):
+            self.assertEqual(owner({**request, **override}).status_code, 409)
+        self.assertEqual(owner(request, "d" * 32).status_code, 404)
+        self.assertEqual(agent(model_request).status_code, 422)
+        self.client.cookies.set("actor", "different-owner")
+        self.assertEqual(owner(request).status_code, 403)
+        self.client.cookies.set("actor", OWNER)
+
+        with c.connect(True) as db:
+            db.execute("UPDATE events SET data=json_set(data,'$.workspace_sha',?) WHERE run_id=? AND kind='stop'",
+                       ("a" * 40, run_id))
+        self.assertEqual(owner(request).status_code, 409)
+        with c.connect(True) as db:
+            db.execute("UPDATE events SET data=json_set(data,'$.workspace_sha',?) WHERE run_id=? AND kind='stop'",
+                       (checkpoint, run_id))
+            db.execute("UPDATE events SET kind='fixture_unfinished' WHERE run_id=? AND kind='taken_over'", (run_id,))
         self.assertEqual(owner(request).status_code, 409)
         with c.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM events WHERE run_id=? AND kind='stop'", (run_id,)).fetchone()[0], 1)

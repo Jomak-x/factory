@@ -2,6 +2,7 @@
 from functools import cache
 from hashlib import sha256
 import json
+from pathlib import PurePath
 import time
 
 from . import repository_writes
@@ -343,13 +344,37 @@ class ChatFactory:
             return {"checkpoint_event_id": row["idx"], "workspace_sha": row["sha"]}
         return None
 
+    def completed_owner_handback(self, db, run_id, revision, attempt, checkpoint_event_id):
+        # The completion stores the checkout path, so link it to the stop with no intervening stop request.
+        row = db.execute("""SELECT json_extract(completed.data,'$.workspace') AS workspace
+            FROM events AS stopped
+            JOIN events AS failed ON failed.run_id=stopped.run_id AND failed.idx=?
+            JOIN events AS completed ON completed.run_id=stopped.run_id AND completed.idx=(
+                SELECT MIN(next.idx) FROM events AS next WHERE next.run_id=stopped.run_id AND next.idx>stopped.idx
+                AND next.kind IN ('stop','taken_over')
+            )
+            WHERE stopped.run_id=? AND stopped.kind='stop' AND completed.kind='taken_over'
+            AND failed.idx<stopped.idx AND failed.kind='error'
+            AND json_extract(failed.data,'$.stage')='build' AND json_extract(failed.data,'$.attempt')=?
+            AND json_extract(stopped.data,'$.source')='owner_chat' AND json_extract(stopped.data,'$.action')='takeover'
+            AND json_extract(stopped.data,'$.plan_revision')=? AND json_extract(stopped.data,'$.attempt')=?
+            AND json_extract(stopped.data,'$.checkpoint_event_id')=failed.idx
+            AND json_extract(stopped.data,'$.workspace_sha')=json_extract(failed.data,'$.workspace_sha')
+            ORDER BY completed.idx DESC LIMIT 1""", (checkpoint_event_id, run_id, attempt, revision, attempt)).fetchone()
+        workspace = row["workspace"] if row else None
+        return isinstance(workspace, str) and PurePath(workspace).name == self.svc.takeover_path(run_id, attempt).name
+
     def request_owner_handback(self, project_id, run_id, revision, attempt, checkpoint_event_id):
         with self.svc.connect(True) as db:
             project = self.svc.row(db, "projects", project_id)
             run = self.svc.row(db, "runs", run_id)
             if project["source_session"] != self.chat_id or run["project_id"] != project_id:
                 raise KeyError("Run is not in this chat")
-            if not self.handback_project_current(project) or revision != project["approved_revision"] or attempt != run["attempt"]:
+            if not self.handback_project_current(project) or revision != project["approved_revision"]:
+                raise Conflict("The approved Sendoff changed. Read its current recovery status.")
+            if attempt != run["attempt"]:
+                if attempt < run["attempt"] and self.completed_owner_handback(db, run_id, revision, attempt, checkpoint_event_id):
+                    return
                 raise Conflict("The approved Sendoff changed. Read its current recovery status.")
             checkpoint = self.failed_build_checkpoint(db, run)
             if (not checkpoint or checkpoint["checkpoint_event_id"] != checkpoint_event_id

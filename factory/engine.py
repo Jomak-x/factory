@@ -281,6 +281,7 @@ class Controller:
                 ("queue_error", "TEXT"),
                 ("queue_wait_chat", "INTEGER NOT NULL DEFAULT 1"),
                 ("budget_renewed_at", "REAL"),
+                ("account_pause_owner", "TEXT"),
                 ("chat_snapshot", "TEXT"),
                 ("policy_scope", "TEXT"),
                 ("policy_snapshot", "TEXT"),
@@ -1063,8 +1064,8 @@ class Controller:
                 expected = {"pause": "active", "resume": "paused"}[action]
                 if project["status"] != expected:
                     raise Conflict(f"Project must be {expected} to {action}")
-                db.execute("UPDATE projects SET status=? WHERE id=?",
-                           ("paused" if action == "pause" else "active", project_id))
+                db.execute("UPDATE projects SET status=?,account_pause_owner=? WHERE id=?",
+                           ("paused" if action == "pause" else "active", "operator" if action == "pause" else None, project_id))
         self.wakeup.set()
         if self.live and action in {"resume", "renew"}:
             self.request_github_sync(project_id=project_id)
@@ -1588,7 +1589,8 @@ class Controller:
         route = self.accounts.routes.get(pause.get("route_id"))
         return bool(
             project["source_session"] and project["approved_revision"] == project["revision"]
-            and project["mode"] != "mayhem" and project["status"] in {"paused", "active"}
+            and project["status"] in {"paused", "active"} and not project["mayhem_exited"]
+            and (project["mode"] != "mayhem" or self.mayhem_enabled(db, project["source_session"]))
             and project["chat_snapshot"] and not project["worker_cleanup_started_at"]
             and routing.get("neon_cap_cents") and route and route.provider == "neon"
             and pause["reason"] == "paid_cap" and pause["stage"] in {"build", "review"}
@@ -1692,8 +1694,8 @@ class Controller:
             if stage_project is not None and self.stage_obsolete(db, run, current, stage_project):
                 return
             # Stop queued siblings at the same project boundary while preserving the current stage.
-            paused = db.execute("UPDATE projects SET status='paused' WHERE id=? AND status='active'",
-                                (run["project_id"],)).rowcount == 1
+            paused = db.execute("UPDATE projects SET status='paused',account_pause_owner=? WHERE id=? AND status='active'",
+                                (run["id"], run["project_id"])).rowcount == 1
             checks = db.execute("""
                 SELECT data FROM events WHERE run_id=? AND kind='verification'
                 AND json_extract(data,'$.candidate_sha')=? ORDER BY idx DESC LIMIT 1
@@ -1719,6 +1721,21 @@ class Controller:
                        candidate_sha=current["candidate_sha"], workspace_sha=workspace_sha,
                        checks_passed=json.loads(checks["data"])["passed"] if checks else None,
                        worker_session_url=current["session_url"], next_action="resume_same_stage")
+
+    @staticmethod
+    def resume_checkpoint_project(db, run, project, pause, *, allow_paid_sibling=False):
+        if project["status"] != "paused":
+            return
+        owner = project["account_pause_owner"]
+        # NULL identifies projects paused before ownership was recorded.
+        owned = owner == run["id"] or (owner is None and pause["project_paused"])
+        if not owned and owner and owner != "operator" and allow_paid_sibling:
+            last = db.execute("""SELECT kind,json_extract(data,'$.reason') FROM events WHERE run_id=?
+                                 AND kind IN ('account_pause','account_resume') ORDER BY idx DESC LIMIT 1""",
+                              (owner,)).fetchone()
+            owned = last is not None and tuple(last) == ("account_pause", "paid_cap")
+        if owned:
+            db.execute("UPDATE projects SET status='active',account_pause_owner=NULL WHERE id=?", (project["id"],))
 
     def resume_account(self, run_id, route_id=None, approved_cap_cents=None, *, chat_id=None,
                        revision=None, checkpoint_event_id=None):
@@ -1800,16 +1817,7 @@ class Controller:
                 raise Conflict("Renew the project time window before resuming")
             db.execute("UPDATE runs SET state=?,error=NULL,infra_retries=0,retry_after=NULL WHERE id=?",
                        (pause["stage"], run_id))
-            if latest["status"] == "paused" and (pause["project_paused"] or extension and db.execute("""
-                    SELECT 1 FROM events e JOIN runs r ON r.id=e.run_id
-                    WHERE r.project_id=? AND r.state='needs_you' AND e.kind='account_pause'
-                    AND json_extract(e.data,'$.attempt')=r.attempt AND json_extract(e.data,'$.round')=r.round
-                    AND e.idx=(SELECT MAX(last.idx) FROM events last WHERE last.run_id=r.id
-                               AND last.kind IN ('account_pause','account_resume'))
-                    AND json_extract(e.data,'$.project_paused')=1 AND json_extract(e.data,'$.reason')='paid_cap'
-                    LIMIT 1
-            """, (latest["id"],)).fetchone()):
-                db.execute("UPDATE projects SET status='active' WHERE id=?", (latest["id"],))
+            self.resume_checkpoint_project(db, current, latest, pause, allow_paid_sibling=extension)
             self.event(db, run_id, "account_resume", "Operator resumed the same work and selected its route",
                        route_id=account.route.id, snapshot=account.snapshot, attempt=run["attempt"],
                        stage=pause["stage"], approved_cap_cents=approved_cap_cents, **budget_receipt,
@@ -2509,7 +2517,7 @@ class Controller:
                             or all(current[key] == run[key] for key in STAGE_IDENTITY)):
                         db.execute("""UPDATE runs SET state='needs_you',worker_fence=?,error=?
                             WHERE id=?""", (error.fence_scope, str(error)[:1500], run["id"]))
-                        db.execute("""UPDATE projects SET status='paused'
+                        db.execute("""UPDATE projects SET status='paused',account_pause_owner='worker_fence'
                             WHERE id=? AND status='active'""", (run["project_id"],))
                     else:
                         db.execute("UPDATE runs SET worker_fence=? WHERE id=?", (error.fence_scope, run["id"]))

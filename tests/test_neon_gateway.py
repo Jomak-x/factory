@@ -107,6 +107,33 @@ class NeonGatewayTests(unittest.TestCase):
             restarted.reserve(first.key, "fixture", 128)
         self.assertFalse(restarted.affords("plan:1", "neon/fixture", 1))
 
+    def test_extended_lease_admits_requests_only_within_its_own_ceiling(self):
+        calls = []
+        def upstream(request):
+            calls.append(request)
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content="data: [DONE]\n\n")
+
+        app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+        scope = "plan:1"
+        expires = time.time() + 30
+        with self.budget.lease(scope, "neon/fixture", 1, expires) as original:
+            # A live lease issued by the previous controller lacks the new column.
+            with self.budget.write() as db:
+                db.execute("UPDATE leases SET approved_cap=NULL")
+            with TestClient(app) as client:
+                def request(key):
+                    return client.post(PROXY_PATH, json=REQUEST, headers={"Authorization": "Bearer " + key}).status_code
+                self.assertEqual(request(original.key), 200)
+                with self.budget.lease(scope, "neon/fixture", 2, expires, original_cap_cents=1) as raised:
+                    self.assertEqual(request(original.key), 429)
+                    with ThreadPoolExecutor(3) as pool:
+                        results = list(pool.map(request, [raised.key] * 3))
+                    self.assertEqual(sorted(results), [200, 200, 429])
+                    self.assertEqual(request(original.key), 429)
+            self.assertEqual(self.budget.remaining(scope, 1), 0)
+            self.assertEqual(self.budget.remaining(scope, 2), 20_000 - 3 * 6_272)
+            self.assertEqual(len(calls), 3)
+
     def test_proxy_prevents_extra_models_and_settles_reported_usage(self):
         calls = []
 

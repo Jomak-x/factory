@@ -239,4 +239,4 @@ class NeonBudget:
     def remaining(self, scope, cents):
         with closing(sqlite3.connect(self.path, timeout=10)) as db:
             row = db.execute("SELECT ?-reserved FROM budget WHERE scope=?", (cents * 10_000, scope)).fetchone()
-        return row[0] if row else cents * 10_000
+        return max(0, row[0]) if row else cents * 10_000

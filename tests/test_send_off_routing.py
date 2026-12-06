@@ -523,6 +523,34 @@ class RoutingTests(unittest.TestCase):
             with self.engine.connect() as db:
                 checkpoints = {r["id"]: self.engine.account_history(db, r)["account_pause"]["event_id"] for r in runs}
 
+            with self.engine.connect() as db:
+                paused_project = self.engine.row(db, "projects", project["id"])
+                paused_run = self.engine.row(db, "runs", runs[0]["id"])
+                pause = self.engine.account_history(db, paused_run)["account_pause"]
+                self.assertFalse(self.engine.can_extend_neon_cap(db, {**paused_project, "mode": "mayhem"}, paused_run, pause))
+            self.engine.set_mayhem(owner, True)
+            with self.engine.connect() as db:
+                mayhem_project = {**paused_project, "mode": "mayhem"}
+                self.assertTrue(self.engine.can_extend_neon_cap(db, mayhem_project, paused_run, pause))
+                self.assertFalse(self.engine.can_extend_neon_cap(db, {**mayhem_project, "mayhem_exited": 1}, paused_run, pause))
+            self.engine.project_action(project["id"], "resume")
+            self.engine.project_action(project["id"], "pause")
+            with self.engine.connect(True) as db:
+                manually_paused = self.engine.row(db, "projects", project["id"])
+                for run in runs:
+                    checkpoint = self.engine.account_history(db, run)["account_pause"]
+                    self.engine.resume_checkpoint_project(db, run, manually_paused, checkpoint, allow_paid_sibling=True)
+                self.assertEqual(self.engine.row(db, "projects", project["id"])["status"], "paused")
+            self.engine.project_action(project["id"], "resume")
+
+            # A later account-triggered pause again owns the project, even if the
+            # other sibling wins the single increase.
+            with self.engine.connect(True) as db:
+                db.execute("UPDATE runs SET state='build' WHERE id=?", (runs[0]["id"],))
+            self.engine.pause_account(runs[0], AccountPause("paid_cap", self.engine.accounts.snapshot(route)))
+            with self.engine.connect() as db:
+                checkpoints[runs[0]["id"]] = self.engine.account_history(db, runs[0])["account_pause"]["event_id"]
+
             def approve(run, **overrides):
                 args = {"route_id": "paid", "approved_cap_cents": 2_001, "chat_id": owner,
                         "revision": 1, "checkpoint_event_id": checkpoints[run["id"]]}

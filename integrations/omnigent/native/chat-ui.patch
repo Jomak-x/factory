@@ -1880,7 +1880,7 @@ index 0000000..9e1c72d
 +                  <p>Checks · {project.chat_snapshot.checks.join(", ")}</p>
 +                )}
 +                {!!repository.required_ci?.length && (
-+                  <p>Required GitHub checks · {repository.required_ci.map(check => `${check.name} (App ${check.app_id})`).join(", ")}. Failures may use approved repair rounds.</p>
++                  <p>Required GitHub checks · {repository.required_ci.map(check => `${check.name} (App ${check.app_id})${check.repair_findings ? " · confirmed inline findings may use approved repair rounds" : ""}`).join(", ")}. Failures may use approved repair rounds.</p>
 +                )}
 +              </div>
 +            )}
@@ -5260,7 +5260,7 @@ index 0000000..07150de
 +  source_chat_info?: Record<string, { title: string; project_id: string | null; project_name: string | null; orbit: boolean }>;
 +  denied?: string;
 +  denialStatus?: number;
-+  required_ci?: { name: string; app_id: number }[];
++  required_ci?: { name: string; app_id: number; repair_findings?: boolean }[];
 +  profiles?: { id: string; checks?: string[] | null; skills: { name: string; digest: string; roles: string[] }[] }[];
 +  replays: {
 +    id: string;
@@ -6396,7 +6396,7 @@ index 0000000..1f6b815
 +    base_sha?: string | null;
 +    checks?: string[];
 +    approval_preview?: ProfilePreview;
-+    required_ci?: Array<{ name: string; app_id: number }>;
++    required_ci?: Array<{ name: string; app_id: number; repair_findings?: boolean }>;
 +    checks_sha256?: string;
 +  } | null;
 +}
@@ -7405,7 +7405,7 @@ index 0000000..2ca2f97
 +  refresh: () => Promise<unknown>;
 +  skills?: { name: string; digest: string; roles: string[] }[] | undefined;
 +  checks?: string[] | null | undefined;
-+  requiredCI?: { name: string; app_id: number }[] | undefined;
++  requiredCI?: { name: string; app_id: number; repair_findings?: boolean }[] | undefined;
 +  renewalDraft?: RenewalDraft | null;
 +  setRenewalDraft?: Dispatch<SetStateAction<RenewalDraft | null>>;
 +}) {
@@ -7578,7 +7578,7 @@ index 0000000..2ca2f97
 +              <p>Execution profile · {project.profile}</p>
 +              {!!checks?.length && <p>Local checks · {checks.join(", ")}</p>}
 +              {!!requiredCI?.length && (
-+                <p>Required GitHub checks · {requiredCI.map(rule => `${rule.name} (App ${rule.app_id})`).join(", ")}</p>
++                <p>Required GitHub checks · {requiredCI.map(rule => `${rule.name} (App ${rule.app_id})${rule.repair_findings ? " · confirmed inline findings may use approved repair rounds" : ""}`).join(", ")}</p>
 +              )}
 +              {project.routing && (
 +                <section aria-label="Approved subscription models">

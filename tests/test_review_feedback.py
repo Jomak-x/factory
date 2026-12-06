@@ -5,7 +5,7 @@ from unittest.mock import ANY, Mock, call, patch
 
 from factory.gitops import TransientFailure
 from factory.live import FactoryLive, GITHUB_LOGIN, sha
-from factory.review_feedback import StaleReviewFeedback, read_feedback
+from factory.review_feedback import StaleReviewFeedback, read_feedback, repair_anchor
 
 
 HEAD = "a" * 40
@@ -39,6 +39,17 @@ class ReviewFeedbackTest(TestCase):
         self.live.github = SimpleNamespace(
             repo_api="/repos/test-org/sample", request=Mock(), token=Mock(return_value="test-read-token"),
         )
+
+    def test_repair_evidence_uses_only_the_current_visible_finding_title(self):
+        root = {**inline(11, user=RABBIT), "line": 3, "side": "RIGHT"}
+        body = "_⚠️ Potential issue_ | _🟠 Major_\n\n**The total loses values.**\n\nMore information."
+        self.assertEqual(repair_anchor({**root, "body": body})["title"], "The total loses values.")
+        for content in ("Plain comment", "```\n**Sample title**\n```", "<details>\n**Hidden**\n</details>",
+                        "<!-- ai-agent-prompt:start -->\n**Hidden**\n<!-- ai-agent-prompt:end -->"):
+            with self.subTest(content=content):
+                self.assertIsNone(repair_anchor({**root, "body": content}))
+        for changed in ({"side": "LEFT"}, {"line": False}, {"path": ".git/config"}, {"path": "../orders.py"}):
+            self.assertIsNone(repair_anchor({**root, "body": body, **changed}))
 
     def test_coderabbit_gate_on_current_review_rows_and_thread_resolution(self):
         layout = ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->"

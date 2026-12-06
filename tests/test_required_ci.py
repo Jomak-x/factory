@@ -73,7 +73,11 @@ class RequiredCheckTests(TestCase):
     def test_operator_policy_validation(self):
         self.assertEqual(required_checks({}), [])
         self.assertEqual(required_checks({"required_ci_checks": [RULE]}), [RULE])
-        for invalid in [[RULE, RULE], [{"name": "suite"}], [{**RULE, "app_id": True}],
+        rabbit = {"name": "CodeRabbit", "app_id": 347564}
+        opted = {**rabbit, "repair_findings": True}
+        self.assertEqual(required_checks({"required_ci_checks": [opted]}), [opted])
+        for invalid in [[{**RULE, "repair_findings": True}], [rabbit, opted], [{**opted, "repair_findings": 1}],
+                        [{**opted, "app_id": 23}], [RULE, RULE], [{"name": "suite"}], [{**RULE, "app_id": True}],
                         [{**RULE, "name": "tab\there"}], [{**RULE, "shell": "false"}]]:
             with self.assertRaises(ValueError):
                 required_checks({"required_ci_checks": invalid})
@@ -175,7 +179,7 @@ class RequiredCILifecycleTests(TestCase):
             self.build_prompts.append(prompt)
             path = work / "orders.py"
             source = path.read_text()
-            if "required_ci_failure" in prompt:
+            if "required_ci_failure" in prompt or "external_review_finding" in prompt:
                 source = source.replace("return 0 if items is None else len(items)", "return sum(items or [])")
             else:
                 source = source.replace("return sum(items)", "return 0 if items is None else len(items)")
@@ -326,6 +330,91 @@ class RequiredCILifecycleTests(TestCase):
             self.sync()
             self.assertEqual(self.run_row()["state"], "draft")
             self.assertEqual(len(self.build_prompts), 1)
+
+    def test_scoped_inline_finding_repairs_same_green_draft(self):
+        rule = {"name": "CodeRabbit", "app_id": 347564, "repair_findings": True}
+        self.live.required_ci_checks = [rule, RULE]
+        chat = ChatFactory(self.controller, "conv_scoped_review")
+        task = {**demo.TASKS[0], "write_paths": ["orders.py"]}
+        project = chat.stage({"title": "Orders", "goal": "Preserve totals", "mode": "pr", "tasks": [task]})
+        self.assertEqual(chat.state()["projects"][0]["chat_snapshot"]["required_ci"], [rule, RULE])
+        chat.action("send", project["id"], project["revision"])
+        self.advance("awaiting_ci")
+        first = self.run_row()
+        commit = first["candidate_sha"]
+        path = "outside.py"
+        stage = "unknown"
+        original = self.forge.request
+        actor = {"id": 136622811, "type": "Bot", "login": "coderabbitai[bot]"}
+        layout = ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->"
+                  "\n\n## Actionable comments\n<li><!-- actionable-inline:" + "a" * 64 + " --><a>Finding</a></li>")
+
+        def request(method, url, token, data=None, **kwargs):
+            head = self.forge.ref(self.forge.pull["head"])
+            if "/check-runs?" in url and "app_id=347564" in url:
+                entry = {**check_run(head), "id": 65, "name": "CodeRabbit", "app": {"id": 347564},
+                         "output": {"title": "Finished", "summary": "Result: Success - Review completed"},
+                         "pull_requests": [{"number": 1, "head": {"sha": head}, "base": {"sha": self.base}}]}
+                return {"total_count": 1, "check_runs": [entry]}
+            if "/reviews?" in url:
+                body = {"unknown": "Unstructured feedback", "clear": "", "finding": layout}[stage]
+                return ([{"id": 10, "user": actor, "commit_id": head, "body": body, "state": "COMMENTED",
+                          "submitted_at": "2026-01-01T00:00:00Z"}], "")
+            if "/comments?" in url:
+                return [] if stage != "finding" else [{
+                    "id": 11, "pull_request_review_id": 10, "node_id": "PRRC_11", "user": actor,
+                    "original_commit_id": head, "commit_id": head, "path": path, "line": 3, "side": "RIGHT",
+                    "body": "**Nonempty orders lose their total.**\n<!-- ai-agent-prompt:start -->"
+                            "SENTINEL_PRIVATE_EMBEDDED_PROMPT<!-- ai-agent-prompt:end -->",
+                }]
+            if url == "/graphql":
+                thread = {"isResolved": False, "isOutdated": False, "comments": {"nodes": [{"id": "PRRC_11"}]}}
+                return {"data": {"repository": {"nameWithOwner": self.forge.repository, "databaseId": 9,
+                        "pullRequest": {"number": 1, "headRefOid": head,
+                        "reviewThreads": {"pageInfo": {"hasPreviousPage": False}, "nodes": [thread]}}}}}
+            return original(method, url, token, data)
+
+        with patch.object(self.forge, "request", side_effect=request):
+            self.sync()
+            self.assertEqual(self.run_row()["pr"]["external_review"], {"state": "unknown"})
+            stage = "finding"
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("awaiting_ci", 0))
+            path = "orders.py"
+            self.live.required_ci_checks = [RULE]
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("awaiting_ci", 0))
+            self.live.required_ci_checks = [rule, RULE]
+            self.sync()
+            self.assertEqual(self.run_row()["state"], "build")
+            self.assertEqual([check["state"] for check in self.run_row()["pr"]["ci_checks"]], ["passed", "passed"])
+            # The pre-dispatch read must retire the reservation if the anchor changes.
+            path = "outside.py"
+            self.assertTrue(self.controller.step())
+            self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("awaiting_ci", 0))
+            self.assertEqual(len(self.build_prompts), 1)
+            path = "orders.py"
+            self.sync()
+            self.advance("awaiting_ci")
+            current = self.run_row()
+            self.assertNotEqual(current["candidate_sha"], commit)
+            self.assertEqual((current["base_sha"], current["pr"]["number"]), (self.base, first["pr"]["number"]))
+            self.assertEqual(self.forge.writes, ["POST", "PATCH"])
+            self.assertIn("Nonempty orders lose their total.", self.build_prompts[-1])
+            self.assertNotIn("SENTINEL_PRIVATE_EMBEDDED_PROMPT", self.build_prompts[-1])
+            self.assertNotIn("required_ci_failure", self.build_prompts[-1])
+            self.assertEqual(self.live.critique.call_count, 2)
+            stage = "unknown"
+            self.sync()
+            self.assertEqual(self.run_row()["state"], "awaiting_ci")
+            stage = "clear"
+            self.sync()
+            self.assertEqual(self.run_row()["state"], "draft")
+
+            git(self.forge.bare, "update-ref", "refs/heads/" + current["pr"]["head"], commit, current["candidate_sha"])
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("needs_you", "stale"))
+            self.assertEqual(self.forge.writes, ["POST", "PATCH"])
 
     def test_unreadable_review_preserves_pinned_stack_until_confirmed_finding(self):
         chat, project_id = self.send_chat_stack("conv_stack_review")

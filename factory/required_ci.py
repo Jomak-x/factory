@@ -2,6 +2,9 @@
 import re
 
 
+CODERABBIT_RULE = {"name": "CodeRabbit", "app_id": 347564}
+
+
 class PendingReviewEvidence(RuntimeError):
     """The fresh pre-write review check did not authorize a merge."""
 
@@ -16,13 +19,19 @@ def required_checks(config):
         raise ValueError("Configure up to twelve required GitHub checks")
     result = []
     for check in checks:
-        if not isinstance(check, dict) or set(check) != {"name", "app_id"}:
+        if not isinstance(check, dict):
+            raise ValueError("Each required GitHub check needs a name and an app_id")
+        if "repair_findings" in check:
+            if check != {**CODERABBIT_RULE, "repair_findings": True} or check["repair_findings"] is not True:
+                raise ValueError("Inline finding repair requires the exact CodeRabbit check and an explicit true opt-in")
+        elif set(check) != {"name", "app_id"}:
             raise ValueError("Each required GitHub check needs a name and an app_id")
         name, app_id = check["name"], check["app_id"]
         if (not isinstance(name, str) or not re.fullmatch(r"[^\x00-\x1f\x7f]{1,200}", name)
-                or not name.strip() or type(app_id) is not int or app_id <= 0 or check in result):
+                or not name.strip() or type(app_id) is not int or app_id <= 0
+                or any((name, app_id) == (r["name"], r["app_id"]) for r in result)):
             raise ValueError("Required GitHub check identities must be valid and unique")
-        result.append({"name": name, "app_id": app_id})
+        result.append(dict(check))
     return result
 
 
@@ -111,6 +120,15 @@ def coderabbit_result(receipt, page, pr):
             and summary.partition("\n")[0].rstrip() == "Result: Success - Review completed"):
         return "completed"
     return "unknown"
+
+
+def repair_source(pr):
+    if pr.get("ci") == "failed":
+        return "check"
+    review = pr.get("external_review") or {}
+    if pr.get("ci") == "blocked" and review.get("state") == "findings" and review.get("inline_findings"):
+        return "review"
+    return None
 
 
 def awaiting_review_read(pr):

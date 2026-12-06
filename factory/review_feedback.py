@@ -89,7 +89,7 @@ def inline_path(value):
 # exact review/comment IDs already checked by the REST reader.
 THREADS = """query($owner:String!, $repo:String!, $number:Int!) {
   repository(owner:$owner, name:$repo) { nameWithOwner databaseId pullRequest(number:$number) {
-    number headRefOid reviewThreads(last:100) { nodes {
+    number headRefOid reviewThreads(last:100) { pageInfo { hasPreviousPage } nodes {
       isResolved isOutdated comments(first:1) { nodes { id } }
     } }
   } }
@@ -138,10 +138,29 @@ def submitted_time(review):
         return None
 
 
-def external_review(live, number, commit, token, deadline, reviews, comments, truncated):
-    """Summarize machine-marked findings without retaining or dispatching review prose."""
+def repair_anchor(item):
+    """Only a bounded visible title and GitHub coordinates reach the independent repair worker."""
+    body, line, path = item.get("body"), item.get("line"), item.get("path")
+    if (not isinstance(body, str) or len(body.encode("utf-8")) > MAX_TEXT_BYTES or not inline_path(path)
+            or len(path) > 400 or ".git" in path.casefold().split("/") or item.get("side") != "RIGHT" or not valid_id(line)):
+        return None
+    visible = review_text(body, "coderabbit")
+    title = re.match(r"(?:_[^_<>\r\n]{1,60}_ \| _[^_<>\r\n]{1,60}_[ \t]*\n\s*)?"
+                     r"\*\*([^*<>\x00-\x1f\x7f]{1,240})\*\*[ \t]*(?:\n|$)", visible)
+    if title and title[1].strip() and title[1].isprintable():
+        return {"review_id": item["pull_request_review_id"], "comment_id": item["id"],
+                "path": path, "line": line, "title": title[1], "body_sha256": sha256(body.encode()).hexdigest()}
+    return None
+
+
+def external_review(live, number, commit, token, deadline, reviews, comments, truncated, repair_findings=False):
+    """Report clearance and optionally attach confirmed current inline evidence."""
     unknown = {"state": "unknown"}
     roots = {}
+    findings = []
+    first_finding = None
+    by_node = {raw.get("node_id"): raw for raw, actor, _ in comments.values()
+               if actor[0] == "coderabbit" and isinstance(raw.get("node_id"), str)}
     incomplete = truncated
     latest_approval = max((stamp for raw, author, head in reviews.values()
                            if head == commit and author[0] == "coderabbit" and raw["state"] == "APPROVED"
@@ -197,6 +216,8 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
                 or (live.owner_publish_repository_id is not None and repo_id != live.owner_publish_repository_id)
                 or pr.get("headRefOid") != commit):
             return unknown
+        if repair_findings and object_field(pr["reviewThreads"], "pageInfo").get("hasPreviousPage") is not False:
+            incomplete = True
         for thread in pr["reviewThreads"]["nodes"]:
             nodes = thread["comments"]["nodes"]
             root = nodes[0]["id"] if len(nodes) == 1 else None
@@ -209,11 +230,27 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
                             continue
                         if thread["isOutdated"]:
                             continue
-                    return {"state": "findings", "review_id": rid}
+                    first_finding = first_finding or {"state": "findings", "review_id": rid}
+                    if not repair_findings:
+                        return first_finding
+                    item = by_node.get(root)
+                    current = reviews[rid][2] == commit and thread.get("isOutdated") is False
+                    anchor = repair_anchor(item) if item and current else None
+                    if anchor and len(findings) < MAX_ITEMS:
+                        findings.append(anchor)
+                    else:
+                        incomplete = True
+    if first_finding:
+        if findings and not incomplete and not roots:
+            first_finding["inline_findings"] = sorted(findings, key=lambda item: item["comment_id"])
+        return first_finding
+    if repair_findings and not any(author[0] == "coderabbit" and head == commit for _, author, head in reviews.values()):
+        return unknown
     return unknown if incomplete or roots else {"state": "clear"}
 
 
-def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern, retrospective=False, gate_token=None):
+def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern, retrospective=False,
+                  gate_token=None, repair_findings=False):
     if not valid_id(number):
         raise ValueError("Invalid pull request number")
     if expected_commit is not None:
@@ -341,7 +378,7 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
         comments[raw["id"]] = (raw, author, review_commit)
 
     if gate:
-        return external_review(live, number, commit, token, deadline, reviews, comments, truncated)
+        return external_review(live, number, commit, token, deadline, reviews, comments, truncated, repair_findings)
 
     if observe(recheck=True) != pinned:
         raise StaleReviewFeedback("The pull request changed while reading its reviews")

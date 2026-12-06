@@ -1,4 +1,5 @@
 """Exercise independent approvals and a review handback against real Git and SQLite."""
+from dataclasses import replace
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -14,6 +15,7 @@ from factory import demo
 from factory.accounts import AccountRoutes
 from factory.chat import ChatFactory
 from factory.engine import Controller
+from factory.gitops import git
 from factory.omnigent_runner import OmnigentRunner
 
 
@@ -73,6 +75,97 @@ class HandoffFixture(OfflineLive):
 
 
 class ParallelSendoffTest(TestCase):
+    def test_reverified_operator_candidate_resumes_only_the_approved_reviewer(self):
+        self.check_operator_reverification(retained=True)
+
+    def test_reverified_operator_candidate_without_rollout_receives_only_the_prior_finding(self):
+        self.check_operator_reverification(retained=False)
+
+    def check_operator_reverification(self, *, retained):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            seed = Controller(root)
+            seed.telemetry.close()
+            live = HandoffFixture(seed.repo)
+            live.parallel_workers = 0
+            live.parallel_verification = False
+            live.parallel_builds = False
+            controller = Controller(root, live)
+            self.addCleanup(controller.telemetry.close)
+            controller.chat_fixture_model = True
+            controller.accounts = AccountRoutes(configuration(), broker_probe=lambda *_: {
+                "status": "connected", "observed_at": int(time.time()), "ordinary_usage_allowed": True,
+                "limits": [{"name": "primary", "used_percent": 12}], "limit_status": "reported",
+            })
+            self.addCleanup(controller.accounts.close)
+            task = {**demo.TASKS[0], "write_paths": ["orders.py"]}
+            chat = ChatFactory(controller, "review-owner")
+            project = chat.stage({"title": "Review corrections", "goal": task["description"], "mode": "pr",
+                                  "tasks": [task], "max_rounds": 0})
+            chat.action("send", project["id"], project["revision"])
+            seen = []
+            original = live.critique
+
+            def critique(work, task, prompt, interrupted, **options):
+                if seen and not retained:
+                    # The broker has no rollout to resume. The independent review still runs.
+                    live.sessions.pop((task["key"], "reviewer"), None)
+                seen.append((work, git(work, "rev-parse", "HEAD"), prompt, options["account"]))
+                if len(seen) == 2 and not retained:
+                    live.open_worker(task, options["account"], options["on_session"], options)
+                    return {"verdict": "accept", "finding": "The corrected candidate passes."}
+                return original(work, task, prompt, interrupted, **options)
+
+            live.critique = critique
+
+            def run():
+                return chat.state()["projects"][0]["tasks"][0]["run"]
+
+            for _ in range(8):
+                if run() and run()["state"] == "needs_you":
+                    break
+                controller.step()
+            first = run()
+            self.assertEqual(first["state"], "needs_you", first)
+            chat.action("takeover", project["id"], run_id=first["id"])
+            controller.step()
+            work = controller.takeover_path(first["id"], first["attempt"])
+            file = work / "orders.py"
+            file.write_text(file.read_text().replace("return 0 if not items else 1", "return sum(items or [])"))
+            chat.action("reverify", project["id"], run_id=first["id"])
+            for _ in range(5):
+                if run()["state"] == "draft":
+                    break
+                controller.step()
+            final = run()
+            self.assertEqual(final["state"], "draft", final)
+            self.assertGreater(final["attempt"], first["attempt"])
+            self.assertNotEqual(seen[0][0], seen[1][0])
+            self.assertFalse(any(work.exists() for work, _, _, _ in seen))
+            self.assertEqual([row[1] for row in seen], [first["candidate_sha"], final["candidate_sha"]])
+            events = controller.detail(first["id"])["events"]
+            challenge, review = [e for e in events if e["kind"] in ("challenge", "review")]
+            self.assertEqual((challenge["data"]["reviewer_context"], review["data"]["reviewer_context"]), ("fresh", "resumed" if retained else "fresh"))
+            self.assertEqual(sum(e["kind"] == "worker_context_resumed" and e["data"]["role"] == "reviewer" for e in events), int(retained))
+            self.assertEqual(review["data"]["prior_finding_event"], challenge["event_id"])
+            self.assertIn(challenge["data"]["finding"], seen[1][2])
+            self.assertEqual([e["data"]["reviewed_verification"] for e in (challenge, review)],
+                             [e["event_id"] for e in events if e["kind"] == "verification"])
+            with controller.connect() as db:
+                approved = controller.row(db, "projects", project["id"])
+            account = seen[1][3]
+            skills = [e["data"]["skills"] for e in events if e["kind"] == "session" and e["data"]["role"] == "reviewer"][-1]
+            identity = controller.reviewer_context_scope(final, approved, account, skills)
+            self.assertEqual(identity, review["data"]["reviewer_scope"])
+            for field, value in (("source_session", "other-chat"), ("approved_revision", 12), ("policy_snapshot", {"merge": "manual"})):
+                self.assertNotEqual(identity, controller.reviewer_context_scope(final, {**approved, field: value}, account, skills))
+            self.assertNotEqual(identity, controller.reviewer_context_scope({**final, "base_sha": "a" * 40}, approved, account, skills))
+            self.assertNotEqual(identity, controller.reviewer_context_scope(final, approved, replace(account, model="other"), skills))
+            for route in (replace(account.route, id="other"), replace(account.route, user_id="other")):
+                self.assertNotEqual(identity, controller.reviewer_context_scope(final, approved, replace(account, route=route), skills))
+            self.assertIsNone(controller.reviewer_context_scope(final, approved, replace(account, options={"included_only": True}), skills))
+            self.assertNotEqual(identity, controller.reviewer_context_scope(final, approved, account, [*skills, {"digest": "other"}]))
+
     def test_one_sendoff_repairs_with_its_original_workers_while_another_is_building(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

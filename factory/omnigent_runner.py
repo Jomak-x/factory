@@ -256,13 +256,16 @@ class OmnigentRunner:
         return self.split_codex
 
     def worker_context_path(self, scope, account):
-        run_id, attempt, base_sha, role = scope
+        run_id, generation, base_sha, role = scope
+        approved_reviewer = (role == "reviewer" and isinstance(generation, str)
+                             and re.fullmatch(r"[0-9a-f]{64}", generation))
         if (not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{12}", run_id)
-                or type(attempt) is not int or attempt < 0 or not re.fullmatch(r"[0-9a-f]{40}", base_sha or "")
+                or not (approved_reviewer or type(generation) is int and generation >= 0)
+                or not re.fullmatch(r"[0-9a-f]{40}", base_sha or "")
                 or role not in {"builder", "reviewer", "ci-repair"}):
             raise ValueError("Invalid approved worker context scope")
         route = account.route
-        identity = json.dumps([attempt, base_sha, role, route.id, route.agent_id,
+        identity = json.dumps([generation, base_sha, role, route.id, route.agent_id,
                                route.workspace_id, route.user_id, account.model])
         return self.spool / "worker-contexts" / run_id / hashlib.sha256(identity.encode()).hexdigest()
 

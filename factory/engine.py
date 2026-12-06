@@ -3609,10 +3609,12 @@ class Controller:
                     if not checkpoint:
                         raise
                     message = f"{error} Partial changes were saved. Choose Take over to recover them."
+                    classification = {"reason": "turn_deadline"} if isinstance(error, CodexTurnDeadline) else {}
                     if not self.update(run, "error", message, fields={"state": "needs_you", "error": message},
                                        workspace_sha=checkpoint, stage="build", attempt=run["attempt"],
                                        stage_project=stage_project,
-                                       round=run["round"], base_sha=run["base_sha"], candidate_sha=previous):
+                                       round=run["round"], base_sha=run["base_sha"], candidate_sha=previous,
+                                       **classification):
                         self.capture_takeover(work, run, checkpoint=checkpoint)
                     return
                 self.record_model_usage(run, account, result.get("usage"), role=role, worker_url=worker_url)

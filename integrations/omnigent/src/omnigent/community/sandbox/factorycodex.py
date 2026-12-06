@@ -259,7 +259,7 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
         codex.mkdir(mode=0o700)
         binding = {
             "job_id": job.name, "prompt_sha256": prompt_sha256,
-            "timeout_seconds": account.timeout_seconds,
+            "timeout_seconds": account.timeout_seconds, "expires": state["expires"],
         }
         if state.get("no_delegation"):
             binding["no_delegation"] = state["no_delegation"]

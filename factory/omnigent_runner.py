@@ -31,11 +31,6 @@ class FencedBuildFailure(RuntimeError):
 class CodexTurnDeadline(RuntimeError):
     """The trusted split Codex broker attested the approved turn's deadline."""
 
-    def __init__(self):
-        from omnigent_factory_extension.codex_split_pause import TURN_DEADLINE_MESSAGE
-
-        super().__init__(TURN_DEADLINE_MESSAGE)
-
 
 class FencedCodexTurnDeadline(CodexTurnDeadline, FencedBuildFailure):
     """The expired Codex builder returned its fenced workspace."""
@@ -835,10 +830,10 @@ class OmnigentRunner:
             finally:
                 self.fence(host_id)
             if failure is not None and binding.get("split_route"):
-                from omnigent_factory_extension.codex_split_pause import read_turn_deadline
+                from omnigent_factory_extension.codex_split_pause import TURN_DEADLINE_MESSAGE, read_turn_deadline
 
                 if read_turn_deadline(job / "account", host_id):
-                    failure = CodexTurnDeadline()
+                    failure = CodexTurnDeadline(TURN_DEADLINE_MESSAGE)
             if monitor:
                 final_activity = poll_activity(stopped=True)
                 if final_activity and failure is None and pause is None and not stopped:
@@ -882,7 +877,7 @@ class OmnigentRunner:
             if pause:
                 raise pause
             if isinstance(failure, CodexTurnDeadline):
-                raise FencedCodexTurnDeadline() from None
+                raise FencedCodexTurnDeadline(str(failure)) from None
             if failure:
                 raise FencedBuildFailure(str(failure)) from None
             return completed(result)

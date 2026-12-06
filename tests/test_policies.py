@@ -15,7 +15,7 @@ from factory.app import make_app
 from factory.engine import Controller, deadline
 from factory.gitops import Interrupted, git
 from factory.live import FactoryLive
-from factory.omnigent_runner import FencedBuildFailure
+from factory.omnigent_runner import FencedCodexTurnDeadline
 
 
 CHAT = "a" * 32
@@ -178,7 +178,7 @@ class PolicyTest(unittest.TestCase):
 
         def failed_build(work, *_args, **_options):
             (work / "notes.txt").write_text("Fenced partial work\n")
-            raise FencedBuildFailure("The Factory Codex turn reached its time limit.")
+            raise FencedCodexTurnDeadline("The Factory Codex turn reached its time limit.")
 
         self.service.live = SimpleNamespace(omnigent=True, build=failed_build)
         self.service.build(run, approved, project["tasks"][0])
@@ -188,6 +188,7 @@ class PolicyTest(unittest.TestCase):
         failure, = (event for event in paused["events"] if event["kind"] == "error")
         self.assertEqual(failure["message"], "The Factory Codex turn reached its time limit. "
                          "Partial changes were saved. Choose Take over to recover them.")
+        self.assertEqual(failure["data"]["reason"], "turn_deadline")
 
         self.service.run_action(run_id, "takeover")
         self.assertTrue(self.service.step())

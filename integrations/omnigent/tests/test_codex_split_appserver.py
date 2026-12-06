@@ -565,9 +565,8 @@ class CodexSplitAppServerTests(unittest.TestCase):
         process = self.start_process("cancel_turn")
         app_server = CodexSplitAppServer(process, "fixture-worker", timeout=3)
         app_server.start()
-        app_server.timeout = 0.2
         with self.assertRaises(TimeoutError) as raised:
-            app_server.turn("prompt 1")
+            app_server.turn("prompt 1", timeout=0.2)
         self.assertIsInstance(raised.exception, codex_split_appserver.CodexAppServerDeadline)
         self.assert_attachment_closed(process)
 

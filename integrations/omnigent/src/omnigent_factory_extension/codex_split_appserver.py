@@ -777,7 +777,8 @@ class CodexSplitAppServer:
 
     def turn(self, prompt: str, *,
              on_event: Callable[[CodexToolEvent], None] | None = None,
-             on_usage: Callable[[dict[str, int]], None] | None = None) -> CodexTurnResult:
+             on_usage: Callable[[dict[str, int]], None] | None = None,
+             timeout: float | None = None) -> CodexTurnResult:
         if self._thread_id is None:
             raise CodexProtocolError("Start the isolated Codex thread before prompting")
         if (
@@ -786,7 +787,7 @@ class CodexSplitAppServer:
         ):
             raise ValueError("Codex requires one nonempty bounded text prompt")
         with self._operation():
-            deadline = time.monotonic() + self.timeout
+            deadline = time.monotonic() + (self.timeout if timeout is None else min(self.timeout, timeout))
             pending = []
             result = self._request("turn/start", {
                 **self._scope(), "threadId": self._thread_id,

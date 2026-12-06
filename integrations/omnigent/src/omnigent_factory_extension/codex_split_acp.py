@@ -6,10 +6,12 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
 from threading import Event
+import time
 from uuid import uuid4
 
 from acp import run_agent
@@ -36,6 +38,8 @@ from .worker_control import validate_split_subscription
 
 CONTROL = Path("/run/factory-account")
 WORKSPACE = "/workspace"
+# Leave six seconds for AppServer shutdown and two for reporting the result.
+CLEANUP_SECONDS = 8
 TOOL_LABELS = {"commandExecution": ("Run command in worker", "execute"),
                "fileChange": ("Apply patch in worker", "edit"),
                "webSearch": ("Search public sources", "other"),
@@ -61,6 +65,7 @@ class Binding:
     no_delegation: bool = False
     continuity: bool = False
     context: dict | None = None
+    expires: float | None = None
 
     @classmethod
     def load(cls, directory=CONTROL):
@@ -70,11 +75,12 @@ class Binding:
         data = json.loads(path.read_text())
         if not isinstance(data, dict) or set(data) - {
             "job_id", "prompt_sha256", "timeout_seconds", "egress_proxy", "subscription", "no_delegation",
-            "continuity", "context",
+            "continuity", "context", "expires",
         }:
             raise ValueError("Invalid Codex job binding")
         job_id, digest = data.get("job_id"), data.get("prompt_sha256")
         timeout = data.get("timeout_seconds", 180)
+        expires = data.get("expires")
         proxy = data.get("egress_proxy")
         no_delegation = data.get("no_delegation", False)
         continuity = data.get("continuity", False)
@@ -83,6 +89,7 @@ class Binding:
                 or (directory / "job-id").read_text() != f"{job_id}\n"
                 or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
                 or type(timeout) is not int or not 10 <= timeout <= 1800
+                or (expires is not None and (type(expires) not in (int, float) or not 0 < expires < math.inf))
                 or type(no_delegation) is not bool or type(continuity) is not bool
                 or (continuity and no_delegation) or (context is not None and not continuity)):
             raise ValueError("Invalid Codex job binding")
@@ -95,7 +102,7 @@ class Binding:
             if not proxy:
                 raise ValueError("A Codex subscription job requires approved account routing")
             account = CodexAccountExpectation(**subscription)
-        return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context)
+        return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context, expires)
 
     def start_app_server(self, *, credential_lease=None):
         # Codex reads a per-job config from its supported application-home setting.
@@ -257,12 +264,15 @@ class FactoryCodexAgent:
                             report()
                             on_event(event)
 
+                        remaining = None
+                        if self.binding.expires is not None:
+                            remaining = self.binding.expires - time.time() - CLEANUP_SECONDS
+                            if remaining <= 0:
+                                raise TimeoutError("The Factory job time budget elapsed during setup")
                         try:
-                            result = client.turn(text, on_event=tool_update, on_usage=usage_update)
+                            result = client.turn(text, on_event=tool_update, on_usage=usage_update, timeout=remaining)
                         except CodexAppServerDeadline:
-                            with suppress(OSError):
-                                record_turn_deadline(CONTROL, self.binding.job_id)
-                            raise RequestError(-32010, TURN_DEADLINE_MESSAGE, {"reason": "turn_deadline"}) from None
+                            result = None
                         except CodexTurnFailed as error:
                             if lease is not None and lease.snapshot is not None and error.refresh_refused:
                                 raise CodexAccountPreflightFailed("authorization") from None
@@ -274,13 +284,17 @@ class FactoryCodexAgent:
                             process.wait(timeout=2)
                         except subprocess.TimeoutExpired:
                             raise CodexProtocolError("The Codex attachment has not stopped") from None
-                if lease is not None:
-                    lease.require_auth()
-                if self.binding.continuity:
-                    record_context(CONTROL, result.thread_id, client.rollout, client.usage_baseline)
-                return result
+                if result is not None:
+                    if lease is not None:
+                        lease.require_auth()
+                    if self.binding.continuity:
+                        record_context(CONTROL, result.thread_id, client.rollout, client.usage_baseline)
+                    return result
         except CodexCredentialsUnavailable:
             raise CodexAccountPreflightFailed("authorization") from None
+        with suppress(OSError):
+            record_turn_deadline(CONTROL, self.binding.job_id)
+        raise RequestError(-32010, TURN_DEADLINE_MESSAGE, {"reason": "turn_deadline"}) from None
 
     async def prompt(self, session_id, prompt, **_):
         if (self.consumed or session_id != self.session_id or len(prompt) != 1

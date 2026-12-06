@@ -2425,6 +2425,43 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.forge.writes, ["POST"])
         self.assertFalse(any(event["kind"] == "ci_repair" for event in self.controller.detail(run["id"])["events"]))
 
+    def mark_ready_pr_stale_with_old_reader(self):
+        self.approve()
+        run = self.run_row()
+        self.forge.pull["draft"] = False
+        with patch.object(self.live, "required_status", side_effect=lambda pr, rules, rid:
+                          self.live.verified_draft_status(pr, rid, rules=rules)):
+            self.sync()
+        self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("needs_you", "stale"))
+        return run
+
+    def test_manual_sync_can_recover_a_ready_pr_marked_stale_by_the_old_reader(self):
+        run = self.mark_ready_pr_stale_with_old_reader()
+        self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        self.forge.pull["draft"] = True
+        with self.assertRaises(Conflict):
+            self.sync()
+        self.forge.pull["draft"] = False
+        body = self.forge.pull["body"]
+        self.forge.pull["body"] = ""
+        with self.assertRaises(Conflict):
+            self.sync()
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        self.forge.pull["body"] = body
+        self.sync()
+        self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("draft", "passed"))
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_manual_sync_records_external_merge_of_a_previously_stale_ready_pr(self):
+        run = self.mark_ready_pr_stale_with_old_reader()
+        self.forge.pull.update(state="closed", merged=True, merge_commit_sha=run["candidate_sha"])
+        self.sync()
+        current = self.run_row()
+        self.assertEqual((current["state"], current["pr"]["commit"]), ("merged", run["candidate_sha"]))
+        self.assertNotEqual(current["pr"]["ci"], "passed")
+        self.assertEqual(self.forge.writes, ["POST"])
+
     def test_marking_pr_ready_before_repair_prevents_worker_dispatch(self):
         self.approve()
         self.fail_ci()

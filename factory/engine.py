@@ -4543,6 +4543,14 @@ class Controller:
         except (Conflict, KeyError):
             pass
 
+    def can_recheck_ready_pr(self, run, project):
+        pr = run["pr"] or {}
+        return bool(self.live and project["required_ci"] and self.policy_choice(project, "merge", "manual") == "manual"
+                    and run["state"] == "needs_you" and run["error"] == "Draft identity or verified base changed outside Factory"
+                    and pr.get("ci") == "stale" and pr.get("is_draft") is True
+                    and pr.get("commit") == run["candidate_sha"] and pr.get("base_sha") == run["base_sha"]
+                    and pr.get("base") == run["base_branch"])
+
     def merge_or_sync(self, run_id, action, *, active_only=False):
         if not self.live:
             return self.reconcile_draft(run_id, action)
@@ -4570,7 +4578,8 @@ class Controller:
                 if run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]:
                     if active_only:
                         return {"id": run_id}
-                    raise Conflict("This task has no draft to review")
+                    if not self.can_recheck_ready_pr(run, project):
+                        raise Conflict("This task has no draft to review")
                 receipt = self.draft_status(run, project)
             if active_only and self.halt.is_set():
                 return {"id": run_id}
@@ -4594,7 +4603,13 @@ class Controller:
                     if self.observed_draft_project(db, run, project, active_only=active_only) is None:
                         return {"id": run_id}
             if run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]:
-                raise Conflict("This task has no draft to review")
+                if active_only or observation is None or not self.can_recheck_ready_pr(run, project):
+                    raise Conflict("This task has no draft to review")
+                if (receipt.get("ci") == "stale" or receipt.get("commit") != run["candidate_sha"]
+                        or (receipt["state"] != "merged" and not (
+                            receipt["state"] == "open" and receipt.get("is_draft") is False
+                            and receipt.get("base_sha") == run["base_sha"]))):
+                    raise Conflict("GitHub did not confirm the exact ready or merged pull request. The saved draft is still stale.")
             if observation is not None:
                 if project["required_ci"]:
                     if receipt["state"] != "merged" or receipt["ci"] == "stale" or receipt.get("commit") != run["candidate_sha"]:

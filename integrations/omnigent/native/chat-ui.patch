@@ -2958,7 +2958,7 @@ index 0000000..28e4140
 +      {!cockpit && prDetails}
 +      <div className="flex flex-wrap items-center gap-1.5">
 +        {!cockpit && reviewLink}
-+        {["draft", "awaiting_ci"].includes(run.state) && !demo && (
++        {(["draft", "awaiting_ci"].includes(run.state) || run.can_recheck_ready_pr) && !demo && (
 +          <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onSync}>
 +            Refresh CI
 +          </Button>
@@ -6109,7 +6109,7 @@ new file mode 100644
 index 0000000..96bfc0d
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,493 @@
+@@ -0,0 +1,494 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -6264,6 +6264,7 @@ index 0000000..96bfc0d
 +  repository_blocker_run_ids?: (string | null)[];
 +  repository_reserved?: boolean;
 +  retry_claim?: boolean;
++  can_recheck_ready_pr?: boolean;
 +  retry_publication?: { attempt: number; candidate_sha: string };
 +  session_url?: string | null;
 +  review_session_id?: string | null;
@@ -7315,7 +7316,7 @@ index 0000000..925e6fe
 +) {
 +  const actions: Action[] = [];
 +  if (run.state === "draft" && run.pr) actions.push(demo ? "merge" : "sync");
-+  if (run.state === "awaiting_ci" && run.pr && !demo) actions.push("sync");
++  if ((run.state === "awaiting_ci" || run.can_recheck_ready_pr) && run.pr && !demo) actions.push("sync");
 +  if (run.repository_reserved && !run.worker_fence) actions.push("release");
 +  if (project.status === "complete" || run.worker_fence) return actions;
 +  if (

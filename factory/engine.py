@@ -1617,7 +1617,9 @@ class Controller:
 
     def can_retry_undispatched_builder(self, db, project, run, pause):
         routing = project["routing"] or {}
-        if (not routing.get("smart") or pause["reason"] != "paid_cap" or pause["stage"] != "build"
+        if (not routing.get("smart") or pause["reason"] not in {"paid_cap", "neon_gateway"} or pause["stage"] != "build"
+                or (pause["reason"] == "neon_gateway" and not (
+                    self.accounts.neon_budget and self.accounts.neon_budget.ready()))
                 or project["status"] not in {"active", "paused"} or project["mayhem_exited"]
                 or (project["mode"] == "mayhem" and not self.mayhem_enabled(db, project["source_session"]))
                 or project["approved_revision"] != project["revision"] or project["worker_cleanup_started_at"]
@@ -1653,7 +1655,7 @@ class Controller:
                 or not draining and (project["status"] not in {"paused", "active"} or project["mayhem_exited"]
                                      or project["mode"] == "mayhem" and not self.mayhem_enabled(db, project["source_session"]))
                 or not project["chat_snapshot"] or project["worker_cleanup_started_at"]
-                or pause["reason"] != "paid_cap" or pause["stage"] not in {"build", "review"}
+                or pause["reason"] not in {"paid_cap", "neon_gateway"} or pause["stage"] not in {"build", "review"}
                 or run["state"] != "needs_you" or run["error"] != pause["message"]
                 or run["session_url"] != pause.get("worker_session_url")
                 or any(pause.get(key) != run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
@@ -1715,19 +1717,19 @@ class Controller:
             except AccountPause as exc:
                 if exc.reason != "paid_cap":
                     return None
-                unavailable = getattr(exc, "model", None)
+                if (exc.required_after_pending_cents is not None and exc.required_after_pending_cents <= active
+                        and (not draining or exc.model == admitted_model)):
+                    return {**fields, "waiting_for_funds": True, "model": exc.model}
                 continue
             except ValueError:
                 return None
             if account.route.id != route.id or draining and account.model != admitted_model:
                 return None
-            target = current if limit == active or account.required_cap_cents <= current else min(
+            if account.required_after_pending_cents <= active < account.required_cap_cents:
+                return {**fields, "waiting_for_funds": True, "model": account.model}
+            target = current if limit == active or account.required_cap_cents <= active else min(
                 ceiling, max(current + NEON_CHECKPOINT_INCREASE_CENTS, account.required_cap_cents))
             return {**fields, "model": account.model, "approved_cap_cents": target, "increase_cents": target - current}
-        if unavailable and (not draining or unavailable == admitted_model):
-            spec = budget.config.models[unavailable[5:]]
-            if spec.price(spec.context_tokens, spec.output_tokens) <= ceiling * 10_000:
-                return {**fields, "waiting_for_funds": True, "model": unavailable}
         return None
 
     def can_extend_neon_cap(self, db, project, run, pause):
@@ -2053,7 +2055,10 @@ class Controller:
         ):
             raise Conflict("This revision pins its model route and budget. Approve a new plan to change them.")
         routing = project["routing"] or {}
-        if routing.get("neon_cap_cents") and pause["reason"] == "paid_cap" and not (offer or retry_pool):
+        if (routing.get("neon_cap_cents") and not (offer or retry_pool) and (
+            pause["reason"] == "paid_cap" or (pause["reason"] == "neon_gateway" and pause["stage"] in {"build", "review"}
+                                              and self.accounts.neon_budget and self.accounts.neon_budget.ready())
+        )):
             raise Conflict("Refresh the checkpoint to resume within its spend cap.")
         if not extension:
             try:

@@ -61,6 +61,7 @@ class AccountPause(RuntimeError):
         self.snapshot = snapshot
         self.workspace_sha = None
         self.ci_repair_dispatch = None
+        self.required_after_pending_cents = None
 
 
 class CodexRpc:
@@ -558,14 +559,16 @@ class AccountRoutes:
             if quote:
                 if original is not None and not budget.supports_cap_extension():
                     raise AccountPause("neon_gateway", snapshot)
-                required = budget.required_cap_cents(budget_scope, choice["model"], original_cap_cents=original or cap)
-                if required is None:
+                requirements = budget.cap_requirements(budget_scope, choice["model"], original_cap_cents=original or cap)
+                if requirements is None:
                     raise AccountPause("neon_gateway", snapshot)
+                required, after_pending = requirements
                 if required > cap:
                     blocked = AccountPause("paid_cap", snapshot)
                     blocked.model = choice["model"]
+                    blocked.required_after_pending_cents = after_pending
                     raise blocked
-                return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, cap, original, required)
+                return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, cap, original, required, after_pending)
             if original is not None and not budget.supports_cap_extension():
                 if require_raised or not budget.affords(budget_scope, choice["model"], original):
                     raise AccountPause("neon_gateway", snapshot)
@@ -609,6 +612,7 @@ class AccountRoutes:
                 raise ValueError("The retained worker route no longer matches the approved Send off")
             return self.bind_choice(receipt, pinned, **scope), tier
         first_pause = None
+        waitable = None
         unavailable = set()
         for choice in sorted(candidates, key=priority):
             if choice["route"] in unavailable:
@@ -617,11 +621,16 @@ class AccountRoutes:
                 return self.bind_choice(receipt, choice, **scope), tier
             except AccountPause as pause:
                 first_pause = first_pause or pause
+                if (scope.get("quote") and waitable is None and pause.required_after_pending_cents is not None
+                        and pause.required_after_pending_cents <= receipt["neon_cap_cents"]):
+                    waitable = pause
                 # A healthy old gateway may fund another approved model under the original cap.
                 legacy_model_limit = (pause.reason == "neon_gateway" and pause.snapshot["status"] == "connected"
                                       and not scope.get("require_raised"))
                 if pause.reason != "paid_cap" and not legacy_model_limit:
                     unavailable.add(choice["route"])
+        if waitable is not None:
+            raise waitable
         if first_pause is not None:
             raise first_pause
         raise ValueError("No eligible model for this Send off stage")
@@ -851,6 +860,7 @@ class BoundAccount:
     neon_cap_cents: int | None = None
     original_neon_cap_cents: int | None = None
     required_cap_cents: int | None = None
+    required_after_pending_cents: int | None = None
 
     def check(self):
         """Recheck the same route while its worker is active."""

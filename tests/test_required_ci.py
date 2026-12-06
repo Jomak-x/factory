@@ -469,6 +469,7 @@ class RequiredCILifecycleTests(TestCase):
         branch = previous["head"]
         self.assertEqual(self.forge.ref(branch), candidate["candidate_sha"])
         self.assertIn(f"<!-- factory-candidate:{previous['commit']} -->", self.forge.pull["body"].splitlines())
+        git(self.forge.bare, "update-ref", f"refs/heads/{previous['base']}", previous["commit"])
 
         self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
         self.assertTrue(self.controller.step())

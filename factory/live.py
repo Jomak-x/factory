@@ -1191,7 +1191,7 @@ class FactoryLive:
                 repo = ref.get("repo")
                 if not isinstance(repo, dict) or str(repo.get("full_name")).casefold() != self.repository.casefold():
                     return None
-            if self.branch_sha(branch, token) != candidate or self.branch_sha(base_branch, token) != verified_base:
+            if self.branch_sha(branch, token) != candidate:
                 return None
             if (intent.get("description_pinned") is True
                     and f"<!-- factory-candidate:{candidate} -->" not in body_lines):
@@ -1199,6 +1199,8 @@ class FactoryLive:
                 if (number is not None and isinstance(previous, str) and SHA.fullmatch(previous)
                         and f"<!-- factory-candidate:{previous} -->" in body_lines):
                     return {"pending_branch": branch, "pending_pull_number": number, "candidate_sha": candidate}
+                return None
+            if self.branch_sha(base_branch, token) != verified_base:
                 return None
         except GitHubError as error:
             if error.status != 404:

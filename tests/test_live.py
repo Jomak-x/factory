@@ -14,7 +14,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from factory.gitops import Interrupted, git
+from factory.gitops import DraftBaseMoved, Interrupted, git
 from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited, GitHubUser, copy_tree
 
 
@@ -502,15 +502,26 @@ class LivePublishTest(TestCase):
         with patch.object(self.remote, "request", side_effect=interrupt_patch):
             with self.assertRaisesRegex(RuntimeError, "before updating the description"):
                 self.publish(newer, previous_sha=first["commit"], on_intent=intents.append)
-        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), {
+        pending = {
             "pending_branch": first["head"], "pending_pull_number": first["number"], "candidate_sha": newer,
-        })
+        }
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), pending)
         self.assertIsNone(self.live.recover_published_draft({**intents[-1], "observed_head": "b" * 40}, "run-1"))
+        self.remote.base = "c" * 40
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), pending)
+        with self.assertRaises(DraftBaseMoved):
+            self.publish(newer, previous_sha=first["commit"], prior_intent=intents[-1])
+        self.assertEqual((self.remote.created, self.remote.patched), (1, 0))
+        self.remote.base = self.base
         updated = self.publish(newer, previous_sha=first["commit"], prior_intent=intents[-1])
         self.assertEqual(updated["number"], first["number"])
         self.assertEqual(updated["commit"], newer)
         self.assertIn(f"<!-- factory-candidate:{newer} -->", self.remote.entries[0]["body"].splitlines())
         self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), updated)
+        self.remote.base = "c" * 40
+        self.assertIsNone(self.live.recover_published_draft(intents[-1], "run-1"))
+        with self.assertRaises(DraftBaseMoved):
+            self.publish(newer, previous_sha=first["commit"], prior_intent=intents[-1])
         self.assertEqual(self.remote.created, 1)
         self.assertEqual(self.remote.patched, 1)
 

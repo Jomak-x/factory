@@ -320,6 +320,21 @@ class ContinuationTests(TestCase):
         self.assertTrue(outcome["project_paused"])
         self.assertIn("# retained after a failed account-stop transaction", (self.takeover() / "orders.py").read_text())
 
+    def test_account_stop_survives_failed_checkpoint_receipt(self):
+        def stop(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# retained after two failed ledger writes\n")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        with (
+            patch.object(self.controller, "pause_account", side_effect=OperationalError("Fixture ledger busy")),
+            patch.object(self.controller, "build_continuation_checkpoint", side_effect=OperationalError("Fixture ledger busy")),
+        ):
+            self.advance("needs_you")
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+        self.assertIn("# retained after two failed ledger writes", (self.takeover() / "orders.py").read_text())
+
     def test_account_stop_survives_restart_before_the_new_checkpoint_receipt(self):
         class LostController(BaseException):
             pass

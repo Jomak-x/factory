@@ -3839,13 +3839,12 @@ class Controller:
                         # Persist the account stop before saving new edits so restart also holds queued siblings.
                         error.workspace_sha = continuation[0]
                         needs_review = False
+                        receipt_error = None
                         try:
                             needs_review = self.pause_account(run, error, stage_project=stage_project, recovery_only=True)
-                        except sqlite3.Error as receipt_error:
-                            raise UnrecordedContinuationStop(
-                                f"The fenced Codex continuation stopped. {error} Choose Take over to recover the saved work."
-                            ) from receipt_error
-                        finally:
+                        except sqlite3.Error as exc:
+                            receipt_error = exc
+                        try:
                             try:
                                 saved = self.fenced_build_checkpoint(
                                     work, run, paths, "continuation-pause", continuation=continuation,
@@ -3857,6 +3856,11 @@ class Controller:
                                 self.build_continuation_checkpoint(work, checkpoint_run, continuation, saved)
                             elif not needs_review:
                                 self.capture_takeover(work, run, checkpoint=continuation[0])
+                        finally:
+                            if receipt_error is not None:
+                                raise UnrecordedContinuationStop(
+                                    f"The fenced Codex continuation stopped. {error} Choose Take over to recover the saved work."
+                                ) from receipt_error
                         return
                     if cancel():
                         retain_interrupted_work(work)

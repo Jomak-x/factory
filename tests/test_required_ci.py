@@ -2594,6 +2594,59 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(sessions["builder"], self.controller.checkout_brief("main", self.base, self.base))
         self.assertEqual(sessions["reviewer"], self.controller.checkout_brief("main", self.base, run["candidate_sha"]))
 
+    def test_split_reviewer_preserves_the_required_prompt_when_base_guidance_overflows(self):
+        self.controller.project_action(self.project_id, "approve", 1)
+        self.advance("review")
+        runner, _ = self.use_split_codex()
+        del self.live.critique
+        from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
+
+        run = self.run_row()
+        record = self.controller.run_record(run["id"])
+        project = record["project"]
+        task = project["tasks"][0]
+        account = self.controller.account_binding(run)
+        verification = next(event for event in record["events"] if event["kind"] == "verification")
+        runner._build.return_value = {"reply": {"verdict": "challenge", "finding": "Check the failing fixture"}}
+        guide = [{"path": "AGENTS.md", "text": "Private pinned base guidance."}]
+
+        def review(output):
+            check = {"name": "Fixture", "code": 1, "output": output}
+            receipt = {**verification["data"], "event_id": verification["event_id"],
+                       "candidate": [check], "passed": False}
+            return self.controller.review_finding(run, project, task, account, record["events"], receipt, None)
+
+        def padding(size):
+            return "é" * (size // 2) + "x" * (size % 2)
+
+        checkout = self.controller.checkout_brief(run["base_branch"], run["base_sha"], run["candidate_sha"])
+        with patch("factory.engine.pinned_review_guidance", return_value=guide), patch.object(
+            self.controller, "worker_checkout_prompt", wraps=self.controller.worker_checkout_prompt,
+        ) as prompt:
+            review("")
+            required = prompt.call_args.args[1]
+            expanded = prompt.call_args.kwargs["expanded_brief"]
+            self.assertEqual(runner._build.call_args.args[2],
+                             self.live.reviewer_instructions(task, checkout + "\n\n" + expanded, account))
+            self.assertIn("Private pinned base guidance.", runner._build.call_args.args[2])
+            self.assertNotIn("Private pinned base guidance.", required)
+
+            original = self.live.reviewer_instructions(task, checkout + "\n\n" + required, account)
+            at_limit = padding(MAX_PROMPT - len(original.encode("utf-8")))
+            review(at_limit)
+            expected = original.replace('"output": ""', f'"output": "{at_limit}"', 1)
+            self.assertEqual(len(expected.encode("utf-8")), MAX_PROMPT)
+            self.assertEqual(runner._build.call_args.args[2], expected)
+            oversized = prompt.call_args.kwargs["expanded_brief"]
+            with self.assertRaises(SplitPromptTooLarge):
+                runner.split_prompt_bytes(self.live.reviewer_instructions(task, checkout + "\n\n" + oversized, account))
+
+            runner._build.reset_mock()
+            required_size = len(self.live.reviewer_instructions(task, required, account).encode("utf-8"))
+            with self.assertRaisesRegex(SplitPromptTooLarge, "approved Codex prompt is too large"):
+                review(padding(MAX_PROMPT - required_size + 1))
+            runner._build.assert_not_called()
+
     def test_split_ci_repair_preserves_an_exact_limit_approved_brief(self):
         repair, runner, builder = self.stage_split_codex_repair(routed=True)
         from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT

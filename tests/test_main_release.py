@@ -230,19 +230,25 @@ class ReleaseLifecycleTests(unittest.TestCase):
         self.assertEqual((self.factory / "workspaces/repair-1/orders.py").read_text(), "operator edits")
 
     def test_failed_health_protects_a_new_post_merge_handback_without_a_claim(self):
-        self.check_post_merge_rollback(released=False)
+        self.check_private_handback_rollback("merged", released=False)
 
     def test_failed_health_restores_snapshot_after_post_merge_handback_was_released(self):
-        self.check_post_merge_rollback(released=True)
+        self.check_private_handback_rollback("merged", released=True)
 
-    def check_post_merge_rollback(self, *, released):
+    def test_failed_health_keeps_open_unreserved_checkout_until_released(self):
+        self.check_private_handback_rollback("awaiting_ci", released=False)
+
+    def test_failed_health_restores_after_unreserved_draft_checkout_was_released(self):
+        self.check_private_handback_rollback("draft", released=True)
+
+    def check_private_handback_rollback(self, state, *, released):
         services = Mock()
         release.stage(self.bundle(), self.directory, MAIN, DIGEST, installer=Mock())
 
         def fail_health():
             if self.pin.resolve() != self.directory:
                 return
-            database, edits = self.private_workspace("merged")
+            database, edits = self.private_workspace(state)
             with sqlite3.connect(database) as db:
                 db.execute("DELETE FROM repository_reservations")
                 db.execute("ALTER TABLE runs ADD COLUMN candidate_sha TEXT")

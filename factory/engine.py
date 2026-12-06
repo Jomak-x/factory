@@ -68,7 +68,7 @@ _UNCHECKED_RUNTIME = object()
 def sendoff_can_delete(status, runs):
     return status == "complete" and not any(
         run["worker_fence"] or run["state"] in WORKING or run["state"] == "ready_to_publish"
-        or run.get("repository_reserved") for run in runs
+        or run.get("repository_reserved") or (run.get("ci_repair_workspace") or {}).get("workspace") for run in runs
     )
 
 
@@ -1158,7 +1158,8 @@ class Controller:
         if not sendoff_can_delete(project["status"], runs) or self.mayhem_has_drain(db, project, runs):
             raise Conflict("Stop the Sendoff and wait for its workers to finish before deleting it.")
         if db.execute("""SELECT 1 FROM repository_reservations claim JOIN runs ON runs.id=claim.run_id
-            WHERE runs.project_id=? AND claim.kind='takeover' LIMIT 1""", (project_id,)).fetchone():
+            WHERE runs.project_id=? AND claim.kind='takeover' LIMIT 1""", (project_id,)).fetchone() or any(
+                self.owns_takeover(db, run) for run in runs):
             raise Conflict("Release editing access for the handed-back workspace before deleting this Sendoff.")
         return project, runs
 
@@ -2263,7 +2264,7 @@ class Controller:
                 recovery = self.publication_recovery_block(db, run)
                 if recovery is not None:
                     raise Conflict(recovery["message"])
-                if repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db)).get("repository_reserved"):
+                if self.owns_takeover(db, run):
                     raise Conflict("Release or submit the handed-back workspace before retrying the run")
                 if run["budget_stage"] == "publish" and state != "needs_you":
                     raise Conflict("The saved publication was stopped. Approve a new plan to continue.")
@@ -2771,7 +2772,12 @@ class Controller:
     @staticmethod
     def owns_takeover(db, run):
         return db.execute("""SELECT 1 FROM repository_reservations
-            WHERE run_id=? AND attempt=? AND kind='takeover'""", (run["id"], run["attempt"])).fetchone() is not None
+            WHERE run_id=? AND attempt=? AND kind='takeover'
+            UNION ALL SELECT 1 FROM events grant_event WHERE run_id=? AND kind='ci_repair_takeover'
+              AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.candidate_sha')=?
+              AND NOT EXISTS (SELECT 1 FROM events closed WHERE closed.run_id=grant_event.run_id
+                              AND closed.kind='repository_released' AND closed.idx>grant_event.idx)
+            LIMIT 1""", (run["id"], run["attempt"], run["id"], run["attempt"], run["candidate_sha"])).fetchone() is not None
 
     def takeover_ci_repair(self, run_id, attempt, candidate_sha):
         with self.publish_guard, self.git_guard, self.connect(True) as db:
@@ -2849,7 +2855,7 @@ class Controller:
             hold = self.held_ci_repair(db, run) if run["state"] != "taken_over" else None
             if (run["state"] != "taken_over" and not (hold and hold.get("workspace"))) or run["worker_fence"]:
                 raise Conflict("Only a stopped, handed-back workspace can release the repository")
-            if repository_writes.release(db, run, "takeover") or run["state"] == "merged":
+            if repository_writes.release(db, run, "takeover") or (hold and hold.get("workspace")):
                 self.event(db, run_id, "repository_released", "Operator released editing access")
                 if run["state"] == "needs_you" and hold and hold.get("invalidated"):
                     self.stale(db, run, hold["invalidated"])
@@ -4367,12 +4373,8 @@ class Controller:
             if (all(hold[key] == run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
                     and all(hold[key] == pr.get(key) for key in ("number", "head", "base"))
                     and pr.get("commit") == run["candidate_sha"]):
-                if run["state"] == "merged" and hold.get("workspace") and not self.owns_takeover(db, run):
-                    latest = db.execute("""SELECT kind FROM events WHERE run_id=?
-                        AND kind IN ('ci_repair_takeover','repository_released') ORDER BY idx DESC LIMIT 1""",
-                        (run["id"],)).fetchone()
-                    if latest and latest["kind"] == "repository_released":
-                        return None
+                if hold.get("workspace") and not self.owns_takeover(db, run):
+                    return None
                 return hold
         return None
 
@@ -4381,8 +4383,7 @@ class Controller:
             return None
         hold = self.held_ci_repair(db, run)
         if hold and hold["workspace_sha"] and (
-            (hold.get("workspace") and self.owns_takeover(db, run))
-            or (run["state"] in {"awaiting_ci", "draft", "merged"} and not run["worker_fence"])
+            hold.get("workspace") or (run["state"] in {"awaiting_ci", "draft", "merged"} and not run["worker_fence"])
         ):
             return {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"],
                     **({"workspace": hold["workspace"]} if hold.get("workspace") else {})}
@@ -4792,7 +4793,7 @@ class Controller:
             db.execute("UPDATE projects SET status='complete' WHERE id=?", (project["id"],))
 
     def stale(self, db, run, message):
-        if self.owns_takeover(db, run) and (hold := self.held_ci_repair(db, run)) and hold.get("workspace"):
+        if (hold := self.held_ci_repair(db, run)) and hold.get("workspace"):
             if not hold.get("invalidated"):
                 error = f"{message} Release the private repair workspace to rebuild against the new base."
                 db.execute("""UPDATE runs SET state='needs_you',error=?,budget_stage=NULL,pr=? WHERE id=?""",

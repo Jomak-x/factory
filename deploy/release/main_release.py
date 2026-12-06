@@ -253,9 +253,9 @@ def ensure_private_workspaces_released(factory_data):
         claim = db.execute("""SELECT 1 FROM repository_reservations c JOIN runs r ON r.id=c.run_id
             WHERE c.kind='takeover' AND c.attempt=r.attempt AND r.state!='taken_over' LIMIT 1""").fetchone()
         if claim is None and db.execute("SELECT 1 FROM sqlite_schema WHERE name='events'").fetchone():
-            # A merged PR's retained checkout can be opened without reserving repository edit paths.
+            # A saved private checkout can be handed back even with repository path reservations disabled.
             claim = db.execute("""SELECT 1 FROM runs r JOIN events grant_event ON grant_event.run_id=r.id
-                WHERE r.state='merged' AND grant_event.kind='ci_repair_takeover'
+                WHERE grant_event.kind='ci_repair_takeover'
                   AND json_extract(grant_event.data,'$.attempt')=r.attempt
                   AND json_extract(grant_event.data,'$.candidate_sha')=r.candidate_sha
                   AND NOT EXISTS (SELECT 1 FROM events closed WHERE closed.run_id=r.id

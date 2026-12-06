@@ -22,7 +22,7 @@ from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
-from .omnigent_runner import FencedBuildFailure, OmnigentRunner
+from .omnigent_runner import CodexTurnDeadline, FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
                        select_checks, skill_identity, skill_instructions)
@@ -2928,6 +2928,10 @@ class Controller:
                     if run["pr"]:
                         fields["pr"] = json_dump({**run["pr"], "ci": "stale", "ci_checks": []})
                     self.update(run, "stale", str(exc), fields=fields)
+                except CodexTurnDeadline as exc:
+                    outcome = "needs_you"
+                    self.update(run, "error", str(exc), fields={"state": "needs_you", "error": str(exc)},
+                                stage_project=stage_project, stage=run["state"], reason="turn_deadline")
                 except Exception as exc:
                     if getattr(exc, "retryable", False) and run["infra_retries"] < 2:
                         count = run["infra_retries"] + 1

@@ -11,6 +11,8 @@ from .worker_control import HOST_ID
 
 PAUSE_FILE = "account-pause.json"
 PUBLIC_SEARCH_FILE = "public-search-completed"
+TURN_DEADLINE_FILE = "turn-deadline"
+TURN_DEADLINE_MESSAGE = "The Factory Codex turn reached its time limit."
 ACTIVITY_FILE = "worker-activity.json"
 PAUSE_REASONS = frozenset({"authorization", "quota", "quota_unknown", "account_busy"})
 
@@ -41,26 +43,41 @@ def read_account_pause(account_dir, job_id):
     return reason if isinstance(reason, str) and reason in PAUSE_REASONS else None
 
 
-def record_public_search(account_dir, job_id):
+def _record_job_marker(account_dir, job_id, filename):
     if not HOST_ID.fullmatch(job_id):
-        raise ValueError("Invalid Codex research job")
-    descriptor = os.open(account_dir / PUBLIC_SEARCH_FILE,
+        raise ValueError("Invalid Codex job")
+    descriptor = os.open(account_dir / filename,
                          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "wb") as receipt:
         receipt.write(f"{job_id}\n".encode())
 
 
-def read_public_search(account_dir, job_id):
-    """Read the optional broker proof without changing the existing job binding."""
+def _read_job_marker(account_dir, job_id, filename):
     expected = f"{job_id}\n".encode()
     try:
-        descriptor = os.open(account_dir / PUBLIC_SEARCH_FILE, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        descriptor = os.open(account_dir / filename, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(descriptor, "rb") as receipt:
             info = os.fstat(receipt.fileno())
             return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077
                     and info.st_size == len(expected) and receipt.read(len(expected)) == expected)
     except OSError:
         return False
+
+
+def record_public_search(account_dir, job_id):
+    _record_job_marker(account_dir, job_id, PUBLIC_SEARCH_FILE)
+
+
+def read_public_search(account_dir, job_id):
+    return _read_job_marker(account_dir, job_id, PUBLIC_SEARCH_FILE)
+
+
+def record_turn_deadline(account_dir, job_id):
+    _record_job_marker(account_dir, job_id, TURN_DEADLINE_FILE)
+
+
+def read_turn_deadline(account_dir, job_id):
+    return _read_job_marker(account_dir, job_id, TURN_DEADLINE_FILE)
 
 
 ACTIVITY_COUNTS = frozenset({

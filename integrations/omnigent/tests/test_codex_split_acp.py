@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from factory.omnigent_runner import FencedBuildFailure, FencedCodexTurnDeadline, OmnigentRunner
+
 try:
     from acp.exceptions import RequestError
     from acp.schema import TextContentBlock
@@ -14,6 +16,7 @@ except ImportError:
     RequestError = TextContentBlock = None
 
 if RequestError:
+    from omnigent_factory_extension import codex_split_appserver, codex_split_pause
     from omnigent_factory_extension.codex_credentials import (
         CODEX_BINARY, DISABLED_OAUTH_ENDPOINT, FILE_STORE_CONFIG, CodexCredentialsBusy, credential_store_lease,
     )
@@ -130,6 +133,69 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RequestError, "did not finish"):
             await self.agent.prompt(self.session, self.text(self.prompt))
         self.process.assert_not_called()
+
+    async def test_only_an_appserver_deadline_during_the_turn_gets_a_receipt(self):
+        for method, error, expected in (
+            ("turn", codex_split_appserver.CodexAppServerDeadline("private wait"), True),
+            ("start", codex_split_appserver.CodexAppServerDeadline("private setup"), False),
+            ("turn", TimeoutError("private tool callback"), False),
+        ):
+            with self.subTest(method=method, error=error), tempfile.TemporaryDirectory() as temporary, patch(
+                "omnigent_factory_extension.codex_split_acp.CONTROL", Path(temporary),
+            ):
+                self.agent.consumed = False
+                self.client.reset_mock(side_effect=True)
+                self.client.__enter__.return_value = self.client
+                self.client.__exit__.return_value = False
+                getattr(self.client, method).side_effect = error
+                message = ("The Factory Codex turn reached its time limit." if expected
+                           else "The approved Factory Codex turn did not finish")
+                with self.assertRaises(RequestError) as raised:
+                    await self.agent.prompt(self.session, self.text(self.prompt))
+                self.assertEqual(str(raised.exception), message)
+                self.assertEqual(raised.exception.data, {"reason": "turn_deadline"} if expected else None)
+                self.assertIs(codex_split_pause.read_turn_deadline(Path(temporary), self.agent.binding.job_id), expected)
+                self.connection.session_update.assert_not_awaited()
+
+    def test_only_the_exact_split_job_deadline_is_classified_after_fenced_handoff(self):
+        host_id = "d" * 32
+        deadline_message = "The Factory Codex turn reached its time limit."
+        for receipt_id, split_route, expected in (
+            (host_id, True, deadline_message),
+            ("e" * 32, True, "The Omnigent builder failed. Inspect its session."),
+            (host_id, False, "The Omnigent builder failed. Inspect its session."),
+        ):
+            with self.subTest(receipt_id=receipt_id, split_route=split_route), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                workspace, job = root / "workspace", root / "job"
+                workspace.mkdir()
+                (job / "account").mkdir(parents=True)
+                runner = object.__new__(OmnigentRunner)
+                runner.timeout = 2
+                runner.control = Mock()
+                runner.control.create.return_value = job
+                runner.control.state.return_value = {"state": "fenced"}
+                runner.cancellable = AsyncMock(side_effect=RuntimeError(f"{deadline_message} private evidence"))
+
+                def fence(_):
+                    snapshot = job / "snapshot"
+                    (snapshot / "retained.txt").write_text("useful work")
+                    snapshot.rename(job / "sealed")
+                    codex_split_pause.record_turn_deadline(job / "account", receipt_id)
+
+                runner.fence = Mock(side_effect=fence)
+                with self.assertRaises(FencedBuildFailure) as raised:
+                    runner._build(
+                        host_id, workspace, "Approved task", lambda: False, None, None,
+                        "builder", False, None, {"split_route": split_route}, None, None,
+                    )
+
+                self.assertIs(type(raised.exception),
+                              FencedCodexTurnDeadline if expected == deadline_message else FencedBuildFailure)
+                self.assertEqual(str(raised.exception), expected)
+                self.assertEqual((workspace / "retained.txt").read_text(), "useful work")
+                runner.fence.assert_called_once_with(host_id)
+                self.assertFalse(job.exists())
 
     async def test_turn_event_volume_limit_identifies_the_refusal(self):
         self.client.turn.side_effect = CodexToolEventLimit()

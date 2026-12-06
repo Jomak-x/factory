@@ -28,6 +28,19 @@ class FencedBuildFailure(RuntimeError):
     """A failed builder returned a validated workspace after the writer stopped."""
 
 
+class CodexTurnDeadline(RuntimeError):
+    """The trusted split Codex broker attested the approved turn's deadline."""
+
+    def __init__(self):
+        from omnigent_factory_extension.codex_split_pause import TURN_DEADLINE_MESSAGE
+
+        super().__init__(TURN_DEADLINE_MESSAGE)
+
+
+class FencedCodexTurnDeadline(CodexTurnDeadline, FencedBuildFailure):
+    """The expired Codex builder returned its fenced workspace."""
+
+
 class MissingNeonUsage(RuntimeError):
     """The completed Pi turn has no request recorded on its approved lease."""
 
@@ -821,6 +834,11 @@ class OmnigentRunner:
                     failure = RuntimeError(f"The {worker} failed. Inspect its session.")
             finally:
                 self.fence(host_id)
+            if failure is not None and binding.get("split_route"):
+                from omnigent_factory_extension.codex_split_pause import read_turn_deadline
+
+                if read_turn_deadline(job / "account", host_id):
+                    failure = CodexTurnDeadline()
             if monitor:
                 final_activity = poll_activity(stopped=True)
                 if final_activity and failure is None and pause is None and not stopped:
@@ -863,6 +881,8 @@ class OmnigentRunner:
                 raise Interrupted()
             if pause:
                 raise pause
+            if isinstance(failure, CodexTurnDeadline):
+                raise FencedCodexTurnDeadline() from None
             if failure:
                 raise FencedBuildFailure(str(failure)) from None
             return completed(result)

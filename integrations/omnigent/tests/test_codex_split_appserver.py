@@ -4,6 +4,8 @@ import subprocess
 import sys
 import time
 import unittest
+
+from omnigent_factory_extension import codex_split_appserver
 from unittest.mock import patch
 
 from omnigent_factory_extension.codex_split_appserver import (
@@ -557,6 +559,16 @@ class CodexSplitAppServerTests(unittest.TestCase):
         app_server = CodexSplitAppServer(process, "fixture-worker", timeout=0.2)
         with self.assertRaises(TimeoutError):
             app_server.start()
+        self.assert_attachment_closed(process)
+
+    def test_closes_on_the_appserver_turn_deadline(self):
+        process = self.start_process("cancel_turn")
+        app_server = CodexSplitAppServer(process, "fixture-worker", timeout=3)
+        app_server.start()
+        app_server.timeout = 0.2
+        with self.assertRaises(TimeoutError) as raised:
+            app_server.turn("prompt 1")
+        self.assertIsInstance(raised.exception, codex_split_appserver.CodexAppServerDeadline)
         self.assert_attachment_closed(process)
 
     def test_closes_when_cancelled_during_a_turn(self):

@@ -1,7 +1,7 @@
 """Trusted ACP adapter for one approved prompt and its separate Codex executor."""
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -25,10 +25,12 @@ from .codex_credentials import (
 )
 from .codex_continuity import record_context, validate_context
 from .codex_split_appserver import (
-    CodexAccountExpectation, CodexAccountPreflightFailed, CodexCancelled, CodexProtocolError,
+    CodexAccountExpectation, CodexAccountPreflightFailed, CodexAppServerDeadline, CodexCancelled, CodexProtocolError,
     CodexSplitAppServer, CodexToolEventLimit, CodexTurnFailed,
 )
-from .codex_split_pause import record_account_pause, record_public_search, record_worker_activity
+from .codex_split_pause import (
+    TURN_DEADLINE_MESSAGE, record_account_pause, record_public_search, record_turn_deadline, record_worker_activity,
+)
 from .worker_control import validate_split_subscription
 
 
@@ -257,6 +259,10 @@ class FactoryCodexAgent:
 
                         try:
                             result = client.turn(text, on_event=tool_update, on_usage=usage_update)
+                        except CodexAppServerDeadline:
+                            with suppress(OSError):
+                                record_turn_deadline(CONTROL, self.binding.job_id)
+                            raise RequestError(-32010, TURN_DEADLINE_MESSAGE, {"reason": "turn_deadline"}) from None
                         except CodexTurnFailed as error:
                             if lease is not None and lease.snapshot is not None and error.refresh_refused:
                                 raise CodexAccountPreflightFailed("authorization") from None

@@ -72,6 +72,10 @@ class CodexCancelled(RuntimeError):
     """The caller cancelled the job and its AppServer attachment was closed."""
 
 
+class CodexAppServerDeadline(TimeoutError):
+    """The trusted attachment reached its own protocol deadline."""
+
+
 class CodexToolEventLimit(CodexProtocolError):
     """The turn exceeded the volume of tool activity the broker can forward."""
 
@@ -504,7 +508,7 @@ class CodexSplitAppServer:
             raise CodexCancelled("Codex job cancelled")
         elapsed = deadline - time.monotonic()
         if elapsed <= 0:
-            raise TimeoutError("Codex AppServer deadline elapsed")
+            raise CodexAppServerDeadline("Codex AppServer deadline elapsed")
         return elapsed
 
     def _wait(self, selector, deadline):

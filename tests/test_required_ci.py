@@ -250,6 +250,7 @@ class RequiredCILifecycleTests(TestCase):
 
     def test_restored_research_recovers_the_already_written_draft_without_new_writes(self):
         profiles, _, run = self.stage_legacy_publication(merge="auto")
+        approved_profiles = self.controller.profiles
         with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
             with self.assertRaises(SystemExit):
                 self.controller.step()
@@ -266,6 +267,9 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(recovered["state"], "awaiting_ci")
         saved = [event["data"] for event in self.controller.detail(run["id"])["events"] if event["kind"] == "draft"]
         self.assertTrue(saved[0]["recovered_after_approval_change"])
+        attachment = {"review_session_id": "review", "review_session_url": "https://fixture.invalid/c/review"}
+        attach = Mock(return_value=attachment)
+        self.live.omnigent = SimpleNamespace(review_session_id="review", attach_pr=attach)
         with (
             patch.object(self.controller, "merge_with_policy", wraps=self.controller.merge_with_policy) as auto_merge,
             patch.object(self.live, "merge_policy_draft", return_value=None) as merge,
@@ -273,9 +277,50 @@ class RequiredCILifecycleTests(TestCase):
             self.controller.merge_or_sync(run["id"], "sync", active_only=True)
         auto_merge.assert_called_once_with(run["id"], automatic=True)
         merge.assert_not_called()
+        attach.assert_not_called()
         self.assertEqual(self.run_row()["state"], "draft")
+        self.assertEqual(self.run_row()["pr"]["ci"], "passed")
+        self.assertNotIn("review_session_id", self.run_row()["pr"])
+        self.controller.profiles = approved_profiles
+        self.controller.merge_or_sync(run["id"], "sync")
+        attach.assert_called_once_with(recovered["pr"]["url"])
+        self.assertEqual(self.run_row()["pr"]["review_session_url"], attachment["review_session_url"])
+        self.controller.profiles = Profiles(profiles)
+        self.controller.merge_or_sync(run["id"], "sync")
+        attach.assert_called_once()
+        self.assertEqual(self.run_row()["pr"]["review_session_url"], attachment["review_session_url"])
         self.assertEqual(self.forge.writes, ["POST"])
         self.assertEqual(len(self.build_prompts), 1)
+
+    def test_sync_without_required_ci_observes_stale_recovered_draft_without_attaching_it(self):
+        self.live.required_ci_checks = []
+        self.live.checks_rollup = Mock(return_value="passed")
+        profiles, _, run = self.stage_legacy_publication()
+        approved_profiles = self.controller.profiles
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        attach = Mock(return_value={"review_session_id": "review", "review_session_url": "https://fixture.invalid/c/review"})
+        self.live.omnigent = SimpleNamespace(review_session_id="review", attach_pr=attach)
+
+        self.assertTrue(self.controller.step())
+        self.controller.merge_or_sync(run["id"], "sync")
+        recovered = self.run_row()
+        self.assertEqual((recovered["state"], recovered["pr"]["commit"], recovered["pr"]["ci"]),
+                         ("draft", run["candidate_sha"], "passed"))
+        attach.assert_not_called()
+        self.assertNotIn("review_session_id", recovered["pr"])
+
+        self.controller.save_policy("global", 1, {"publish": "auto", "merge": "manual", "max_minutes": 45})
+        self.controller.profiles = approved_profiles
+        self.controller.merge_or_sync(run["id"], "sync")
+        attach.assert_not_called()
+        self.controller.save_policy("global", 2, {"publish": "auto", "merge": "manual"})
+        self.controller.merge_or_sync(run["id"], "sync")
+        attach.assert_called_once_with(recovered["pr"]["url"])
+        self.assertEqual(self.run_row()["pr"]["review_session_id"], "review")
+        self.assertEqual(self.forge.writes, ["POST"])
 
     def test_unavailable_github_retries_when_expiry_and_approval_drift_coincide(self):
         profiles, project, run = self.stage_legacy_publication()

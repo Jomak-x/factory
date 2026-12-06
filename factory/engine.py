@@ -3524,7 +3524,7 @@ class Controller:
                                         **({"strict_previous": True} if run["pr"] and run["pr"].get("ci_required")
                                            and run["pr"].get("ci") == "failed" else {}))
             if not project["required_ci"]:
-                receipt = self.native_review(receipt, run["pr"])
+                receipt = self.native_review(receipt, run["pr"], project=project)
         else:
             receipt = self.demo_publish(run, branch)
         self.record_draft(run, project, receipt)
@@ -3627,7 +3627,7 @@ class Controller:
                            fields={"state": "needs_you", "error": message, "budget_stage": None},
                            require_unexpired=reason == "lookup_unavailable", **details)
 
-    def native_review(self, receipt, previous):
+    def native_review(self, receipt, previous, *, project):
         runner = getattr(self.live, "omnigent", None)
         if runner is None or not getattr(runner, "review_session_id", None):
             return receipt
@@ -3635,7 +3635,7 @@ class Controller:
         if previous.get("url") == receipt["url"] and previous.get("review_session_url"):
             return {**receipt, "review_session_url": previous["review_session_url"],
                     "review_session_id": previous["review_session_id"]}
-        if receipt["state"] != "open":
+        if receipt["state"] != "open" or self.stage_approval_change(project):
             return receipt
         try:
             return {**receipt, **runner.attach_pr(receipt["url"])}
@@ -3796,7 +3796,7 @@ class Controller:
 
     def sync_required_ci(self, run, project, receipt, *, active_only=False):
         if receipt["ci"] == "passed":
-            receipt = self.native_review(receipt, run["pr"])
+            receipt = self.native_review(receipt, run["pr"], project=project)
         with self.connect(True) as db:
             project = self.observed_draft_project(db, run, project, active_only=active_only)
             if project is None:
@@ -4052,7 +4052,7 @@ class Controller:
                     )
                     return {"id": run_id}
                 if not project["required_ci"]:
-                    receipt = self.native_review(receipt, run["pr"])
+                    receipt = self.native_review(receipt, run["pr"], project=project)
                 if receipt == run["pr"]:
                     return {"id": run_id}
             else:

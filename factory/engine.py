@@ -2783,6 +2783,22 @@ class Controller:
                               AND closed.kind='repository_released' AND closed.idx>grant_event.idx)
             LIMIT 1""", (run["id"], run["attempt"], run["id"], run["attempt"], run["candidate_sha"])).fetchone() is not None
 
+    @staticmethod
+    def check_private_handback_promotion():
+        # Enrolled services import <root>/releases/<sha>/factory/factory/engine.py.
+        package = Path(__file__).resolve().parent
+        release = package.parent.parent
+        if (package.parent.name != "factory" or release.parent.name != "releases"
+                or not re.fullmatch(r"[0-9a-f]{40}", release.name)):
+            return
+        try:
+            (release.parent.parent / "promotion.json").lstat()
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise Conflict("Cannot confirm release promotion status before handing back this workspace.") from error
+        raise Conflict("Wait for release promotion to finish before taking over a new private repair workspace.")
+
     def takeover_ci_repair(self, run_id, attempt, candidate_sha):
         with self.publish_guard, self.git_guard, self.connect(True) as db:
             run = self.row(db, "runs", run_id)
@@ -2798,6 +2814,7 @@ class Controller:
                     and not repository_writes.reserve(db, run, "takeover", task_paths(project, run))):
                 raise Conflict("Another task holds overlapping edit paths. Wait before taking over this workspace.")
             if not hold.get("workspace"):
+                self.check_private_handback_promotion()
                 path = self.materialize_takeover(run, hold["workspace_sha"])
                 if git(path, "rev-parse", "HEAD") != hold["workspace_sha"]:
                     raise Conflict("The retained checkout does not match this repair checkpoint.")

@@ -16,7 +16,7 @@ import base64
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 import json
 from math import ceil
 import os
@@ -224,7 +224,7 @@ class GitHubRepository:
             if delay is not None:
                 raise GitHubRateLimited(method, path, error.code, delay) from None
             raise GitHubError(method, path, error.code) from None
-        except (URLError, TimeoutError):
+        except (URLError, TimeoutError, IncompleteRead):
             raise TransientFailure("GitHub API connection failed") from None
 
     def note_rate_limit(self, error):
@@ -1165,8 +1165,8 @@ class FactoryLive:
         self.require_publish_base(base_branch, verified_base, token)
         return {**self.github.pr(result), "base_sha": verified_base}
 
-    def recover_published_draft(self, intent, run_id):
-        """Find an already-written draft without restoring publication authority."""
+    def recover_published_draft(self, intent, run_id, *, confirm_absence=False):
+        """Read and classify the existing publication without writing to GitHub."""
         if not isinstance(intent, dict) or intent.get("repository") != self.repository:
             return None
         if intent.get("owner_publish") != self.owner_publish_identity:
@@ -1191,6 +1191,18 @@ class FactoryLive:
         token = self.github.token("reconcile")
         try:
             found = self.github.request("GET", f"{self.github.repo_api}/pulls?{query}", token)
+            if found == [] and number is None:
+                try:
+                    observed_head = self.branch_sha(branch, token)
+                except GitHubError as error:
+                    if error.status != 404:
+                        raise
+                    if (confirm_absence and "observed_head" in intent and intent["observed_head"] is None
+                            and self.branch_sha(base_branch, token) == verified_base):
+                        return {"absent_branch": branch, "base_sha": verified_base, "candidate_sha": candidate}
+                    return None
+                if observed_head == candidate:
+                    return {"pending_branch": branch, "candidate_sha": candidate}
             if not isinstance(found, list) or len(found) != 1 or not isinstance(found[0], dict):
                 return None
             draft = found[0]
@@ -1199,10 +1211,10 @@ class FactoryLive:
             if self.owner_publish_login and not self.github.matches_pr(draft):
                 return None
             body = draft.get("body")
-            if not isinstance(body, str) or marker not in body.splitlines():
+            if not isinstance(body, str):
                 return None
-            if (intent.get("description_pinned") is True
-                    and f"<!-- factory-candidate:{candidate} -->" not in body.splitlines()):
+            body_lines = body.splitlines()
+            if marker not in body_lines:
                 return None
             actual_number = draft.get("number")
             if type(actual_number) is not int or actual_number < 1 or (number is not None and number != actual_number):
@@ -1216,8 +1228,21 @@ class FactoryLive:
                 repo = ref.get("repo")
                 if not isinstance(repo, dict) or str(repo.get("full_name")).casefold() != self.repository.casefold():
                     return None
-            if self.branch_sha(branch, token) != candidate or self.branch_sha(base_branch, token) != verified_base:
+            if self.branch_sha(branch, token) != candidate:
                 return None
+            marks_candidate = f"<!-- factory-candidate:{candidate} -->" in body_lines
+            pending = {"pending_branch": branch, "pending_pull_number": actual_number, "candidate_sha": candidate}
+            if intent.get("description_pinned") is True and not marks_candidate:
+                previous_heads = (intent.get("previous_pr_commit"), intent.get("observed_head"))
+                if number is not None and any(
+                    isinstance(previous, str) and SHA.fullmatch(previous)
+                    and f"<!-- factory-candidate:{previous} -->" in body_lines for previous in previous_heads
+                ):
+                    return pending
+                return None
+            observed_base = self.branch_sha(base_branch, token)
+            if observed_base != verified_base:
+                return {**pending, "observed_base_sha": observed_base} if marks_candidate else None
         except GitHubError as error:
             if error.status != 404:
                 raise

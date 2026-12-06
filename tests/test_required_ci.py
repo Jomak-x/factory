@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import threading
@@ -22,7 +23,7 @@ from factory.collaboration import Collaboration
 from factory import demo
 from factory.engine import Conflict, Controller, STALE_BASE_ERROR
 from factory.gitops import DraftBaseMoved, Interrupted, execute, git
-from factory.live import FactoryLive, GitHubApp, GitHubError
+from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited
 from factory.omnigent_runner import OmnigentRunner
 from factory.profiles import Profiles
 from factory.required_ci import check_receipt, combined_state, repeated_failed_check, required_checks
@@ -228,6 +229,776 @@ class RequiredCILifecycleTests(TestCase):
 
     def fail_ci(self):
         self.forge.report = lambda commit: [check_run(commit, conclusion="failure")]
+
+    def stage_legacy_publication(self, *, ask=False, merge="manual"):
+        profile = "ponytail-pstack"
+        profiles = {"profiles": {profile: {"checks": ["local"], "skills": []}}}
+        self.controller.profiles = Profiles(profiles)
+        self.controller.profiles.require(profile)["skills"] = []
+        self.controller.save_policy("global", 0, {"publish": "ask" if ask else "auto", "merge": merge})
+        plan = {"title": "Fix orders", "goal": "Preserve totals", "mode": "pr", "profile": profile,
+                "tasks": demo.TASKS[:1]}
+        if ask:
+            chat = ChatFactory(self.controller, "conv_legacy_publication")
+            project = chat.stage(plan)
+            chat.action("send", project["id"], project["revision"])
+        else:
+            project = self.controller.create(plan)
+            self.controller.project_action(project["id"], "approve", project["revision"])
+        self.advance("ready_to_publish" if ask else "publish")
+        return profiles, project, self.run_row()
+
+    def test_restored_research_recovers_the_already_written_draft_without_new_writes(self):
+        profiles, _, run = self.stage_legacy_publication(merge="auto")
+        approved_profiles = self.controller.profiles
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertIsNone(self.run_row()["pr"])
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+
+        with patch.object(self.live, "publish", wraps=self.live.publish) as publish:
+            self.assertTrue(self.controller.step())
+        publish.assert_not_called()
+        recovered = self.run_row()
+        self.assertIsNotNone(recovered["pr"])
+        self.assertEqual(recovered["pr"]["commit"], run["candidate_sha"])
+        self.assertEqual(recovered["state"], "awaiting_ci")
+        saved = [event["data"] for event in self.controller.detail(run["id"])["events"] if event["kind"] == "draft"]
+        self.assertTrue(saved[0]["recovered_after_approval_change"])
+        attachment = {"review_session_id": "review", "review_session_url": "https://fixture.invalid/c/review"}
+        attach = Mock(return_value=attachment)
+        self.live.omnigent = SimpleNamespace(review_session_id="review", attach_pr=attach)
+        with (
+            patch.object(self.controller, "merge_with_policy", wraps=self.controller.merge_with_policy) as auto_merge,
+            patch.object(self.live, "merge_policy_draft", return_value=None) as merge,
+        ):
+            self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        auto_merge.assert_called_once_with(run["id"], automatic=True)
+        merge.assert_not_called()
+        attach.assert_not_called()
+        self.assertEqual(self.run_row()["state"], "draft")
+        self.assertEqual(self.run_row()["pr"]["ci"], "passed")
+        self.assertNotIn("review_session_id", self.run_row()["pr"])
+        self.controller.profiles = approved_profiles
+        self.controller.merge_or_sync(run["id"], "sync")
+        attach.assert_called_once_with(recovered["pr"]["url"])
+        self.assertEqual(self.run_row()["pr"]["review_session_url"], attachment["review_session_url"])
+        self.controller.profiles = Profiles(profiles)
+        self.controller.merge_or_sync(run["id"], "sync")
+        attach.assert_called_once()
+        self.assertEqual(self.run_row()["pr"]["review_session_url"], attachment["review_session_url"])
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_sync_without_required_ci_observes_stale_recovered_draft_without_attaching_it(self):
+        self.live.required_ci_checks = []
+        self.live.checks_rollup = Mock(return_value="passed")
+        profiles, _, run = self.stage_legacy_publication()
+        approved_profiles = self.controller.profiles
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        attach = Mock(return_value={"review_session_id": "review", "review_session_url": "https://fixture.invalid/c/review"})
+        self.live.omnigent = SimpleNamespace(review_session_id="review", attach_pr=attach)
+
+        self.assertTrue(self.controller.step())
+        self.controller.merge_or_sync(run["id"], "sync")
+        recovered = self.run_row()
+        self.assertEqual((recovered["state"], recovered["pr"]["commit"], recovered["pr"]["ci"]),
+                         ("draft", run["candidate_sha"], "passed"))
+        attach.assert_not_called()
+        self.assertNotIn("review_session_id", recovered["pr"])
+
+        self.controller.save_policy("global", 1, {"publish": "auto", "merge": "manual", "max_minutes": 45})
+        self.controller.profiles = approved_profiles
+        self.controller.merge_or_sync(run["id"], "sync")
+        attach.assert_not_called()
+        self.controller.save_policy("global", 2, {"publish": "auto", "merge": "manual"})
+        self.controller.merge_or_sync(run["id"], "sync")
+        attach.assert_called_once_with(recovered["pr"]["url"])
+        self.assertEqual(self.run_row()["pr"]["review_session_id"], "review")
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_failed_ci_observation_with_stale_approval_does_not_reserve_repair(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        chat_id = "conv_legacy_publication"
+        approved_profiles = self.controller.profiles
+        ChatFactory(self.controller, chat_id).action("publish_as_user", project["id"], run_id=run["id"],
+                                                    candidate_sha=run["candidate_sha"])
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        self.assertTrue(self.controller.step())
+        self.fail_ci()
+
+        self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        observed = self.run_row()
+        self.assertEqual((observed["state"], observed["round"], observed["pr"]["ci"]),
+                         ("awaiting_ci", run["round"], "failed"))
+        self.assertEqual(observed["pr"]["commit"], run["candidate_sha"])
+        events = self.controller.detail(run["id"])["events"]
+        self.assertFalse(any(event["kind"] == "ci_repair" for event in events))
+        visible = ChatFactory(self.controller, chat_id).state()["projects"][0]["tasks"][0]["run"]
+        self.assertIn("Restore the approved Sendoff configuration", visible["error"])
+        self.assertEqual(events[-1]["kind"], "ci_approval_changed")
+        self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        self.assertEqual(self.controller.detail(run["id"])["events"], events)
+
+        self.controller.profiles = approved_profiles
+        self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        repair = self.run_row()
+        self.assertEqual((repair["state"], repair["round"]), ("build", run["round"] + 1))
+        self.assertIsNone(repair["error"])
+        reservations = [event for event in self.controller.detail(run["id"])["events"] if event["kind"] == "ci_repair"]
+        self.assertEqual(len(reservations), 1)
+        self.assertTrue(reservations[0]["data"]["reservation_only"])
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_unavailable_github_retries_when_expiry_and_approval_drift_coincide(self):
+        profiles, project, run = self.stage_legacy_publication()
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+
+        request = self.forge.request
+
+        def limit_read(method, path, *args):
+            if method == "GET" and "/pulls?" in path:
+                raise GitHubRateLimited(method, path, 429, 30)
+            return request(method, path, *args)
+
+        started = time.time()
+        with patch.object(self.forge, "request", side_effect=limit_read) as read:
+            self.assertTrue(self.controller.step())
+            self.assertFalse(self.controller.step())
+            self.assertEqual(read.call_count, 1)
+        delayed = self.run_row()
+        self.assertEqual(delayed["state"], "publish")
+        self.assertIsNone(delayed["pr"])
+        self.assertGreaterEqual(delayed["retry_after"], started + 30)
+        self.assertEqual(self.forge.writes, ["POST"])
+
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET retry_after=0 WHERE id=?", (run["id"],))
+        self.assertTrue(self.controller.step())
+        recovered = self.run_row()
+        self.assertEqual(recovered["state"], "awaiting_ci")
+        self.assertEqual(recovered["pr"]["commit"], run["candidate_sha"])
+        receipt = next(event for event in self.controller.detail(run["id"])["events"] if event["kind"] == "draft")
+        self.assertTrue(receipt["data"]["recovered_after_approval_change"])
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_budget_only_expiry_ignores_a_scheduled_github_retry_and_can_renew(self):
+        _, project, run = self.stage_legacy_publication()
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+            db.execute("UPDATE runs SET retry_after=?,infra_retries=1 WHERE id=?", (time.time() + 3600, run["id"]))
+        limited = GitHubRateLimited("GET", "/pulls", 429, 3600)
+        with patch.object(self.forge, "request", side_effect=limited) as read:
+            self.assertTrue(self.controller.step())
+            self.assertFalse(self.controller.step())
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(read.call_args.args[0], "GET")
+        paused = self.run_row()
+        self.assertEqual((paused["state"], paused["budget_stage"], paused["retry_after"]), ("needs_you", "publish", None))
+        self.assertEqual(paused["candidate_sha"], run["candidate_sha"])
+        self.assertEqual(self.forge.writes, ["POST"])
+
+        self.controller.project_action(project["id"], "renew", minutes=5)
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.run_row()["pr"]["commit"], run["candidate_sha"])
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_expired_publish_with_drift_resumes_only_after_exact_settings_and_renewal(self):
+        self.check_expired_publish_with_drift(expire_at_write_lock=False)
+
+    def test_stale_publish_preserves_checkpoint_when_expiry_crosses_the_write_lock(self):
+        self.check_expired_publish_with_drift(expire_at_write_lock=True)
+
+    def check_expired_publish_with_drift(self, *, expire_at_write_lock):
+        self.controller.project_action(self.project_id, "approve", 1)
+        self.advance("publish")
+        candidate = self.run_row()
+        update = self.controller.update
+
+        def stop_after_intent(run, kind, message, **kwargs):
+            result = update(run, kind, message, **kwargs)
+            if kind == "publish_intent":
+                raise SystemExit()
+            return result
+
+        with patch.object(self.controller, "update", side_effect=stop_after_intent):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        started = time.time()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?",
+                       (started, self.project_id))
+        checks = self.live.verify_checks
+        self.live.verify_checks = [{**check, "command": [sys.executable, "-c", "pass"]} for check in checks]
+        self.controller = Controller(self.root / "runtime", self.live)
+
+        now = started
+        lookup_seen = False
+        request = self.forge.request
+        connect = self.controller.connect
+
+        def expire_during_lookup(method, path, *args):
+            nonlocal now, lookup_seen
+            if method == "GET" and "/pulls?" in path:
+                lookup_seen = True
+                if not expire_at_write_lock:
+                    now = started + 61
+            return request(method, path, *args)
+
+        @contextmanager
+        def cross_deadline_at_write_lock(write=False, **kwargs):
+            nonlocal now
+            with connect(write, **kwargs) as db:
+                if write and lookup_seen and expire_at_write_lock:
+                    now = started + 61
+                yield db
+
+        self.enterContext(patch("factory.engine.time.time", side_effect=lambda: now))
+        with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
+            self.controller.project_action(self.project_id, "renew", minutes=5)
+        with (patch.object(self.live, "publish", wraps=self.live.publish) as publish,
+              patch.object(self.forge, "request", side_effect=expire_during_lookup),
+              patch.object(self.controller, "connect", side_effect=cross_deadline_at_write_lock)):
+            self.assertTrue(self.controller.step())
+        publish.assert_not_called()
+        paused = self.run_row()
+        self.assertEqual((paused["state"], paused["budget_stage"], paused["pr"]), ("needs_you", "publish", None))
+        checkpoint = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(checkpoint["kind"], "approval_changed")
+        self.assertEqual(checkpoint["data"], {"stage": "publish", "base_sha": candidate["base_sha"],
+                                             "candidate_sha": candidate["candidate_sha"], "attempt": candidate["attempt"]})
+        with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
+            self.controller.project_action(self.project_id, "renew", minutes=5)
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        self.assertEqual(self.forge.writes, [])
+
+        self.live.verify_checks = checks
+        self.assertFalse(self.controller.step())
+        with self.assertRaisesRegex(Conflict, "continue this run from its saved stage"):
+            self.controller.run_action(candidate["id"], "retry")
+        self.controller.project_action(self.project_id, "renew", minutes=5)
+        resumed = self.run_row()
+        self.assertEqual(resumed["state"], "publish")
+        for field in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(resumed[field], candidate[field])
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.run_row()["pr"]["commit"], candidate["candidate_sha"])
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_budget_only_renewal_reuses_the_branch_pushed_before_expiry(self):
+        _, project, run = self.stage_legacy_publication()
+        request = self.forge.request
+
+        def expire_before_post(method, path, *args):
+            if method == "POST":
+                with self.controller.connect(True) as db:
+                    db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?",
+                               (time.time() - 120, project["id"]))
+                raise SystemExit()
+            return request(method, path, *args)
+
+        with patch.object(self.forge, "request", side_effect=expire_before_post):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        branch = f"factory/{project['id']}/{run['task_key']}"
+        self.assertEqual(self.forge.ref(branch), run["candidate_sha"])
+        self.assertTrue(self.controller.step())
+        paused = self.run_row()
+        self.assertEqual((paused["state"], paused["budget_stage"], paused["pr"]), ("needs_you", "publish", None))
+        self.assertEqual(self.forge.writes, [])
+
+        self.controller.project_action(project["id"], "renew", minutes=5)
+        with patch("factory.live.git", wraps=git) as git_calls:
+            self.assertTrue(self.controller.step())
+        self.assertFalse(any(call.args[1] == "push" for call in git_calls.call_args_list))
+        self.assertEqual(self.run_row()["pr"]["commit"], run["candidate_sha"])
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_persistent_github_lookup_failure_releases_the_same_chat_queue(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        chat_id = "conv_legacy_publication"
+        approved_profiles = self.controller.profiles
+        ChatFactory(self.controller, chat_id).action("publish_as_user", project["id"], run_id=run["id"],
+                                                    candidate_sha=run["candidate_sha"])
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+
+        limited = GitHubRateLimited("GET", "/pulls", 429, 30)
+        with patch.object(self.forge, "request", side_effect=limited) as read:
+            for lookup in range(3):
+                self.assertTrue(self.controller.step())
+                if lookup < 2:
+                    with self.controller.connect(True) as db:
+                        self.assertTrue(self.controller.chat_has_pending_work(db, chat_id))
+                        db.execute("UPDATE runs SET retry_after=0 WHERE id=?", (run["id"],))
+            self.assertEqual(read.call_count, 3)
+        with self.controller.connect() as db:
+            self.assertFalse(self.controller.chat_has_pending_work(db, chat_id))
+        blocked = ChatFactory(self.controller, chat_id).state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual((blocked["state"], blocked["pr"]), ("needs_you", None))
+        self.assertIn("could not confirm", blocked["error"])
+        self.assertIn("retry the GitHub lookup from the run", blocked["error"])
+        checkpoint = {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"]}
+        password = "local-fixture-owner-password"
+        with patch.dict("os.environ", FACTORY_USER="factory", FACTORY_PASSWORD=password):
+            app = make_app(config={}, worker=False)
+        app.state.service = self.controller
+        client = TestClient(app)
+        client.auth = ("factory", password)
+        self.addCleanup(client.close)
+        path = f"/api/runs/{run['id']}"
+
+        def post_retry(identity):
+            return client.post(f"{path}/action", json={"action": "retry", **identity})
+
+        with patch.object(self.forge, "request") as read:
+            with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
+                self.controller.run_action(run["id"], "retry", **checkpoint)
+        read.assert_not_called()
+        self.controller.profiles = approved_profiles
+        with patch.object(self.forge, "request") as read:
+            for identity in ({**checkpoint, "attempt": run["attempt"] + 1},
+                             {**checkpoint, "candidate_sha": "f" * 40}, {}):
+                response = post_retry(identity)
+                self.assertEqual(response.status_code, 409, response.json())
+                self.assertIn("draft lookup changed", response.json()["detail"])
+            for name, value in checkpoint.items():
+                self.assertEqual(post_retry({name: value}).status_code, 422)
+        read.assert_not_called()
+        self.assertEqual(client.get(path).json()["run"]["retry_publication"], checkpoint)
+        board_run = client.get("/api/state").json()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(board_run["retry_publication"], checkpoint)
+        with patch.object(self.forge, "request", side_effect=limited):
+            with self.assertRaisesRegex(Conflict, "GitHub lookup is unavailable"):
+                self.controller.run_action(run["id"], "retry", **checkpoint)
+        latest = self.run_row()
+        self.assertEqual(latest["state"], "needs_you")
+        for field in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(latest[field], run[field])
+
+        body = self.forge.pull["body"]
+        self.forge.pull["body"] = "Unrecognized draft"
+        with self.assertRaisesRegex(Conflict, "could not confirm an exact draft"):
+            self.controller.run_action(run["id"], "retry", **checkpoint)
+        self.assertEqual(self.run_row(), latest)
+        self.forge.pull["body"] = body
+        with patch.object(self.forge, "request", wraps=self.forge.request) as read:
+            response = post_retry(checkpoint)
+        self.assertEqual((response.status_code, response.json()), (200, {"id": run["id"]}))
+        self.assertGreater(read.call_count, 0)
+        self.assertTrue(all(call.args[0] == "GET" for call in read.call_args_list))
+        recovered = self.run_row()
+        self.assertEqual((recovered["state"], recovered["pr"]["commit"], recovered["pr"]["number"]),
+                         ("awaiting_ci", run["candidate_sha"], self.forge.pull["number"]))
+        self.assertIsNone(recovered["error"])
+        for field in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(recovered[field], run[field])
+        with self.controller.connect(True) as db:
+            approved_project = self.controller.row(db, "projects", project["id"])
+            db.execute("UPDATE runs SET round=? WHERE id=?", (approved_project["max_rounds"], run["id"]))
+        self.fail_ci()
+        self.controller.merge_or_sync(run["id"], "sync")
+        failed = self.run_row()
+        self.assertEqual((failed["state"], failed["candidate_sha"]), ("needs_you", run["candidate_sha"]))
+        self.assertIn("needs operator review", failed["error"])
+        self.assertEqual(post_retry({**checkpoint, "attempt": run["attempt"] + 1}).status_code, 409)
+        self.assertEqual(post_retry({**checkpoint, "candidate_sha": "f" * 40}).status_code, 409)
+        with self.assertRaisesRegex(Conflict, "draft lookup changed"):
+            self.controller.retry_publication_lookup(run["id"], **checkpoint)
+        self.assertEqual(post_retry(checkpoint).status_code, 200)
+        retried = self.run_row()
+        self.assertEqual((retried["state"], retried["attempt"]), ("queued", run["attempt"] + 1))
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_retry_lookup_does_not_block_project_stop_or_commit_an_obsolete_draft(self):
+        profiles, project, run = self.stage_legacy_publication()
+        approved = self.controller.profiles
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.controller.profiles = Profiles(profiles)
+        with patch.object(self.forge, "request", side_effect=GitHubError("GET", "/pulls", 403)):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        self.controller.profiles = approved
+        sibling = self.controller.create({"title": "Sibling Sendoff", "goal": "Runtime isolation", "mode": "pr",
+                                          "tasks": demo.TASKS[:1]})
+        self.controller.project_action(sibling["id"], "approve", sibling["revision"])
+        read_started, finish_read = threading.Event(), threading.Event()
+        request = self.forge.request
+
+        def delay_read(method, path, *args):
+            read_started.set()
+            self.assertTrue(finish_read.wait(6))
+            return request(method, path, *args)
+
+        with patch.object(self.forge, "request", side_effect=delay_read), ThreadPoolExecutor(max_workers=2) as lanes:
+            retry = lanes.submit(self.controller.run_action, run["id"], "retry", attempt=run["attempt"],
+                                 candidate_sha=run["candidate_sha"])
+            try:
+                self.assertTrue(read_started.wait(3))
+                sibling_stop = lanes.submit(self.controller.project_action, sibling["id"], "stop")
+                self.assertEqual(sibling_stop.result(timeout=2), {"id": sibling["id"]})
+                self.controller.project_action(project["id"], "stop")
+            finally:
+                finish_read.set()
+            with self.assertRaisesRegex(Conflict, "changed while GitHub was checked"):
+                retry.result(timeout=3)
+        stopped = self.controller.detail(run["id"])["run"]
+        self.assertEqual((stopped["state"], stopped["pr"], stopped["candidate_sha"]),
+                         ("stopping", None, run["candidate_sha"]))
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_ordinary_retry_does_not_wait_for_its_draft_sync_lock(self):
+        _, _, run = self.stage_legacy_publication()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET state='needs_you',error='Fixture stopped locally' WHERE id=?", (run["id"],))
+
+        with patch.object(self.forge, "request") as read, ThreadPoolExecutor(max_workers=1) as lane:
+            with self.controller.draft_sync_lock(run["id"]):
+                retry = lane.submit(self.controller.run_action, run["id"], "retry")
+                self.assertEqual(retry.result(timeout=3), {"id": run["id"]})
+        read.assert_not_called()
+        retried = self.run_row()
+        self.assertEqual((retried["state"], retried["attempt"]), ("queued", run["attempt"] + 1))
+
+    def test_ordinary_retry_rechecks_a_publication_hold_that_appears_after_preflight(self):
+        _, _, run = self.stage_legacy_publication()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET state='needs_you',error='Fixture stopped locally' WHERE id=?", (run["id"],))
+        checkpoint = self.controller.publication_lookup_checkpoint
+        message = "New publication hold requires a retry lookup"
+
+        def add_hold_after_read(db, checked_run, project):
+            observed = checkpoint(db, checked_run, project)
+            self.assertIsNone(observed)
+            with self.controller.connect(True) as writer:
+                writer.execute("UPDATE runs SET error=? WHERE id=?", (message, run["id"]))
+                self.controller.event(writer, run["id"], "publication_recovery_blocked", message,
+                                      reason="lookup_unavailable", candidate_sha=run["candidate_sha"])
+            return observed
+
+        with patch.object(self.controller, "publication_lookup_checkpoint", side_effect=add_hold_after_read) as read:
+            with self.assertRaisesRegex(Conflict, message):
+                self.controller.run_action(run["id"], "retry")
+        read.assert_called_once()
+        held = self.run_row()
+        self.assertEqual((held["state"], held["attempt"], held["candidate_sha"]),
+                         ("needs_you", run["attempt"], run["candidate_sha"]))
+
+    def test_retry_lookup_requeues_only_after_confirming_no_publication_on_the_verified_base(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        approved = self.controller.profiles
+        ChatFactory(self.controller, "conv_legacy_publication").action(
+            "publish_as_user", project["id"], run_id=run["id"], candidate_sha=run["candidate_sha"],
+        )
+
+        def interrupt_before_push(path, command, *args, **kwargs):
+            if command == "push":
+                raise SystemExit()
+            return git(path, command, *args, **kwargs)
+
+        with patch("factory.live.git", side_effect=interrupt_before_push):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.assertIsNone(self.forge.pull)
+        self.assertTrue(any(event["kind"] == "publish_intent" for event in self.controller.detail(run["id"])["events"]))
+        self.controller.profiles = Profiles(profiles)
+        with patch.object(self.forge, "request", side_effect=GitHubError("GET", "/pulls", 403)):
+            self.assertTrue(self.controller.step())
+        paused = self.run_row()
+        self.assertEqual(paused["state"], "needs_you")
+        self.controller.profiles = approved
+        checkpoint = {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"]}
+
+        branch = f"factory/{project['id']}/{run['task_key']}"
+        base_ref = f"refs/heads/{run['base_branch']}"
+        moved_base = git(self.forge.bare, "commit-tree", f"{run['base_sha']}^{{tree}}", "-p", run["base_sha"],
+                         "-m", "Move base independently")
+        git(self.forge.bare, "update-ref", base_ref, moved_base)
+        with self.assertRaisesRegex(Conflict, "could not confirm an exact draft"):
+            self.controller.run_action(run["id"], "retry", **checkpoint)
+        self.assertEqual(self.run_row(), paused)
+        git(self.forge.bare, "update-ref", base_ref, run["base_sha"])
+
+        request = self.forge.request
+        self.controller.github_read_slots = threading.BoundedSemaphore(1)
+
+        def check_read_slot(method, *args):
+            self.assertEqual(method, "GET")
+            self.assertFalse(self.controller.github_read_slots.acquire(blocking=False))
+            return request(method, *args)
+
+        with patch.object(self.forge, "request", side_effect=check_read_slot) as read:
+            self.controller.run_action(run["id"], "retry", **checkpoint)
+        self.assertGreater(read.call_count, 0)
+        resumed = self.run_row()
+        self.assertEqual((resumed["state"], resumed["pr"], resumed["error"]), ("publish", None, None))
+        for field in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(resumed[field], run[field])
+        with self.assertRaises(GitHubError):
+            self.forge.ref(branch)
+        self.assertEqual(self.forge.writes, [])
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.run_row()["pr"]["commit"], run["candidate_sha"])
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_long_github_retry_hint_preserves_the_expired_checkpoint(self):
+        profiles, project, run = self.stage_legacy_publication()
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+            db.execute("UPDATE runs SET retry_after=? WHERE id=?", (time.time() + 3600, run["id"]))
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+
+        limited = GitHubRateLimited("GET", "/pulls", 429, 3600)
+        with patch.object(self.forge, "request", side_effect=limited) as read:
+            self.assertTrue(self.controller.step())
+            self.assertFalse(self.controller.step())
+        self.assertEqual(read.call_count, 1)
+        blocked = self.run_row()
+        self.assertEqual((blocked["state"], blocked["retry_after"], blocked["pr"]), ("needs_you", None, None))
+        self.assertEqual(blocked["budget_stage"], "publish")
+        self.assertEqual(blocked["candidate_sha"], run["candidate_sha"])
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_exhausted_github_lookup_allows_exact_expired_publication_to_renew(self):
+        profiles, project, run = self.stage_legacy_publication()
+        approved_profiles = self.controller.profiles
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        started = time.time()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (started, project["id"]))
+            db.execute("UPDATE runs SET infra_retries=2 WHERE id=?", (run["id"],))
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+
+        now = started
+        lookup_finished = False
+        connect = self.controller.connect
+
+        def failed_lookup(method, path, token):
+            nonlocal lookup_finished
+            lookup_finished = True
+            raise GitHubError(method, path, 503)
+
+        @contextmanager
+        def cross_deadline_at_write_lock(write=False, **kwargs):
+            nonlocal now
+            with connect(write, **kwargs) as db:
+                if write and lookup_finished:
+                    now = started + 61
+                yield db
+
+        self.enterContext(patch("factory.engine.time.time", side_effect=lambda: now))
+        with (patch.object(self.forge, "request", side_effect=failed_lookup) as read,
+              patch.object(self.controller, "connect", side_effect=cross_deadline_at_write_lock)):
+            self.assertTrue(self.controller.step())
+            self.assertFalse(self.controller.step())
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(read.call_args.args[0], "GET")
+        paused = self.run_row()
+        self.assertEqual((paused["state"], paused["budget_stage"], paused["pr"]), ("needs_you", "publish", None))
+        self.assertFalse(any(event["kind"] == "publication_recovery_blocked"
+                             for event in self.controller.detail(run["id"])["events"]))
+        self.assertEqual(self.forge.writes, ["POST"])
+        with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
+            self.controller.project_action(project["id"], "renew", minutes=5)
+
+        self.controller.profiles = approved_profiles
+        self.assertFalse(self.controller.step())
+        self.controller.project_action(project["id"], "renew", minutes=5)
+        self.assertTrue(self.controller.step())
+        resumed = self.run_row()
+        self.assertEqual((resumed["state"], resumed["pr"]["commit"]), ("awaiting_ci", run["candidate_sha"]))
+        for field in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(resumed[field], run[field])
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_restored_research_never_creates_a_draft_from_a_stale_intent(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        chat_id = "conv_legacy_publication"
+        ChatFactory(self.controller, chat_id).action("publish_as_user", project["id"], run_id=run["id"],
+                                                    candidate_sha=run["candidate_sha"])
+        request = self.forge.request
+
+        def lose_controller_before_post(method, *args):
+            if method == "POST":
+                raise SystemExit()
+            return request(method, *args)
+
+        with patch.object(self.forge, "request", side_effect=lose_controller_before_post):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.assertTrue(any(event["kind"] == "publish_intent" for event in self.controller.detail(run["id"])["events"]))
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        with patch.object(self.live, "publish", wraps=self.live.publish) as publish:
+            self.assertTrue(self.controller.step())
+        publish.assert_not_called()
+        blocked = self.run_row()
+        self.assertEqual(blocked["state"], "needs_you")
+        self.assertIsNone(blocked["pr"])
+        branch = f"factory/{project['id']}/{run['task_key']}"
+        self.assertEqual(self.forge.ref(branch), run["candidate_sha"])
+        visible = ChatFactory(self.controller, chat_id).state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(visible["error"], blocked["error"])
+        event = next(event for event in visible["events"] if event["kind"] == "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"branch": branch, "candidate_sha": run["candidate_sha"], "reason": "branch_only"})
+        with self.subTest("the branch observation leaves the PR outcome unconfirmed"):
+            self.assertIn(f"on {branch}. Factory could not confirm a pull request", blocked["error"])
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(run["id"], "retry")
+        self.controller.run_action(run["id"], "stop")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.run_row()["state"], "cancelled")
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(run["id"], "retry")
+        self.assertEqual(self.run_row()["candidate_sha"], run["candidate_sha"])
+        self.assertIsNone(self.run_row()["pr"])
+        self.assertEqual(self.forge.writes, [])
+
+    def test_stale_repair_approval_reports_the_exact_partially_updated_draft(self):
+        profiles, project, _ = self.stage_legacy_publication()
+        self.advance("awaiting_ci")
+        previous = self.run_row()["pr"]
+        self.fail_ci()
+        self.sync()
+        self.advance("publish")
+        candidate = self.run_row()
+        self.assertNotEqual(candidate["candidate_sha"], previous["commit"])
+        request = self.forge.request
+
+        def lose_controller_before_patch(method, path, *args):
+            if method == "PATCH":
+                raise SystemExit()
+            return request(method, path, *args)
+
+        with patch.object(self.forge, "request", side_effect=lose_controller_before_patch):
+            for _ in range(2):
+                with self.assertRaises(SystemExit):
+                    self.controller.step()
+        intents = [event["data"] for event in self.controller.detail(candidate["id"])["events"]
+                   if event["kind"] == "publish_intent"]
+        self.assertEqual([intent["observed_head"] for intent in intents[-2:]],
+                         [previous["commit"], candidate["candidate_sha"]])
+        branch = previous["head"]
+        self.assertEqual(self.forge.ref(branch), candidate["candidate_sha"])
+        self.assertIn(f"<!-- factory-candidate:{previous['commit']} -->", self.forge.pull["body"].splitlines())
+        git(self.forge.bare, "update-ref", f"refs/heads/{previous['base']}", previous["commit"])
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        self.assertTrue(self.controller.step())
+        blocked = self.run_row()
+        self.assertEqual((blocked["state"], blocked["budget_stage"], blocked["pr"]), ("needs_you", None, candidate["pr"]))
+        self.assertIn(f"Draft #{previous['number']}", blocked["error"])
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"branch": branch, "candidate_sha": candidate["candidate_sha"],
+                                        "reason": "draft_metadata", "pull_number": previous["number"]})
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(candidate["id"], "retry")
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 2)
+
+    def test_stale_approval_reports_a_saved_draft_whose_base_moved(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        chat_id = "conv_legacy_publication"
+        approved_profiles = self.controller.profiles
+        ChatFactory(self.controller, chat_id).action("publish_as_user", project["id"], run_id=run["id"],
+                                                    candidate_sha=run["candidate_sha"])
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        branch = self.forge.pull["head"]
+        self.assertIn(f"<!-- factory-candidate:{run['candidate_sha']} -->", self.forge.pull["body"].splitlines())
+        self.assertIsNone(self.run_row()["pr"])
+        advanced_base = git(self.forge.bare, "commit-tree", f"{run['base_sha']}^{{tree}}", "-p", run["base_sha"],
+                            "-m", "Advance base independently")
+        git(self.forge.bare, "update-ref", f"refs/heads/{run['base_branch']}", advanced_base)
+
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        self.assertTrue(self.controller.step())
+        self.assertFalse(self.controller.step())
+        visible = ChatFactory(self.controller, chat_id).state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual((visible["state"], visible["budget_stage"], visible["pr"]), ("needs_you", None, None))
+        self.assertIn(f"Draft #{self.forge.pull['number']}", visible["error"])
+        event = next(event for event in visible["events"] if event["kind"] == "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"branch": branch, "candidate_sha": run["candidate_sha"], "reason": "draft_base",
+                                        "pull_number": self.forge.pull["number"], "base_sha": run["base_sha"],
+                                        "observed_base_sha": advanced_base})
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(run["id"], "retry")
+        self.controller.profiles = approved_profiles
+        with patch.object(self.forge, "request") as read:
+            with self.assertRaisesRegex(Conflict, "approve a new plan"):
+                self.controller.run_action(run["id"], "retry")
+        read.assert_not_called()
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_stale_ready_candidate_tells_the_operator_how_to_replan(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        chat = ChatFactory(self.controller, "conv_legacy_publication")
+        public_run = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(public_run["candidate_sha"], run["candidate_sha"])
+        self.assertIsNone(public_run["publish_review"])
+        self.assertIn("Stop this Sendoff and approve a new plan", public_run.get("error", ""))
+        self.assertEqual(self.run_row()["error"], public_run["error"])
+        with self.assertRaisesRegex(Conflict, "Stop this Sendoff and approve a new plan"):
+            chat.action("publish_as_user", project["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
+        self.assertEqual(self.forge.writes, [])
+        self.assertEqual(len(self.build_prompts), 1)
+
+    def test_native_merge_offer_uses_the_same_approved_configuration_as_merge(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True, merge="ask")
+        chat_id = "conv_legacy_publication"
+        action = {"run_id": run["id"], "candidate_sha": run["candidate_sha"]}
+        chat = ChatFactory(self.controller, chat_id)
+        chat.action("publish_as_user", project["id"], **action)
+        self.advance("awaiting_ci")
+        self.sync()
+        visible = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(visible["merge_approval"], {"candidate_sha": run["candidate_sha"]})
+
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        chat = ChatFactory(self.controller, chat_id)
+        stale = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(stale["state"], "draft")
+        self.assertNotIn("merge_approval", stale)
+        with self.assertRaisesRegex(Conflict, "The approved repository, checks or policy changed"):
+            chat.action("approve_merge", project["id"], **action)
+        self.assertEqual(self.forge.writes, ["POST"])
 
     def use_demo_checks(self):
         self.live.verify_checks = [

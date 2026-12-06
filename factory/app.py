@@ -161,7 +161,11 @@ class RunAction(BaseModel):
     candidate_sha: str | None = Field(None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
     @model_validator(mode="after")
-    def release_attempt(self):
+    def attempt_shape(self):
+        if self.action == "retry":
+            if (self.attempt is None) != (self.candidate_sha is None):
+                raise ValueError("Provide both the saved attempt and candidate when retrying a draft lookup")
+            return self
         if (self.action == "release") != (self.attempt is not None):
             raise ValueError("Provide the current attempt only when releasing the repository")
         return self
@@ -182,7 +186,7 @@ class ChatAction(BaseModel):
     action: Literal["state", "stage", "delete_draft", "delete_sendoff", "queue", "send", "follow_up", "pause", "resume",
                     "takeover", "sync", "reverify", "release", "stop", "cancel_queue", "renew",
                     "account_resume", "answer", "intake", "publish_as_user", "approve_merge", "start_mayhem", "orbit_mode",
-                    "retry_claim", "collect_learning", "stage_learning", "save_learning"]
+                    "retry_claim", "retry_publication", "collect_learning", "stage_learning", "save_learning"]
     mode: Literal["plan", "control", "mayhem"] | None = None
     plan: ChatPlan | None = None
     intake: Intake | None = None
@@ -227,6 +231,7 @@ class ChatAction(BaseModel):
             "sync": {"project_id", "run_id"},
             "reverify": {"project_id", "run_id"},
             "retry_claim": {"project_id", "run_id", "attempt", "candidate_sha"},
+            "retry_publication": {"project_id", "run_id", "attempt", "candidate_sha"},
             "release": {"project_id", "run_id", "attempt"},
             "account_resume": {"project_id", "run_id"},
             "answer": {"project_id", "run_id", "question_id", "answer"},
@@ -602,7 +607,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                 return svc.merge_with_policy(run_id, candidate=body.candidate_sha)
             return svc.approve_user_publication(None, svc.detail(run_id)["run"]["project_id"], run_id,
                                                 body.candidate_sha)
-        return svc.run_action(run_id, body.action, attempt=body.attempt)
+        return svc.run_action(run_id, body.action, attempt=body.attempt, candidate_sha=body.candidate_sha)
 
     @app.get("/api/drafts/{run_id}", dependencies=Auth)
     def draft(run_id: str, svc: Controller = Service):

@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from evidence_fixture import write_screenshot
 
-from factory import change_evidence
+from factory import change_evidence, demo
 from factory.app import make_app
 from factory.engine import Controller, deadline
 from factory.gitops import Interrupted, git
@@ -341,6 +341,24 @@ class PolicyTest(unittest.TestCase):
         run = self.current_run()
         self.assertEqual(run["state"], "merged")
         self.assertEqual(run["pr"]["commit"], run["candidate_sha"])
+
+    def test_demo_merge_approval_skips_a_child_on_an_open_parent_draft(self):
+        self.save(SCOPE, {"publish": "auto", "merge": "ask"})
+        project = self.staged(stack=True, tasks=[demo.TASKS[0], demo.TASKS[2]])
+        self.assertEqual(self.send(project).status_code, 200)
+        self.advance()
+
+        tasks = self.chat("state").json()["projects"][0]["tasks"]
+        parent, child = (task["run"] for task in tasks)
+        self.assertEqual((parent["state"], child["state"]), ("draft", "draft"))
+        self.assertEqual(parent["base_branch"], f"demo/{project['id']}")
+        self.assertNotEqual(child["base_branch"], parent["base_branch"])
+        self.assertEqual(parent["merge_approval"], {"candidate_sha": parent["candidate_sha"]})
+        self.assertNotIn("merge_approval", child)
+        reply = self.chat("approve_merge", project_id=project["id"], run_id=child["id"],
+                          candidate_sha=child["candidate_sha"])
+        self.assertEqual(reply.status_code, 409)
+        self.assertIn("Merge the parent draft and reverify this child first", reply.text)
 
     def test_policy_changes_revoke_pending_publication(self):
         self.save(SCOPE, {"publish": "ask"})

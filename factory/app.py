@@ -162,9 +162,9 @@ class RunAction(BaseModel):
 
     @model_validator(mode="after")
     def attempt_shape(self):
-        if self.action == "retry":
+        if self.action in {"retry", "takeover", "reverify"}:
             if (self.attempt is None) != (self.candidate_sha is None):
-                raise ValueError("Provide both the saved attempt and candidate when retrying a draft lookup")
+                raise ValueError("Provide both the saved attempt and candidate for this checkpoint")
             return self
         if (self.action == "release") != (self.attempt is not None):
             raise ValueError("Provide the current attempt only when releasing the repository")
@@ -252,11 +252,15 @@ class ChatAction(BaseModel):
             "account_resume": {
                 "route_id", "model", "previous_cap_cents", "approved_cap_cents", "revision", "checkpoint_event_id",
             },
+            "takeover": {"attempt", "candidate_sha"},
+            "reverify": {"attempt", "candidate_sha"},
             "renew": {"only_if_expired"},
             "collect_learning": {"retrospective"},
             "stage_learning": {"learning_source"},
             "save_learning": {"learning_source"},
         }.get(self.action, set())
+        if self.action in {"takeover", "reverify"} and (self.attempt is None) != (self.candidate_sha is None):
+            raise ValueError("Provide both the saved attempt and candidate for this checkpoint")
         supplied = self.model_fields_set - {"action"}
         if not required <= supplied <= required | optional or any(
             getattr(self, name) is None for name in required

@@ -2646,7 +2646,7 @@ class RequiredCILifecycleTests(TestCase):
         runner._build.assert_not_called()
         return repair
 
-    def test_takeover_keeps_partial_dispatched_repair_after_answer_exceeds_limit(self):
+    def refuse_dispatched_split_repair(self):
         repair, runner, _ = self.stage_split_codex_repair(routed=True)
         partial = "# Partial work retained before the operator question.\n"
 
@@ -2665,17 +2665,80 @@ class RequiredCILifecycleTests(TestCase):
             self.advance("awaiting_ci")
         runner._build.assert_not_called()
         self.assertIn("latest complete operator answer", self.run_row()["error"])
+        return repair, partial
+
+    def test_dispatched_split_hold_allows_exact_published_green_to_merge(self):
+        self.controller.save_policy("global", 0, {"publish": "auto", "merge": "auto"})
+        repair, partial = self.refuse_dispatched_split_repair()
+        self.controller.repository_write_reservations = True
+        identity = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
+        self.controller.run_action(repair["id"], "takeover", **identity)
+        workspace = self.controller.takeover_path(repair["id"], repair["attempt"])
+        self.forge.report = lambda commit: [check_run(commit, id=45)]
+        self.forge.pull["draft"] = False
+        def merge(pr, run_id, rules, authorize, **options):
+            authorize()
+            self.assertEqual(pr["commit"], repair["candidate_sha"])
+            return pr["commit"]
+        with patch.object(self.live, "merge_policy_draft", side_effect=merge) as write:
+            self.controller.merge_or_sync(repair["id"], "sync", active_only=True)
+        write.assert_called_once()
+        self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("merged", repair["round"]))
+        self.assertIn(partial, (workspace / "orders.py").read_text())
+        with self.assertRaises(Conflict):
+            self.controller.run_action(repair["id"], "reverify", **identity)
+        self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])
+        self.assertFalse(self.controller.run_record(repair["id"])["run"].get("repository_reserved"))
+
+    def test_split_answer_ci_hold_survives_renewal_and_records_later_green(self):
+        repair = self.refuse_split_answer_repair()
         with self.controller.connect(True) as db:
             db.execute("UPDATE projects SET approved_at=0 WHERE id=?", (repair["project_id"],))
         self.sync()
-        self.assertEqual(self.run_row()["state"], "needs_you")
-        self.controller.run_action(repair["id"], "takeover")
-        self.advance("taken_over")
+        self.assertEqual(self.run_row()["budget_stage"], "awaiting_ci")
+        self.controller.project_action(repair["project_id"], "renew", minutes=5)
+        self.assertIn("latest complete operator answer", self.run_row()["error"])
+        self.sync()
+        self.assertEqual(self.run_row()["state"], "awaiting_ci")
+        self.forge.report = lambda commit: [check_run(commit, id=45)]
+        self.controller.merge_or_sync(repair["id"], "sync", active_only=True)
+        self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("draft", "passed"))
+
+    def test_takeover_keeps_partial_dispatched_repair_after_answer_exceeds_limit(self):
+        repair, partial = self.refuse_dispatched_split_repair()
+        def action(name, **identity):
+            return self.controller.run_action(repair["id"], name, **identity)
+
+        identity = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
+        for stale in ({}, {**identity, "attempt": repair["attempt"] + 1}, {**identity, "candidate_sha": self.base}):
+            with self.assertRaises(Conflict):
+                action("takeover", **stale)
+        self.controller.repository_write_reservations = True
+        action("takeover", **identity)
+        restarted = Controller(self.controller.root, self.live, profiles=self.controller.profiles)
+        restarted.recover_repository_writer()
+        self.assertTrue(restarted.run_record(repair["id"])["run"]["repository_reserved"])
+        self.assertEqual(self.run_row()["state"], "awaiting_ci")
         workspace = self.controller.takeover_path(repair["id"], repair["attempt"])
         self.assertIn(partial, (workspace / "orders.py").read_text())
         self.assertEqual(self.run_row()["round"], repair["round"])
         events = self.controller.detail(repair["id"])["events"]
         self.assertEqual(sum(event["kind"] == "ci_repair_dispatched" for event in events), 1)
+        question = next(event["data"] for event in events if event["kind"] == "question")
+        self.assertEqual(git(workspace, "rev-parse", "HEAD"), question["workspace_sha"])
+        visible = ChatFactory(self.controller, "conv_split_codex_repair").state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(visible["ci_repair_workspace"], {**identity, "workspace": str(workspace)})
+        with self.assertRaises(Conflict):
+            action("reverify", **{**identity, "attempt": repair["attempt"] + 1})
+        # A passing observation started before the operator submitted the private repair.
+        self.forge.report = lambda commit: [check_run(commit, id=45)]
+        self.forge.after_read = lambda: action("reverify", **identity)
+        self.controller.merge_or_sync(repair["id"], "sync", active_only=True)
+        submitted = self.run_row()
+        self.assertEqual((submitted["state"], submitted["attempt"], submitted["candidate_sha"]),
+                         ("verify", repair["attempt"] + 1, question["workspace_sha"]))
+        with self.assertRaises(Conflict):
+            action("takeover", **identity)
 
     def test_split_ci_repair_stops_before_dispatch_when_latest_answer_cannot_fit(self):
         repair = self.refuse_split_answer_repair()

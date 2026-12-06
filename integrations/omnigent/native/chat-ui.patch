@@ -78,10 +78,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..145c605
+index 0000000..3f19aaa
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,591 @@
+@@ -0,0 +1,614 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -142,6 +142,29 @@ index 0000000..145c605
 +    </QueryClientProvider>,
 +  );
 +}
++
++it.each(["takeover", "reverify"] as const)("binds private repair %s to the exact published attempt", async (action) => {
++  const candidate = "a".repeat(40);
++  const run: FactoryRun = {
++    id: reviewRun.id, title: "Repair checkout", round: 1, attempt: 2, state: "awaiting_ci",
++    base_sha: "b".repeat(40), candidate_sha: candidate,
++    ci_repair_workspace: { attempt: 2, candidate_sha: candidate,
++      ...(action === "reverify" ? { workspace: "/workspaces/repair" } : {}) },
++  };
++  const project = { ...pausedReviewProject(run), status: "active", account_pause_owner: null };
++  vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
++  renderPausedReview(project, false, run.id);
++  const user = userEvent.setup();
++  if (action === "takeover") {
++    await user.click(await screen.findByRole("button", { name: "Take over" }));
++    await user.click(screen.getByRole("button", { name: "Take over private repair" }));
++  } else {
++    await user.click(await screen.findByRole("button", { name: "Reverify workspace" }));
++  }
++  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", {
++    action, project_id: project.id, run_id: run.id, attempt: 2, candidate_sha: candidate,
++  }));
++});
 +
 +it.each([false, true])("approves a twenty-dollar increase for the paused route (mobile=%s)", async (mobile) => {
 +  const project = pausedReviewProject();
@@ -675,10 +698,10 @@ index 0000000..145c605
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..bb0d475
+index 0000000..9e1c72d
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1593 @@
+@@ -0,0 +1,1597 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -1606,6 +1629,8 @@ index 0000000..bb0d475
 +  function renderRun(current: ChatProject, run: FactoryRun) {
 +    if (!chatId) return null;
 +    const retryPublication = run.retry_publication;
++    const repair = run.ci_repair_workspace;
++    const repairIdentity = repair && { attempt: repair.attempt, candidate_sha: repair.candidate_sha };
 +    const otherOwner = accountQueueOwner?.id === run.id ? undefined : accountQueueOwner;
 +    return (
 +      <FactoryChatRun
@@ -1704,6 +1729,7 @@ index 0000000..bb0d475
 +        onReverify={() =>
 +          act({
 +            action: "reverify",
++            ...repairIdentity,
 +            project_id: current.id,
 +            run_id: run.id,
 +          })
@@ -1728,6 +1754,7 @@ index 0000000..bb0d475
 +        onTakeover={() =>
 +          act({
 +            action: "takeover",
++            ...repairIdentity,
 +            project_id: current.id,
 +            run_id: run.id,
 +          })
@@ -2274,10 +2301,10 @@ index 0000000..bb0d475
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..28e4140
+index 0000000..3f78674
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,716 @@
+@@ -0,0 +1,720 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -2392,6 +2419,7 @@ index 0000000..28e4140
 +}
 +
 +function canTakeOver(run: FactoryRun) {
++  if (run.ci_repair_workspace) return !run.ci_repair_workspace.workspace && !run.worker_fence;
 +  return (
 +    !!run.base_sha &&
 +    !run.worker_fence &&
@@ -2657,7 +2685,7 @@ index 0000000..28e4140
 +  const workspace =
 +    run.state === "taken_over"
 +      ? run.events?.findLast(({ kind }) => kind === "taken_over")?.data?.workspace
-+      : undefined;
++      : run.ci_repair_workspace?.workspace;
 +  const routeId = run.events?.findLast(({ kind }) =>
 +    ["account_route", "account_resume", "account_pause"].includes(kind),
 +  )?.data?.route_id;
@@ -2818,9 +2846,11 @@ index 0000000..28e4140
 +            select Reverify workspace.
 +          </p>
 +          <div className="flex flex-wrap gap-2">
-+            <Button type="button" variant="outline" size="sm" loading={busy} onClick={onReverify}>
-+              Reverify workspace
-+            </Button>
++            {["taken_over", "awaiting_ci", "draft"].includes(run.state) && (
++              <Button type="button" variant="outline" size="sm" loading={busy} onClick={onReverify}>
++                Reverify workspace
++              </Button>
++            )}
 +            {run.repository_reserved && onRelease && (
 +              <Button type="button" variant="ghost" size="sm" loading={busy} onClick={onRelease}>
 +                Release editing access
@@ -2982,9 +3012,10 @@ index 0000000..28e4140
 +      <FactoryWorkers run={run} />
 +      {canTakeOver(run) && confirmTakeover && (
 +        <div className="space-y-2 rounded-lg border border-border p-2 text-sm">
-+          <p>Stop the background worker and hand back the current candidate.</p>
++          <p>{run.ci_repair_workspace ? "Open the private repair workspace. Factory will keep watching the published draft."
++            : "Stop the background worker and hand back the current candidate."}</p>
 +          <Button type="button" size="sm" variant="destructive" loading={busy} onClick={onTakeover}>
-+            Stop worker and take over
++            {run.ci_repair_workspace ? "Take over private repair" : "Stop worker and take over"}
 +          </Button>
 +          <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmTakeover(false)}>
 +            Keep running
@@ -6106,10 +6137,10 @@ index 0000000..07150de
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..96bfc0d
+index 0000000..1f6b815
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,496 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -6264,6 +6295,7 @@ index 0000000..96bfc0d
 +  repository_blocker_run_ids?: (string | null)[];
 +  repository_reserved?: boolean;
 +  retry_claim?: boolean;
++  ci_repair_workspace?: { attempt: number; candidate_sha: string; workspace?: string };
 +  can_recheck_ready_pr?: boolean;
 +  retry_publication?: { attempt: number; candidate_sha: string };
 +  session_url?: string | null;
@@ -6452,7 +6484,8 @@ index 0000000..96bfc0d
 +  | { action: "follow_up"; project_id: string; plan: PlanDraft; request_id?: string }
 +  | { action: "intake"; project_id: string; intake: TaskIntake }
 +  | { action: "pause" | "resume" | "stop" | "cancel_queue"; project_id: string }
-+  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
++  | { action: "sync"; project_id: string; run_id: string }
++  | { action: "takeover" | "reverify"; project_id: string; run_id: string; attempt?: number; candidate_sha?: string }
 +  | { action: "retry_claim" | "retry_publication"; project_id: string; run_id: string; attempt: number; candidate_sha: string }
 +  | { action: "release"; project_id: string; run_id: string; attempt: number }
 +  | { action: "publish_as_user" | "approve_merge"; project_id: string; run_id: string; candidate_sha: string }
@@ -7254,10 +7287,10 @@ index 0000000..0af758b
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..925e6fe
+index 0000000..9bc1168
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,364 @@
 +import { useState, type Dispatch, type SetStateAction } from "react";
 +import { useMutation } from "@tanstack/react-query";
 +import { Button } from "@/components/ui/button";
@@ -7337,6 +7370,9 @@ index 0000000..925e6fe
 +  ) {
 +    actions.push("retry");
 +  }
++  if (run.ci_repair_workspace && ["awaiting_ci", "draft"].includes(run.state)) {
++    actions.push(workspace ? "reverify" : "takeover");
++  }
 +  if (run.state === "taken_over" && workspace) actions.push("reverify");
 +  return actions;
 +}
@@ -7380,7 +7416,7 @@ index 0000000..925e6fe
 +    run?.state === "taken_over"
 +      ? run.events?.findLast((event) => event.kind === "taken_over")?.data
 +          ?.workspace
-+      : undefined;
++      : run?.ci_repair_workspace?.workspace;
 +  const draft = run && githubDraftUrl(run);
 +  const projectActions: Action[] = [];
 +  if (project.status === "planning" && project.approved_revision === null)
@@ -7422,7 +7458,10 @@ index 0000000..925e6fe
 +            "The run changed. Review the current attempt before continuing.",
 +          );
 +        }
-+        const body = action === "release" ? { action, attempt: run.attempt ?? 0 } : { action, ...retryPublication };
++        const repair = action === "takeover" || action === "reverify" ? run.ci_repair_workspace : undefined;
++        const body = action === "release" ? { action, attempt: run.attempt ?? 0 }
++          : repair ? { action, attempt: repair.attempt, candidate_sha: repair.candidate_sha }
++          : { action, ...retryPublication };
 +        return boardRequest(
 +          { operation: "runAction", id: run.id, body },
 +          signal,
@@ -7580,7 +7619,8 @@ index 0000000..925e6fe
 +              />
 +            </label>
 +          ) : (
-+            <p>{notices[confirm]}</p>
++            <p>{confirm === "takeover" && run?.ci_repair_workspace
++              ? "Open the private repair workspace while Factory watches the published draft." : notices[confirm]}</p>
 +          )}
 +          <div className="flex flex-wrap gap-2">
 +            <Button

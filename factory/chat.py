@@ -521,13 +521,15 @@ class ChatFactory:
         elif action == "approve_merge":
             self.svc.merge_with_policy(run_id, candidate=options["candidate_sha"], chat_id=self.chat_id)
         elif action in {"takeover", "sync", "reverify"}:
-            self.svc.run_action(run_id, action)
+            self.svc.run_action(run_id, action, attempt=options.get("attempt"), candidate_sha=options.get("candidate_sha"))
 
     def run_receipt(self, db, row, project, writers, *, neon_health):
         run = self.svc.run_with_duration(db, row)
         output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
         if project["status"] == "active" and not run["worker_fence"] and self.svc.rejected_claim(db, run):
             output["retry_claim"] = True
+        if repair := self.svc.ci_repair_workspace(db, run):
+            output["ci_repair_workspace"] = repair
         if self.svc.can_recheck_ready_pr(run, project):
             output["can_recheck_ready_pr"] = True
         if checkpoint := self.svc.publication_lookup_checkpoint(db, run, project):

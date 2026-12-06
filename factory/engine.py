@@ -1101,8 +1101,10 @@ class Controller:
                     AND state='needs_you' AND budget_stage IS NOT NULL""", (project_id,)):
                     if draining and not self.mayhem_waiting_for_time(project, run):
                         continue
-                    db.execute("UPDATE runs SET state=?,error=NULL,budget_stage=NULL WHERE id=?",
-                               (run["budget_stage"], run["id"]))
+                    hold = (self.held_ci_repair(db, self.row(db, "runs", run["id"]))
+                            if run["budget_stage"] == "awaiting_ci" else None)
+                    db.execute("UPDATE runs SET state=?,error=?,budget_stage=NULL WHERE id=?",
+                               (run["budget_stage"], hold["error"] if hold else None, run["id"]))
                     self.event(db, run["id"], "renewed", "Operator renewed the project time window", minutes=minutes)
             else:
                 expected = {"pause": "active", "resume": "paused"}[action]
@@ -1272,6 +1274,8 @@ class Controller:
                 for run in runs.values():
                     if self.can_recheck_ready_pr(run, project):
                         run["can_recheck_ready_pr"] = True
+                    if repair := self.ci_repair_workspace(db, run):
+                        run["ci_repair_workspace"] = repair
                     if checkpoint := self.publication_lookup_checkpoint(db, run, project):
                         run["retry_publication"] = checkpoint
                     if run["state"] == "ready_to_publish":
@@ -1409,6 +1413,8 @@ class Controller:
                                                     include_blockers=True))
             if self.can_recheck_ready_pr(run, project):
                 run["can_recheck_ready_pr"] = True
+            if repair := self.ci_repair_workspace(db, run):
+                run["ci_repair_workspace"] = repair
             if checkpoint := self.publication_lookup_checkpoint(db, run, project):
                 run["retry_publication"] = checkpoint
             run.pop("edit_paths", None)
@@ -1596,7 +1602,7 @@ class Controller:
 
     def run_event(self, run_id, row):
         event = decode(row, "data")
-        if event["kind"] == "taken_over":
+        if event["kind"] in {"taken_over", "ci_repair_takeover"}:
             workspace = self.retained_workspace(run_id, event["data"].pop("workspace", None))
             if workspace is not None:
                 event["data"]["workspace"] = str(workspace)
@@ -2223,8 +2229,10 @@ class Controller:
     def run_action(self, run_id, action, *, attempt=None, candidate_sha=None):
         if action in {"merge", "sync"}:
             return self.merge_or_sync(run_id, action)
+        if action == "takeover" and (attempt is not None or candidate_sha is not None):
+            return self.takeover_ci_repair(run_id, attempt, candidate_sha)
         if action == "reverify":
-            return self.reverify_takeover(run_id)
+            return self.reverify_takeover(run_id, attempt=attempt, candidate_sha=candidate_sha)
         if action == "release":
             return self.release_takeover(run_id, attempt)
         if action == "retry" and self.retry_publication_lookup(
@@ -2743,19 +2751,41 @@ class Controller:
         else:
             source = None
         if source:
-            path = self.takeover_path(run["id"], run["attempt"])
-            path.parent.mkdir(exist_ok=True)
             with self.git_guard:
-                if not path.exists():
-                    with TemporaryDirectory(dir=path.parent) as scratch:
-                        work = Path(scratch) / "snapshot"
-                        self.worktree(work, source)
-                        work.rename(path)
-            data["workspace"] = str(path)
+                data["workspace"] = str(self.materialize_takeover(run, source))
         self.update(run, state, "Worker stopped. No automated writes remain.",
                     fields={"state": state}, **data)
 
-    def reverify_takeover(self, run_id):
+    def materialize_takeover(self, run, source):
+        path = self.takeover_path(run["id"], run["attempt"])
+        path.parent.mkdir(exist_ok=True)
+        if not path.exists():
+            with TemporaryDirectory(dir=path.parent) as scratch:
+                work = Path(scratch) / "snapshot"
+                self.worktree(work, source)
+                work.rename(path)
+        return path
+
+    def takeover_ci_repair(self, run_id, attempt, candidate_sha):
+        with self.publish_guard, self.git_guard, self.connect(True) as db:
+            run = self.row(db, "runs", run_id)
+            project = self.row(db, "projects", run["project_id"])
+            hold = self.held_ci_repair(db, run)
+            if (attempt != run["attempt"] or candidate_sha != run["candidate_sha"] or not hold
+                    or not hold["workspace_sha"] or self.worker_fenced(db)
+                    or run["state"] not in {"awaiting_ci", "draft"} or project["status"] not in {"active", "paused"}):
+                raise Conflict("The private repair changed. Refresh before taking over its workspace.")
+            if self.repository_write_reservations and not repository_writes.reserve(db, run, "takeover", task_paths(project, run)):
+                raise Conflict("Another task holds overlapping edit paths. Wait before taking over this workspace.")
+            if not hold.get("workspace"):
+                path = self.materialize_takeover(run, hold["workspace_sha"])
+                if git(path, "rev-parse", "HEAD") != hold["workspace_sha"]:
+                    raise Conflict("The retained checkout does not match this repair checkpoint.")
+                self.event(db, run_id, "ci_repair_takeover", "Handed back the private repair workspace",
+                           **hold, workspace=str(path))
+        return {"id": run_id}
+
+    def reverify_takeover(self, run_id, *, attempt=None, candidate_sha=None):
         with self.publish_guard, self.git_guard:
             with self.connect(True) as db:
                 run = self.row(db, "runs", run_id)
@@ -2767,8 +2797,14 @@ class Controller:
                     WHERE run_id=? AND kind='taken_over' ORDER BY idx DESC LIMIT 1""", (run_id,)).fetchone()
                 expected = self.takeover_path(run_id, run["attempt"])
                 recorded = handback["workspace"] if handback else None
+                private = self.ci_repair_workspace(db, run)
+                if private or attempt is not None or candidate_sha is not None:
+                    if (not private or not private.get("workspace") or attempt != run["attempt"]
+                            or candidate_sha != run["candidate_sha"] or run["state"] not in {"awaiting_ci", "draft"}):
+                        raise Conflict("The private repair changed. Refresh before submitting its workspace.")
+                    recorded = private["workspace"]
                 work = self.retained_workspace(run_id, recorded or str(expected))
-                if run["state"] != "taken_over" or work is None or work.name not in (run_id, expected.name):
+                if (run["state"] != "taken_over" and not private) or work is None or work.name not in (run_id, expected.name):
                     raise Conflict("Take over a pinned run before submitting an edited workspace")
                 if self.worker_fenced(db):
                     raise Conflict("Confirm that the previous worker stopped before submitting this workspace")
@@ -2800,7 +2836,8 @@ class Controller:
             run = self.row(db, "runs", run_id)
             if type(attempt) is not int or run["attempt"] != attempt:
                 raise Conflict("The handed-back workspace changed. Refresh before releasing it.")
-            if run["state"] != "taken_over" or run["worker_fence"]:
+            private = self.ci_repair_workspace(db, run)
+            if (run["state"] != "taken_over" and not (private and private.get("workspace"))) or run["worker_fence"]:
                 raise Conflict("Only a stopped, handed-back workspace can release the repository")
             if repository_writes.release(db, run, "takeover"):
                 self.event(db, run_id, "repository_released", "Operator released the edit paths")
@@ -4290,11 +4327,45 @@ class Controller:
                 db.execute("UPDATE runs SET repair_round=NULL,repair_attempt=NULL WHERE id=?", (run["id"],))
             watch_draft = error.endswith(SPLIT_ANSWER_GUIDANCE)
             state = "awaiting_ci" if watch_draft else "needs_you"
+            round_ = run["round"] - 1 if watch_draft and undispatched else run["round"]
             db.execute("""UPDATE runs SET state=?,round=?,error=?,infra_retries=0,retry_after=NULL,capacity_wait=0
-                WHERE id=?""", (state, run["round"] - 1 if watch_draft and undispatched else run["round"], error, run["id"]))
+                WHERE id=?""", (state, round_, error, run["id"]))
             message = ("Repair stopped. Watching required checks on the published draft." if watch_draft
                        else "Stage stopped for operator review")
-            self.event(db, run["id"], "error", message)
+            if watch_draft:
+                questions = self.question_events(db, current) if not undispatched else []
+                checkpoint = next((item["data"].get("workspace_sha") for item in reversed(questions)
+                                   if item["kind"] == "question"), None)
+                self.event(db, run["id"], "ci_prompt_hold", message,
+                           published_round=run["round"] - 1, round=round_,
+                           attempt=run["attempt"], candidate_sha=run["candidate_sha"], base_sha=run["base_sha"],
+                           number=run["pr"]["number"], head=run["pr"]["head"], base=run["pr"]["base"],
+                           workspace_sha=checkpoint, error=error)
+            else:
+                self.event(db, run["id"], "error", message)
+
+    def held_ci_repair(self, db, run):
+        pr = run["pr"]
+        if not pr:
+            return None
+        row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind IN ('ci_prompt_hold','ci_repair_takeover')
+            ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+        if row:
+            hold = json.loads(row["data"])
+            if (all(hold[key] == run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
+                    and all(hold[key] == pr.get(key) for key in ("number", "head", "base"))
+                    and pr.get("commit") == run["candidate_sha"]):
+                return hold
+        return None
+
+    def ci_repair_workspace(self, db, run):
+        hold = self.held_ci_repair(db, run)
+        if hold and hold["workspace_sha"] and (
+            hold.get("workspace") or (run["state"] in {"awaiting_ci", "draft"} and not run["worker_fence"])
+        ):
+            return {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"],
+                    **({"workspace": hold["workspace"]} if hold.get("workspace") else {})}
+        return None
 
     def apply_ci_repair_observation(self, run, project, receipt, reservation, dispatch_id, may_dispatch):
         if reservation is None:
@@ -4389,6 +4460,8 @@ class Controller:
             elif project["status"] == "active" and time.time() >= deadline(project):
                 state, kind, message, error = "needs_you", "budget", BUDGET_ERROR, BUDGET_ERROR
                 changes["budget_stage"] = "awaiting_ci"
+            elif hold := self.held_ci_repair(db, run):
+                error = hold["error"]
             elif run["state"] == "awaiting_ci" and (run["error"] or "").endswith(SPLIT_ANSWER_GUIDANCE):
                 error = run["error"]
             elif receipt["ci"] == "failed" and project["mayhem_exited"]:
@@ -4481,9 +4554,11 @@ class Controller:
         if (self.halt.is_set() or project["status"] != "active" or self.worker_fenced(db)
                 or time.time() >= deadline(project) or not self.policy_current(db, project)):
             return "The run must be active under its approved policy and time limit"
+        hold = self.held_ci_repair(db, run)
+        published = {**run, "round": hold["published_round"]} if hold else run
         if (run["state"] != "draft" or not run["pr"] or run["pr"].get("commit") != run["candidate_sha"]
                 or (not automatic and candidate != run["candidate_sha"])
-                or self.accepted_verification(db, run) is None):
+                or self.accepted_verification(db, published) is None):
             return "Review the current verified draft before merging"
         if self.stage_approval_change(project):
             return "The approved repository, checks or policy changed"
@@ -4995,7 +5070,10 @@ class Controller:
             )""")
             db.execute("""DELETE FROM repository_reservations WHERE kind='takeover' AND NOT EXISTS (
                 SELECT 1 FROM runs WHERE runs.id=repository_reservations.run_id
-                    AND runs.attempt=repository_reservations.attempt AND runs.state='taken_over'
+                    AND runs.attempt=repository_reservations.attempt AND (runs.state='taken_over' OR EXISTS (
+                        SELECT 1 FROM events WHERE events.run_id=runs.id AND events.kind='ci_repair_takeover'
+                          AND json_extract(events.data,'$.attempt')=runs.attempt
+                          AND json_extract(events.data,'$.candidate_sha')=runs.candidate_sha))
             )""")
 
     def check_worker_runtime(self, fingerprint):

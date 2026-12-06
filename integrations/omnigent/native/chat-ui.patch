@@ -66,7 +66,7 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..4571ebf
+index 0000000..058cdff
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
 @@ -0,0 +1,223 @@
@@ -125,7 +125,7 @@ index 0000000..4571ebf
 +  );
 +}
 +
-+it.each([false, true])("approves exactly $20 more for the paused route (mobile=%s)", async (mobile) => {
++it.each([false, true])("approves a twenty-dollar increase for the paused route (mobile=%s)", async (mobile) => {
 +  const project = pausedReviewProject();
 +  let current = project;
 +  vi.mocked(factoryChatRequest).mockImplementation(async (_chat, action) => {
@@ -295,10 +295,10 @@ index 0000000..4571ebf
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..7b9269c
+index 0000000..4d1df8a
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1544 @@
+@@ -0,0 +1,1545 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -522,7 +522,6 @@ index 0000000..7b9269c
 +
 +function latestRun(project: ChatProject | undefined) {
 +  const runs = project?.tasks.flatMap((task) => (task.run ? [task.run] : [])) ?? [];
-+  const accountHeldQueue = project?.status === "paused" && runs.some((run) => run.account_pause?.project_paused === true);
 +  return (
 +    runs.find(needsRunDecision) ??
 +    runs.find((run) => run.state !== "queued" && isActiveRun(run)) ??
@@ -878,6 +877,8 @@ index 0000000..7b9269c
 +      : latest;
 +  const runs = project?.tasks.flatMap((task) => (task.run ? [task.run] : [])) ?? [];
 +  const run = runId !== undefined ? runs.find((entry) => entry.id === runId) : latestRun(project);
++  const accountHeldQueue = project?.status === "paused" &&
++    runs.some((entry) => entry.account_pause?.project_paused === true);
 +  const unavailable = selected !== undefined && !project ? "Selected project unavailable" :
 +    runId !== undefined && !run ? "Selected run unavailable" : undefined;
 +  const draft = project?.approved_revision === null;

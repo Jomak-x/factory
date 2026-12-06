@@ -608,6 +608,10 @@ class ChatFactory:
                 }
                 snapshot = project["chat_snapshot"] or {}
                 project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})
+                protected = getattr(self.svc.live, "protected", ())
+                if protected and project["approved_revision"] is None and project["mode"] != "plan":
+                    if scope := repository_writes.protected_publication_scope(project["tasks"], protected):
+                        project["protected_publication"] = scope
                 budget = self.svc.accounts.neon_budget
                 if budget and cap:
                     revision = project["approved_revision"] or project["revision"]

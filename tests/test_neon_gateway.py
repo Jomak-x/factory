@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, call, patch
 
 from fastapi.testclient import TestClient
 import httpx
+from starlette.requests import ClientDisconnect
 
 from factory.accounts import AccountPause, AccountRoutes
 from factory.neon_budget import BudgetDenied, Lease, NeonBudget, NeonGatewayUnavailable
@@ -38,11 +39,13 @@ async def post_gateway(app, key):
         return await client.post(PROXY_PATH, json=REQUEST, headers={"Authorization": f"Bearer {key}"})
 
 
-async def post_until_disconnect(app, key, disconnect):
+async def post_until_disconnect(app, key, disconnect, *, send=None):
     scope = {"type": "http", "method": "POST", "path": PROXY_PATH, "query_string": b"", "headers": [
         (b"authorization", f"Bearer {key}".encode()),
         (b"content-type", b"application/json"),
     ]}
+    if send is not None:
+        scope["asgi"] = {"spec_version": "2.4"}
     body = json.dumps(REQUEST).encode()
 
     async def receive():
@@ -54,7 +57,7 @@ async def post_until_disconnect(app, key, disconnect):
         await disconnect.wait()
         return {"type": "http.disconnect"}
 
-    await asyncio.wait_for(app(scope, receive, AsyncMock()), timeout=2)
+    await asyncio.wait_for(app(scope, receive, send or AsyncMock()), timeout=2)
 
 
 class NeonGatewayTests(unittest.TestCase):
@@ -213,6 +216,56 @@ class NeonGatewayTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT scope,cap,reserved FROM budget").fetchall(),
                                  [("plan:1", 20_000, 18_816)])
                 self.assertEqual(db.execute("SELECT requests FROM leases").fetchall(), [(3,)])
+
+    def test_only_active_upstream_requests_show_as_refundable_holds(self):
+        budget = self.budget
+        for case, upstream_reply, expected_status, final_required in (
+            ("reported", 'data: {"usage":{"prompt_tokens":100,"completion_tokens":20}}\n\ndata: [DONE]\n\n', 200, 1),
+            ("missing", "data: [DONE]\n\n", 200, 2),
+            ("invalid", 'data: {"usage":{"prompt_tokens":1025,"completion_tokens":20}}\n\ndata: [DONE]\n\n', 200, 2),
+            ("rate-limited", None, 429, 2),
+            ("unreachable", None, 502, 2),
+        ):
+            def upstream(request):
+                self.assertEqual(budget.cap_requirements(case, "neon/fixture", original_cap_cents=1), (2, 1))
+                if expected_status == 429:
+                    return httpx.Response(429, headers={"Retry-After": "120"})
+                if expected_status == 502:
+                    raise httpx.ConnectError("fixture offline", request=request)
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=upstream_reply)
+
+            with self.subTest(case=case), budget.lease(case, "neon/fixture", 1, time.time() + 30) as lease:
+                app = create_gateway(budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+                response = asyncio.run(post_gateway(app, lease.key))
+                self.assertEqual(response.status_code, expected_status)
+                self.assertEqual(budget.cap_requirements(case, "neon/fixture", original_cap_cents=1),
+                                 (final_required, final_required))
+                self.assertEqual(budget.remaining(case, 1), 9_380 if case == "reported" else 3_728)
+
+    def test_released_and_expired_leases_stop_counting_as_refundable(self):
+        budget = self.budget
+        with budget.lease("plan:1", "neon/fixture", 2, time.time() + 30) as first, (
+            budget.lease("plan:1", "neon/fixture", 2, time.time() + 30)
+        ) as second:
+            for lease in (first, second):
+                budget.reserve(lease.key, "fixture", 128)
+            self.assertEqual(budget.cap_requirements("plan:1", "neon/fixture", original_cap_cents=2), (2, 1))
+            with budget.write() as db:
+                db.execute("UPDATE leases SET expires=0 WHERE token=?", (sha256(first.key.encode()).hexdigest(),))
+            self.assertEqual(budget.cap_requirements("plan:1", "neon/fixture", original_cap_cents=2), (2, 2))
+        self.assertEqual(budget.cap_requirements("plan:1", "neon/fixture", original_cap_cents=2), (2, 2))
+        self.assertEqual(budget.remaining("plan:1", 2), 7_456)
+
+    def test_finishing_one_request_keeps_concurrent_holds_on_the_same_lease(self):
+        budget = self.budget
+        with budget.lease("plan:1", "neon/fixture", 2, time.time() + 30) as lease:
+            scope, charge, maximum = budget.reserve(lease.key, "fixture", 128)
+            budget.reserve(lease.key, "fixture", 128)
+            budget.settle(scope, charge, "fixture", maximum, {"prompt_tokens": 100, "completion_tokens": 20},
+                          lease_key=lease.key)
+            self.assertEqual(budget.cap_requirements(scope, "neon/fixture", original_cap_cents=2), (2, 1))
+            budget.settle(scope, charge, "fixture", maximum, None, lease_key=lease.key)
+            self.assertEqual(budget.cap_requirements(scope, "neon/fixture", original_cap_cents=2), (2, 2))
 
     def test_extended_lease_admits_requests_only_within_its_own_ceiling(self):
         calls = []
@@ -525,6 +578,7 @@ class NeonGatewayTests(unittest.TestCase):
             upstream.assert_called_once()
             self.assertEqual(self.budget.lease_usage(lease), {"model_requests": 1, "usage_reports": 0})
             self.assertEqual(self.budget.remaining("plan:1", 1), 3728)
+            self.assertEqual(self.budget.cap_requirements("plan:1", "neon/fixture", original_cap_cents=1), (2, 2))
 
     def test_downstream_disconnect_cancels_pending_upstream_headers(self):
         async def disconnect_with_pending_headers(lease, attempts):
@@ -584,6 +638,28 @@ class NeonGatewayTests(unittest.TestCase):
             self.assertEqual(self.budget.lease_usage(lease), {"model_requests": 1, "usage_reports": 0})
             self.assertEqual(self.budget.remaining("plan:1", 1), 3728)
 
+    def test_disconnect_sending_stream_headers_finishes_the_hold_before_iteration(self):
+        async def failed_send(lease):
+            read = asyncio.Event()
+
+            class Stream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    read.set()
+                    yield b"data: [DONE]\n\n"
+
+            def upstream(_request):
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=Stream())
+
+            app = create_gateway(self.budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+            with self.assertRaises(ClientDisconnect):
+                await post_until_disconnect(app, lease.key, asyncio.Event(), send=AsyncMock(side_effect=OSError))
+            self.assertFalse(read.is_set())
+
+        with self.budget.lease("plan:1", "neon/fixture", 1, time.time() + 30) as lease:
+            asyncio.run(failed_send(lease))
+            self.assertEqual(self.budget.cap_requirements("plan:1", "neon/fixture", original_cap_cents=1), (2, 2))
+            self.assertEqual(self.budget.remaining("plan:1", 1), 3_728)
+
     def test_an_incomplete_stream_and_a_local_cap_rejection_do_not_retry(self):
         requests = []
 
@@ -604,11 +680,14 @@ class NeonGatewayTests(unittest.TestCase):
             self.assertIn("approved Neon budget", denied.json()["detail"])
             self.assertEqual(len(requests), 1)
             self.assertEqual(self.budget.remaining("plan:1", 1), 3728)
+            self.assertEqual(self.budget.cap_requirements("plan:1", "neon/fixture", original_cap_cents=1), (2, 2))
 
     def test_migrates_live_lease_without_inventing_historical_usage(self):
         with TemporaryDirectory() as root:
             lease = Lease("fixture", CONFIG["worker_origin"], "fixture-key", 1024, 128)
             with sqlite3.connect(Path(root) / self.budget.path.name) as db:
+                db.execute("CREATE TABLE budget(scope TEXT PRIMARY KEY, cap INTEGER, reserved INTEGER DEFAULT 0)")
+                db.execute("INSERT INTO budget VALUES ('plan:1',20000,12544)")
                 db.execute("""CREATE TABLE leases (
                     token TEXT PRIMARY KEY, scope TEXT, model TEXT, expires REAL, config_digest TEXT,
                     requests INTEGER DEFAULT 0)""")
@@ -617,3 +696,4 @@ class NeonGatewayTests(unittest.TestCase):
                             self.budget.config_digest, 2))
             migrated = NeonBudget(root, CONFIG)
             self.assertEqual(migrated.lease_usage(lease), {"model_requests": 2, "usage_reports": 0})
+            self.assertEqual(migrated.cap_requirements("plan:1", "neon/fixture", original_cap_cents=2), (2, 2))

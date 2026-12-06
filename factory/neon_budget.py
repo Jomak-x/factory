@@ -85,11 +85,12 @@ class NeonBudget:
                 token TEXT PRIMARY KEY, scope TEXT, model TEXT, expires REAL, config_digest TEXT,
                 requests INTEGER DEFAULT 0, usage_reports INTEGER NOT NULL DEFAULT 0,
                 input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
-                cached_reports INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0)""")
+                cached_reports INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0,
+                pending INTEGER NOT NULL DEFAULT 0)""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(leases)")}
             if "approved_cap" not in columns:
                 db.execute("ALTER TABLE leases ADD COLUMN approved_cap INTEGER")
-            for column in ("usage_reports", "input_tokens", "output_tokens", "cached_reports", "cached_tokens"):
+            for column in ("usage_reports", "input_tokens", "output_tokens", "cached_reports", "cached_tokens", "pending"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE leases ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
 
@@ -153,14 +154,21 @@ class NeonBudget:
         return required is not None and required <= cents
 
     def required_cap_cents(self, scope, model, *, original_cap_cents):
-        """Quote one maximum request against one ledger snapshot without reserving spend."""
+        requirements = self.cap_requirements(scope, model, original_cap_cents=original_cap_cents)
+        return requirements[0] if requirements is not None else None
+
+    def cap_requirements(self, scope, model, *, original_cap_cents):
+        """Quote the cap needed now and if the active holds could be fully refunded."""
         spec = self.config.models[model[5:]]
         with closing(sqlite3.connect(self.path, timeout=10)) as db:
-            budget = db.execute("SELECT cap,reserved FROM budget WHERE scope=?", (scope,)).fetchone()
+            budget = db.execute("""SELECT cap,reserved,(SELECT COALESCE(SUM(pending),0) FROM leases
+                                  WHERE leases.scope=budget.scope AND config_digest=? AND expires>?)
+                                  FROM budget WHERE scope=?""", (self.config_digest, time.time(), scope)).fetchone()
         if budget is not None and budget[0] != original_cap_cents * 10_000:
             return None
-        reserved = budget[1] if budget else 0
-        return (reserved + spec.price(spec.context_tokens, spec.output_tokens) + 9_999) // 10_000
+        reserved, pending = budget[1:] if budget else (0, 0)
+        needed = reserved + spec.price(spec.context_tokens, spec.output_tokens)
+        return (needed + 9_999) // 10_000, (needed - pending + 9_999) // 10_000
 
     @contextmanager
     def lease(self, scope, model, cents, expires, *, original_cap_cents=None):
@@ -204,7 +212,7 @@ class NeonBudget:
                                  (charge, scope, charge, lease[1]))
             if not updated.rowcount:
                 raise BudgetDenied("The approved Neon budget cannot cover this request")
-            db.execute("UPDATE leases SET requests=requests+1 WHERE token=?", (digest,))
+            db.execute("UPDATE leases SET requests=requests+1,pending=pending+? WHERE token=?", (charge, digest))
         return scope, charge, maximum
 
     def used(self, lease):
@@ -238,25 +246,29 @@ class NeonBudget:
         return usage
 
     def settle(self, scope, charge, model, maximum, usage, *, lease_key):
-        if not isinstance(usage, dict):
-            return
+        """Finish a hold, keeping the full charge if there is no valid usage report."""
+        usage = usage if isinstance(usage, dict) else {}
         input_tokens, output_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
         spec = self.config.models[model]
-        if (type(input_tokens) is int and 0 <= input_tokens <= spec.context_tokens
-                and type(output_tokens) is int and 0 <= output_tokens <= maximum and input_tokens + output_tokens > 0):
+        digest = sha256(lease_key.encode()).hexdigest()
+        with self.write() as db:
+            db.execute("""UPDATE leases SET pending=MAX(0,pending-?)
+                          WHERE token=? AND scope=? AND model=? AND config_digest=?""",
+                       (charge, digest, scope, model, self.config_digest))
+            if not (type(input_tokens) is int and 0 <= input_tokens <= spec.context_tokens
+                    and type(output_tokens) is int and 0 <= output_tokens <= maximum and input_tokens + output_tokens > 0):
+                return
             refund = charge - spec.price(input_tokens, output_tokens)
             details = usage.get("prompt_tokens_details")
             cached = details.get("cached_tokens") if isinstance(details, dict) else None
             cached_reported = type(cached) is int and 0 <= cached <= input_tokens
-            digest = sha256(lease_key.encode()).hexdigest()
-            with self.write() as db:
-                if refund:
-                    db.execute("UPDATE budget SET reserved=reserved-? WHERE scope=?", (refund, scope))
-                db.execute("""UPDATE leases SET usage_reports=usage_reports+1,input_tokens=input_tokens+?,
-                    output_tokens=output_tokens+?,cached_reports=cached_reports+?,cached_tokens=cached_tokens+?
-                    WHERE token=? AND scope=? AND model=? AND config_digest=?""",
-                    (input_tokens, output_tokens, int(cached_reported), cached if cached_reported else 0,
-                     digest, scope, model, self.config_digest))
+            if refund:
+                db.execute("UPDATE budget SET reserved=reserved-? WHERE scope=?", (refund, scope))
+            db.execute("""UPDATE leases SET usage_reports=usage_reports+1,input_tokens=input_tokens+?,
+                output_tokens=output_tokens+?,cached_reports=cached_reports+?,cached_tokens=cached_tokens+?
+                WHERE token=? AND scope=? AND model=? AND config_digest=?""",
+                (input_tokens, output_tokens, int(cached_reported), cached if cached_reported else 0,
+                 digest, scope, model, self.config_digest))
 
     def remaining(self, scope, cents):
         with closing(sqlite3.connect(self.path, timeout=10)) as db:

@@ -7,7 +7,8 @@ import time
 from . import repository_writes
 from .accounts import reported_usage
 from .engine import (
-    PUBLICATION_LOOKUP_RETRY_GUIDANCE, PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS, STALE_CI_REPAIR_ERROR,
+    PUBLICATION_LOOKUP_RETRY_GUIDANCE, PUBLICATION_RECOVERY_GUIDANCE, REVIEW_SKILL_RETRY_ERROR, REVIEW_SKILL_RETRY_ERRORS,
+    SEND_OFF_OPTIONS, STALE_CI_REPAIR_ERROR,
     STALE_PUBLICATION_ERROR, STALE_PUBLICATION_RENEW_ERROR, Conflict, deadline, decode, hide_worker_chat_links,
     sendoff_can_delete, task_paths,
 )
@@ -473,7 +474,7 @@ class ChatFactory:
         )
         if resumes_pinned_checkpoint or action in {
             "queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim", "retry_publication",
-            "account_resume_review",
+            "account_resume_review", "retry_review_skill",
         }:
             bound_scope = project.get("policy_scope") or ""
             if self.policy_scope != bound_scope:
@@ -516,6 +517,9 @@ class ChatFactory:
             self.svc.run_action(run_id, action, attempt=options["attempt"])
         elif action == "retry_claim":
             self.svc.run_action(run_id, action, attempt=options["attempt"], candidate_sha=options["candidate_sha"])
+        elif action == "retry_review_skill":
+            self.svc.run_action(run_id, action, attempt=options["attempt"], candidate_sha=options["candidate_sha"],
+                                checkpoint_event_id=options["checkpoint_event_id"])
         elif action == "retry_publication":
             self.svc.retry_publication_lookup(run_id, attempt=options["attempt"], candidate_sha=options["candidate_sha"])
         elif action == "approve_merge":
@@ -530,6 +534,8 @@ class ChatFactory:
             output["retry_claim"] = True
         if checkpoint := self.svc.publication_lookup_checkpoint(db, run, project):
             output["retry_publication"] = checkpoint
+        if checkpoint := self.svc.review_skill_retry_receipt(db, run, project):
+            output["retry_review_skill"] = checkpoint
         checkpoint = self.account_checkpoint(db, run, project, neon_health=neon_health)
         if checkpoint:
             output["account_pause"] = checkpoint
@@ -571,7 +577,9 @@ class ChatFactory:
             if output["publish_review"] is None and (error := self.svc.ready_publication_error(run, project)):
                 output["error"] = error
         error = run["error"] or ""
-        if run["state"] == "needs_you" and (
+        if run["state"] == "needs_you" and error in REVIEW_SKILL_RETRY_ERRORS:
+            output["error"] = REVIEW_SKILL_RETRY_ERROR
+        elif run["state"] == "needs_you" and (
             error in {STALE_PUBLICATION_ERROR, STALE_PUBLICATION_RENEW_ERROR}
             or error.endswith((PUBLICATION_RECOVERY_GUIDANCE, PUBLICATION_LOOKUP_RETRY_GUIDANCE))
         ):

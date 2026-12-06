@@ -2,15 +2,20 @@ from copy import deepcopy
 import hashlib
 import json
 import sys
+import time
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from fastapi.testclient import TestClient
+
 from evidence_fixture import write_fixture_evidence
 
 from factory import demo
+from factory.app import make_app
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, git
@@ -711,6 +716,372 @@ class TrustedProfileTest(TestCase):
         run = self.run_for(approved)
         self.assertEqual(run["state"], "needs_you")
         self.assertIn("current skill profile", run["error"])
+
+    def test_docs_sync_audit_preserves_the_pinned_mit_license(self):
+        license_bytes = (BUNDLED_SKILLS / "docs-sync-audit" / "LICENSE").read_bytes()
+        # LICENSE at github/awesome-copilot commit f32d7c320dea21594952931b67841b596dece208.
+        self.assertEqual(hashlib.sha256(license_bytes).hexdigest(),
+                         "e32449d23085399adc1222f7a17408b730550258e51627c153cb108ca9955823")
+
+    def test_docs_sync_audit_is_opt_in_and_reviewer_only(self):
+        name = "docs-sync-audit"
+        digest = "3b7d6f878651a03526821b6a92058305892ef3d4f095c45c5e6ca95c05d8baca"
+        document = (BUNDLED_SKILLS / name / "SKILL.md").read_bytes()
+        self.assertEqual(hashlib.sha256(document).hexdigest(), digest)
+        policy = self.service.policy_state()
+        skill_id, = (key for key, skill in policy["skills"].items() if skill["name"] == name)
+        self.assertEqual(policy["skills"][skill_id]["roles"], ["reviewer"])
+        self.assertEqual(policy["skills"][skill_id]["digest"], digest)
+        self.assertEqual(policy["defaults"]["skills"], [])
+        self.assertEqual(self.service.profiles.signature("default"), hashlib.sha256(b"[]").hexdigest())
+
+        _, control_policy = self.service.prepare_policy_plan(self.plan("default"))
+        self.service.save_policy("global", policy["global"]["revision"], {"skills": [skill_id]})
+        _, selected_policy = self.service.prepare_policy_plan(self.plan("default"))
+        selected = {"profile": "default", "policy_snapshot": selected_policy}
+        control = {"profile": "default", "policy_snapshot": control_policy}
+        text, receipts = self.service.worker_instructions(selected, "reviewer", ui_changed=False)
+        self.assertEqual(text.encode("utf-8"), document)
+        self.assertEqual(receipts, [{"name": name, "digest": digest}])
+        for project, role in ((selected, "builder"), (control, "builder"), (control, "reviewer")):
+            with self.subTest(project=project, role=role):
+                self.assertEqual(self.service.worker_instructions(project, role, ui_changed=False), ("", []))
+
+    def test_unavailable_optional_skill_does_not_block_startup_or_unselected_work(self):
+        skill_id, = (key for key, skill in self.service.policy_state()["skills"].items()
+                     if skill["name"] == "docs-sync-audit")
+        for contents in (None, b"unapproved instructions\n"):
+            with self.subTest(contents=contents), TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                skills = root / "skills"
+                copytree(BUNDLED_SKILLS, skills)
+                document = skills / "docs-sync-audit" / "SKILL.md"
+                if contents is None:
+                    document.unlink()
+                else:
+                    document.write_bytes(contents)
+
+                with patch("factory.profiles.BUNDLED_SKILLS", skills), TestClient(
+                    make_app(root / "runtime", config={}, worker=False)
+                ) as client:
+                    catalog = client.get("/api/policies")
+                    self.assertEqual(catalog.status_code, 200)
+                    self.assertNotIn(skill_id, catalog.json()["skills"])
+                    controller = client.app.state.service
+                    self.assertEqual(controller.worker_instructions({"profile": "default"}, "reviewer"), ("", []))
+                    selected = {"profile": "default", "policy_snapshot": {"skills": [skill_id]}}
+                    with self.assertRaisesRegex(ValueError, "selected skill is unavailable"):
+                        controller.worker_instructions(selected, "reviewer")
+
+    def test_unavailable_reviewer_skill_blocks_review_after_earlier_stages_finish(self):
+        config = deepcopy(self.config)
+        config["profiles"] = {}
+        config["live"]["checks"] = [{"name": "Stock", "command": ["/trusted"]}]
+
+        def build(work, task, prompt, *_args, **_options):
+            self.assertNotIn("name: docs-sync-audit", prompt)
+            (work / "candidate.py").write_text("candidate = True\n")
+            write_fixture_evidence(work, prompt)
+            return {}
+
+        for contents in (None, b"unapproved instructions\n"):
+            with self.subTest(contents=contents), TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                skills = root / "skills"
+                copytree(BUNDLED_SKILLS, skills)
+                document = skills / "docs-sync-audit" / "SKILL.md"
+                approved_document = document.read_bytes()
+                self.runtime = root / "runtime"
+                self.repo = Controller(self.runtime).repo
+                self.base = git(self.repo, "rev-parse", "HEAD")
+                self.connect(config)
+                self.live.build = Mock(side_effect=build)
+                self.live.run_container = Mock(return_value=(0, "Passed"))
+                self.live.critique = Mock()
+                with patch("factory.profiles.BUNDLED_SKILLS", skills):
+                    policy = self.service.policy_state()
+                    skill_id, = (key for key, skill in policy["skills"].items() if skill["name"] == "docs-sync-audit")
+                    settings = {"skills": [skill_id]}
+                    revision = self.service.save_policy("global", policy["global"]["revision"], settings)["global"]["revision"]
+                    draft = self.chat.stage(self.plan("default"))
+                    self.chat.action("queue", draft["id"], draft["revision"])
+                    unapproved = self.chat.stage({**self.plan("default"), "title": "A separate draft"})
+                    if contents is None:
+                        document.unlink()
+                    else:
+                        document.write_bytes(contents)
+                    with self.assertRaisesRegex(ValueError, "selected skill is unavailable"):
+                        self.service.save_policy("global", revision, settings)
+                    with self.assertRaisesRegex(Conflict, "selected skill is unavailable"):
+                        self.chat.action("send", unapproved["id"], unapproved["revision"])
+                    self.chat.action("send", draft["id"], draft["revision"])
+                    for expected in ("build", "verify", "review"):
+                        self.assertTrue(self.service.step())
+                        self.assertEqual(self.run_for(draft["id"])["state"], expected)
+                    if contents is None:
+                        self.assertTrue(self.service.step())
+                    else:
+                        document.write_bytes(approved_document)
+                        check_approval = self.service.stage_approval_change
+
+                        def corrupt_after_gate(project, *, stage=None):
+                            result = check_approval(project, stage=stage)
+                            if stage == "review":
+                                document.write_bytes(contents)
+                            return result
+
+                        with patch.object(self.service, "stage_approval_change", side_effect=corrupt_after_gate):
+                            self.assertTrue(self.service.step())
+                    self.live.build.assert_called_once()
+                    self.live.critique.assert_not_called()
+                    held = self.run_for(draft["id"])
+                    self.assertEqual(held["state"], "needs_you")
+                    chat_project = next(project for project in self.chat.state()["projects"] if project["id"] == draft["id"])
+                    self.assertIn("Restore the pinned reviewer skill", chat_project["tasks"][0]["run"]["error"])
+                    record = self.service.run_record(held["id"])
+                    self.assertFalse(record["project"]["routing"])
+                    verification, = (event for event in record["events"] if event["kind"] == "verification")
+                    hold, = (event for event in record["events"] if event["kind"] == "review_skill_unavailable")
+                    self.assertEqual(hold["data"]["verification_event_id"], verification["event_id"])
+                    self.assertTrue(verification["data"]["passed"])
+                    verifier_calls = self.live.run_container.call_count
+                    self.assertIn("Restore the pinned reviewer skill", record["run"]["error"])
+                    document.write_bytes(b"wrong digest\n")
+                    with self.assertRaisesRegex(Conflict, "Restore the pinned reviewer skill"):
+                        self.service.run_action(held["id"], "retry")
+                    self.assertEqual(self.run_for(draft["id"]), held)
+                    document.write_bytes(approved_document)
+                    with patch.object(self.service, "routing_is_current", return_value=False):
+                        with self.assertRaisesRegex(Conflict, "routing and skill profile"):
+                            self.service.run_action(held["id"], "retry")
+                    checks = [{**check, "command": ["/trusted/changed"]} for check in self.live.verify_checks]
+                    with patch.object(self.live, "verify_checks", checks):
+                        with self.assertRaisesRegex(Conflict, "current repository and checks"):
+                            self.service.run_action(held["id"], "retry")
+                    with patch.object(self.service, "review_checkpoint_verification", return_value=None):
+                        with self.assertRaisesRegex(Conflict, "saved verification"):
+                            self.service.run_action(held["id"], "retry")
+
+                    self.service.run_action(held["id"], "retry")
+                    resumed = self.run_for(draft["id"])
+                    self.assertEqual(resumed["state"], "review")
+                    for key in ("attempt", "round", "base_sha", "candidate_sha"):
+                        self.assertEqual(resumed[key], held[key])
+                    self.live.critique.return_value = {"verdict": "accept", "finding": "Reviewed the pinned candidate"}
+                    self.assertTrue(self.service.step())
+                    self.assertEqual(self.run_for(draft["id"])["state"], "publish")
+                    events = self.service.run_record(held["id"])["events"]
+                    restored, = (event for event in events if event["kind"] == "review_skill_restored")
+                    reviewed, = (event for event in events if event["kind"] == "review")
+                    self.assertLess(verification["event_id"], hold["event_id"])
+                    self.assertLess(hold["event_id"], restored["event_id"])
+                    self.assertLess(restored["event_id"], reviewed["event_id"])
+                    self.assertEqual(restored["data"]["verification_event_id"], verification["event_id"])
+                    self.assertEqual(reviewed["data"]["reviewed_verification"], verification["event_id"])
+                    self.assertEqual(reviewed["data"]["candidate_sha"], held["candidate_sha"])
+                    self.live.critique.assert_called_once()
+                    self.assertIn(approved_document.decode(), self.live.critique.call_args.args[2])
+                    self.live.build.assert_called_once()
+                    self.assertEqual(self.live.run_container.call_count, verifier_calls)
+
+    def selected_audit_draft(self, **plan):
+        skills = self.root.resolve() / "skills"
+        copytree(BUNDLED_SKILLS, skills)
+        bundled = patch("factory.profiles.BUNDLED_SKILLS", skills)
+        bundled.start()
+        self.addCleanup(bundled.stop)
+        config = deepcopy(self.config)
+        config["profiles"] = {}
+        config["live"]["checks"] = [{"name": "Stock", "command": ["/trusted"]}]
+        self.connect(config)
+
+        def build(work, task, prompt, *_args, **_options):
+            (work / f"{task['key']}.py").write_text("candidate = True\n")
+            write_fixture_evidence(work, prompt)
+            return {}
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(return_value=(0, "Passed"))
+        policy = self.service.policy_state()
+        skill_id, = (key for key, skill in policy["skills"].items() if skill["name"] == "docs-sync-audit")
+        self.service.save_policy("global", policy["global"]["revision"], {"skills": [skill_id]})
+        action = "send"
+        if plan.get("mode") == "mayhem":
+            self.service.set_mayhem(self.chat.chat_id, True)
+            action = "start_mayhem"
+        draft = self.chat.stage({**self.plan("default"), **plan})
+        self.chat.action(action, draft["id"], draft["revision"])
+        return draft["id"], skills / "docs-sync-audit" / "SKILL.md"
+
+    def test_reviewer_skill_retry_preserves_pending_check_reproduction(self):
+        project_id, document = self.selected_audit_draft()
+        approved = document.read_bytes()
+        self.live.critique = Mock(return_value={"verdict": "challenge", "finding": "Recheck the totals", "check": 0})
+        self.live.reproduce_check = Mock(side_effect=Interrupted)
+        for expected in ("build", "verify", "review", "review"):
+            self.assertTrue(self.service.step())
+            self.assertEqual(self.run_for(project_id)["state"], expected)
+        initial = self.run_for(project_id)
+        events = self.service.detail(initial["id"])["events"]
+        verification, = (event for event in events if event["kind"] == "verification")
+        pending, = (event for event in events if event["kind"] == "check_reproduction_started")
+        document.unlink()
+        self.assertTrue(self.service.step())
+        held = self.run_for(project_id)
+        self.assertEqual(held["state"], "needs_you")
+        document.write_bytes(approved)
+        self.service.run_action(initial["id"], "retry")
+        resumed = self.run_for(project_id)
+        self.assertEqual(resumed["state"], "review")
+        for key in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(resumed[key], initial[key])
+        events = self.service.detail(initial["id"])["events"]
+        restored, = (event for event in events if event["kind"] == "review_skill_restored")
+        self.assertEqual(restored["data"]["verification_event_id"], verification["event_id"])
+        self.assertEqual(restored["data"]["reproduction_event_id"], pending["event_id"])
+        self.live.reproduce_check.side_effect = None
+        self.live.reproduce_check.return_value = verification["data"]["candidate"][0]
+        self.assertTrue(self.service.step())
+        events = self.service.detail(initial["id"])["events"]
+        challenged, = (event for event in events if event["kind"] == "challenge")
+        self.assertEqual(challenged["data"]["candidate_sha"], initial["candidate_sha"])
+        self.live.critique.assert_called_once()
+        self.live.build.assert_called_once()
+        self.assertEqual(self.live.reproduce_check.call_count, 2)
+
+    def test_mayhem_exit_can_renew_and_resume_only_the_held_review(self):
+        project_id, document = self.selected_audit_draft(mode="mayhem", tasks=[demo.TASKS[0], demo.TASKS[2]])
+        approved = document.read_bytes()
+        self.live.critique = Mock(return_value={"verdict": "challenge", "finding": "Recheck the totals", "check": 0})
+        self.live.reproduce_check = Mock(side_effect=Interrupted)
+        for expected in ("build", "verify", "review", "review"):
+            self.assertTrue(self.service.step())
+            self.assertEqual(self.run_for(project_id)["state"], expected)
+        initial = self.run_for(project_id)
+        events = self.service.run_record(initial["id"])["events"]
+        verification, = (event for event in events if event["kind"] == "verification")
+        reproduction, = (event for event in events if event["kind"] == "check_reproduction_started")
+        self.service.set_mayhem(self.chat.chat_id, False)
+        document.unlink()
+        self.assertTrue(self.service.step())
+        held = self.run_for(project_id)
+        self.assertEqual(held["state"], "needs_you")
+        self.assertIn("Restore the pinned reviewer skill", held["error"])
+
+        def project_state():
+            return self.chat.state()["projects"][0]
+
+        project = project_state()
+        child = project["tasks"][1]["run"]
+        self.assertEqual((project["status"], child["state"]), ("complete", "cancelled"))
+        self.assertTrue(project["mayhem_draining"])
+        self.assertFalse(project["can_delete_sendoff"])
+        checkpoint = project["tasks"][0]["run"]["retry_review_skill"]
+        self.assertEqual((checkpoint["attempt"], checkpoint["candidate_sha"]),
+                         (held["attempt"], held["candidate_sha"]))
+        self.assertNotIn("retry_review_skill", child)
+        with self.assertRaisesRegex(Conflict, "restart a completed project"):
+            self.service.run_action(child["id"], "retry")
+        with self.assertRaises(Conflict):
+            self.chat.action("renew", project_id, minutes=5)
+        with self.service.connect(True) as db:
+            db.execute("UPDATE projects SET budget_renewed_at=? WHERE id=?", (time.time() - 86401, project_id))
+        with patch.object(self.service, "review_checkpoint_verification", return_value=None):
+            self.assertFalse(project_state()["mayhem_draining"])
+            self.assertNotIn("retry_review_skill", project_state()["tasks"][0]["run"])
+            with self.assertRaises(Conflict):
+                self.chat.action("renew", project_id, minutes=5, only_if_expired=True)
+        document.write_bytes(approved)
+        with self.assertRaisesRegex(Conflict, "Renew the project time window"):
+            self.service.run_action(held["id"], "retry")
+        self.chat.action("renew", project_id, minutes=5, only_if_expired=True)
+        self.assertEqual(self.run_for(project_id)["state"], "needs_you")
+        document.write_bytes(b"different skill bytes\n")
+        with self.assertRaisesRegex(Conflict, "Restore the pinned reviewer skill"):
+            self.service.run_action(held["id"], "retry")
+        document.write_bytes(approved)
+        password = "fixture-board-password-0123456789"
+        with patch.dict("os.environ", {"FACTORY_USER": "factory", "FACTORY_PASSWORD": password}):
+            app = make_app(self.root / "review-retry-api", config={}, worker=False)
+        path = f"/api/factory-chat/{self.chat.chat_id}"
+        retry = {"action": "retry_review_skill", "project_id": project_id, "run_id": held["id"], **checkpoint}
+        with TestClient(app) as client:
+            app.state.service = self.service
+            auth = ("factory", password)
+            self.assertEqual(client.post(path, json=retry).status_code, 401)
+            self.assertEqual(client.post("/api/factory-chat/conv_unrelated", json=retry, auth=auth).status_code, 404)
+            stale = {**retry, "checkpoint_event_id": retry["checkpoint_event_id"] + 1}
+            self.assertEqual(client.post(path, json=stale, auth=auth).status_code, 409)
+            self.assertEqual(self.run_for(project_id)["state"], "needs_you")
+            response = client.post(path, json=retry, auth=auth)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(client.post(path, json=retry, auth=auth).status_code, 409)
+        resumed = self.run_for(project_id)
+        self.assertEqual(resumed["state"], "review")
+        for key in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(resumed[key], initial[key])
+        self.live.reproduce_check.side_effect = None
+        self.live.reproduce_check.return_value = verification["data"]["candidate"][0]
+        self.assertTrue(self.service.step())
+        events = self.service.run_record(held["id"])["events"]
+        restored, = (event for event in events if event["kind"] == "review_skill_restored")
+        challenged, = (event for event in events if event["kind"] == "challenge")
+        self.assertEqual(restored["data"]["verification_event_id"], verification["event_id"])
+        self.assertEqual(restored["data"]["reproduction_event_id"], reproduction["event_id"])
+        self.assertEqual(challenged["data"]["candidate_sha"], initial["candidate_sha"])
+        self.assertEqual(self.run_for(project_id)["error"], "Mayhem exited before the requested repair")
+        self.assertEqual(project_state()["status"], "complete")
+        self.assertFalse(project_state()["mayhem_draining"])
+        self.assertFalse(self.service.step())
+        self.live.critique.assert_called_once()
+        self.live.build.assert_called_once()
+        self.assertEqual(self.live.reproduce_check.call_count, 2)
+
+    def test_reviewer_skill_retry_rejects_changed_stacked_prerequisite(self):
+        project_id, document = self.selected_audit_draft(stack=True, tasks=[demo.TASKS[0], demo.TASKS[2]])
+        approved = document.read_bytes()
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": "Reviewed"})
+        self.live.publish = Mock(side_effect=lambda repo, branch, base, commit, *_args, **_options: {
+            "number": 1, "url": "https://example.invalid/1", "head": branch, "base": base, "commit": commit,
+            "state": "open",
+        })
+
+        def runs():
+            project = next(project for project in self.service.state()["projects"] if project["id"] == project_id)
+            return tuple(task["run"] for task in project["tasks"])
+
+        with patch.object(self.service, "native_review", side_effect=lambda receipt, *_args, **_options: receipt):
+            for expected in ("build", "verify", "review", "publish", "draft"):
+                self.assertTrue(self.service.step())
+                self.assertEqual(runs()[0]["state"], expected)
+        for expected in ("build", "verify", "review"):
+            self.assertTrue(self.service.step())
+            self.assertEqual(runs()[1]["state"], expected)
+        parent, child = runs()
+        self.assertEqual(child["base_sha"], parent["candidate_sha"])
+        document.unlink()
+        self.assertTrue(self.service.step())
+        held = runs()[1]
+        self.assertEqual(held["state"], "needs_you")
+        document.write_bytes(approved)
+        with self.service.connect(True) as db:
+            db.execute("UPDATE runs SET state='merged' WHERE id=?", (parent["id"],))
+        with self.assertRaisesRegex(Conflict, "prerequisite changed"):
+            self.service.run_action(child["id"], "retry")
+        self.assertEqual(runs()[1], held)
+
+        with self.service.connect(True) as db:
+            db.execute("UPDATE runs SET state='draft' WHERE id=?", (parent["id"],))
+        self.live.status = Mock(return_value={**parent["pr"], "state": "merged", "merge_commit_sha": self.base})
+        with patch.object(self.service, "native_review", side_effect=lambda receipt, *_args, **_options: receipt):
+            self.service.run_action(parent["id"], "sync")
+        self.assertEqual(runs()[0]["state"], "merged")
+        stale = runs()[1]
+        self.assertEqual(stale["state"], "queued")
+        self.assertEqual(stale["attempt"], 1 + held["attempt"])
+        self.assertIsNone(stale["base_sha"])
+        self.assertIsNone(stale["candidate_sha"])
+        self.live.critique.assert_called_once()
 
     def test_ui_skill_selection_preserves_a_same_named_approved_custom_skill(self):
         approved = self.service.register_skill("unslop-ui-review", "Orders project review",

@@ -24,7 +24,7 @@ from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
-from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
+from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, UnavailablePolicySkill, check_applies, check_identity,
                        select_checks, skill_identity, skill_instructions)
 from .required_ci import repeated_failed_check
 from .research import research_receipt
@@ -37,6 +37,11 @@ TERMINAL = {"merged", "taken_over", "cancelled"}
 KEY = re.compile(r"[a-z][a-z0-9-]{0,31}")
 BUDGET_ERROR = "Project time budget exhausted"
 QUESTION_ERROR = "The worker is waiting for your answer"
+REVIEW_SKILL_RETRY_ERROR = "Restore the pinned reviewer skill, then choose Retry review in the source chat."
+REVIEW_SKILL_RETRY_ERRORS = {
+    REVIEW_SKILL_RETRY_ERROR,
+    "Restore the pinned reviewer skill, then choose Retry run in Factory Board to resume this review.",
+}
 CAPACITY_ERROR = "Out of compute capacity. Queued until a worker is available."
 CAPACITY_RETRY_SECONDS = 15
 STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
@@ -499,10 +504,11 @@ class Controller:
                              "publish": "ask" if self.user_publisher() else "auto", "merge": "manual"},
             }
 
-    def validate_policy_skills(self, db, settings):
+    def validate_policy_skills(self, db, settings, *, stage=None):
         selected = settings.get("skills", ())
         if selected:
-            self.profiles.policy_skills(selected, self.registered_skills(db))
+            roles = {"planner", "researcher", "builder"} if stage in {"queued", "build", "verify"} else None
+            self.profiles.policy_skills(selected, self.registered_skills(db), required_roles=roles)
 
     def save_policy(self, scope, revision, settings):
         with self.publish_guard, self.connect(True) as db:
@@ -897,11 +903,11 @@ class Controller:
         if self.issue_consumer_in_use(db, project):
             raise Conflict("Labeled issues already feed an approved Auto project")
 
-    def validate_project_approval(self, db, project):
+    def validate_project_approval(self, db, project, *, stage=None):
         if not self.policy_current(db, project):
             raise Conflict("The Send off policy changed. Save and review a new plan revision.")
         try:
-            self.validate_policy_skills(db, project["policy_snapshot"] or {})
+            self.validate_policy_skills(db, project["policy_snapshot"] or {}, stage=stage)
         except ValueError as exc:
             raise Conflict(str(exc)) from exc
         if not self.routing_is_current(project):
@@ -938,7 +944,7 @@ class Controller:
     def start_queued_project(self, db, project):
         if project["approved_revision"] != project["revision"]:
             raise Conflict("Review the current plan revision before starting")
-        signature, checks, rules = self.validate_project_approval(db, project)
+        signature, checks, rules = self.validate_project_approval(db, project, stage="queued")
         if (signature != project["profile_signature"] or checks != project["approved_checks_sha256"]
                 or rules != (project["required_ci"] or [])):
             raise Conflict("The approved checks or skill profile changed. Review a new plan before starting.")
@@ -1000,10 +1006,18 @@ class Controller:
                 and history.get("account_resume", {}).get("event_id", 0) < pause["event_id"]
                 and all(pause.get(key) == run[key] for key in ("attempt", "round", "base_sha", "candidate_sha")))
 
+    @staticmethod
+    def mayhem_review_skill_hold(project, run):
+        return (project["mayhem_exited"] and project["status"] == "complete"
+                and project["approved_revision"] == project["revision"]
+                and run["state"] == "needs_you" and run["error"] in REVIEW_SKILL_RETRY_ERRORS
+                and not run["worker_fence"] and run["budget_stage"] is None)
+
     def mayhem_has_drain(self, db, project, runs):
         return bool(project["mayhem_exited"]) and any(
             self.mayhem_work_may_finish(project, run) or self.mayhem_waiting_for_time(project, run)
             or (run["state"] == "needs_you" and self.mayhem_account_may_resume(project, run, self.account_history(db, run)))
+            or (self.mayhem_review_skill_hold(project, run) and self.saved_review_skill_checkpoint(db, run, project))
             for run in runs
         )
 
@@ -1677,7 +1691,7 @@ class Controller:
                 or not run["base_sha"] or pause.get("workspace_sha") != run["base_sha"]
                 or any(pause.get(key) != run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
                 or self.halt.is_set() or self.worker_fenced(db) or time.time() >= deadline(project)
-                or not self.routing_is_current(project) or self.approval_context_changed(project)):
+                or not self.routing_is_current(project) or self.approval_context_changed(project, stage="build")):
             return False
         choices = routing.get("candidates", {}).get("builder", [])
         if (not any(choice["route"] == pause["route_id"] for choice in choices)
@@ -1710,7 +1724,7 @@ class Controller:
                 or any(pause.get(key) != run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
                 or self.halt.is_set() or run["worker_fence"] or self.worker_fenced(db)
                 or time.time() >= deadline(project) or not self.routing_is_current(project)
-                or self.approval_context_changed(project)):
+                or self.approval_context_changed(project, stage=pause["stage"])):
             return None
         if (history.get("account_pause") != pause
                 or history.get("account_resume", {}).get("event_id", 0) >= pause["event_id"]
@@ -1958,10 +1972,13 @@ class Controller:
             db.execute("UPDATE projects SET status='active',account_pause_owner=NULL WHERE id=?", (project["id"],))
 
     @staticmethod
-    def review_checkpoint_verification(db, run, *, passed=True):
-        check = db.execute("""SELECT kind,data,idx FROM events WHERE run_id=? AND kind IN (
+    def latest_review_checkpoint_event(db, run, *, before=None):
+        return db.execute("""SELECT kind,data,idx FROM events WHERE run_id=? AND kind IN (
             'candidate','verification_started','verification','review','challenge','check_reproduction_started'
-            ) ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+            ) AND (? IS NULL OR idx<?) ORDER BY idx DESC LIMIT 1""", (run["id"], before, before)).fetchone()
+
+    def review_checkpoint_verification(self, db, run, *, passed=True, before=None):
+        check = self.latest_review_checkpoint_event(db, run, before=before)
         if not check or check["kind"] != "verification":
             return None
         verification = json.loads(check["data"])
@@ -2214,7 +2231,7 @@ class Controller:
         self.wakeup.set()
         return {"id": run_id, "route_id": account.route.id}
 
-    def run_action(self, run_id, action, *, attempt=None, candidate_sha=None):
+    def run_action(self, run_id, action, *, attempt=None, candidate_sha=None, checkpoint_event_id=None):
         if action in {"merge", "sync"}:
             return self.merge_or_sync(run_id, action)
         if action == "reverify":
@@ -2225,7 +2242,7 @@ class Controller:
             run_id, attempt=attempt, candidate_sha=candidate_sha, ordinary_retry=True,
         ):
             return {"id": run_id}
-        guard = self.publish_guard if action in {"retry", "retry_claim"} else nullcontext()
+        guard = self.publish_guard if action in {"retry", "retry_claim", "retry_review_skill"} else nullcontext()
         with guard, self.connect(True) as db:
             run = self.row(db, "runs", run_id)
             project = self.row(db, "projects", run["project_id"])
@@ -2239,7 +2256,12 @@ class Controller:
                         or project["status"] != "active"
                         or not self.retry_rejected_claim(db, run, project)):
                     raise Conflict("This edit claim changed. Refresh the Send off before retrying.")
-            elif action == "retry":
+            elif action in {"retry", "retry_review_skill"}:
+                skill_hold = state == "needs_you" and run["error"] in REVIEW_SKILL_RETRY_ERRORS
+                if action == "retry_review_skill" and (
+                    not skill_hold or attempt is None or not candidate_sha or not checkpoint_event_id
+                ):
+                    raise Conflict("This saved review changed. Refresh the Send off before retrying.")
                 if state not in {"needs_you", "taken_over", "cancelled"}:
                     raise Conflict("Only a stopped run can be retried")
                 if (attempt is not None or candidate_sha is not None) and (
@@ -2260,7 +2282,7 @@ class Controller:
                 if (state == "needs_you" and pause
                         and history.get("account_resume", {}).get("event_id", 0) < pause["event_id"]):
                     raise Conflict("Resume this paused model route to preserve its checkpoint")
-                if project["status"] == "complete":
+                if project["status"] == "complete" and not self.mayhem_review_skill_hold(project, run):
                     raise Conflict("Create a new plan to restart a completed project")
                 if run["pr"] and project["required_ci"] and run["candidate_sha"] == run["pr"]["commit"]:
                     reservation = self.ci_repair_reservation(db, run, project)
@@ -2274,10 +2296,13 @@ class Controller:
                 if (run["error"] in {STALE_BASE_ERROR, DraftBaseMoved.message}
                         and project["chat_snapshot"] and not task["depends"]):
                     raise Conflict("The approved base moved. Approve a follow-up plan to retry this task.")
-                db.execute("""UPDATE runs SET state='queued', round=0, stop_action=NULL, error=NULL,
-                    base_sha=NULL, candidate_sha=NULL, budget_stage=NULL, retry_after=NULL,
-                    infra_retries=0, attempt=attempt+1 WHERE id=?""", (run_id,))
-                self.event(db, run_id, "retry", "Retry requested")
+                if skill_hold:
+                    self.retry_review_skill(db, run, project, task, checkpoint_event_id=checkpoint_event_id)
+                else:
+                    db.execute("""UPDATE runs SET state='queued', round=0, stop_action=NULL, error=NULL,
+                        base_sha=NULL, candidate_sha=NULL, budget_stage=NULL, retry_after=NULL,
+                        infra_retries=0, attempt=attempt+1 WHERE id=?""", (run_id,))
+                    self.event(db, run_id, "retry", "Retry requested")
             else:
                 if state not in (WORKING - {"stopping", "publish"}) | {"needs_you", "ready_to_publish"}:
                     raise Conflict("This run has no active work to stop")
@@ -2287,6 +2312,87 @@ class Controller:
                 self.event(db, run_id, "stop", "Waiting for the worker to stop", action=action)
         self.wakeup.set()
         return {"id": run_id}
+
+    def review_skill_checkpoint(self, db, run):
+        last = self.latest_review_checkpoint_event(db, run)
+        pending_id = None
+        if last and last["kind"] == "check_reproduction_started":
+            data = json.loads(last["data"])
+            finding = data.get("review_finding")
+            if (any(data.get(key) != run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
+                    or not isinstance(finding, dict) or finding.get("verdict") != "challenge"
+                    or not isinstance(finding.get("finding"), str) or not finding["finding"]):
+                return None
+            pending_id = last["idx"]
+        verification = (self.review_checkpoint_verification(db, run, before=pending_id)
+                        or self.review_checkpoint_verification(db, run, passed=False, before=pending_id))
+        if verification is None:
+            return None
+        return {"verification_event_id": verification, "reproduction_event_id": pending_id}
+
+    def pause_for_review_skill(self, run, project):
+        with self.connect() as db:
+            checkpoint = self.review_skill_checkpoint(db, run)
+        if checkpoint is None:
+            error = "The saved verification no longer matches this review. Approve a follow-up plan."
+            self.update(run, "approval_changed", error, fields={"state": "needs_you", "error": error},
+                        stage_project=project, require_unexpired=True, stage="review")
+            return
+        self.update(run, "review_skill_unavailable", REVIEW_SKILL_RETRY_ERROR,
+                    fields={"state": "needs_you", "error": REVIEW_SKILL_RETRY_ERROR}, stage_project=project,
+                    require_unexpired=True, stage="review", plan_revision=project["approved_revision"],
+                    **checkpoint, **{key: run[key] for key in STAGE_IDENTITY if key != "state"})
+
+    def saved_review_skill_checkpoint(self, db, run, project):
+        hold = db.execute("SELECT idx,data FROM events WHERE run_id=? AND kind='review_skill_unavailable' ORDER BY idx DESC LIMIT 1",
+                          (run["id"],)).fetchone()
+        saved = json.loads(hold["data"]) if hold else {}
+        checkpoint = self.review_skill_checkpoint(db, run)
+        identity = {key: run[key] for key in STAGE_IDENTITY if key != "state"}
+        if (not checkpoint or any(saved.get(key) != value for key, value in checkpoint.items())
+                or saved.get("plan_revision") != project["approved_revision"]
+                or any(saved.get(key) != value for key, value in identity.items())):
+            return None
+        return {**checkpoint, "hold_event_id": hold["idx"]}
+
+    def review_skill_retry_receipt(self, db, run, project):
+        if (run["state"] != "needs_you" or run["error"] not in REVIEW_SKILL_RETRY_ERRORS
+                or run["worker_fence"] or run["budget_stage"] is not None
+                or project["approved_revision"] != project["revision"]
+                or (project["status"] != "active" and not self.mayhem_review_skill_hold(project, run))):
+            return None
+        if checkpoint := self.saved_review_skill_checkpoint(db, run, project):
+            return {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"],
+                    "checkpoint_event_id": checkpoint["hold_event_id"]}
+        return None
+
+    def retry_review_skill(self, db, run, project, task, *, checkpoint_event_id=None):
+        if ((project["status"] != "active" and not self.mayhem_review_skill_hold(project, run))
+                or project["approved_revision"] != project["revision"]
+                or self.halt.is_set() or self.worker_fenced(db)):
+            raise Conflict("Resume the active approved Sendoff before retrying the review")
+        if time.time() >= deadline(project):
+            raise Conflict("Renew the project time window before retrying the review")
+        if change := self.stage_approval_change(project, stage="review"):
+            raise Conflict(change[2])
+        if task["depends"]:
+            prerequisites = self.dependencies(db, project, task)
+            if prerequisites is None:
+                raise Conflict("A prerequisite changed. Approve a follow-up plan to review a current candidate.")
+            branch, pinned_base, merged_commits = prerequisites
+            if (branch != run["base_branch"] or (pinned_base and pinned_base != run["base_sha"])
+                    or not self.base_contains_merges(run["base_sha"], merged_commits)):
+                raise Conflict("A prerequisite changed. Approve a follow-up plan to review a current candidate.")
+        checkpoint = self.saved_review_skill_checkpoint(db, run, project)
+        if checkpoint is None:
+            raise Conflict("The saved verification no longer matches this review. Approve a follow-up plan.")
+        if checkpoint_event_id is not None and checkpoint_event_id != checkpoint["hold_event_id"]:
+            raise Conflict("This saved review changed. Refresh the Send off before retrying.")
+        identity = {key: run[key] for key in STAGE_IDENTITY if key != "state"}
+        db.execute("""UPDATE runs SET state='review',error=NULL,infra_retries=0,retry_after=NULL,capacity_wait=0
+            WHERE id=?""", (run["id"],))
+        self.event(db, run["id"], "review_skill_restored", "Retrying review of the saved verified candidate",
+                   stage="review", **checkpoint, **identity)
 
     @staticmethod
     def publication_recovery_block(db, run):
@@ -3000,10 +3106,13 @@ class Controller:
         if self.side_executor is not None and self.model_work_interrupted():
             raise Interrupted()
         expired = time.time() >= deadline(project)
-        if (stage == "publish" or not expired) and (change := self.stage_approval_change(project)):
+        if (stage == "publish" or not expired) and (change := self.stage_approval_change(project, stage=stage)):
             if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="approval"):
                 return
             kind, message, error = change
+            if kind == "review_skill_unavailable":
+                self.pause_for_review_skill(run, project)
+                return
             if stage != "publish":
                 self.update(run, kind, message, fields={"state": "needs_you", "error": error}, stage=stage)
                 return
@@ -3072,7 +3181,7 @@ class Controller:
                     raise Interrupted()
                 self.publish(run, project, task)
 
-    def stage_approval_change(self, project):
+    def stage_approval_change(self, project, *, stage=None):
         profile = project["profile"]
         if profile not in self.profiles.items:
             return ("profile_changed", "The approved Factory profile is unavailable",
@@ -3083,7 +3192,9 @@ class Controller:
         if self.profiles.signature(profile) != (project["profile_signature"] or LEGACY_DEFAULT_SIGNATURE):
             return ("profile_changed", "Approved skill configuration has changed",
                     "Start a new plan to approve the current skill profile")
-        if self.approval_context_changed(project):
+        if self.approval_context_changed(project, stage=stage):
+            if stage == "review" and not self.approval_context_changed(project, stage="verify"):
+                return ("review_skill_unavailable", REVIEW_SKILL_RETRY_ERROR, REVIEW_SKILL_RETRY_ERROR)
             return ("approval_changed", "The approved repository, base branch, or checks changed",
                     "Start a new plan to approve the current repository and checks")
         return None
@@ -3095,12 +3206,12 @@ class Controller:
                 or (snapshot.get("approval_preview") or {}).get("research")
                 != (current.get("approval_preview") or {}).get("research"))
 
-    def approval_context_changed(self, project):
+    def approval_context_changed(self, project, *, stage=None):
         with self.connect() as db:
             if not self.policy_current(db, project):
                 return True
             try:
-                self.validate_policy_skills(db, project["policy_snapshot"] or {})
+                self.validate_policy_skills(db, project["policy_snapshot"] or {}, stage=stage)
             except ValueError:
                 return True
         snapshot = project["chat_snapshot"]
@@ -3873,8 +3984,14 @@ class Controller:
             slot = getattr(self.live, "local_slot", None)
             with slot("model") if slot else nullcontext():
                 self.capacity_ready(run, project)
-                finding = self.review_finding(run, project, task, account or self.account_binding(run),
-                                              events, receipt, delivery)
+                try:
+                    finding = self.review_finding(run, project, task, account or self.account_binding(run),
+                                                  events, receipt, delivery)
+                except UnavailablePolicySkill:
+                    if self.stage_approval_change(project, stage="verify"):
+                        raise
+                    self.pause_for_review_skill(run, project)
+                    return
         else:
             finding = pending
         if checks_failed and finding["verdict"] == "accept":
@@ -4356,7 +4473,7 @@ class Controller:
             elif receipt["ci"] == "failed" and project["mayhem_exited"]:
                 state, kind, message = "draft", "ci_blocked", "Required CI failed after Mayhem exited"
                 error = message
-            elif receipt["ci"] == "failed" and self.stage_approval_change(project):
+            elif receipt["ci"] == "failed" and self.stage_approval_change(project, stage="build"):
                 kind, message, error = "ci_approval_changed", STALE_CI_REPAIR_ERROR, STALE_CI_REPAIR_ERROR
             elif receipt["ci"] == "failed" and project["status"] == "active":
                 attempted = db.execute("""SELECT 1 FROM events AS reserved WHERE reserved.run_id=?
@@ -4658,6 +4775,7 @@ class Controller:
             row = db.execute("SELECT * FROM runs WHERE project_id=? AND task_key=?",
                              (project["id"], task["key"])).fetchone()
             if row and (row["state"] not in TERMINAL | {"queued", "stopping", "needs_you"}
+                        or row["state"] == "needs_you" and row["error"] in REVIEW_SKILL_RETRY_ERRORS
                         or row["error"] == STALE_BASE_ERROR and row["base_branch"] != (
                             self.live.base_branch if self.live else f"demo/{project['id']}"
                         )):

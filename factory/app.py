@@ -186,7 +186,8 @@ class ChatAction(BaseModel):
     action: Literal["state", "stage", "delete_draft", "delete_sendoff", "queue", "send", "follow_up", "pause", "resume",
                     "takeover", "sync", "reverify", "release", "stop", "cancel_queue", "renew",
                     "account_resume", "account_resume_review", "answer", "intake", "publish_as_user", "approve_merge",
-                    "start_mayhem", "orbit_mode", "retry_claim", "retry_publication", "collect_learning", "stage_learning",
+                    "start_mayhem", "orbit_mode", "retry_claim", "retry_publication", "retry_review_skill",
+                    "collect_learning", "stage_learning",
                     "save_learning"]
     mode: Literal["plan", "control", "mayhem"] | None = None
     plan: ChatPlan | None = None
@@ -236,6 +237,7 @@ class ChatAction(BaseModel):
             "reverify": {"project_id", "run_id"},
             "retry_claim": {"project_id", "run_id", "attempt", "candidate_sha"},
             "retry_publication": {"project_id", "run_id", "attempt", "candidate_sha"},
+            "retry_review_skill": {"project_id", "run_id", "attempt", "candidate_sha", "checkpoint_event_id"},
             "release": {"project_id", "run_id", "attempt"},
             "account_resume": {"project_id", "run_id"},
             "account_resume_review": {"project_id", "run_id", "revision", "route_id", "model", "checkpoint_event_id"},

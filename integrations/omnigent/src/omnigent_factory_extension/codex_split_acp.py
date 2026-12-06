@@ -1,15 +1,19 @@
 """Trusted ACP adapter for one approved prompt and its separate Codex executor."""
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 import hashlib
 import hmac
 import json
+import math
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from threading import Event
+import time
 from uuid import uuid4
 
 from acp import run_agent
@@ -25,15 +29,19 @@ from .codex_credentials import (
 )
 from .codex_continuity import record_context, validate_context
 from .codex_split_appserver import (
-    CodexAccountExpectation, CodexAccountPreflightFailed, CodexCancelled, CodexProtocolError,
+    CodexAccountExpectation, CodexAccountPreflightFailed, CodexAppServerDeadline, CodexCancelled, CodexProtocolError,
     CodexSplitAppServer, CodexToolEventLimit, CodexTurnFailed,
 )
-from .codex_split_pause import record_account_pause, record_public_search, record_worker_activity
-from .worker_control import validate_split_subscription
+from .codex_split_pause import (
+    TURN_DEADLINE_MESSAGE, record_account_pause, record_public_search, record_turn_deadline, record_worker_activity,
+)
+from .worker_control import JOB_DEADLINE_FILE, validate_split_subscription
 
 
 CONTROL = Path("/run/factory-account")
 WORKSPACE = "/workspace"
+# Leave six seconds for AppServer shutdown and two for reporting the result.
+CLEANUP_SECONDS = 8
 TOOL_LABELS = {"commandExecution": ("Run command in worker", "execute"),
                "fileChange": ("Apply patch in worker", "edit"),
                "webSearch": ("Search public sources", "other"),
@@ -49,6 +57,29 @@ SUBAGENT_ACTIVITY_LABELS = {"started": "Started Codex subagent", "interacted": "
 COMMAND_LABELS = {"read": "Read repository file", "listFiles": "List repository files", "search": "Search repository"}
 
 
+def _valid_expiry(value):
+    return type(value) in (int, float) and 0 < value < math.inf
+
+
+def _read_job_deadline(directory, job_id):
+    try:
+        descriptor = os.open(directory / JOB_DEADLINE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as receipt:
+            info = os.fstat(receipt.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or not 0 < info.st_size <= 256):
+                raise ValueError("Invalid Codex job deadline")
+            data = json.loads(receipt.read(256))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("Invalid Codex job deadline") from None
+    if (not isinstance(data, dict) or data.keys() != {"job_id", "expires"}
+            or data["job_id"] != job_id or not _valid_expiry(data["expires"])):
+        raise ValueError("Invalid Codex job deadline")
+    return data["expires"]
+
+
 @dataclass(frozen=True)
 class Binding:
     job_id: str
@@ -59,6 +90,7 @@ class Binding:
     no_delegation: bool = False
     continuity: bool = False
     context: dict | None = None
+    expires: float | None = None
 
     @classmethod
     def load(cls, directory=CONTROL):
@@ -68,11 +100,12 @@ class Binding:
         data = json.loads(path.read_text())
         if not isinstance(data, dict) or set(data) - {
             "job_id", "prompt_sha256", "timeout_seconds", "egress_proxy", "subscription", "no_delegation",
-            "continuity", "context",
+            "continuity", "context", "expires",
         }:
             raise ValueError("Invalid Codex job binding")
         job_id, digest = data.get("job_id"), data.get("prompt_sha256")
         timeout = data.get("timeout_seconds", 180)
+        expires = data.get("expires")
         proxy = data.get("egress_proxy")
         no_delegation = data.get("no_delegation", False)
         continuity = data.get("continuity", False)
@@ -81,6 +114,7 @@ class Binding:
                 or (directory / "job-id").read_text() != f"{job_id}\n"
                 or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
                 or type(timeout) is not int or not 10 <= timeout <= 1800
+                or (expires is not None and not _valid_expiry(expires))
                 or type(no_delegation) is not bool or type(continuity) is not bool
                 or (continuity and no_delegation) or (context is not None and not continuity)):
             raise ValueError("Invalid Codex job binding")
@@ -93,7 +127,12 @@ class Binding:
             if not proxy:
                 raise ValueError("A Codex subscription job requires approved account routing")
             account = CodexAccountExpectation(**subscription)
-        return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context)
+        deadline = _read_job_deadline(directory, job_id)
+        if deadline is not None:
+            if expires is not None and deadline != expires:
+                raise ValueError("Invalid Codex job deadline")
+            expires = deadline
+        return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context, expires)
 
     def start_app_server(self, *, credential_lease=None):
         # Codex reads a per-job config from its supported application-home setting.
@@ -255,8 +294,15 @@ class FactoryCodexAgent:
                             report()
                             on_event(event)
 
+                        remaining = None
+                        if self.binding.expires is not None:
+                            remaining = self.binding.expires - time.time() - CLEANUP_SECONDS
+                            if remaining <= 0:
+                                raise TimeoutError("The Factory job time budget elapsed during setup")
                         try:
-                            result = client.turn(text, on_event=tool_update, on_usage=usage_update)
+                            result = client.turn(text, on_event=tool_update, on_usage=usage_update, timeout=remaining)
+                        except CodexAppServerDeadline:
+                            result = None
                         except CodexTurnFailed as error:
                             if lease is not None and lease.snapshot is not None and error.refresh_refused:
                                 raise CodexAccountPreflightFailed("authorization") from None
@@ -268,13 +314,17 @@ class FactoryCodexAgent:
                             process.wait(timeout=2)
                         except subprocess.TimeoutExpired:
                             raise CodexProtocolError("The Codex attachment has not stopped") from None
-                if lease is not None:
-                    lease.require_auth()
-                if self.binding.continuity:
-                    record_context(CONTROL, result.thread_id, client.rollout, client.usage_baseline)
-                return result
+                if result is not None:
+                    if lease is not None:
+                        lease.require_auth()
+                    if self.binding.continuity:
+                        record_context(CONTROL, result.thread_id, client.rollout, client.usage_baseline)
+                    return result
         except CodexCredentialsUnavailable:
             raise CodexAccountPreflightFailed("authorization") from None
+        with suppress(OSError):
+            record_turn_deadline(CONTROL, self.binding.job_id)
+        raise RequestError(-32010, TURN_DEADLINE_MESSAGE, {"reason": "turn_deadline"}) from None
 
     async def prompt(self, session_id, prompt, **_):
         if (self.consumed or session_id != self.session_id or len(prompt) != 1

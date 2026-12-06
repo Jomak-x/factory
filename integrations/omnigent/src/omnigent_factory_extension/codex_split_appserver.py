@@ -72,6 +72,10 @@ class CodexCancelled(RuntimeError):
     """The caller cancelled the job and its AppServer attachment was closed."""
 
 
+class CodexAppServerDeadline(TimeoutError):
+    """The trusted attachment reached its own protocol deadline."""
+
+
 class CodexToolEventLimit(CodexProtocolError):
     """The turn exceeded the volume of tool activity the broker can forward."""
 
@@ -504,7 +508,7 @@ class CodexSplitAppServer:
             raise CodexCancelled("Codex job cancelled")
         elapsed = deadline - time.monotonic()
         if elapsed <= 0:
-            raise TimeoutError("Codex AppServer deadline elapsed")
+            raise CodexAppServerDeadline("Codex AppServer deadline elapsed")
         return elapsed
 
     def _wait(self, selector, deadline):
@@ -773,7 +777,8 @@ class CodexSplitAppServer:
 
     def turn(self, prompt: str, *,
              on_event: Callable[[CodexToolEvent], None] | None = None,
-             on_usage: Callable[[dict[str, int]], None] | None = None) -> CodexTurnResult:
+             on_usage: Callable[[dict[str, int]], None] | None = None,
+             timeout: float | None = None) -> CodexTurnResult:
         if self._thread_id is None:
             raise CodexProtocolError("Start the isolated Codex thread before prompting")
         if (
@@ -782,7 +787,7 @@ class CodexSplitAppServer:
         ):
             raise ValueError("Codex requires one nonempty bounded text prompt")
         with self._operation():
-            deadline = time.monotonic() + self.timeout
+            deadline = time.monotonic() + (self.timeout if timeout is None else min(self.timeout, timeout))
             pending = []
             result = self._request("turn/start", {
                 **self._scope(), "threadId": self._thread_id,

@@ -347,25 +347,31 @@ class ChatFactory:
             return {"checkpoint_event_id": row["idx"], "workspace_sha": row["sha"]}
         return None
 
-    def completed_owner_handback(self, db, run_id, revision, attempt, checkpoint_event_id):
+    def owner_handback_status(self, db, run_id, revision, attempt, checkpoint_event_id):
         # The completion stores the checkout path, so link it to the stop with no intervening stop request.
-        row = db.execute("""SELECT json_extract(completed.data,'$.workspace') AS workspace
+        row = db.execute("""SELECT following.kind,json_extract(following.data,'$.workspace') AS workspace
             FROM events AS stopped
             JOIN events AS failed ON failed.run_id=stopped.run_id AND failed.idx=?
-            JOIN events AS completed ON completed.run_id=stopped.run_id AND completed.idx=(
+            LEFT JOIN events AS following ON following.run_id=stopped.run_id AND following.idx=(
                 SELECT MIN(next.idx) FROM events AS next WHERE next.run_id=stopped.run_id AND next.idx>stopped.idx
                 AND next.kind IN ('stop','taken_over')
             )
-            WHERE stopped.run_id=? AND stopped.kind='stop' AND completed.kind='taken_over'
+            WHERE stopped.run_id=? AND stopped.kind='stop'
             AND failed.idx<stopped.idx AND failed.kind='error'
             AND json_extract(failed.data,'$.stage')='build' AND json_extract(failed.data,'$.attempt')=?
             AND json_extract(stopped.data,'$.source')='owner_chat' AND json_extract(stopped.data,'$.action')='takeover'
             AND json_extract(stopped.data,'$.plan_revision')=? AND json_extract(stopped.data,'$.attempt')=?
             AND json_extract(stopped.data,'$.checkpoint_event_id')=failed.idx
             AND json_extract(stopped.data,'$.workspace_sha')=json_extract(failed.data,'$.workspace_sha')
-            ORDER BY completed.idx DESC LIMIT 1""", (checkpoint_event_id, run_id, attempt, revision, attempt)).fetchone()
-        workspace = row["workspace"] if row else None
-        return isinstance(workspace, str) and PurePath(workspace).name == self.svc.takeover_path(run_id, attempt).name
+            ORDER BY stopped.idx DESC LIMIT 1""", (checkpoint_event_id, run_id, attempt, revision, attempt)).fetchone()
+        if not row or row["kind"] == "stop":
+            return None
+        if row["kind"] is None:
+            return "pending"
+        workspace = row["workspace"]
+        if isinstance(workspace, str) and PurePath(workspace).name == self.svc.takeover_path(run_id, attempt).name:
+            return "completed"
+        return None
 
     def request_owner_handback(self, project_id, run_id, revision, attempt, checkpoint_event_id):
         with self.svc.connect(True) as db:
@@ -375,22 +381,17 @@ class ChatFactory:
                 raise KeyError("Run is not in this chat")
             if not self.handback_approval_current(project) or revision != project["approved_revision"]:
                 raise Conflict("The approved Sendoff changed. Read its current recovery status.")
-            if attempt <= run["attempt"] and self.completed_owner_handback(db, run_id, revision, attempt, checkpoint_event_id):
-                return
+            if attempt <= run["attempt"]:
+                handback = self.owner_handback_status(db, run_id, revision, attempt, checkpoint_event_id)
+                if handback == "completed" or (handback == "pending" and attempt == run["attempt"]
+                                                and run["state"] == "stopping" and run["stop_action"] == "takeover"):
+                    return
             if attempt != run["attempt"] or not self.handback_project_current(project):
                 raise Conflict("The approved Sendoff changed. Read its current recovery status.")
             checkpoint = self.failed_build_checkpoint(db, run)
             if (not checkpoint or checkpoint["checkpoint_event_id"] != checkpoint_event_id
                     or self.svc.takeover_checkpoint(db, run) != checkpoint["workspace_sha"]):
                 raise Conflict("The saved builder checkpoint changed. Read this run again.")
-            if run["state"] == "stopping" and run["stop_action"] == "takeover":
-                recorded = db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='stop'
-                    AND json_extract(data,'$.source')='owner_chat'
-                    AND json_extract(data,'$.plan_revision')=? AND json_extract(data,'$.attempt')=?
-                    AND json_extract(data,'$.checkpoint_event_id')=? LIMIT 1""",
-                    (run_id, revision, attempt, checkpoint_event_id)).fetchone()
-                if recorded:
-                    return
             if run["state"] != "needs_you" or self.svc.worker_fenced(db):
                 raise Conflict("This run is no longer eligible for a saved workspace handback.")
             self.svc.request_stop(db, run_id, "takeover", source="owner_chat", plan_revision=revision,

@@ -671,7 +671,22 @@ class RouterTests(unittest.TestCase):
                              ("claim_wait", ["orders.py"], checkpoint))
             self.assertNotIn(blocker["id"], response.text)
             self.assertNotIn(other["id"], response.text)
+
+        browser({"action": "stop", "project_id": project})
+        c.wakeup.clear()
+        stopped = browser(request)["projects"][0]
+        self.assertEqual((stopped["status"], stopped["tasks"][0]["run"]["state"]), ("complete", "stopping"))
+        self.assertFalse(c.wakeup.is_set())
+        self.assertFalse(c.takeover_path(run_id).exists())
+        self.assertEqual(owner({**request, "checkpoint_event_id": pins["checkpoint_event_id"] + 1}).status_code, 409)
         with c.connect(True) as db:
+            db.execute("UPDATE events SET kind='fixture_missing_request' WHERE run_id=? AND kind='stop'", (run_id,))
+            db.execute("UPDATE runs SET state='needs_you',stop_action=NULL WHERE id=?", (run_id,))
+        self.assertEqual(owner(request).status_code, 409)
+        with c.connect(True) as db:
+            db.execute("UPDATE events SET kind='stop' WHERE run_id=? AND kind='fixture_missing_request'", (run_id,))
+            db.execute("UPDATE runs SET state='stopping',stop_action='takeover' WHERE id=?", (run_id,))
+            db.execute("UPDATE projects SET status='active' WHERE id=?", (project,))
             db.execute("UPDATE runs SET worker_fence='fixture' WHERE id=?", (blocker["id"],))
         self.assertEqual(agent({"view": "control", **target}).json()["run"]["recovery"]["cause"], "worker_fence")
         with c.connect(True) as db:

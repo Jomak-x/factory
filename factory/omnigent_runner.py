@@ -775,14 +775,16 @@ class OmnigentRunner:
 
         def completed(result):
             if context is not None:
-                from omnigent_factory_extension.codex_continuity import JOB_HISTORY, RolloutTooLarge, retain_context
+                from omnigent_factory_extension.codex_continuity import (
+                    JOB_HISTORY, RolloutTooLarge, RolloutWriteFailed, retain_context,
+                )
 
                 try:
                     retained = retain_context(job, context)
-                except RolloutTooLarge:
+                except (RolloutTooLarge, RolloutWriteFailed):
                     if not (read_only and role == "reviewer"):
                         raise
-                    # The receipt matched the seeded thread before its new rollout exceeded the limit.
+                    # The receipt matched the seeded thread before retention failed.
                     if resuming:
                         result["context_resumed"] = True
                         with suppress(OSError):

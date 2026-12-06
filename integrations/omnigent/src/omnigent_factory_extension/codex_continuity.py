@@ -34,6 +34,10 @@ class RolloutTooLarge(ValueError):
     """The verified rollout exceeds the private context retention limit."""
 
 
+class RolloutWriteFailed(OSError):
+    """A verified rollout could not be written to the private context store."""
+
+
 @contextmanager
 def private_file(path, limit, *, size_error=ValueError):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -82,18 +86,22 @@ def retain_context(job, target):
     rollout = root / receipt["rollout"]
     if rollout.resolve(strict=True) != rollout:
         raise ValueError("A retained Codex rollout cannot contain symlinks")
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if target.parent.resolve(strict=True) != target.parent:
-        raise ValueError("A Codex context directory cannot contain symlinks")
-    with private_file(rollout, MAX_ROLLOUT, size_error=RolloutTooLarge) as source, NamedTemporaryFile(dir=target.parent, delete=False) as output:
-        temporary = Path(output.name)
+    with private_file(rollout, MAX_ROLLOUT, size_error=RolloutTooLarge) as source:
         try:
-            output.write(json.dumps(receipt).encode() + b"\n")
-            shutil.copyfileobj(source, output)
-            output.close()
-            temporary.replace(target)
-        finally:
-            temporary.unlink(missing_ok=True)
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if target.parent.resolve(strict=True) != target.parent:
+                raise ValueError("A Codex context directory cannot contain symlinks")
+            with NamedTemporaryFile(dir=target.parent, delete=False) as output:
+                temporary = Path(output.name)
+                try:
+                    output.write(json.dumps(receipt).encode() + b"\n")
+                    shutil.copyfileobj(source, output)
+                    output.close()
+                    temporary.replace(target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        except OSError as error:
+            raise RolloutWriteFailed("Could not write the retained Codex rollout") from error
     return True
 
 

@@ -1,4 +1,5 @@
 """Keep one completed rollout while preserving the private job boundary."""
+import errno
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -69,12 +70,33 @@ class CodexContinuityTest(TestCase):
         self.assertNotEqual(self.runner.worker_context_path(self.scope, account), self.context)
 
     def test_completed_read_only_review_survives_an_oversized_rollout(self):
-        self.check_oversized_review(cleanup_denied=False)
+        self.check_review_retention(cleanup_denied=False)
 
     def test_completed_review_survives_denied_retirement_of_its_seed(self):
-        self.check_oversized_review(cleanup_denied=True)
+        self.check_review_retention(cleanup_denied=True)
 
-    def check_oversized_review(self, *, cleanup_denied):
+    def test_completed_read_only_review_survives_a_full_context_volume(self):
+        self.check_review_retention(cleanup_denied=False, write_denied=True)
+
+    def test_reviewer_worker_failure_does_not_try_optional_retention(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        job, _ = self.job("a" * 32)
+        self.runner.timeout = 5
+        self.runner.control = Mock()
+        self.runner.control.create.return_value = job
+        self.runner.control.state.return_value = {"state": "fenced"}
+        self.runner.fence = Mock()
+        self.runner.cancellable = AsyncMock(side_effect=RuntimeError("Fixture verdict unavailable"))
+
+        with patch("omnigent_factory_extension.codex_continuity.retain_context") as retain:
+            with self.assertRaisesRegex(RuntimeError, "Omnigent reviewer failed"):
+                self.runner._build(job.name, workspace, "Current verification", lambda: False, None, None,
+                                   "reviewer", True, None, {}, None, None, context=self.context)
+        retain.assert_not_called()
+        self.runner.fence.assert_called_once_with(job.name)
+
+    def check_review_retention(self, *, cleanup_denied, write_denied=False):
         workspace = self.root / "workspace"
         workspace.mkdir()
         first, home = self.job("a" * 32)
@@ -99,13 +121,21 @@ class CodexContinuityTest(TestCase):
         verdict = {"verdict": "challenge", "finding": "Current candidate misses the required case."}
         self.runner.cancellable = AsyncMock(return_value={"reply": verdict})
         unlink = Path.unlink
+        replace = Path.replace
+
+        def store(path, target):
+            if write_denied and target == self.context:
+                raise OSError(errno.ENOSPC, "Fixture context volume is full")
+            return replace(path, target)
 
         def retire(path, *args, **kwargs):
             if cleanup_denied and path == self.context:
                 raise PermissionError("Retirement unavailable")
             return unlink(path, *args, **kwargs)
 
-        with patch("omnigent_factory_extension.codex_continuity.MAX_ROLLOUT", 100), patch.object(Path, "unlink", retire):
+        limit = 200 if write_denied else 100
+        with (patch("omnigent_factory_extension.codex_continuity.MAX_ROLLOUT", limit),
+              patch.object(Path, "unlink", retire), patch.object(Path, "replace", store)):
             result = self.runner._build(job.name, workspace, "Current verification", lambda: False, None, None,
                                         "reviewer", True, None, {}, None, None, context=self.context)
         self.assertEqual(result, {"reply": verdict, "context_resumed": True, "context_unavailable": True})

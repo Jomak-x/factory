@@ -48,6 +48,18 @@ class NeonGatewayUnavailable(BudgetDenied):
 
 
 @dataclass(frozen=True)
+class NeonBalance:
+    """One ledger observation in microdollars."""
+
+    reserved: int
+    pending: int
+
+    def cap_requirements(self, spec):
+        needed = self.reserved + spec.price(spec.context_tokens, spec.output_tokens)
+        return (needed + 9_999) // 10_000, (needed - self.pending + 9_999) // 10_000
+
+
+@dataclass(frozen=True)
 class Lease:
     model: str
     worker_origin: str
@@ -160,6 +172,11 @@ class NeonBudget:
     def cap_requirements(self, scope, model, *, original_cap_cents):
         """Quote the cap needed now and if the active holds could be fully refunded."""
         spec = self.config.models[model[5:]]
+        balance = self.balance_snapshot(scope, original_cap_cents=original_cap_cents)
+        return balance.cap_requirements(spec) if balance is not None else None
+
+    def balance_snapshot(self, scope, *, original_cap_cents):
+        """Read the shared scope once before pricing several approved models."""
         with closing(sqlite3.connect(self.path, timeout=10)) as db:
             budget = db.execute("""SELECT cap,reserved,(SELECT COALESCE(SUM(pending),0) FROM leases
                                   WHERE leases.scope=budget.scope AND config_digest=? AND expires>?)
@@ -167,8 +184,7 @@ class NeonBudget:
         if budget is not None and budget[0] != original_cap_cents * 10_000:
             return None
         reserved, pending = budget[1:] if budget else (0, 0)
-        needed = reserved + spec.price(spec.context_tokens, spec.output_tokens)
-        return (needed + 9_999) // 10_000, (needed - pending + 9_999) // 10_000
+        return NeonBalance(reserved, pending)
 
     @contextmanager
     def lease(self, scope, model, cents, expires, *, original_cap_cents=None):

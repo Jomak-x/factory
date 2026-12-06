@@ -217,6 +217,19 @@ class NeonGatewayTests(unittest.TestCase):
                                  [("plan:1", 20_000, 18_816)])
                 self.assertEqual(db.execute("SELECT requests FROM leases").fetchall(), [(3,)])
 
+    def test_one_balance_prices_multiple_models_after_the_ledger_changes(self):
+        budget = self.budget
+        spec = budget.config.models["fixture"]
+        costly = spec.model_copy(update={"input_microdollars_per_million": 18_000_000})
+        with budget.lease("plan:1", "neon/fixture", 2, time.time() + 30) as lease:
+            snapshot = budget.balance_snapshot("plan:1", original_cap_cents=2)
+            self.assertEqual(snapshot.cap_requirements(spec), (1, 1))
+            budget.reserve(lease.key, "fixture", 128)
+            self.assertEqual(snapshot.cap_requirements(costly), (2, 2))
+            later = budget.balance_snapshot("plan:1", original_cap_cents=2)
+            self.assertEqual(later.cap_requirements(spec), (2, 1))
+            self.assertEqual(later.cap_requirements(costly), (3, 2))
+
     def test_only_active_upstream_requests_show_as_refundable_holds(self):
         budget = self.budget
         for case, upstream_reply, expected_status, final_required in (
@@ -241,6 +254,36 @@ class NeonGatewayTests(unittest.TestCase):
                 self.assertEqual(budget.cap_requirements(case, "neon/fixture", original_cap_cents=1),
                                  (final_required, final_required))
                 self.assertEqual(budget.remaining(case, 1), 9_380 if case == "reported" else 3_728)
+
+    def test_sqlite_settlement_failure_preserves_gateway_status_and_booked_charge(self):
+        budget = self.budget
+        with budget.write() as db:
+            db.execute("""CREATE TRIGGER fail_settlement BEFORE UPDATE OF pending ON leases
+                          WHEN NEW.pending<OLD.pending BEGIN SELECT RAISE(ABORT,'private fixture detail'); END""")
+        for upstream_status, expected in ((429, 429), (503, 502), (200, 200)):
+            def upstream(_request):
+                if upstream_status == 429:
+                    return httpx.Response(429, headers={"Retry-After": "120"})
+                if upstream_status == 503:
+                    return httpx.Response(503)
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=(
+                    'data: {"usage":{"prompt_tokens":100,"completion_tokens":20}}\n\ndata: [DONE]\n\n'
+                ))
+
+            scope = f"plan:{upstream_status}"
+            with self.subTest(status=upstream_status), budget.lease(scope, "neon/fixture", 1, time.time() + 30) as lease:
+                app = create_gateway(budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+                with self.assertLogs("factory.neon_gateway", "WARNING") as logs:
+                    response = asyncio.run(post_gateway(app, lease.key))
+                self.assertEqual(response.status_code, expected)
+                if expected == 429:
+                    self.assertEqual(response.headers.get("X-Should-Retry"), "false")
+                if expected == 200:
+                    self.assertIn("data: [DONE]", response.text)
+                self.assertEqual(logs.output, ["WARNING:factory.neon_gateway:Could not record Neon request settlement"])
+                self.assertNotIn("private fixture detail", response.text)
+                self.assertEqual(budget.remaining(scope, 1), 3_728)
+            self.assertEqual(budget.cap_requirements(scope, "neon/fixture", original_cap_cents=1), (2, 2))
 
     def test_released_and_expired_leases_stop_counting_as_refundable(self):
         budget = self.budget

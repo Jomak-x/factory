@@ -4,9 +4,11 @@ from asyncio import FIRST_COMPLETED, create_task, gather, sleep, timeout, wait
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 import json
+import logging
 import os
 from pathlib import Path
 import re
+from sqlite3 import Error as SQLiteError
 import time
 
 import httpx
@@ -15,6 +17,7 @@ from fastapi.responses import Response, StreamingResponse
 
 from .neon_budget import CAP_EXTENSION_HEADER, CAP_EXTENSION_VERSION, BudgetDenied, NeonBudget
 
+LOGGER = logging.getLogger(__name__)
 MAX_BODY = 2 * 1024 * 1024
 RATE_LIMIT_BACKOFF = (1, 2)
 RATE_LIMIT_WINDOW = 8
@@ -219,14 +222,17 @@ def create_gateway(budget, token, *, transport=None):
         payload["max_tokens"] = maximum
         payload["stream_options"] = {"include_usage": True}
 
-        settled = False
+        settlement_attempted = False
         upstream = response = outgoing = None
 
         def settle(usage):
-            nonlocal settled
-            if not settled:
-                budget.settle(scope, charge, model, maximum, usage, lease_key=match[1])
-                settled = True
+            nonlocal settlement_attempted
+            if not settlement_attempted:
+                settlement_attempted = True
+                try:
+                    budget.settle(scope, charge, model, maximum, usage, lease_key=match[1])
+                except SQLiteError:
+                    LOGGER.warning("Could not record Neon request settlement")
 
         async def close():
             try:

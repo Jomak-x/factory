@@ -2833,6 +2833,45 @@ class RequiredCILifecycleTests(TestCase):
             self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])
             ensure_private_workspaces_released(self.controller.root)
 
+    def test_stop_preserves_private_grant_and_cleans_up_other_cancelled_runs(self):
+        self.check_stop_with_private_grant(reserved=True)
+
+    def test_stop_preserves_unreserved_private_grant(self):
+        self.check_stop_with_private_grant(reserved=False)
+
+    def check_stop_with_private_grant(self, *, reserved):
+        repair, _ = self.refuse_dispatched_split_repair()
+        self.controller.repository_write_reservations = reserved
+        identity = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
+        self.controller.run_action(repair["id"], "takeover", **identity)
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET approved_at=0 WHERE id=?", (repair["project_id"],))
+            project = self.controller.row(db, "projects", repair["project_id"])
+            sibling = {**project["tasks"][0], "key": "other", "title": "Other", "depends": [], "write_paths": ["other.py"]}
+            db.execute("UPDATE projects SET tasks=? WHERE id=?", (json.dumps([*project["tasks"], sibling]), repair["project_id"]))
+            other = self.controller.queue(db, repair["project_id"], sibling)
+            db.execute("UPDATE runs SET state='cancelled' WHERE id=?", (other,))
+            db.execute("INSERT INTO repository_reservations(run_id,attempt,kind,paths) VALUES(?,1,'builder',?)",
+                       (other, json.dumps(sibling["write_paths"])))
+        self.sync()
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        with self.assertRaises(Conflict):
+            self.controller.run_action(repair["id"], "cancel")
+        self.controller.project_action(repair["project_id"], "stop")
+        self.assertEqual(self.controller.detail(repair["id"])["run"]["state"], "needs_you")
+        with self.controller.connect(True) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM repository_reservations WHERE run_id=?", (other,)).fetchone())
+            # An older controller may already have cancelled this run while its private grant was open.
+            db.execute("UPDATE runs SET state='cancelled' WHERE id=?", (repair["id"],))
+        self.controller.project_action(repair["project_id"], "stop")
+        self.assertEqual(bool(self.controller.detail(repair["id"])["run"].get("repository_reserved")), reserved)
+        with self.assertRaisesRegex(ValueError, "private repair workspace"):
+            ensure_private_workspaces_released(self.controller.root)
+        self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])
+        self.controller.project_action(repair["project_id"], "stop")
+        self.assertFalse(self.controller.detail(repair["id"])["run"].get("repository_reserved"))
+        ensure_private_workspaces_released(self.controller.root)
+
     def test_expired_private_claim_and_released_ordinary_handback(self):
         repair, _ = self.refuse_dispatched_split_repair()
         self.controller.repository_write_reservations = True

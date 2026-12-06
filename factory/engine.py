@@ -3946,8 +3946,9 @@ class Controller:
             raise
         # Manual sync may still record the observed receipt after a Pause.
         # Its transaction uses the current pause so it cannot schedule repair.
-        paused = (not active_only and project["status"] == "active"
-                  and current_project == {**project, "status": "paused"})
+        paused = (not active_only and project["status"] == "active" and current_project == {
+            **project, "status": "paused", "account_pause_owner": "operator",
+        })
         if not self.halt.is_set() and current == run and (current_project == project or paused):
             return current_project
         if active_only:

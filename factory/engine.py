@@ -1744,15 +1744,17 @@ class Controller:
             return None
         active = original if current > original and not raised else current
         ceiling = active if draining or not raised else self.accounts.neon_cap_cents
-        restore = display_health is not None and not raised and current > active
+        restore_cap = active
+        if display_health is not None and not raised:
+            restore_cap = current if draining or current > original else self.accounts.neon_cap_cents
         stage = {**run, "state": pause["stage"]}
         fields = {"route_id": route.id, "revision": project["approved_revision"],
                   "checkpoint_event_id": pause["event_id"], "previous_cap_cents": current,
                   "active_cap_cents": active}
         # Prefer a model covered now. Only quote a higher ceiling once all
         # approved choices on this route exceed the current allowance.
-        for limit in dict.fromkeys((active, ceiling, current if restore else active)):
-            restore_only = restore and limit == current
+        for limit in dict.fromkeys((active, ceiling, restore_cap)):
+            restore_only = limit > active and not raised
             try:
                 account, _ = self.bind_workload(project, stage, cap=limit, required_route=route.id, quote_balance=balance,
                                                 quote_ready=ready)

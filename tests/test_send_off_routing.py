@@ -694,7 +694,7 @@ class RoutingTests(unittest.TestCase):
         chat, draft, run_id, budget = self.stage_neon_review_checkpoint()
         original_probe = self.engine.accounts.broker_probe
         self.engine.accounts.broker_probe = lambda *_: {**self.report, "ordinary_usage_allowed": False}
-        with patch.object(budget, "ready", return_value=False):
+        with patch.object(budget, "gateway_health", return_value=(False, False, False)):
             self.assertTrue(self.engine.step())
         self.engine.accounts.broker_probe = original_probe
         with self.engine.connect() as db:
@@ -839,6 +839,10 @@ class RoutingTests(unittest.TestCase):
                     self.assertEqual(budget.remaining(scope, 5), 0)
                     with patch.object(budget, "gateway_health", return_value=(True, False, False)):
                         self.assertIsNone(self.engine.neon_checkpoint_offer(db, project, run, pause))
+                        with patch.object(type(budget.config.models["fixture"]), "price", return_value=21_000_000):
+                            self.assertIsNone(self.engine.neon_checkpoint_offer(
+                                db, project, run, pause, display_health=self.engine.accounts.neon_health,
+                            ))
                 with patch.object(budget, "balance_snapshot", return_value=Mock(cap_requirements=lambda spec: (10_000_000, 1))):
                     self.assertTrue(self.engine.neon_checkpoint_offer(db, project, run, pause)["waiting_for_funds"])
             with self.assertRaises(Conflict):
@@ -1083,7 +1087,15 @@ class RoutingTests(unittest.TestCase):
             self.engine.event(db, run_id, "account_route", "Earlier admission", attempt=run["attempt"], role="builder")
             self.assertFalse(self.engine.can_retry_undispatched_builder(db, project, run, pause))
             db.execute("ROLLBACK TO retained")
-        self.assertEqual(chat.control_run(draft["id"], run_id, 0)["account_pause"]["action"], "retry_approved_pool")
+        with patch.object(budget, "gateway_health", return_value=(False, False, False)) as health:
+            checkpoint = chat.control_run(draft["id"], run_id, 0)["account_pause"]
+            health.assert_called_once_with()
+            self.assertEqual(checkpoint["action"], "restore_neon_gateway")
+            self.assertTrue(checkpoint["retry_approved_pool"])
+        checkpoint = chat.control_run(draft["id"], run_id, 0)["account_pause"]
+        self.assertEqual(checkpoint["action"], "restore_neon_gateway")
+        self.assertTrue(checkpoint["retry_approved_pool"])
+        self.assertNotIn("neon_extension", checkpoint)
         with self.engine.connect(True) as db:
             self.engine.event(db, owner["id"], "account_budget_grant", "Saved shared increase",
                               route_id="paid", model="neon/fixture", role="builder", attempt=owner["attempt"],
@@ -1145,6 +1157,18 @@ class RoutingTests(unittest.TestCase):
                 health.reset_mock()
                 chat.control_status()
                 health.assert_called_once_with()
+
+            with patch.object(budget, "gateway_health", return_value=(True, False, False)) as health:
+                state = chat.state()
+                health.assert_called_once_with()
+                self.assertEqual(state["projects"][0]["neon_effective_cap_cents"], 1)
+                for task in state["projects"][0]["tasks"]:
+                    checkpoint = task["run"]["account_pause"]
+                    self.assertEqual(checkpoint["action"], "restore_neon_gateway")
+                    self.assertNotIn("neon_extension", checkpoint)
+                with patch.object(type(budget.config.models["fixture"]), "price", return_value=100_000_000):
+                    checkpoint = chat.control_run(project["id"], runs[0]["id"], 0)["account_pause"]
+                    self.assertEqual(checkpoint["action"], "approve_new_plan")
 
             with self.engine.connect() as db:
                 paused_project = self.engine.row(db, "projects", project["id"])

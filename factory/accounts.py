@@ -554,7 +554,8 @@ class AccountRoutes:
             raise ValueError("Choose an included subscription")
         if route.provider == "neon":
             budget_scope = f"{project_id}:{revision}"
-            snapshot = self.snapshot(route, neon_ready=quote_ready) if quote_balance is not None else self.snapshot(route)
+            ready, _, raised = self.neon_health() if quote_balance is None else (quote_ready, False, False)
+            snapshot = self.snapshot(route, neon_ready=ready)
             if snapshot["status"] != "connected":
                 raise AccountPause("neon_gateway", snapshot)
             budget = self.neon_budget
@@ -568,7 +569,7 @@ class AccountRoutes:
                     blocked.required_after_pending_cents = after_pending
                     raise blocked
                 return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, cap, original, required, after_pending)
-            if original is not None and not budget.supports_cap_extension():
+            if original is not None and not raised:
                 if require_raised or not budget.affords(budget_scope, choice["model"], original):
                     raise AccountPause("neon_gateway", snapshot)
                 cap, original = original, None

@@ -4930,7 +4930,7 @@ index 0000000..6dee0c4
 +const CHECKPOINT_ACTIONS: Record<string, string> = {
 +  approve_neon_extension: "Refresh the checkpoint to see the budget approval.",
 +  resume_funded_neon: "Refresh the checkpoint to resume the saved stage.",
-+  restore_neon_gateway: "Restore a Neon gateway that supports the approved cap, then refresh to resume the saved stage.",
++  restore_neon_gateway: "Restore a compatible Neon gateway, then refresh this checkpoint.",
 +  approve_new_plan: "Approve a new Send off plan to run with the current account policy.",
 +  renew_time_window: "Renew the time window, then resume this checkpoint.",
 +  confirm_worker_stopped: "Confirm the prior worker has stopped before resuming.",

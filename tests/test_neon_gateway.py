@@ -192,6 +192,14 @@ class NeonGatewayTests(unittest.TestCase):
         with patch("factory.neon_budget.socket.socket") as sock:
             response = wire + b"\r\n"
             sock.return_value.__enter__.return_value.makefile.side_effect = lambda *_: BytesIO(response)
+            with patch.object(budget, "gateway_health", side_effect=[(True, False, False), (False, False, False)]) as health:
+                original = accounts.bind_approved_role(receipt, "builder", **context)
+                self.assertEqual((original.neon_cap_cents, original.original_neon_cap_cents), (1, None))
+                health.assert_called_once_with()
+                with self.assertRaises(AccountPause) as offline:
+                    accounts.bind_approved_role(receipt, "builder", **context)
+                self.assertEqual((offline.exception.reason, offline.exception.snapshot["status"]),
+                                 ("neon_gateway", "unavailable"))
             with self.assertRaises(AccountPause) as explicit:
                 accounts.bind_approved_role(receipt, "builder", require_raised=True, **context)
             self.assertEqual(explicit.exception.reason, "neon_gateway")

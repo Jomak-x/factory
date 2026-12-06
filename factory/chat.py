@@ -294,12 +294,10 @@ class ChatFactory:
             else:
                 action = "resume_funded_neon"
                 additional["neon_resume"] = offer
-            if action in {"restore_neon_gateway", "wait_for_neon_funds"} and self.svc.can_retry_undispatched_builder(
-                db, project, run, pause,
-            ):
-                additional["retry_approved_pool"] = True
         elif routing and reason in {"paid_cap", "neon_gateway"}:
-            if self.svc.can_retry_undispatched_builder(db, project, run, pause):
+            if reason == "paid_cap" and budget and not neon_health()[0]:
+                action = "restore_neon_gateway"
+            elif self.svc.can_retry_undispatched_builder(db, project, run, pause):
                 action = "retry_approved_pool"
             elif reason == "paid_cap" or (budget and neon_health()[0]):
                 action = "approve_new_plan"
@@ -307,6 +305,10 @@ class ChatFactory:
                 action = "resume_checkpoint"
         else:
             action = "resume_checkpoint"
+        if action in {"restore_neon_gateway", "wait_for_neon_funds"} and self.svc.can_retry_undispatched_builder(
+            db, project, run, pause,
+        ):
+            additional["retry_approved_pool"] = True
         if budget and (reason == "paid_cap" or offer):
             active_cap = offer["active_cap_cents"] if offer and not offer.get("restore_neon_gateway") else cap
             scope = f"{project['id']}:{project['approved_revision']}"

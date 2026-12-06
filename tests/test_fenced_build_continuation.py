@@ -191,6 +191,20 @@ class ContinuationTests(TestCase):
         receipt, = self.receipts("taken_over")
         self.assertIn("# latest edit at handback", (Path(receipt["workspace"]) / "orders.py").read_text())
 
+    def test_shutdown_keeps_a_confirmed_continuation_account_stop(self):
+        def stop(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# retained during controller shutdown\n")
+            self.controller.halt.set()
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("needs_you")
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.controller.halt.clear()
+        self.assertIn("# retained during controller shutdown", (self.takeover() / "orders.py").read_text())
+
     def test_account_pause_during_preflight_preserves_the_first_checkpoint(self):
         def pause():
             raise AccountPause("quota", {"id": "codex"})

@@ -781,6 +781,18 @@ class OmnigentRunner:
                 pass
             return activity
 
+        def split_account_pause():
+            if not binding.get("split_route"):
+                return None
+            from omnigent_factory_extension.codex_split_pause import read_account_pause
+
+            reason = read_account_pause(job / "account", host_id)
+            if not reason:
+                return None
+            changes = {"authorization": {"status": "unexpected_account"}, "account_busy": {"status": "busy"},
+                       "quota": {"limit_status": "low"}, "quota_unknown": {"limit_status": "unknown"}}
+            return AccountPause(reason, {**account.snapshot, **changes[reason]})
+
         monitor = bool(on_activity and (lease or binding.get("split_route")))
         pause = None
         failure = None
@@ -830,11 +842,6 @@ class OmnigentRunner:
             except Interrupted:
                 stopped = True
             except Exception as error:
-                reason = None
-                if binding.get("split_route"):
-                    from omnigent_factory_extension.codex_split_pause import read_account_pause
-
-                    reason = read_account_pause(job / "account", host_id)
                 gateway_ready = True
                 if lease:
                     budget = account.policy.neon_budget
@@ -844,11 +851,8 @@ class OmnigentRunner:
                 elif lease and not account.policy.neon_budget.affords(account.budget_scope, account.model,
                                                                      account.neon_cap_cents, **self.neon_grant(account)):
                     pause = AccountPause("paid_cap", account.snapshot)
-                elif reason:
-                    changes = {"authorization": {"status": "unexpected_account"},
-                               "account_busy": {"status": "busy"},
-                               "quota": {"limit_status": "low"}, "quota_unknown": {"limit_status": "unknown"}}
-                    pause = AccountPause(reason, {**account.snapshot, **changes[reason]})
+                elif account_pause := split_account_pause():
+                    pause = account_pause
                 elif isinstance(error, (MissingNeonUsage, MissingPiTerminalReceiptSupport)):
                     failure = error
                 elif isinstance(error, TimeoutError):
@@ -859,6 +863,11 @@ class OmnigentRunner:
             finally:
                 self.fence(host_id)
             fenced = self.control.state(job).get("state") == "fenced"
+            continuation_pause = None
+            if fenced and continuation_deadline is not None:
+                if not pause and (stopped or failure):
+                    pause = split_account_pause()
+                continuation_pause = pause
             deadline_attested = False
             if fenced and failure is not None and deadline_receipt:
                 from omnigent_factory_extension.codex_split_pause import read_turn_deadline
@@ -875,7 +884,7 @@ class OmnigentRunner:
                         result["usage"] = reported_usage(final_activity)
             stopped = stopped or interrupted()
             if stopped and (not seeded or read_only or not capture_interrupted or not capture_interrupted()):
-                raise Interrupted()
+                raise continuation_pause or Interrupted()
             if failure is not None and not stopped and (
                 read_only or role not in {"builder", "repair"} or not seeded or not fenced
             ):
@@ -890,19 +899,27 @@ class OmnigentRunner:
                 return completed(result)
             sealed = job / "sealed"
             if not sealed.is_dir():
+                if continuation_pause:
+                    raise continuation_pause
                 if stopped:
                     raise Interrupted()
                 if failure:
                     raise failure from None
                 raise RuntimeError("No fenced Omnigent candidate workspace was returned")
-            with workspace_handoff(workspace) as staged:
-                try:
-                    copy_tree(sealed, staged)
-                except (OSError, ValueError):
-                    if failure and not stopped:
-                        raise failure from None
-                    raise
-            if stopped and not (pause and continuation_deadline is not None):
+            try:
+                with workspace_handoff(workspace) as staged:
+                    try:
+                        copy_tree(sealed, staged)
+                    except (OSError, ValueError):
+                        if failure and not stopped:
+                            raise failure from None
+                        raise
+            except (RuntimeError, OSError, ValueError):
+                # An invalid handback must leave the seed untouched without losing the confirmed account stop.
+                if continuation_pause:
+                    raise continuation_pause from None
+                raise
+            if stopped and not continuation_pause:
                 raise Interrupted()
             if pause:
                 raise pause

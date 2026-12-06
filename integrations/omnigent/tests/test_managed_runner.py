@@ -670,16 +670,26 @@ class RunnerTests(unittest.TestCase):
             account_dir = job / "account"
             account_dir.mkdir(mode=0o700)
             record_account_pause(account_dir, host_id, "quota")
-            stopped = True
-            raise RuntimeError("Model transport stopped")
+            stopped = takeover
+            if reject_snapshot:
+                (job / "snapshot" / "unsafe").symlink_to("app.py")
+            raise failure
 
         absent = SimpleNamespace(returncode=1, stderr="No such object")
-        with (patch.object(runner, "cancellable", side_effect=stop),
-              patch.object(runner.control, "call", return_value=absent), self.assertRaises(AccountPause)):
-            runner.build(self.workspace, "Approved prompt", lambda: stopped, account=account,
-                         continuation_deadline=time.time() + 20, capture_interrupted=lambda: True)
-        self.assertEqual((self.workspace / "app.py").read_text(), "partial work")
-        self.assertEqual(list(self.spool.iterdir()), [])
+        for failure, reject_snapshot, takeover in (
+            (RuntimeError("Model transport stopped"), False, True), (Interrupted(), False, True),
+            (Interrupted(), True, True), (RuntimeError("Model transport stopped"), True, False),
+        ):
+            stopped = False
+            (self.workspace / "app.py").write_text("retained checkpoint")
+            with (self.subTest(failure=type(failure).__name__, reject_snapshot=reject_snapshot, takeover=takeover),
+                  patch.object(runner, "cancellable", side_effect=stop),
+                  patch.object(runner.control, "call", return_value=absent), self.assertRaises(AccountPause)):
+                runner.build(self.workspace, "Approved prompt", lambda: stopped, account=account,
+                             continuation_deadline=time.time() + 20, capture_interrupted=lambda: True)
+            self.assertEqual((self.workspace / "app.py").read_text(),
+                             "retained checkpoint" if reject_snapshot else "partial work")
+            self.assertEqual(list(self.spool.iterdir()), [])
 
     def test_continuation_uses_remaining_time_for_spool_and_runner(self):
         runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},

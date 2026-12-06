@@ -1907,7 +1907,7 @@ class Controller:
             if any(current[key] != expected[key] for key in STAGE_IDENTITY):
                 return
             if stage_project is not None and self.stage_obsolete(
-                db, expected, current, stage_project, allow_expired=recovery_only,
+                db, expected, current, stage_project, recording_recovery_stop=recovery_only,
             ):
                 return
             # Stop queued siblings at the same project boundary while preserving the current stage.
@@ -2600,10 +2600,10 @@ class Controller:
                     return True
             return changed
 
-    def stage_obsolete(self, db, run, current, approved_project, *, allow_expired=False):
+    def stage_obsolete(self, db, run, current, approved_project, *, recording_recovery_stop=False):
         project = self.row(db, "projects", run["project_id"])
         return (
-            self.halt.is_set() or (not allow_expired and time.time() >= deadline(project))
+            (not recording_recovery_stop and (self.halt.is_set() or time.time() >= deadline(project)))
             or not self.policy_current(db, project)
             or any(current[key] != run[key] for key in STAGE_IDENTITY)
             or any(project[key] != approved_project[key] for key in STAGE_APPROVAL)

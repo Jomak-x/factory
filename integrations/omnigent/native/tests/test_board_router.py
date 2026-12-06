@@ -580,14 +580,19 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(agent(plan={**corrected, "goal": {}}, project_id=project_id, revision=2).status_code, 422)
         self.assertEqual(agent().json(), before)
 
-        retry = {"plan": {**corrected, "goal": "Handle missing totals"}, "project_id": project_id}
-        stale = agent(**retry, revision=1)
+        new_title = "Handle missing totals"
+        stale = agent(plan={**corrected, "title": new_title}, project_id=project_id, revision=1)
         self.assertEqual(stale.status_code, 409)
-        self.assertEqual(stale.json(), {"detail": "Reload the current draft and retry with its current revision."})
+        self.assertEqual(stale.json(), {
+            "detail": "Reload the latest draft, reapply only your intended changes, and retry with the revision you loaded."
+        })
         self.assertEqual(agent().json(), before)
-        revision = agent(project_id=project_id).json()["drafts"][0]["revision"]
-        self.assertEqual(agent(**retry, revision=revision).json(),
+        latest = agent(project_id=project_id).json()["drafts"][0]
+        reapplied = {"title": new_title, "goal": latest["goal"], "tasks": latest["tasks"]}
+        self.assertEqual(agent(plan=reapplied, project_id=project_id, revision=latest["revision"]).json(),
                          {"id": project_id, "revision": 3, "state": "planning"})
+        final = agent(project_id=project_id).json()["drafts"][0]
+        self.assertEqual((final["title"], final["goal"]), (new_title, "Keep existing totals"))
 
         outside_chat = self.client.post(
             f"/v1/extensions/factory-chat/{'d' * 32}",

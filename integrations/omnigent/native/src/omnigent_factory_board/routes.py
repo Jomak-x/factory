@@ -55,7 +55,7 @@ ORBIT_PLAN_REJECTIONS = {
     (422, "The demo supports the totals, names, and tags tasks"):
         "For the demo, use only the totals, names or tags task keys.",
     (409, "The draft changed. Reload it before saving your revision."):
-        "Reload the current draft and retry with its current revision.",
+        "Reload the latest draft, reapply only your intended changes, and retry with the revision you loaded.",
     (409, "The Send off policy changed. Save the plan again."):
         "The Send off policy changed. Save the plan again.",
     (409, "This plan was sent. Start a follow-up to revise it."):

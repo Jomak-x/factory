@@ -139,7 +139,7 @@ index 0000000..058cdff
 +  const approve = await screen.findByRole("button", { name: "Approve $20 more" });
 +  expect(screen.getByText("The Neon cap will be", { exact: false })).toHaveTextContent("The Neon cap will be $30.");
 +  expect(screen.getByRole("button", { name: "Review with Codex subscription" })).toBeVisible();
-+  expect(screen.queryByRole("button", { name: "Resume", exact: true })).toBeNull();
++  expect(screen.queryByRole("button", { name: /^Resume$/ })).toBeNull();
 +  await userEvent.setup().click(approve);
 +  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", {
 +    action: "account_resume", project_id: project.id, run_id: reviewRun.id, route_id: "neon",
@@ -170,7 +170,7 @@ index 0000000..058cdff
 +  });
 +  vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
 +  renderPausedReview(project);
-+  await userEvent.setup().click(await screen.findByRole("button", { name: "Resume", exact: true }));
++  await userEvent.setup().click(await screen.findByRole("button", { name: /^Resume$/ }));
 +  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", { action: "resume", project_id: project.id }));
 +});
 +

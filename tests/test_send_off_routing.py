@@ -1379,12 +1379,17 @@ class RoutingTests(unittest.TestCase):
             (work / "retained.txt").write_text("builder progress")
             return {"reply": {"helper": {"kind": "verify", "question": "Which check covers empty orders?"}}}
 
-        def child(work, _prompt, _cancel, account, role, **_kwargs):
+        def child(work, prompt, _cancel, account, role, **_kwargs):
             self.assertEqual((account.model, role), ("independent-review", "helper"))
+            workspace_sha = git(work, "rev-parse", "HEAD")
+            self.assertNotEqual(workspace_sha, run["base_sha"])
+            self.assertIn(f'"workspace_sha": "{workspace_sha}"', prompt)
             self.assertEqual((work / "retained.txt").read_text(), "builder progress")
             return {"findings": "Run the existing empty orders check."}, None
 
         def finish(work, _task, prompt, *_args, **_kwargs):
+            self.assertIn(f'"base_sha": "{run["base_sha"]}"', prompt)
+            self.assertIn(f'"workspace_sha": "{git(work, "rev-parse", "HEAD")}"', prompt)
             self.assertIn("Run the existing empty orders check.", prompt)
             self.assertNotIn("optional_helper", prompt)
             self.assertEqual((work / "retained.txt").read_text(), "builder progress")
@@ -1788,9 +1793,10 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(runner.subscription_marker(account)["model"], "fixture-planner")
 
     def test_planning_dispatches_the_pinned_model_only_after_account_admission(self):
-        live = Mock(spec=["prepare", "plan", "repository"])
+        live = Mock(spec=["prepare", "plan", "repository", "base_branch"])
         live.prepare.return_value = self.engine.repository_receipt()["base_sha"]
         live.repository = "owner/repo"
+        live.base_branch = "trunk"
         self.engine.live = live
         self.report["ordinary_usage_allowed"] = None
         with self.assertRaises(Conflict):
@@ -1798,6 +1804,8 @@ class RoutingTests(unittest.TestCase):
         live.plan.assert_not_called()
         self.report["ordinary_usage_allowed"] = True
         self.engine.suggest({"profile": "default"})
+        self.assertIn('"base_branch": "trunk"', live.plan.call_args.args[2])
+        self.assertIn(f'"workspace_sha": "{live.prepare.return_value}"', live.plan.call_args.args[2])
         account = live.plan.call_args.kwargs["account"]
         self.assertEqual((account.route.id, account.model), ("codex", "fixture-planner"))
 

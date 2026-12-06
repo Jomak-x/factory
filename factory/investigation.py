@@ -15,6 +15,7 @@ MAX_BLOB = 96_000
 MAX_TREE = 384_000
 MAX_FILES = 40
 SWEEP_SECONDS = 25
+REVIEW_DOCUMENTS = ("AGENTS.md", "CONTRIBUTING.md", "TEST.md", "REVIEW.md", "REVIEW_RUBRIC.md", "RUBRIC.md")
 SOURCE_SUFFIXES = (".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".rb", ".java")
 COMMENT = re.compile(r"^\s*(?:#|//|/\*|\*)\s*(FIXME|TODO)\b[: -]*")
 MERGE_MARKER = re.compile(r"^(?:<{7} |>{7} |\|{7} )")
@@ -86,6 +87,43 @@ def read_object(repo, args, deadline, limit):
             if proc.poll() is None:
                 proc.kill()
     return bytes(data)
+
+
+def pinned_review_guidance(repo, commit, changed_paths):
+    """Collect a small set of regular base documents for the changed paths and their ancestors."""
+    directories = {""}
+    for path in changed_paths:
+        parts = path.split("/")
+        if len(path) <= 220 and path.isprintable() and not {"", ".", ".."}.intersection(parts):
+            directories.update("/".join(parts[:depth]) for depth in range(1, len(parts)))
+    scopes = sorted(directories, key=lambda path: (path.count("/"), path))[:24]
+    names = [f"{directory}/{name}" if directory else name for directory in scopes for name in REVIEW_DOCUMENTS]
+    names.append(".github/CONTRIBUTING.md")
+    requested = {os.fsencode(name): name for name in names}
+    deadline = time.monotonic() + 2
+    guidance = []
+    remaining = 10_000
+    try:
+        tree = read_object(repo, ["ls-tree", "-rlz", "--full-tree", commit, "--", *names], deadline, MAX_TREE)
+        for record in tree.split(b"\0")[:-1]:
+            metadata, path = record.split(b"\t", 1)
+            if path not in requested:
+                continue
+            mode, kind, digest, size = metadata.split()
+            if kind != b"blob" or mode not in {b"100644", b"100755"} or int(size) > min(5_000, remaining):
+                continue
+            content = read_object(repo, ["cat-file", "blob", digest.decode("ascii")], deadline, 5_000)
+            try:
+                text = content.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if text.strip() and "\0" not in text:
+                guidance.append({"path": requested[path], "text": text})
+                remaining -= len(content)
+    except (OSError, SnapshotError):
+        # Repository guidance is advisory. The approved checks still control verification.
+        pass
+    return guidance
 
 
 def matching_files(repo, commit, scope, deadline):

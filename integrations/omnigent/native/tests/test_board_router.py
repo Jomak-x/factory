@@ -2,6 +2,7 @@
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -528,6 +529,230 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(agent({"project_id": project}).status_code, 404)
         self.assertEqual(agent({"plan": plan, "request_id": request_id}).json()["state"], "active")
         self.assertEqual({draft["id"] for draft in agent({}).json()["drafts"]}, {second, third})
+
+    def test_control_paused_claim_wait_requires_release_and_resume(self):
+        service = self.factory.state.service
+
+        def agent(**body):
+            response = self.client.post("/v1/extensions/factory-orbit/conv_first/draft", json=body,
+                                        headers={"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        def owner(**body):
+            response = self.client.post("/v1/extensions/factory-chat/conv_first", json=body,
+                                        headers={"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        def send(title):
+            draft = agent(plan={"title": title, "goal": "Preserve totals", "tasks": [
+                {"key": "totals", "title": "Totals", "description": "Handle empty totals", "write_paths": ["orders.py"]},
+            ]})
+            project = next(project for project in owner(action="send", project_id=draft["id"],
+                                                       revision=draft["revision"])["projects"]
+                           if project["id"] == draft["id"])
+            return {"project_id": project["id"], "run_id": project["tasks"][0]["run"]["id"]}
+
+        def read(target):
+            return agent(view="control", **target)["run"]
+
+        holder = send("Owner workspace")
+        self.assertTrue(service.step())
+        owner(action="takeover", **holder)
+        self.assertTrue(service.step())
+        held = read(holder)
+        self.assertTrue(held["recovery"]["repository_reserved"])
+
+        active = send("Active contender")
+        paused = send("Paused contender")
+        self.assertEqual(read(active)["recovery"]["cause"], "claim_wait")
+        self.assertIn("automatically", read(active)["recovery"]["next_step"])
+        owner(action="pause", project_id=paused["project_id"])
+        blocked = read(paused)["recovery"]
+        self.assertEqual(blocked["cause"], "paused_claim_wait")
+        self.assertEqual(blocked["blocked_paths"], ["orders.py"])
+        self.assertIn("Resume queue", blocked["next_step"])
+        self.assertNotIn("automatically", blocked["next_step"])
+
+        owner(action="release", attempt=held["attempt"], **holder)
+        self.assertFalse(read(holder)["recovery"]["repository_reserved"])
+        self.assertTrue(service.takeover_path(holder["run_id"]).is_dir())
+        released = read(paused)
+        self.assertEqual(released["state"], "queued")
+        self.assertEqual(released["recovery"]["cause"], "project_paused")
+        self.assertNotIn("blocked_paths", released["recovery"])
+        self.assertIn("Resume queue", released["recovery"]["next_step"])
+        self.assertTrue(service.step())
+        self.assertEqual(read(active)["state"], "build")
+        for _ in range(16):
+            if not service.step():
+                break
+        self.assertEqual(read(active)["state"], "draft")
+        self.assertFalse(service.step())
+        self.assertEqual(read(paused)["state"], "queued")
+
+        owner(action="resume", project_id=paused["project_id"])
+        self.assertTrue(service.step())
+        self.assertEqual(read(paused)["state"], "build")
+
+    def test_control_recovers_exact_failed_workspace_after_competing_writer_releases(self):
+        c = self.factory.state.service
+        def agent(body, chat="conv_first"):
+            return self.client.post(f"/v1/extensions/factory-orbit/{chat}/draft", json=body,
+                                    headers={"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"})
+        def owner(body, chat="conv_first", origin=ORIGIN):
+            return self.client.post(f"/v1/extensions/factory-chat/{chat}", json=body,
+                                    headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"})
+
+        def browser(body):
+            response = owner(body)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        plan = {"title": "Fix totals", "goal": "Preserve totals", "tasks": [
+            {"key": "totals", "title": "Totals", "description": "Handle empty totals", "depends": [], "write_paths": ["orders.py"]}]}
+        draft = agent({"plan": plan}).json()
+        project = draft["id"]
+        sent = browser({"action": "send", "project_id": project, "revision": draft["revision"]})
+        run_id = sent["projects"][0]["tasks"][0]["run"]["id"]
+        target = {"project_id": project, "run_id": run_id}
+        self.assertTrue(c.step())
+        with c.connect() as db:
+            run = c.row(db, "runs", run_id)
+        work = Path(self.data.name) / "fixture-builder"
+        c.worktree(work, run["base_sha"])
+        (work / "orders.py").write_text("def total(items):\n    return sum(items or [])\n")
+        checkpoint = c.save_checkpoint(work, run, "worker-failure")
+        c.update(run, "error", "Builder failed with saved changes", fields={"state": "needs_you", "error": "Builder failed with saved changes"},
+                 workspace_sha=checkpoint, stage="build", attempt=run["attempt"], round=run["round"],
+                 base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
+
+        overview = agent({"view": "control", "project_id": project}).json()["send_offs"][0]["runs"][0]
+        self.assertEqual(overview["recovery"]["workspace_sha"], checkpoint)
+        self.assertIn("confirm Take over", overview["recovery"]["next_step"])
+        self.assertNotIn("request_handback", overview["recovery"])
+        self.assertNotIn("failed_build_handback", overview)
+        owner_run = browser({"action": "state"})["projects"][0]["tasks"][0]["run"]
+        pins = owner_run["failed_build_handback"]
+        request = {"action": "takeover", **target, **pins}
+        model_request = {"view": "control", "recovery": "handback", **target, **pins, "workspace_sha": checkpoint}
+        self.assertEqual(agent(model_request).status_code, 422)
+        self.assertEqual(owner(request, origin=RUNNER_ORIGIN).status_code, 403)
+        self.assertEqual(owner({"action": "takeover", **target, "attempt": request["attempt"]}).status_code, 422)
+        for override in ({"attempt": 1}, {"revision": 2}, {"checkpoint_event_id": 1}):
+            self.assertEqual(owner({**request, **override}).status_code, 409)
+        self.assertEqual(owner(request, "d"*32).status_code, 404)
+        self.client.cookies.set("actor", "different-owner")
+        self.assertEqual(owner(request).status_code, 403)
+        self.client.cookies.set("actor", OWNER)
+        untouched = agent({"view": "control", **target}).json()["run"]
+        self.assertEqual(untouched["state"], "needs_you")
+        with c.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM repository_reservations WHERE run_id=?", (run_id,)).fetchone())
+
+        other = c.create({**plan, "mode": "pr"}, source_session="conv_hidden")
+        c.project_action(other["id"], "approve", other["revision"])
+        self.assertTrue(c.step())
+        item = c.next_run()
+        blocker, blocker_project = item[:2]
+        self.assertEqual(blocker_project["id"], other["id"])
+        self.assertTrue(c.reserve_stage_writer(blocker, blocker_project))
+        for _ in range(2):
+            browser(request)
+            response = agent({"view": "control", **target})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["run"]["state"], "stopping")
+            status = response.json()["run"]["recovery"]
+            stop, = [event["data"] for event in response.json()["events"] if event["kind"] == "stop"]
+            self.assertEqual((stop["source"], stop["plan_revision"], stop["checkpoint_event_id"]),
+                             ("owner_chat", draft["revision"], pins["checkpoint_event_id"]))
+            self.assertEqual((status["cause"], status["blocked_paths"], status["workspace_sha"]),
+                             ("claim_wait", ["orders.py"], checkpoint))
+            self.assertNotIn(blocker["id"], response.text)
+            self.assertNotIn(other["id"], response.text)
+
+        browser({"action": "stop", "project_id": project})
+        c.wakeup.clear()
+        stopped = browser(request)["projects"][0]
+        self.assertEqual((stopped["status"], stopped["tasks"][0]["run"]["state"]), ("complete", "stopping"))
+        self.assertFalse(c.wakeup.is_set())
+        self.assertFalse(c.takeover_path(run_id).exists())
+        self.assertEqual(owner({**request, "checkpoint_event_id": pins["checkpoint_event_id"] + 1}).status_code, 409)
+        with c.connect(True) as db:
+            db.execute("UPDATE events SET kind='fixture_missing_request' WHERE run_id=? AND kind='stop'", (run_id,))
+            db.execute("UPDATE runs SET state='needs_you',stop_action=NULL WHERE id=?", (run_id,))
+        self.assertEqual(owner(request).status_code, 409)
+        with c.connect(True) as db:
+            db.execute("UPDATE events SET kind='stop' WHERE run_id=? AND kind='fixture_missing_request'", (run_id,))
+            db.execute("UPDATE runs SET state='stopping',stop_action='takeover' WHERE id=?", (run_id,))
+            db.execute("UPDATE projects SET status='active' WHERE id=?", (project,))
+            db.execute("UPDATE runs SET worker_fence='fixture' WHERE id=?", (blocker["id"],))
+        self.assertEqual(agent({"view": "control", **target}).json()["run"]["recovery"]["cause"], "worker_fence")
+        with c.connect(True) as db:
+            db.execute("UPDATE runs SET worker_fence=NULL WHERE id=?", (blocker["id"],))
+            db.execute("UPDATE repository_reservations SET attempt=attempt+1 WHERE run_id=?", (blocker["id"],))
+        self.assertEqual(agent({"view": "control", **target}).json()["run"]["recovery"]["cause"], "claim_cleanup")
+        with c.connect(True) as db:
+            db.execute("UPDATE repository_reservations SET attempt=attempt-1 WHERE run_id=?", (blocker["id"],))
+        c.run_stage(item, writer_reserved=True)
+        self.assertTrue(c.step())
+        handed = agent({"view": "control", **target}).json()["run"]
+        self.assertEqual((handed["state"], handed["attempt"]), ("taken_over", request["attempt"]))
+        self.assertEqual(git(c.takeover_path(run_id), "rev-parse", "HEAD"), checkpoint)
+        self.assertTrue(handed["recovery"]["repository_reserved"])
+        browser(request)
+        browser({"action": "release", "attempt": handed["attempt"], **target})
+        browser(request)
+        self.assertEqual(git(c.takeover_path(run_id), "rev-parse", "HEAD"), checkpoint)
+        self.assertFalse(agent({"view": "control", **target}).json()["run"]["recovery"]["repository_reserved"])
+        browser({"action": "reverify", **target})
+        verified = agent({"view": "control", **target}).json()["run"]
+        self.assertEqual((verified["state"], verified["candidate_sha"]), ("verify", checkpoint))
+        replay = browser(request)["projects"][0]["tasks"][0]["run"]
+        self.assertEqual((replay["state"], replay["attempt"], replay["candidate_sha"]),
+                         ("verify", pins["attempt"] + 1, checkpoint))
+        browser({"action": "pause", "project_id": project})
+        self.assertEqual(browser(request)["projects"][0]["status"], "paused")
+        worker_url = "/c/conv_fixture_worker"
+        with c.connect(True) as db:
+            db.execute("UPDATE projects SET status='complete' WHERE id=?", (project,))
+            db.execute("UPDATE runs SET session_url=? WHERE id=?", (worker_url, run_id))
+            c.event(db, run_id, "session", "Started worker", url=worker_url)
+        complete = browser(request)
+        self.assertEqual(complete["projects"][0]["status"], "complete")
+        complete_run = complete["projects"][0]["tasks"][0]["run"]
+        handback, = (event["data"] for event in complete_run["events"] if event["kind"] == "taken_over")
+        self.assertEqual(handback["workspace"], str(c.takeover_path(run_id)))
+        self.assertEqual(complete_run["session_url"], worker_url)
+        with c.connect(True) as db:
+            db.execute("UPDATE projects SET worker_cleanup_started_at='started' WHERE id=?", (project,))
+        cleaned = browser(request)["projects"][0]["tasks"][0]["run"]
+        self.assertEqual((cleaned["state"], cleaned["attempt"]), ("verify", pins["attempt"] + 1))
+        self.assertIsNone(cleaned["session_url"])
+        self.assertFalse(any("workspace" in event["data"] or event["data"].get("url") == worker_url
+                             for event in cleaned["events"]))
+        for override in ({"attempt": verified["attempt"]}, {"revision": pins["revision"] + 1},
+                         {"checkpoint_event_id": pins["checkpoint_event_id"] + 1}):
+            self.assertEqual(owner({**request, **override}).status_code, 409)
+        self.assertEqual(owner(request, "d" * 32).status_code, 404)
+        self.assertEqual(agent(model_request).status_code, 422)
+        self.client.cookies.set("actor", "different-owner")
+        self.assertEqual(owner(request).status_code, 403)
+        self.client.cookies.set("actor", OWNER)
+
+        with c.connect(True) as db:
+            db.execute("UPDATE events SET data=json_set(data,'$.workspace_sha',?) WHERE run_id=? AND kind='stop'",
+                       ("a" * 40, run_id))
+        self.assertEqual(owner(request).status_code, 409)
+        with c.connect(True) as db:
+            db.execute("UPDATE events SET data=json_set(data,'$.workspace_sha',?) WHERE run_id=? AND kind='stop'",
+                       (checkpoint, run_id))
+            db.execute("UPDATE events SET kind='fixture_unfinished' WHERE run_id=? AND kind='taken_over'", (run_id,))
+        self.assertEqual(owner(request).status_code, 409)
+        with c.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events WHERE run_id=? AND kind='stop'", (run_id,)).fetchone()[0], 1)
+            self.assertIsNone(db.execute("SELECT 1 FROM repository_reservations WHERE run_id=?", (run_id,)).fetchone())
 
     def test_delete_draft_requires_owned_orbit_and_same_origin(self):
         chat = "/v1/extensions/factory-chat/conv_first"

@@ -142,6 +142,29 @@ class OperationsTest(unittest.TestCase):
         self.controller.project_action(project_id, "resume")
         self.assertEqual(self.controller.state()["projects"][0]["status"], "active")
 
+    def test_control_explains_stopped_review_against_the_exact_candidate(self):
+        plan = self.controller.create({"title": "Fix totals", "goal": "Keep nonempty totals", "mode": "pr",
+                                       "max_rounds": 0}, "conv_owner")
+        self.controller.project_action(plan["id"], "approve", plan["revision"])
+        for _ in range(4):
+            self.assertTrue(self.controller.step())
+        run = self.current()
+        self.assertEqual(run["state"], "needs_you")
+        chat = ChatFactory(self.controller, "conv_owner")
+        receipt = chat.control_run(plan["id"], run["id"], 0)["run"]
+        self.assertEqual(receipt["recovery"]["cause"], "review_challenge")
+        self.assertEqual(receipt["recovery"]["last_verification"]["candidate_sha"], run["candidate_sha"])
+        challenge = next(event for event in self.controller.detail(run["id"])["events"] if event["kind"] == "challenge")
+        self.assertEqual(receipt["review"]["finding"], challenge["data"]["finding"])
+        self.assertNotIn("request_handback", receipt["recovery"])
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET pr=? WHERE id=?", ('{"ci":"stale"}', run["id"]))
+        stale = chat.control_run(plan["id"], run["id"], 0)["run"]
+        self.assertIsNone(stale["candidate_sha"])
+        self.assertNotIn("verification", stale)
+        self.assertEqual(stale["recovery"]["cause"], "stale_publication")
+        self.assertEqual(stale["recovery"]["last_verification"]["candidate_sha"], run["candidate_sha"])
+
     def test_failed_managed_build_recovers_after_restart_and_requires_fresh_verification(self):
         project = self.controller.create({
             "title": "Fix totals", "goal": "Retain managed edits", "mode": "pr",
@@ -182,7 +205,10 @@ class OperationsTest(unittest.TestCase):
         chat = ChatFactory(self.controller, "conv_owner")
         receipt = chat.state()["projects"][0]["tasks"][0]["run"]
         self.assertEqual(receipt["events"][-1]["data"]["workspace_sha"], failure["workspace_sha"])
-        chat.action("takeover", project["id"], run_id=failed["id"])
+        recovery = chat.control_run(project["id"], failed["id"], 0)["run"]["recovery"]
+        self.assertEqual((recovery["cause"], recovery["workspace_sha"]), ("builder_failed", failure["workspace_sha"]))
+        self.assertNotIn("request_handback", recovery)
+        chat.action("takeover", project["id"], run_id=failed["id"], **receipt["failed_build_handback"])
         self.assertTrue(self.controller.step())
         workspace = self.controller.takeover_path(failed["id"])
         self.assertEqual((workspace / "orders.py").read_text(), replacement)

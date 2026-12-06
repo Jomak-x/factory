@@ -3,6 +3,7 @@ import asyncio
 from contextlib import aclosing, suppress
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -26,6 +27,18 @@ class OmnigentFenceError(WorkerFenceError):
 
 class FencedBuildFailure(RuntimeError):
     """A failed builder returned a validated workspace after the writer stopped."""
+
+
+class SplitPromptTooLarge(ValueError):
+    """The complete split Codex prompt exceeds its transport limit."""
+
+
+class CodexTurnDeadline(RuntimeError):
+    """The trusted split Codex broker attested the approved turn's deadline."""
+
+
+class FencedCodexTurnDeadline(CodexTurnDeadline, FencedBuildFailure):
+    """The expired Codex builder returned its fenced workspace."""
 
 
 class MissingNeonUsage(RuntimeError):
@@ -244,13 +257,16 @@ class OmnigentRunner:
         return self.split_codex
 
     def worker_context_path(self, scope, account):
-        run_id, attempt, base_sha, role = scope
+        run_id, generation, base_sha, role = scope
+        approved_reviewer = (role == "reviewer" and isinstance(generation, str)
+                             and re.fullmatch(r"[0-9a-f]{64}", generation))
         if (not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{12}", run_id)
-                or type(attempt) is not int or attempt < 0 or not re.fullmatch(r"[0-9a-f]{40}", base_sha or "")
+                or not (approved_reviewer or type(generation) is int and generation >= 0)
+                or not re.fullmatch(r"[0-9a-f]{40}", base_sha or "")
                 or role not in {"builder", "reviewer", "ci-repair"}):
             raise ValueError("Invalid approved worker context scope")
         route = account.route
-        identity = json.dumps([attempt, base_sha, role, route.id, route.agent_id,
+        identity = json.dumps([generation, base_sha, role, route.id, route.agent_id,
                                route.workspace_id, route.user_id, account.model])
         return self.spool / "worker-contexts" / run_id / hashlib.sha256(identity.encode()).hexdigest()
 
@@ -654,12 +670,13 @@ class OmnigentRunner:
 
         encoded = instructions.encode("utf-8")
         if len(encoded) > MAX_PROMPT:
-            raise ValueError("The approved Codex prompt is too large. Shorten the skill instructions or split the task.")
+            raise SplitPromptTooLarge("The approved Codex prompt is too large. Shorten the skill instructions or split the task.")
         return encoded
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
-              public_research=False, on_activity=None, sendoff_labels=None, worker_context=None, on_context_resume=None):
+              public_research=False, on_activity=None, sendoff_labels=None, worker_context=None, on_context_resume=None,
+              on_context_unavailable=None):
         if interrupted():
             raise Interrupted()
         binding = {}
@@ -698,6 +715,8 @@ class OmnigentRunner:
         result = self._build(host_id, workspace, instructions, interrupted, on_session, account,
                              role, read_only, capture_interrupted, binding, source_chat, task_title,
                              on_activity=on_activity, sendoff_labels=sendoff_labels, context=context)
+        if on_context_unavailable and result.get("context_unavailable"):
+            on_context_unavailable()
         if on_context_resume and result.get("context_resumed"):
             on_context_resume(result["session_url"])
         return result
@@ -757,9 +776,26 @@ class OmnigentRunner:
 
         def completed(result):
             if context is not None:
-                from omnigent_factory_extension.codex_continuity import retain_context
+                from omnigent_factory_extension.codex_continuity import (
+                    JOB_HISTORY, RolloutTooLarge, RolloutWriteFailed, retain_context,
+                )
 
-                retained = retain_context(job, context)
+                try:
+                    retained = retain_context(job, context)
+                except (RolloutTooLarge, RolloutWriteFailed):
+                    if not (read_only and role == "reviewer"):
+                        raise
+                    # The receipt matched the seeded thread before retention failed.
+                    if resuming:
+                        result["context_resumed"] = True
+                        try:
+                            if os.path.samestat(context.lstat(), (job / JOB_HISTORY).lstat()):
+                                context.unlink()
+                        except OSError as error:
+                            logging.getLogger(__name__).warning(
+                                "Could not retire the previous reviewer rollout from disk (errno %s).", error.errno)
+                    result["context_unavailable"] = True
+                    return result
                 if resuming and not retained:
                     raise RuntimeError("The broker did not confirm the retained Codex conversation")
                 if resuming:
@@ -821,6 +857,13 @@ class OmnigentRunner:
                     failure = RuntimeError(f"The {worker} failed. Inspect its session.")
             finally:
                 self.fence(host_id)
+            if failure is not None and binding.get("split_route"):
+                from omnigent_factory_extension.codex_split_pause import TURN_DEADLINE_MESSAGE, read_turn_deadline
+
+                if read_turn_deadline(job / "account", host_id):
+                    failure = CodexTurnDeadline(TURN_DEADLINE_MESSAGE)
+                    if self.control.state(job).get("state") != "fenced":
+                        raise OmnigentFenceError(f"{failure} Worker termination could not be confirmed.") from None
             if monitor:
                 final_activity = poll_activity(stopped=True)
                 if final_activity and failure is None and pause is None and not stopped:
@@ -852,17 +895,19 @@ class OmnigentRunner:
                 if failure:
                     raise failure from None
                 raise RuntimeError("No fenced Omnigent candidate workspace was returned")
-            with workspace_handoff(workspace) as staged:
-                try:
+            try:
+                with workspace_handoff(workspace) as staged:
                     copy_tree(sealed, staged)
-                except (OSError, ValueError):
-                    if failure and not stopped:
-                        raise failure from None
-                    raise
+            except (OSError, ValueError):
+                if failure and not stopped:
+                    raise failure from None
+                raise
             if stopped:
                 raise Interrupted()
             if pause:
                 raise pause
+            if isinstance(failure, CodexTurnDeadline):
+                raise FencedCodexTurnDeadline(str(failure)) from None
             if failure:
                 raise FencedBuildFailure(str(failure)) from None
             return completed(result)

@@ -1,5 +1,6 @@
 import hashlib
 import os
+import subprocess
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -14,6 +15,7 @@ from factory.chat import ChatFactory
 from factory.collaboration import Collaboration
 from factory.engine import Conflict, Controller
 from factory.gitops import git
+from factory.investigation import pinned_review_guidance
 
 
 class CollaborationTest(unittest.TestCase):
@@ -42,6 +44,22 @@ class CollaborationTest(unittest.TestCase):
         return self.act("handoff", actor, task_id=task["id"], fence=claim["fence"],
                         outcome=outcome, summary=f"{actor} attached evidence",
                         evidence=evidence, **data)["task"]
+
+    def test_review_guidance_ignores_descendants_of_a_requested_document(self):
+        repo = self.controller.repo
+        content = "Review the precise change.\n"
+        (repo / "REVIEW.md").write_text(content)
+        blob = git(repo, "hash-object", "-w", "REVIEW.md").encode("ascii")
+
+        def tree(entries):
+            return subprocess.run(["git", "mktree", "-z"], cwd=repo, input=entries,
+                                  check=True, capture_output=True).stdout.strip()
+
+        nested = tree(b"100644 blob " + blob + b"\tbad-\xff\0" + b"100644 blob " + blob + b"\treadable.md\0")
+        root = tree(b"040000 tree " + nested + b"\tAGENTS.md\0" + b"100644 blob " + blob + b"\tREVIEW.md\0")
+        commit = git(repo, "commit-tree", root.decode("ascii"), "-m", "Fixture guidance paths")
+        self.assertEqual(pinned_review_guidance(repo, commit, ["orders.py"]),
+                         [{"path": "REVIEW.md", "text": content}])
 
     def test_scoped_tasks_requests_and_durable_thread(self):
         task = self.create(request_id="first-task")

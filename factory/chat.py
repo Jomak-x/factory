@@ -2,12 +2,13 @@
 from functools import cache
 from hashlib import sha256
 import json
+from pathlib import PurePath
 import time
 
 from . import repository_writes
 from .accounts import reported_usage
 from .engine import (
-    PUBLICATION_LOOKUP_RETRY_GUIDANCE, PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS, STALE_CI_REPAIR_ERROR,
+    PUBLICATION_LOOKUP_RETRY_GUIDANCE, PUBLICATION_RECOVERY_GUIDANCE, QUESTION_ERROR, SEND_OFF_OPTIONS, STALE_CI_REPAIR_ERROR,
     STALE_PUBLICATION_ERROR, STALE_PUBLICATION_RENEW_ERROR, Conflict, deadline, decode, hide_worker_chat_links,
     sendoff_can_delete, task_paths,
 )
@@ -65,10 +66,14 @@ def account_receipt(snapshot):
 def event_receipt(event):
     data = event["data"]
     public = pick(data, EVENT_FIELDS)
+    if event["kind"] == "stop" and data.get("source") == "owner_chat":
+        public.update(pick(data, ("action", "source", "checkpoint_event_id")))
     if event["kind"] == "infra_retry":
         public.pop("reason", None)
     if event["kind"] == "publication_recovery_blocked":
         public.update(pick(data, ("branch", "pull_number", "observed_base_sha")))
+    if event["kind"] in {"review", "challenge"}:
+        public.update(pick(data, ("reviewer_context", "reviewer_retention", "prior_finding_event", "reviewed_verification")))
     if event["kind"] == "verification":
         public["candidate"] = [check_receipt(item) for item in data.get("candidate", [])]
         public["base"] = [check_receipt(item) for item in data.get("base", [])]
@@ -322,6 +327,165 @@ class ChatFactory:
                 "account": account_receipt(pause.get("snapshot")), "action": action,
                 "routing_pinned": bool(routing), **additional}
 
+    def handback_approval_current(self, project):
+        scope = f"plan:{project['id']}"
+        return (project["revision"] == project["approved_revision"]
+                and (project["policy_scope"] or scope) == (self.policy_scope or scope))
+
+    def handback_project_current(self, project):
+        return (project["status"] in {"active", "paused"} and not project["worker_cleanup_started_at"]
+                and self.handback_approval_current(project))
+
+    @staticmethod
+    def failed_build_checkpoint(db, run):
+        row = db.execute("""SELECT idx,message,json_extract(data,'$.workspace_sha') AS sha FROM events
+            WHERE run_id=? AND kind='error' AND json_extract(data,'$.stage')='build'
+            AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
+            AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha') IS ?
+            ORDER BY idx DESC LIMIT 1""", (run["id"], run["attempt"], run["round"], run["base_sha"], run["candidate_sha"])).fetchone()
+        if row and row["sha"] and row["message"] == run["error"]:
+            return {"checkpoint_event_id": row["idx"], "workspace_sha": row["sha"]}
+        return None
+
+    def owner_handback_status(self, db, run_id, revision, attempt, checkpoint_event_id):
+        # The completion stores the checkout path, so link it to the stop with no intervening stop request.
+        row = db.execute("""SELECT following.kind,json_extract(following.data,'$.workspace') AS workspace
+            FROM events AS stopped
+            JOIN events AS failed ON failed.run_id=stopped.run_id AND failed.idx=?
+            LEFT JOIN events AS following ON following.run_id=stopped.run_id AND following.idx=(
+                SELECT MIN(next.idx) FROM events AS next WHERE next.run_id=stopped.run_id AND next.idx>stopped.idx
+                AND next.kind IN ('stop','taken_over')
+            )
+            WHERE stopped.run_id=? AND stopped.kind='stop'
+            AND failed.idx<stopped.idx AND failed.kind='error'
+            AND json_extract(failed.data,'$.stage')='build' AND json_extract(failed.data,'$.attempt')=?
+            AND json_extract(stopped.data,'$.source')='owner_chat' AND json_extract(stopped.data,'$.action')='takeover'
+            AND json_extract(stopped.data,'$.plan_revision')=? AND json_extract(stopped.data,'$.attempt')=?
+            AND json_extract(stopped.data,'$.checkpoint_event_id')=failed.idx
+            AND json_extract(stopped.data,'$.workspace_sha')=json_extract(failed.data,'$.workspace_sha')
+            ORDER BY stopped.idx DESC LIMIT 1""", (checkpoint_event_id, run_id, attempt, revision, attempt)).fetchone()
+        if not row or row["kind"] == "stop":
+            return None
+        if row["kind"] is None:
+            return "pending"
+        workspace = row["workspace"]
+        if isinstance(workspace, str) and PurePath(workspace).name == self.svc.takeover_path(run_id, attempt).name:
+            return "completed"
+        return None
+
+    def request_owner_handback(self, project_id, run_id, revision, attempt, checkpoint_event_id):
+        with self.svc.connect(True) as db:
+            project = self.svc.row(db, "projects", project_id)
+            run = self.svc.row(db, "runs", run_id)
+            if project["source_session"] != self.chat_id or run["project_id"] != project_id:
+                raise KeyError("Run is not in this chat")
+            if not self.handback_approval_current(project) or revision != project["approved_revision"]:
+                raise Conflict("The approved Sendoff changed. Read its current recovery status.")
+            if attempt <= run["attempt"]:
+                handback = self.owner_handback_status(db, run_id, revision, attempt, checkpoint_event_id)
+                if handback == "completed" or (handback == "pending" and attempt == run["attempt"]
+                                                and run["state"] == "stopping" and run["stop_action"] == "takeover"):
+                    return
+            if attempt != run["attempt"] or not self.handback_project_current(project):
+                raise Conflict("The approved Sendoff changed. Read its current recovery status.")
+            checkpoint = self.failed_build_checkpoint(db, run)
+            if (not checkpoint or checkpoint["checkpoint_event_id"] != checkpoint_event_id
+                    or self.svc.takeover_checkpoint(db, run) != checkpoint["workspace_sha"]):
+                raise Conflict("The saved builder checkpoint changed. Read this run again.")
+            if run["state"] != "needs_you" or self.svc.worker_fenced(db):
+                raise Conflict("This run is no longer eligible for a saved workspace handback.")
+            self.svc.request_stop(db, run_id, "takeover", source="owner_chat", plan_revision=revision,
+                                  attempt=attempt, **checkpoint)
+        self.svc.wakeup.set()
+
+    def control_recovery(self, db, project, run, writers, fenced):
+        state = run["state"]
+        if state not in {"queued", "build", "stopping", "needs_you", "taken_over"}:
+            return {}
+        claim = repository_writes.run_status(run, task_paths(project, run), writers, include_blockers=True)
+        receipt = {}
+        if state in {"stopping", "needs_you", "taken_over"}:
+            last = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='verification'
+                ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+            if last:
+                receipt["last_verification"] = pick(json.loads(last["data"]), ("attempt", "round", "candidate_sha", "base_sha", "passed"))
+        if state in {"stopping", "needs_you", "taken_over"} and run["base_sha"]:
+            checkpoint = self.svc.takeover_checkpoint(db, run)
+            if checkpoint:
+                receipt["workspace_sha"] = checkpoint
+        failed = self.failed_build_checkpoint(db, run) if receipt.get("workspace_sha") else None
+        paused = (project["status"] == "paused" and state in {"queued", "build"}
+                  and not self.svc.project_allows_stage(project, run))
+        resume = ("Resolve the account pause in this Sendoff to resume its queue."
+                  if project["account_pause_owner"] not in (None, "operator", "worker_fence")
+                  else "Choose Resume queue in this Sendoff.")
+        if fenced:
+            cause = "worker_fence"
+            step = "The controller must confirm worker termination on its original runtime before recovery."
+        elif claim.get("repository_wait"):
+            cause = "paused_claim_wait" if paused else "claim_wait"
+            step = (f"Wait for the overlapping edit paths to be released. {resume}"
+                    if paused else "Factory continues this attempt automatically when the overlapping edit paths are released.")
+            receipt["blocked_paths"] = claim["repository_blocked_paths"]
+            owners = []
+            for blocker in claim["repository_blocker_run_ids"]:
+                row = db.execute("""SELECT r.id,r.attempt,r.state,r.project_id,p.source_session,c.attempt AS claim_attempt,c.kind
+                    FROM runs r JOIN projects p ON p.id=r.project_id JOIN repository_reservations c ON c.run_id=r.id
+                    WHERE r.id=?""", (blocker,)).fetchone()
+                if not row:
+                    continue
+                if row["attempt"] != row["claim_attempt"] or (row["kind"] == "builder" and row["state"] in {"merged", "cancelled", "taken_over"}):
+                    cause = "claim_cleanup"
+                    step = "An edit claim remains after its worker attempt ended. Confirm cleanup on the original runtime."
+                    if paused:
+                        step = f"{step} {resume}"
+                if row["source_session"] == self.chat_id:
+                    owner = pick(dict(row), ("project_id", "id", "state", "attempt", "kind"))
+                    if row["kind"] == "takeover":
+                        owner["next_step"] = "When the editor is finished, release editing access in this run. Its checkout is retained."
+                    owners.append(owner)
+            if owners:
+                receipt["blocking_runs"] = owners
+        elif state == "stopping":
+            cause = "takeover_pending" if run["stop_action"] == "takeover" else "stop_pending"
+            step = "Factory is waiting for worker cleanup to finish the requested handback." if cause == "takeover_pending" else (
+                "Factory is waiting for the worker to stop.")
+        elif paused:
+            cause = "project_paused"
+            step = resume
+        elif state == "build" and any(w["run_id"] == run["id"] and w["kind"] == "builder" for w in writers):
+            cause = "builder_claim"
+            step = "The builder holds these edit paths and Factory releases them when its work and cleanup finish."
+            receipt["write_paths"] = claim.get("write_paths") or repository_writes.ALL_PATHS
+        elif state == "taken_over":
+            cause = "operator_workspace"
+            step = "Open this run to reverify your edits. When finished editing, release access to let overlapping work proceed."
+            receipt["repository_reserved"] = bool(claim.get("repository_reserved"))
+        elif state == "needs_you" and (run["pr"] or {}).get("ci") == "stale":
+            cause = "stale_publication"
+            step = "Check the current PR head and base. Factory needs fresh evidence before it can act on the changed PR."
+        elif state == "needs_you" and run["budget_stage"]:
+            cause = "time_expired"
+            step = "Review the saved stage and approve more time in this Sendoff to continue."
+        elif state == "needs_you" and run["error"] == QUESTION_ERROR:
+            cause = "operator_question"
+            step = "Answer the pending question in this run to continue its saved attempt."
+        elif state == "needs_you" and failed:
+            cause = "builder_failed"
+            step = ("Open this run in the source chat and confirm Take over. Then review the saved changes and "
+                    "choose Reverify workspace or release editing access.")
+        elif state == "needs_you" and run["candidate_sha"] and (
+            self.control_evidence(db, run).get("review", {}).get("verdict") == "challenge"
+        ):
+            cause = "review_challenge"
+            step = "Read the review finding for this exact candidate. Take over, address the finding, and reverify the edits."
+        elif state == "needs_you":
+            cause = "stage_stopped"
+            step = "Read this run's verification, review and worker events before choosing recovery."
+        else:
+            return {}
+        return {"recovery": {"cause": cause, "next_step": step, **receipt}}
+
     def control_run(self, project_id, run_id, after_event):
         with self.svc.connect() as db:
             db.execute("BEGIN")
@@ -332,15 +496,22 @@ class ChatFactory:
             rows = db.execute("""SELECT idx,kind,created_at,message,data FROM events
                 WHERE run_id=? AND idx>? ORDER BY idx LIMIT 26""", (run_id, after_event)).fetchall()
             output = pick(run, RUN_FIELDS)
+            output.update(self.control_recovery(db, project, run, self.svc.repository_writers(db), self.svc.worker_fenced(db)))
+            if run["state"] == "stale" or (run["pr"] or {}).get("ci") == "stale":
+                output["candidate_sha"] = None
+            elif run["candidate_sha"] and run["base_sha"]:
+                output.update(self.control_evidence(db, run, detailed=True))
             fields = PR_FIELDS if self.svc.live else ("number", "state", "ci")
             output["pr"] = pick(run["pr"], fields) if run["pr"] else None
             checkpoint = self.account_checkpoint(db, run, project)
+            if checkpoint and output.get("recovery", {}).get("cause") == "stage_stopped":
+                output["recovery"].update(cause="account_pause", next_step=checkpoint["action"])
             events = [event_receipt(self.svc.run_event(run_id, row)) for row in rows[:25]]
             if project["worker_cleanup_started_at"]:
                 hide_worker_chat_links(output, events)
             return {
                 "backend": "live" if self.svc.live else "demo", "project_id": project_id,
-                "run": output, "account_pause": checkpoint,
+                "approved_revision": project["approved_revision"], "run": output, "account_pause": checkpoint,
                 "events": events, "worker_cleanup_started_at": project["worker_cleanup_started_at"],
                 "next_after_event": rows[24]["idx"] if len(rows) > 25 else None,
             }
@@ -368,17 +539,21 @@ class ChatFactory:
                     CASE WHEN status='queued' THEN queued_at END, projects.rowid DESC""",
                 (self.chat_id, project_id, project_id)).fetchall()
             send_offs = []
+            writers = self.svc.repository_writers(db)
+            fenced = self.svc.worker_fenced(db)
             for project in projects:
                 section = "in_flight" if project["in_flight"] else "review"
                 counts[section] += 1
                 if counts[section] > 12:
                     continue
                 runs = []
+                approved = self.svc.row(db, "projects", project["id"])
                 for row in db.execute("""SELECT id,title,state,pr,base_sha,candidate_sha,attempt,error,worker_fence,
-                    round,repair_round,repair_attempt
+                    round,repair_round,repair_attempt,edit_paths,stop_action,task_key,budget_stage
                     FROM runs WHERE project_id=?
                     ORDER BY rowid LIMIT 30""", (project["id"],)):
                     run = decode(row, "pr")
+                    run.update(self.control_recovery(db, approved, run, writers, fenced))
                     pr = run["pr"]
                     if pr:
                         fields = ("number", "url", "state", "ci") if self.svc.live else ("number", "state", "ci")
@@ -403,14 +578,16 @@ class ChatFactory:
                         )
                         if checkpoint:
                             run["account_pause"] = checkpoint
+                            if run.get("recovery", {}).get("cause") == "stage_stopped":
+                                run["recovery"].update(cause="account_pause", next_step=checkpoint["action"])
                         question = db.execute("""SELECT kind,data FROM events
                             WHERE run_id=? AND kind IN ('question','answer')
                             AND json_extract(data,'$.attempt')=? ORDER BY idx DESC LIMIT 1""",
                             (run["id"], run["attempt"])).fetchone()
                         if question and question["kind"] == "question":
                             run["question"] = str(decode(question, "data")["data"].get("question", ""))[:240]
-                    run.pop("attempt")
-                    run.pop("base_sha")
+                    run.pop("edit_paths")
+                    run.pop("stop_action")
                     run.pop("error")
                     run.pop("worker_fence")
                     run.pop("repair_round")
@@ -427,9 +604,9 @@ class ChatFactory:
             }
 
     @staticmethod
-    def control_evidence(db, run):
+    def control_evidence(db, run, *, detailed=False):
         latest = {}
-        for event in db.execute("""SELECT kind,data FROM events
+        for event in db.execute("""SELECT idx,kind,data FROM events
             WHERE run_id=? AND kind IN ('verification','review','challenge')
             AND json_extract(data,'$.candidate_sha')=?
             AND json_extract(data,'$.base_sha')=?
@@ -445,10 +622,9 @@ class ChatFactory:
                     "checks": [check_receipt(check) for check in data.get("candidate", [])][:12],
                 }
             else:
-                latest[section] = {
-                    "verdict": data.get("verdict"),
-                    "finding": str(data.get("finding", ""))[:240],
-                }
+                finding = str(data.get("finding", ""))
+                latest[section] = {"verdict": data.get("verdict"), "finding": finding if detailed else finding[:240],
+                                   "event_id": event["idx"], "round": data.get("round")}
             if len(latest) == 2:
                 break
         return latest
@@ -520,12 +696,20 @@ class ChatFactory:
             self.svc.retry_publication_lookup(run_id, attempt=options["attempt"], candidate_sha=options["candidate_sha"])
         elif action == "approve_merge":
             self.svc.merge_with_policy(run_id, candidate=options["candidate_sha"], chat_id=self.chat_id)
+        elif action == "takeover" and options.get("checkpoint_event_id") is not None:
+            self.request_owner_handback(project_id, run_id, revision, options["attempt"], options["checkpoint_event_id"])
         elif action in {"takeover", "sync", "reverify"}:
             self.svc.run_action(run_id, action)
 
     def run_receipt(self, db, row, project, writers, *, neon_health):
         run = self.svc.run_with_duration(db, row)
         output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
+        if run["state"] == "needs_you" and self.handback_project_current(project):
+            checkpoint = self.failed_build_checkpoint(db, run)
+            if (checkpoint and self.svc.takeover_checkpoint(db, run) == checkpoint["workspace_sha"]
+                    and not self.svc.worker_fenced(db)):
+                output["failed_build_handback"] = {"revision": project["revision"], "attempt": run["attempt"],
+                                                   "checkpoint_event_id": checkpoint["checkpoint_event_id"]}
         if project["status"] == "active" and not run["worker_fence"] and self.svc.rejected_claim(db, run):
             output["retry_claim"] = True
         if checkpoint := self.svc.publication_lookup_checkpoint(db, run, project):
@@ -559,6 +743,8 @@ class ChatFactory:
         output["events"] = [event_receipt(self.svc.run_event(run["id"], event)) for event in rows]
         if project["worker_cleanup_started_at"]:
             hide_worker_chat_links(output, output["events"])
+            for event in output["events"]:
+                event["data"].pop("workspace", None)
         totals = {}
         for row in db.execute("SELECT data FROM events WHERE run_id=? AND kind='model_usage'", (run["id"],)):
             usage = reported_usage(decode(row, "data")["data"].get("usage"))
@@ -608,6 +794,10 @@ class ChatFactory:
                 }
                 snapshot = project["chat_snapshot"] or {}
                 project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})
+                protected = getattr(self.svc.live, "protected", ())
+                if protected and project["approved_revision"] is None and project["mode"] != "plan":
+                    if scope := repository_writes.protected_publication_scope(project["tasks"], protected):
+                        project["protected_publication"] = scope
                 budget = self.svc.accounts.neon_budget
                 if budget and cap:
                     revision = project["approved_revision"] or project["revision"]

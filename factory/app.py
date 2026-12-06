@@ -215,6 +215,7 @@ class ChatAction(BaseModel):
 
     @model_validator(mode="after")
     def shape(self):
+        handback = {"revision", "attempt", "checkpoint_event_id"}
         required = {
             "state": set(),
             "orbit_mode": {"mode"},
@@ -231,7 +232,7 @@ class ChatAction(BaseModel):
             "resume": {"project_id"},
             "stop": {"project_id"},
             "cancel_queue": {"project_id"},
-            "takeover": {"project_id", "run_id"},
+            "takeover": {"project_id", "run_id"} | (handback if self.model_fields_set & handback else set()),
             "sync": {"project_id", "run_id"},
             "reverify": {"project_id", "run_id"},
             "retry_claim": {"project_id", "run_id", "attempt", "candidate_sha"},

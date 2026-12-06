@@ -217,6 +217,38 @@ class ContinuationTests(TestCase):
         self.controller.halt.clear()
         self.assertIn("# retained during controller shutdown", (self.takeover() / "orders.py").read_text())
 
+    def test_account_stop_is_recorded_during_a_manual_project_pause(self):
+        def stop(_):
+            self.controller.project_action(self.project, "pause")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("needs_you")
+        project = self.current()["project"]
+        self.assertEqual((project["status"], project["account_pause_owner"]), ("paused", self.run))
+        self.assertTrue(any(entry.get("reason") == "quota" for entry in self.receipts("error")))
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.controller.project_action(self.project, "resume")
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertFalse(self.controller.step())
+
+    def test_account_stop_is_recorded_while_a_different_project_is_fenced(self):
+        other = self.controller.create({"title": "Other fixture", "goal": "Hold an unrelated writer", "mode": "pr",
+                                        "tasks": demo.TASKS[:1]})
+        self.controller.project_action(other["id"], "approve", other["revision"])
+
+        def stop(_):
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE runs SET worker_fence='docker' WHERE project_id=?", (other["id"],))
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        with patch.object(self.controller, "side_executor", object()):
+            self.advance("needs_you")
+            self.assertFalse(self.controller.step())
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertTrue(any(entry.get("reason") == "quota" for entry in self.receipts("error")))
+
     def test_account_pause_during_preflight_preserves_the_first_checkpoint(self):
         def pause():
             raise AccountPause("quota", {"id": "codex"})
@@ -415,6 +447,23 @@ class ContinuationTests(TestCase):
             self.assertEqual(writer["run_id"], self.run)
         with self.assertRaises(Conflict):
             self.controller.run_action(self.run, "takeover")
+
+    def test_restart_holds_unfinalized_dispatch_already_stopped_for_operator_review(self):
+        def fail(_):
+            raise RuntimeError("Fixture transport stopped without a terminal receipt")
+
+        self.continue_result = fail
+        with patch.object(self.controller, "finish_build_continuations"):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertEqual(self.current()["project"]["status"], "active")
+        self.assertEqual(self.receipts("build_continuation_outcome"), [])
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        self.controller.recover_repository_writer()
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertFalse(self.controller.step())
+        self.assertEqual(len(self.starts), 2)
 
     def test_restart_does_not_replay_a_dispatch_with_unknown_outcome(self):
         class LostController(BaseException):

@@ -1906,20 +1906,28 @@ class Controller:
             expected = {**run, "state": "stopping"} if stopping else run
             if any(current[key] != expected[key] for key in STAGE_IDENTITY):
                 return
-            if stage_project is not None and self.stage_obsolete(
-                db, expected, current, stage_project, recording_recovery_stop=recovery_only,
-            ):
-                return
-            # Stop queued siblings at the same project boundary while preserving the current stage.
-            paused = db.execute("UPDATE projects SET status='paused',account_pause_owner=? WHERE id=? AND status='active'",
-                                (run["id"], run["project_id"])).rowcount == 1
             if recovery_only:
+                project = self.row(db, "projects", run["project_id"])
+                # Recording a terminal stop requires the original authority but admits no new worker.
+                if (project["status"] not in {"active", "paused"} or not self.policy_current(db, project)
+                        or project["revision"] != stage_project["approved_revision"]
+                        or any(project[key] != stage_project[key] for key in STAGE_APPROVAL)):
+                    return
+                paused = db.execute("""UPDATE projects SET status='paused',account_pause_owner=? WHERE id=?
+                    AND (status='active' OR (status='paused' AND
+                        (account_pause_owner IS NULL OR account_pause_owner='operator')))""",
+                    (run["id"], run["project_id"])).rowcount == 1
                 message = f"The fenced Codex continuation stopped. {error} Choose Take over to recover the saved work."
                 if not stopping:
                     db.execute("UPDATE runs SET state='needs_you',error=?,retry_after=NULL WHERE id=?", (message, run["id"]))
                 self.event(db, run["id"], "error", message, **self.continuation_identity(run), stage="build",
                            workspace_sha=error.workspace_sha, reason=error.reason, project_paused=paused)
                 return not stopping
+            if stage_project is not None and self.stage_obsolete(db, run, current, stage_project):
+                return
+            # Stop queued siblings at the same project boundary while preserving the current stage.
+            paused = db.execute("UPDATE projects SET status='paused',account_pause_owner=? WHERE id=? AND status='active'",
+                                (run["id"], run["project_id"])).rowcount == 1
             checks = db.execute("""
                 SELECT data FROM events WHERE run_id=? AND kind='verification'
                 AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
@@ -2600,10 +2608,10 @@ class Controller:
                     return True
             return changed
 
-    def stage_obsolete(self, db, run, current, approved_project, *, recording_recovery_stop=False):
+    def stage_obsolete(self, db, run, current, approved_project):
         project = self.row(db, "projects", run["project_id"])
         return (
-            (not recording_recovery_stop and (self.halt.is_set() or time.time() >= deadline(project)))
+            self.halt.is_set() or time.time() >= deadline(project)
             or not self.policy_current(db, project)
             or any(current[key] != run[key] for key in STAGE_IDENTITY)
             or any(project[key] != approved_project[key] for key in STAGE_APPROVAL)
@@ -3569,7 +3577,7 @@ class Controller:
                     saved["workspace_sha"] = checkpoint
             outcome = "candidate" if candidate else "quarantined" if run["worker_fence"] else "operator_review"
             same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
-            unknown_dispatch = restarted and receipt["dispatched"] and run["state"] in {"build", "stopping"}
+            unknown_dispatch = restarted and receipt["dispatched"] and run["state"] in {"build", "stopping", "needs_you"}
             project_paused = False
             if not candidate and same_build and (unknown_dispatch or run["worker_fence"]):
                 # An uncertain dispatch or stop cannot rule out an earlier broker account stop.

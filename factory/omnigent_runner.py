@@ -1,6 +1,6 @@
 """Optional managed Omnigent build runner. Docker is the write fence."""
 import asyncio
-from contextlib import aclosing, suppress
+from contextlib import aclosing, nullcontext, suppress
 import hashlib
 import json
 import logging
@@ -519,7 +519,7 @@ class OmnigentRunner:
 
     async def create_and_run(self, host_id, prompt, on_session, account=None, role="builder",
                              *, interrupted=lambda: False, source_chat=None, task_title=None,
-                             sendoff_labels=None):
+                             sendoff_labels=None, worker_launch_guard=None):
         from httpx import HTTPError
 
         if self.accounts_credential:
@@ -564,15 +564,16 @@ class OmnigentRunner:
                     if not project_id and (source.labels or {}).get("omni_project"):
                         labels["omni_project"] = source.labels["omni_project"]
                 placement["labels"] = labels
-            if interrupted():
-                raise Interrupted()
-            if placement and sendoff_labels and self.record_sendoff_launch:
-                self.record_sendoff_launch(sendoff_labels["factory_sendoff_id"], sendoff_labels["factory_run_id"], host_id)
-            session = await client.sessions.create_from_agent_id(
-                agent_id, title=(f"{role.title()} · {task_title}"[:100] if task_title else f"Factory {role}"),
-                host_id=host_id, host_type="managed",
-                sandbox_provider="factorycodex" if split else "factorydocker", **placement,
-            )
+            async with worker_launch_guard(interrupted) if worker_launch_guard else nullcontext():
+                if interrupted():
+                    raise Interrupted()
+                if placement and sendoff_labels and self.record_sendoff_launch:
+                    self.record_sendoff_launch(sendoff_labels["factory_sendoff_id"], sendoff_labels["factory_run_id"], host_id)
+                session = await client.sessions.create_from_agent_id(
+                    agent_id, title=(f"{role.title()} · {task_title}"[:100] if task_title else f"Factory {role}"),
+                    host_id=host_id, host_type="managed",
+                    sandbox_provider="factorycodex" if split else "factorydocker", **placement,
+                )
             if not re.fullmatch(r"[a-zA-Z0-9_-]{1,180}", session.id):
                 raise RuntimeError("Omnigent returned an invalid session ID")
             session_url = f"{self.ui_url}/c/{quote(session.id, safe='')}"
@@ -676,7 +677,7 @@ class OmnigentRunner:
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
               public_research=False, on_activity=None, sendoff_labels=None, worker_context=None,
               on_context_resume=None, continuation_deadline=None, project_deadline=None, deadline_recovery=True,
-              on_deadline_recovery=None):
+              on_deadline_recovery=None, worker_launch_guard=None):
         if interrupted():
             raise Interrupted()
         binding = {}
@@ -714,7 +715,8 @@ class OmnigentRunner:
                                   time.time() + self.timeout, **self.neon_grant(account)) as lease:
                     return self._build(host_id, workspace, instructions, interrupted, on_session, account,
                                        role, read_only, capture_interrupted, binding, source_chat, task_title,
-                                       lease=lease, on_activity=on_activity, sendoff_labels=sendoff_labels)
+                                       lease=lease, on_activity=on_activity, sendoff_labels=sendoff_labels,
+                                       worker_launch_guard=worker_launch_guard)
             except NeonGatewayUnavailable:
                 raise AccountPause("neon_gateway", account.snapshot) from None
             except BudgetDenied:
@@ -723,7 +725,8 @@ class OmnigentRunner:
                              role, read_only, capture_interrupted, binding, source_chat, task_title,
                              on_activity=on_activity, sendoff_labels=sendoff_labels, context=context,
                              continuation_deadline=continuation_deadline, deadline_receipt=deadline_receipt,
-                             project_deadline=project_deadline, on_deadline_recovery=on_deadline_recovery)
+                             project_deadline=project_deadline, on_deadline_recovery=on_deadline_recovery,
+                             worker_launch_guard=worker_launch_guard)
         if on_context_resume and result.get("context_resumed"):
             on_context_resume(result["session_url"])
         return result
@@ -731,7 +734,7 @@ class OmnigentRunner:
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
                role, read_only, capture_interrupted, binding, source_chat, task_title, *,
                lease=None, on_activity=None, sendoff_labels=None, context=None, continuation_deadline=None,
-               deadline_receipt=False, project_deadline=None, on_deadline_recovery=None):
+               deadline_receipt=False, project_deadline=None, on_deadline_recovery=None, worker_launch_guard=None):
         from .live import copy_tree, workspace_handoff
 
         if interrupted():
@@ -838,6 +841,8 @@ class OmnigentRunner:
                         options["sendoff_labels"] = sendoff_labels
                 if monitor:
                     options["poll_activity"] = poll_activity
+                if worker_launch_guard:
+                    options["worker_launch_guard"] = worker_launch_guard
                 if reserve_receipt_time:
                     if continuation_deadline is not None and time.time() >= binding["turn_deadline_at"]:
                         raise TimeoutError("The remaining budget expired before Codex could start.")

@@ -345,11 +345,12 @@ class RunnerTests(unittest.TestCase):
             OmnigentRunner(config, self.live, client_factory=object)
 
     def test_managed_stop_blocks_session_creation_and_prompt_submission(self):
-        for stop_after in ("info", "stream"):
+        for stop_after in ("info", "launch_guard", "stream"):
             with self.subTest(stop_after=stop_after):
                 stopped = False
                 running = False
                 host_id = None
+                admitting = False
 
                 async def info():
                     nonlocal stopped
@@ -358,11 +359,13 @@ class RunnerTests(unittest.TestCase):
 
                 async def create(_agent, **options):
                     nonlocal host_id
+                    self.assertTrue(admitting)
                     host_id = options["host_id"]
                     runner.control.launch(host_id, ["pinned-image"], {})
                     return SimpleNamespace(id="conv_worker")
 
                 async def get(*_args, **_options):
+                    self.assertFalse(admitting)
                     return SimpleNamespace(sandbox_status=None, status="idle", host_id=host_id, runner_id="runner")
 
                 async def stream(_session):
@@ -382,6 +385,17 @@ class RunnerTests(unittest.TestCase):
                 async def client_factory(*_args, **_options):
                     yield SimpleNamespace(info=info, sessions=sessions)
 
+                @asynccontextmanager
+                async def guard_launch(_interrupted):
+                    nonlocal admitting
+                    if stop_after == "launch_guard":
+                        raise Interrupted()
+                    admitting = True
+                    try:
+                        yield
+                    finally:
+                        admitting = False
+
                 def docker(*args, **_options):
                     nonlocal running
                     if args[0] == "inspect":
@@ -397,8 +411,8 @@ class RunnerTests(unittest.TestCase):
                     patch.object(runner, "fence", wraps=runner.fence) as fence,
                 ):
                     with self.assertRaises(Interrupted):
-                        runner.build(self.workspace, "Approved prompt", lambda: stopped)
-                if stop_after == "info":
+                        runner.build(self.workspace, "Approved prompt", lambda: stopped, worker_launch_guard=guard_launch)
+                if stop_after != "stream":
                     sessions.create_from_agent_id.assert_not_awaited()
                 else:
                     sessions.create_from_agent_id.assert_awaited_once()

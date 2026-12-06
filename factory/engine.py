@@ -1,4 +1,5 @@
 """Durable controller. Each stage commits its receipt with its next state."""
+import asyncio
 import hashlib
 import json
 import logging
@@ -8,7 +9,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
@@ -177,6 +178,7 @@ class Controller:
         self.mayhem_merge_locks = WeakValueDictionary()
         self.sync_locks_guard = threading.Lock()
         self.sync_locks = WeakValueDictionary()
+        self.builder_launch_locks = WeakValueDictionary()
         self.github_requests_guard = threading.Lock()
         self.github_requests = set()
         self.fence_recording = threading.Lock()
@@ -2969,6 +2971,31 @@ class Controller:
                 or any(identity[0] == project["id"] for identity in self.deferred_deadline_runs.copy().values())
                 or bool(self.pending_build_continuations(db, project_id=project["id"])))
 
+    def builder_launch_lock(self, project_id):
+        with self.sync_locks_guard:
+            guard = self.builder_launch_locks.get(project_id)
+            if guard is None:
+                guard = self.builder_launch_locks[project_id] = threading.Lock()
+            return guard
+
+    def check_builder_launch(self, run, project):
+        with self.connect(True) as db:
+            if self.continuation_blocks_stage(db, run, project):
+                raise Interrupted()
+
+    @asynccontextmanager
+    async def guard_managed_builder_launch(self, run, project, interrupted):
+        guard = self.builder_launch_lock(project["id"])
+        while not guard.acquire(blocking=False):
+            if interrupted():
+                raise Interrupted()
+            await asyncio.sleep(0.05)
+        try:
+            self.check_builder_launch(run, project)
+            yield
+        finally:
+            guard.release()
+
     def run_stage(self, item, *, writer_reserved=False):
         run, project, task, dep = item
         with self.connect(True) as db:
@@ -3544,13 +3571,14 @@ class Controller:
         return None
 
     def defer_build_deadline_recovery(self, run):
-        self.deferred_deadline_runs[run["id"]] = (run["project_id"], run["attempt"], run["round"])
+        with self.builder_launch_lock(run["project_id"]):
+            self.deferred_deadline_runs[run["id"]] = (run["project_id"], run["attempt"], run["round"])
         self.wakeup.set()
 
     def recover_unrecorded_build_deadlines(self, runs):
         for run_id, project_id, attempt, round_number in runs:
             try:
-                with self.connect(True) as db:
+                with self.builder_launch_lock(project_id), self.connect(True) as db:
                     row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
                     if row and row["attempt"] != attempt and not row["worker_fence"]:
                         repository_writes.release(db, {"id": run_id, "attempt": attempt}, "builder")
@@ -3590,7 +3618,7 @@ class Controller:
         return {key: run[key] for key in ("attempt", "round", "base_branch", "base_sha", "candidate_sha")}
 
     def record_build_deadline(self, run, account, checkpoint, error):
-        with self.connect(True) as db:
+        with self.builder_launch_lock(run["project_id"]), self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
             if (any(current[key] != run[key] for key in STAGE_IDENTITY)
                     or db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='build_deadline_checkpoint'
@@ -3967,6 +3995,10 @@ class Controller:
                         options["continuation_deadline"] = self.admit_build_continuation(
                             run, project, account, work, paths, continuation,
                         )
+                    else:
+                        self.check_builder_launch(run, project)
+                        if isinstance(managed, OmnigentRunner) and project["mode"] != "mayhem":
+                            options["worker_launch_guard"] = partial(self.guard_managed_builder_launch, run, project)
                     result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
                     if continuation:

@@ -1,4 +1,5 @@
 """Exercise deadline recovery with the normal controller, Git and SQLite."""
+import asyncio
 from json import dumps
 from pathlib import Path
 from sqlite3 import OperationalError
@@ -914,6 +915,43 @@ class ContinuationTests(TestCase):
         with patch.object(self.controller, "advance") as advance:
             self.controller.run_stage(selected)
         advance.assert_not_called()
+
+    def test_builder_checks_for_receipts_again_after_stage_admission(self):
+        selected = self.controller.next_run()
+        selected_run, project, _, _ = selected
+        with self.controller.connect(True) as db:
+            task = {**demo.TASKS[1], "depends": [], "write_paths": ["other.py"]}
+            db.execute("UPDATE projects SET tasks=? WHERE id=?", (dumps([*project["tasks"], task]), self.project))
+            sibling_id = self.controller.queue(db, self.project, task)
+            db.execute("UPDATE runs SET state='build',base_branch=?,base_sha=? WHERE id=?",
+                       (selected_run["base_branch"], selected_run["base_sha"], sibling_id))
+            sibling = self.controller.row(db, "runs", sibling_id)
+
+        def record_receipt(_run, _project):
+            self.assertIsNotNone(self.controller.record_build_deadline(
+                sibling, self.account, sibling["base_sha"], FencedTurnDeadline("b" * 32),
+            ))
+
+        with (patch.object(self.controller, "admit_mayhem_build", side_effect=record_receipt),
+              patch.object(self.live, "build") as launch):
+            self.controller.run_stage(selected)
+        launch.assert_not_called()
+
+    def test_managed_launch_serializes_with_deadline_receipt_recording(self):
+        run, project, _, _ = self.controller.next_run()
+        lock = self.controller.builder_launch_lock(self.project)
+
+        async def check_ordering():
+            async with self.controller.guard_managed_builder_launch(run, project, lambda: False):
+                self.assertFalse(await asyncio.to_thread(lock.acquire, False))
+            self.assertIsNotNone(self.controller.record_build_deadline(
+                run, self.account, run["base_sha"], FencedTurnDeadline("b" * 32),
+            ))
+            with self.assertRaises(Interrupted):
+                async with self.controller.guard_managed_builder_launch(run, project, lambda: False):
+                    self.fail("Managed worker admitted while a receipt is pending")
+
+        asyncio.run(check_ordering())
 
     def test_project_stop_can_supersede_takeover_waiting_for_reconciliation(self):
         self.leave_continuation_pending()

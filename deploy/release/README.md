@@ -27,4 +27,10 @@ The timer waits for a successful build and rechecks main before switching. It al
 
 Restore the runtime with its matching stopped snapshot when downgrading. For a manual downgrade that must reuse the current database, first exit Mayhem in every active Orbit chat and let admitted work settle or stop it. Confirm there are no active, paused, or queued Mayhem projects before starting a release that predates Mayhem. Keep execution disabled on the older controller until any remaining work is reconciled.
 
+Finish editing and copy out any work you need before releasing a saved private checkout, including after the published PR merges. An open private repair checkout blocks promotion and automatic rollback even when repository path reservations are disabled. Releasing access finishes that handback and keeps the checkout on disk.
+
+Before enabling private CI repair workspaces on an enrolled stack, update the standalone `main_release.py` in the release root. The updater waits for owners to release editing access to private repairs before taking the stopped snapshot. The packaged controller also defers new private handbacks while the release root contains `promotion.json`, including during the first health check under an older updater. An owner who still holds a checkout can reopen or release it. If a candidate grants a private repair workspace and then fails its health check, the updater keeps the stack stopped with its candidate data, matched backup and `promotion.json` intact. Preserve the checkout and reconcile its claim with the owning operator before restoring the previous runtime and its matching snapshot.
+
+For a manual downgrade that reuses the current ledger, stop editing and release every private repair workspace from the current controller first. An older controller can discard its edit reservation at startup, even for a paused or merged run. Preserve any edits needed for a follow-up.
+
 Restore the matching pre-upgrade snapshot when downgrading to a release that predates Neon checkpoint recovery. The older controller cannot enforce included-only reviewer selections stored in the newer ledger.

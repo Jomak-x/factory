@@ -7,7 +7,7 @@ import time
 from . import repository_writes
 from .accounts import reported_usage
 from .engine import (
-    PUBLICATION_LOOKUP_RETRY_GUIDANCE, PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS, STALE_CI_REPAIR_ERROR,
+    PUBLICATION_LOOKUP_RETRY_GUIDANCE, PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS, SPLIT_ANSWER_GUIDANCE, STALE_CI_REPAIR_ERROR,
     STALE_PUBLICATION_ERROR, STALE_PUBLICATION_RENEW_ERROR, Conflict, deadline, decode, hide_worker_chat_links,
     sendoff_can_delete, task_paths,
 )
@@ -521,13 +521,17 @@ class ChatFactory:
         elif action == "approve_merge":
             self.svc.merge_with_policy(run_id, candidate=options["candidate_sha"], chat_id=self.chat_id)
         elif action in {"takeover", "sync", "reverify"}:
-            self.svc.run_action(run_id, action)
+            self.svc.run_action(run_id, action, attempt=options.get("attempt"), candidate_sha=options.get("candidate_sha"))
 
     def run_receipt(self, db, row, project, writers, *, neon_health):
         run = self.svc.run_with_duration(db, row)
         output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
         if project["status"] == "active" and not run["worker_fence"] and self.svc.rejected_claim(db, run):
             output["retry_claim"] = True
+        if repair := self.svc.ci_repair_workspace(db, run):
+            output["ci_repair_workspace"] = repair
+        if self.svc.can_recheck_ready_pr(run, project):
+            output["can_recheck_ready_pr"] = True
         if checkpoint := self.svc.publication_lookup_checkpoint(db, run, project):
             output["retry_publication"] = checkpoint
         checkpoint = self.account_checkpoint(db, run, project, neon_health=neon_health)
@@ -576,6 +580,8 @@ class ChatFactory:
             or error.endswith((PUBLICATION_RECOVERY_GUIDANCE, PUBLICATION_LOOKUP_RETRY_GUIDANCE))
         ):
             output["error"] = error
+        if run["state"] in {"needs_you", "awaiting_ci"} and error.endswith(SPLIT_ANSWER_GUIDANCE):
+            output["error"] = SPLIT_ANSWER_GUIDANCE
         if run["state"] == "awaiting_ci" and error == STALE_CI_REPAIR_ERROR:
             output["error"] = error
         if run["state"] == "draft" and not self.svc.policy_merge_error(db, run, project, candidate=run["candidate_sha"]):

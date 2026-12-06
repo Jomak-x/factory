@@ -155,6 +155,28 @@ class ContinuationTests(TestCase):
         self.assertEqual(len(self.starts), 2)
         self.assertIn("# latest checkpoint before quota pause", (self.takeover() / "orders.py").read_text())
 
+    def test_account_stop_that_crosses_expiry_still_pauses_the_project(self):
+        def account_stop(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# checkpoint at project expiry\n")
+            raise AccountPause("authorization", {"id": "codex"})
+
+        initial_save = self.controller.fenced_build_checkpoint
+
+        def finish_after_expiry(work, run, paths, name, **options):
+            saved = initial_save(work, run, paths, name, **options)
+            if name == "continuation-pause":
+                with self.controller.connect(True) as db:
+                    db.execute("UPDATE projects SET approved_at=? WHERE id=?", (time() - 7200, self.project))
+            return saved
+
+        self.continue_result = account_stop
+        with patch.object(self.controller, "fenced_build_checkpoint", side_effect=finish_after_expiry):
+            self.advance("needs_you")
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.assertIn("# checkpoint at project expiry", (self.takeover() / "orders.py").read_text())
+
     def test_account_pause_during_preflight_preserves_the_first_checkpoint(self):
         def pause():
             raise AccountPause("quota", {"id": "codex"})
@@ -241,6 +263,15 @@ class ContinuationTests(TestCase):
         self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
         self.controller = Controller(self.controller.root, self.live)
         self.attach(self.controller)
+
+        def failed_ref_read(path, *args):
+            if args[0] in {"for-each-ref", "rev-parse"} and "turn-deadline-" in args[-1]:
+                raise RuntimeError("Fixture Git ref read failed")
+            return git(path, *args)
+
+        with patch("factory.engine.git", side_effect=failed_ref_read), self.assertRaisesRegex(RuntimeError, "Git ref read failed"):
+            self.controller.recover_repository_writer()
+        self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
         self.controller.recover_repository_writer()
         self.assertEqual(self.current()["run"]["state"], "needs_you")
         self.assertFalse(self.controller.step())

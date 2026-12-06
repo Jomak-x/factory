@@ -673,7 +673,7 @@ class OmnigentRunner:
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
               public_research=False, on_activity=None, sendoff_labels=None, worker_context=None,
-              on_context_resume=None, continuation_deadline=None):
+              on_context_resume=None, continuation_deadline=None, project_deadline=None):
         if interrupted():
             raise Interrupted()
         binding = {}
@@ -718,7 +718,8 @@ class OmnigentRunner:
         result = self._build(host_id, workspace, instructions, interrupted, on_session, account,
                              role, read_only, capture_interrupted, binding, source_chat, task_title,
                              on_activity=on_activity, sendoff_labels=sendoff_labels, context=context,
-                             continuation_deadline=continuation_deadline, deadline_receipt=deadline_receipt)
+                             continuation_deadline=continuation_deadline, deadline_receipt=deadline_receipt,
+                             project_deadline=project_deadline)
         if on_context_resume and result.get("context_resumed"):
             on_context_resume(result["session_url"])
         return result
@@ -726,7 +727,7 @@ class OmnigentRunner:
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
                role, read_only, capture_interrupted, binding, source_chat, task_title, *,
                lease=None, on_activity=None, sendoff_labels=None, context=None, continuation_deadline=None,
-               deadline_receipt=False):
+               deadline_receipt=False, project_deadline=None):
         from .live import copy_tree, workspace_handoff
 
         if interrupted():
@@ -738,7 +739,10 @@ class OmnigentRunner:
             expires_at = min(expires_at, continuation_deadline)
             if expires_at <= time.time() + CODEX_TURN_RECEIPT_MARGIN_SECONDS:
                 raise RuntimeError("The remaining project time cannot fit a Codex continuation.")
-        if deadline_receipt:
+        reserve_receipt_time = deadline_receipt and (
+            continuation_deadline is not None or project_deadline is None or project_deadline > expires_at
+        )
+        if reserve_receipt_time:
             binding = {**binding, "turn_deadline_at": expires_at - CODEX_TURN_RECEIPT_MARGIN_SECONDS}
         job = self.control.create(host_id, expires=expires_at, read_only=read_only, **binding)
         worker = f"Omnigent {role}" if role in {"builder", "reviewer", "researcher", "helper"} else "Omnigent worker"
@@ -811,7 +815,7 @@ class OmnigentRunner:
                         options["sendoff_labels"] = sendoff_labels
                 if monitor:
                     options["poll_activity"] = poll_activity
-                if deadline_receipt:
+                if reserve_receipt_time:
                     if continuation_deadline is not None and time.time() >= binding["turn_deadline_at"]:
                         raise TimeoutError("The remaining budget expired before Codex could start.")
                     options["expires_at"] = expires_at

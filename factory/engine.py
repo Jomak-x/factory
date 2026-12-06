@@ -1904,7 +1904,9 @@ class Controller:
             current = self.row(db, "runs", run["id"])
             if any(current[key] != run[key] for key in STAGE_IDENTITY):
                 return
-            if stage_project is not None and self.stage_obsolete(db, run, current, stage_project):
+            if stage_project is not None and self.stage_obsolete(
+                db, run, current, stage_project, allow_expired=recovery_only,
+            ):
                 return
             # Stop queued siblings at the same project boundary while preserving the current stage.
             paused = db.execute("UPDATE projects SET status='paused',account_pause_owner=? WHERE id=? AND status='active'",
@@ -2595,10 +2597,10 @@ class Controller:
                     return True
             return changed
 
-    def stage_obsolete(self, db, run, current, approved_project):
+    def stage_obsolete(self, db, run, current, approved_project, *, allow_expired=False):
         project = self.row(db, "projects", run["project_id"])
         return (
-            self.halt.is_set() or time.time() >= deadline(project)
+            self.halt.is_set() or (not allow_expired and time.time() >= deadline(project))
             or not self.policy_current(db, project)
             or any(current[key] != run[key] for key in STAGE_IDENTITY)
             or any(project[key] != approved_project[key] for key in STAGE_APPROVAL)
@@ -3434,10 +3436,13 @@ class Controller:
                 f"-{run['base_sha']}-{candidate}")
 
     def checkpoint_at_ref(self, ref):
-        try:
-            return git(self.repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
-        except RuntimeError:
+        # for-each-ref returns success with no row for an absent ref, unlike a failed Git read.
+        refs = git(self.repo, "for-each-ref", "--format=%(refname)", ref).splitlines()
+        if not refs:
             return None
+        if refs != [ref]:
+            raise RuntimeError("Git did not return the expected checkpoint reference")
+        return git(self.repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
 
     def unrecorded_build_deadline(self, db, run):
         if run["base_sha"] and not db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='build_deadline_checkpoint'
@@ -3781,6 +3786,8 @@ class Controller:
                         if ci_repair_dispatch is None:
                             return
                     self.admit_mayhem_build(run, project)
+                    if isinstance(managed, OmnigentRunner) and role == "builder" and ci_repair_reservation is None:
+                        options["project_deadline"] = deadline(project)
                     if continuation:
                         managed.split_prompt_bytes(self.live.builder_instructions(task, prompt, role, account))
                         options["continuation_deadline"] = self.admit_build_continuation(
@@ -3788,9 +3795,6 @@ class Controller:
                         )
                     result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
-                    if cancel():
-                        retain_interrupted_work(work)
-                        raise Interrupted() from None
                     if continuation:
                         try:
                             saved = self.fenced_build_checkpoint(
@@ -3805,6 +3809,9 @@ class Controller:
                         if not self.pause_account(run, error, stage_project=stage_project, recovery_only=True):
                             self.capture_takeover(work, run, checkpoint=saved)
                         return
+                    if cancel():
+                        retain_interrupted_work(work)
+                        raise Interrupted() from None
                     error.ci_repair_dispatch = ci_repair_dispatch
                     error.workspace_sha = self.save_checkpoint(work, run, "checkpoint")
                     if managed:

@@ -679,6 +679,26 @@ class RunnerTests(unittest.TestCase):
                              continuation_deadline=time.time() + 2)
             self.assertEqual(list(self.spool.iterdir()), [])
 
+    def test_first_turn_keeps_its_normal_timeout_when_the_project_cannot_fit_a_continuation(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
+                                self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98),
+        )
+
+        async def complete(host_id, prompt, interrupted, on_session, **options):
+            state = runner.control.state(runner.control.job(host_id))
+            self.assertNotIn("turn_deadline_at", state)
+            self.assertNotIn("expires_at", options)
+            return {}
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        with patch.object(runner, "cancellable", side_effect=complete), patch.object(runner.control, "call", return_value=absent):
+            self.assertEqual(runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                                          project_deadline=time.time() + 25), {})
+
     def test_split_codex_rejects_oversized_prompt_before_launch(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,
                                 client_factory=object, allow_split_fixture=True)

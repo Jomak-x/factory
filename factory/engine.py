@@ -37,7 +37,11 @@ TERMINAL = {"merged", "taken_over", "cancelled"}
 KEY = re.compile(r"[a-z][a-z0-9-]{0,31}")
 BUDGET_ERROR = "Project time budget exhausted"
 QUESTION_ERROR = "The worker is waiting for your answer"
-REVIEW_SKILL_RETRY_ERROR = "Restore the pinned reviewer skill, then choose Retry run in Factory Board to resume this review."
+REVIEW_SKILL_RETRY_ERROR = "Restore the pinned reviewer skill, then choose Retry review in the source chat."
+REVIEW_SKILL_RETRY_ERRORS = {
+    REVIEW_SKILL_RETRY_ERROR,
+    "Restore the pinned reviewer skill, then choose Retry run in Factory Board to resume this review.",
+}
 CAPACITY_ERROR = "Out of compute capacity. Queued until a worker is available."
 CAPACITY_RETRY_SECONDS = 15
 STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
@@ -1006,7 +1010,7 @@ class Controller:
     def mayhem_review_skill_hold(project, run):
         return (project["mayhem_exited"] and project["status"] == "complete"
                 and project["approved_revision"] == project["revision"]
-                and run["state"] == "needs_you" and run["error"] == REVIEW_SKILL_RETRY_ERROR
+                and run["state"] == "needs_you" and run["error"] in REVIEW_SKILL_RETRY_ERRORS
                 and not run["worker_fence"] and run["budget_stage"] is None)
 
     def mayhem_has_drain(self, db, project, runs):
@@ -2227,7 +2231,7 @@ class Controller:
         self.wakeup.set()
         return {"id": run_id, "route_id": account.route.id}
 
-    def run_action(self, run_id, action, *, attempt=None, candidate_sha=None):
+    def run_action(self, run_id, action, *, attempt=None, candidate_sha=None, checkpoint_event_id=None):
         if action in {"merge", "sync"}:
             return self.merge_or_sync(run_id, action)
         if action == "reverify":
@@ -2238,7 +2242,7 @@ class Controller:
             run_id, attempt=attempt, candidate_sha=candidate_sha, ordinary_retry=True,
         ):
             return {"id": run_id}
-        guard = self.publish_guard if action in {"retry", "retry_claim"} else nullcontext()
+        guard = self.publish_guard if action in {"retry", "retry_claim", "retry_review_skill"} else nullcontext()
         with guard, self.connect(True) as db:
             run = self.row(db, "runs", run_id)
             project = self.row(db, "projects", run["project_id"])
@@ -2252,7 +2256,12 @@ class Controller:
                         or project["status"] != "active"
                         or not self.retry_rejected_claim(db, run, project)):
                     raise Conflict("This edit claim changed. Refresh the Send off before retrying.")
-            elif action == "retry":
+            elif action in {"retry", "retry_review_skill"}:
+                skill_hold = state == "needs_you" and run["error"] in REVIEW_SKILL_RETRY_ERRORS
+                if action == "retry_review_skill" and (
+                    not skill_hold or attempt is None or not candidate_sha or not checkpoint_event_id
+                ):
+                    raise Conflict("This saved review changed. Refresh the Send off before retrying.")
                 if state not in {"needs_you", "taken_over", "cancelled"}:
                     raise Conflict("Only a stopped run can be retried")
                 if (attempt is not None or candidate_sha is not None) and (
@@ -2287,8 +2296,8 @@ class Controller:
                 if (run["error"] in {STALE_BASE_ERROR, DraftBaseMoved.message}
                         and project["chat_snapshot"] and not task["depends"]):
                     raise Conflict("The approved base moved. Approve a follow-up plan to retry this task.")
-                if state == "needs_you" and run["error"] == REVIEW_SKILL_RETRY_ERROR:
-                    self.retry_review_skill(db, run, project, task)
+                if skill_hold:
+                    self.retry_review_skill(db, run, project, task, checkpoint_event_id=checkpoint_event_id)
                 else:
                     db.execute("""UPDATE runs SET state='queued', round=0, stop_action=NULL, error=NULL,
                         base_sha=NULL, candidate_sha=NULL, budget_stage=NULL, retry_after=NULL,
@@ -2335,7 +2344,7 @@ class Controller:
                     **checkpoint, **{key: run[key] for key in STAGE_IDENTITY if key != "state"})
 
     def saved_review_skill_checkpoint(self, db, run, project):
-        hold = db.execute("SELECT data FROM events WHERE run_id=? AND kind='review_skill_unavailable' ORDER BY idx DESC LIMIT 1",
+        hold = db.execute("SELECT idx,data FROM events WHERE run_id=? AND kind='review_skill_unavailable' ORDER BY idx DESC LIMIT 1",
                           (run["id"],)).fetchone()
         saved = json.loads(hold["data"]) if hold else {}
         checkpoint = self.review_skill_checkpoint(db, run)
@@ -2344,9 +2353,20 @@ class Controller:
                 or saved.get("plan_revision") != project["approved_revision"]
                 or any(saved.get(key) != value for key, value in identity.items())):
             return None
-        return checkpoint
+        return {**checkpoint, "hold_event_id": hold["idx"]}
 
-    def retry_review_skill(self, db, run, project, task):
+    def review_skill_retry_receipt(self, db, run, project):
+        if (run["state"] != "needs_you" or run["error"] not in REVIEW_SKILL_RETRY_ERRORS
+                or run["worker_fence"] or run["budget_stage"] is not None
+                or project["approved_revision"] != project["revision"]
+                or (project["status"] != "active" and not self.mayhem_review_skill_hold(project, run))):
+            return None
+        if checkpoint := self.saved_review_skill_checkpoint(db, run, project):
+            return {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"],
+                    "checkpoint_event_id": checkpoint["hold_event_id"]}
+        return None
+
+    def retry_review_skill(self, db, run, project, task, *, checkpoint_event_id=None):
         if ((project["status"] != "active" and not self.mayhem_review_skill_hold(project, run))
                 or project["approved_revision"] != project["revision"]
                 or self.halt.is_set() or self.worker_fenced(db)):
@@ -2366,6 +2386,8 @@ class Controller:
         checkpoint = self.saved_review_skill_checkpoint(db, run, project)
         if checkpoint is None:
             raise Conflict("The saved verification no longer matches this review. Approve a follow-up plan.")
+        if checkpoint_event_id is not None and checkpoint_event_id != checkpoint["hold_event_id"]:
+            raise Conflict("This saved review changed. Refresh the Send off before retrying.")
         identity = {key: run[key] for key in STAGE_IDENTITY if key != "state"}
         db.execute("""UPDATE runs SET state='review',error=NULL,infra_retries=0,retry_after=NULL,capacity_wait=0
             WHERE id=?""", (run["id"],))
@@ -4753,7 +4775,7 @@ class Controller:
             row = db.execute("SELECT * FROM runs WHERE project_id=? AND task_key=?",
                              (project["id"], task["key"])).fetchone()
             if row and (row["state"] not in TERMINAL | {"queued", "stopping", "needs_you"}
-                        or row["state"] == "needs_you" and row["error"] == REVIEW_SKILL_RETRY_ERROR
+                        or row["state"] == "needs_you" and row["error"] in REVIEW_SKILL_RETRY_ERRORS
                         or row["error"] == STALE_BASE_ERROR and row["base_branch"] != (
                             self.live.base_branch if self.live else f"demo/{project['id']}"
                         )):

@@ -976,6 +976,10 @@ class TrustedProfileTest(TestCase):
         self.assertEqual((project["status"], child["state"]), ("complete", "cancelled"))
         self.assertTrue(project["mayhem_draining"])
         self.assertFalse(project["can_delete_sendoff"])
+        checkpoint = project["tasks"][0]["run"]["retry_review_skill"]
+        self.assertEqual((checkpoint["attempt"], checkpoint["candidate_sha"]),
+                         (held["attempt"], held["candidate_sha"]))
+        self.assertNotIn("retry_review_skill", child)
         with self.assertRaisesRegex(Conflict, "restart a completed project"):
             self.service.run_action(child["id"], "retry")
         with self.assertRaises(Conflict):
@@ -984,6 +988,7 @@ class TrustedProfileTest(TestCase):
             db.execute("UPDATE projects SET budget_renewed_at=? WHERE id=?", (time.time() - 86401, project_id))
         with patch.object(self.service, "review_checkpoint_verification", return_value=None):
             self.assertFalse(project_state()["mayhem_draining"])
+            self.assertNotIn("retry_review_skill", project_state()["tasks"][0]["run"])
             with self.assertRaises(Conflict):
                 self.chat.action("renew", project_id, minutes=5, only_if_expired=True)
         document.write_bytes(approved)
@@ -995,7 +1000,22 @@ class TrustedProfileTest(TestCase):
         with self.assertRaisesRegex(Conflict, "Restore the pinned reviewer skill"):
             self.service.run_action(held["id"], "retry")
         document.write_bytes(approved)
-        self.service.run_action(held["id"], "retry")
+        password = "fixture-board-password-0123456789"
+        with patch.dict("os.environ", {"FACTORY_USER": "factory", "FACTORY_PASSWORD": password}):
+            app = make_app(self.root / "review-retry-api", config={}, worker=False)
+        path = f"/api/factory-chat/{self.chat.chat_id}"
+        retry = {"action": "retry_review_skill", "project_id": project_id, "run_id": held["id"], **checkpoint}
+        with TestClient(app) as client:
+            app.state.service = self.service
+            auth = ("factory", password)
+            self.assertEqual(client.post(path, json=retry).status_code, 401)
+            self.assertEqual(client.post("/api/factory-chat/conv_unrelated", json=retry, auth=auth).status_code, 404)
+            stale = {**retry, "checkpoint_event_id": retry["checkpoint_event_id"] + 1}
+            self.assertEqual(client.post(path, json=stale, auth=auth).status_code, 409)
+            self.assertEqual(self.run_for(project_id)["state"], "needs_you")
+            response = client.post(path, json=retry, auth=auth)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(client.post(path, json=retry, auth=auth).status_code, 409)
         resumed = self.run_for(project_id)
         self.assertEqual(resumed["state"], "review")
         for key in ("attempt", "round", "base_sha", "candidate_sha"):

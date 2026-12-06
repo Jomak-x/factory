@@ -675,10 +675,10 @@ index 0000000..145c605
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..bb0d475
+index 0000000..3f5b8b8
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1593 @@
+@@ -0,0 +1,1597 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -1606,6 +1606,7 @@ index 0000000..bb0d475
 +  function renderRun(current: ChatProject, run: FactoryRun) {
 +    if (!chatId) return null;
 +    const retryPublication = run.retry_publication;
++    const retryReviewSkill = current.time_window_expired ? undefined : run.retry_review_skill;
 +    const otherOwner = accountQueueOwner?.id === run.id ? undefined : accountQueueOwner;
 +    return (
 +      <FactoryChatRun
@@ -1718,6 +1719,9 @@ index 0000000..bb0d475
 +            candidate_sha: run.candidate_sha,
 +          });
 +        }}
++        onRetryReviewSkill={retryReviewSkill ? () => act({
++          action: "retry_review_skill", project_id: current.id, run_id: run.id, ...retryReviewSkill,
++        }) : undefined}
 +        onRetryPublication={retryPublication ? () => act({
 +          action: "retry_publication", project_id: current.id, run_id: run.id,
 +          attempt: retryPublication.attempt, candidate_sha: retryPublication.candidate_sha,
@@ -2274,10 +2278,10 @@ index 0000000..bb0d475
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..28e4140
+index 0000000..9a2974a
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,716 @@
+@@ -0,0 +1,723 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -2607,6 +2611,7 @@ index 0000000..28e4140
 +  onSync,
 +  onReverify,
 +  onRetryClaim,
++  onRetryReviewSkill,
 +  onRetryPublication,
 +  onRelease,
 +  publishDisabled,
@@ -2633,6 +2638,7 @@ index 0000000..28e4140
 +  onSync: () => void;
 +  onReverify: () => void;
 +  onRetryClaim?: () => void;
++  onRetryReviewSkill?: () => void;
 +  onRetryPublication?: () => void;
 +  onRelease?: () => void;
 +  onReview: () => void;
@@ -2785,6 +2791,11 @@ index 0000000..28e4140
 +      {run.retry_claim && onRetryClaim && (
 +        <Button type="button" variant="outline" size="sm" loading={busy} onClick={onRetryClaim}>
 +          Retry from saved candidate
++        </Button>
++      )}
++      {onRetryReviewSkill && (
++        <Button type="button" variant="outline" size="sm" loading={busy} onClick={onRetryReviewSkill}>
++          Retry review
 +        </Button>
 +      )}
 +      {onRetryPublication && (
@@ -6106,10 +6117,10 @@ index 0000000..07150de
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..96bfc0d
+index 0000000..1670daf
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,493 @@
+@@ -0,0 +1,495 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -6264,6 +6275,7 @@ index 0000000..96bfc0d
 +  repository_blocker_run_ids?: (string | null)[];
 +  repository_reserved?: boolean;
 +  retry_claim?: boolean;
++  retry_review_skill?: { attempt: number; candidate_sha: string; checkpoint_event_id: number };
 +  retry_publication?: { attempt: number; candidate_sha: string };
 +  session_url?: string | null;
 +  review_session_id?: string | null;
@@ -6453,6 +6465,7 @@ index 0000000..96bfc0d
 +  | { action: "pause" | "resume" | "stop" | "cancel_queue"; project_id: string }
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
 +  | { action: "retry_claim" | "retry_publication"; project_id: string; run_id: string; attempt: number; candidate_sha: string }
++  | { action: "retry_review_skill"; project_id: string; run_id: string; attempt: number; candidate_sha: string; checkpoint_event_id: number }
 +  | { action: "release"; project_id: string; run_id: string; attempt: number }
 +  | { action: "publish_as_user" | "approve_merge"; project_id: string; run_id: string; candidate_sha: string }
 +  | { action: "renew"; project_id: string; minutes: number; only_if_expired?: boolean }

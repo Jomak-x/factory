@@ -1,19 +1,20 @@
 flowchart TD
-    Base["Send off base refs/heads/main at 919203cd5ebba4f099d9afead7d06403fec0fa8b, verified by the owner for this managed source export"]
-    Source["Inventory records the owner-verified upstream commit f32d7c320dea21594952931b67841b596dece208, blob e5d8135cf46aef5bb1aa2093b385fae5d83c0957, source SHA-256 c21b20dcc59ac43449ef02ed7f69bfa222a241cdf46b870675ac10aac736a203, and MIT notice"]
-    Source --> Adaptation["Approved text adaptation from prior reviewed candidate f4adf0df5e63db8565a9db0bb8fc79f14a6e7f88"]
-    Adaptation --> Load{"Profiles.load_skill validates the local bytes against SHA-256 3b7d6f878651a03526821b6a92058305892ef3d4f095c45c5e6ca95c05d8baca"}
-    Load -->|Digest mismatch| Reject["Reject skill loading"]
-    Load -->|Digest matches| Catalog["Existing opt-in Send off policy catalog in factory/profiles.py"]
-    Base --> Policy
-    Catalog --> Policy{"Approved policy selects docs-sync-audit for the reviewer role?"}
-    Policy -->|Selected reviewer| Reviewer["Controller.worker_instructions supplies exact text and name plus local digest for the reviewer session receipt"]
-    Reviewer --> Managed["FactoryLive.critique prepends required review guards and uses the existing managed read-only text prompt"]
-    Policy -->|Builder or unselected control| Absent["Receipt and prompt omit docs-sync-audit and its digest. Default profile signature and selection stay intact."]
-    Managed -.-> Regression["python -m unittest discover -s tests -p test_profiles.py -v passed 36 tests"]
-    Absent -.-> Regression
-    Source -.-> UpstreamCheck["The managed worker could not resolve raw.githubusercontent.com for a second byte comparison. The owner verified the upstream bytes and earlier retained notice."]
-    Adaptation -.-> InventoryCheck["python -m deploy.upstream.upkeep check passed"]
-    Base -.-> Offline["Independent Factory offline unit check, verification event 308, for candidate d370f20a499529ae905b67e47fddf8e7d182a5ad"]
-    Offline --> Result["env TMPDIR=/workspace python -m unittest discover -s tests exited 0. All 502 tests passed."]
-    Base -.-> Worker["Earlier worker run of python -m unittest discover -s tests -v passed 488 of 502 tests. Nine GitHub CLI fixtures could not execute on noexec /tmp, and five release fixtures had no HOME."]
+    Base["The approved plan pins stock main at 919203cd5ebba4f099d9afead7d06403fec0fa8b"]
+    Base --> Export["Factory provides the managed builder a source export of the pinned base"]
+    Export --> Candidate["The independent verifier checks the exact candidate"]
+
+    Source["GitHub Awesome Copilot at f32d7c320dea21594952931b67841b596dece208. Source blob e5d8135cf46aef5bb1aa2093b385fae5d83c0957. Source SHA-256 c21b20dcc59ac43449ef02ed7f69bfa222a241cdf46b870675ac10aac736a203"]
+    Source --> Adaptation["Owner-approved text adaptation with local SHA-256 3b7d6f878651a03526821b6a92058305892ef3d4f095c45c5e6ca95c05d8baca and the pinned upstream MIT notice"]
+    Adaptation --> Load{"Profiles.load_skill checks the approved local digest"}
+    Load -->|Mismatch| Reject["Reject loading"]
+    Load -->|Match| Catalog["The policy catalog offers docs-sync-audit as an opt-in skill"]
+    Catalog --> Policy{"Did the approval select the skill for this reviewer?"}
+    Policy -->|Selected reviewer| Delivery["Worker instructions include the exact text. The session receipt records the skill name and local digest."]
+    Delivery --> Review["The independent reviewer receives the instructions with the required read-only review guards"]
+    Candidate --> Review
+    Policy -->|Builder or unselected reviewer| Control["Worker instructions and receipts exclude the skill. Existing profiles and default selections stay intact."]
+
+    Candidate -.-> Previous["Previous candidate d370f20 on pinned base 919203c. Factory offline unit tests exited 0 in verification event 308."]
+    Candidate -.-> Receipt["The controller attaches the fresh independent check for the exact corrected commit to the final PR evidence."]
+    Delivery -.-> Regression["Focused regression on the corrected code. python -m unittest discover -s tests -p test_profiles.py passed all 37 tests."]
+    Control -.-> Regression

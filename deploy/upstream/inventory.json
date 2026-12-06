@@ -905,7 +905,7 @@
       ],
       "license": "MIT",
       "license_file": "skills/docs-sync-audit/LICENSE",
-      "copyright": "Copyright (c) 2025 GitHub, Inc.",
+      "copyright": "Copyright GitHub, Inc.",
       "check": "Verify the upstream blob and source SHA-256 separately from the approved local text SHA-256. Review the attribution and run the docs-sync-audit profile regression before updating."
     },
     {

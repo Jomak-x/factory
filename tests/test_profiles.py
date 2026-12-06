@@ -712,6 +712,12 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(run["state"], "needs_you")
         self.assertIn("current skill profile", run["error"])
 
+    def test_docs_sync_audit_preserves_the_pinned_mit_license(self):
+        license_bytes = (BUNDLED_SKILLS / "docs-sync-audit" / "LICENSE").read_bytes()
+        # LICENSE at github/awesome-copilot commit f32d7c320dea21594952931b67841b596dece208.
+        self.assertEqual(hashlib.sha256(license_bytes).hexdigest(),
+                         "e32449d23085399adc1222f7a17408b730550258e51627c153cb108ca9955823")
+
     def test_docs_sync_audit_is_opt_in_and_reviewer_only(self):
         name = "docs-sync-audit"
         digest = "3b7d6f878651a03526821b6a92058305892ef3d4f095c45c5e6ca95c05d8baca"

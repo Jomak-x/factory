@@ -1046,7 +1046,7 @@ class FactoryLive:
 
     def publish(self, workspace: Path, branch: str, base_branch: str, candidate_sha: str,
                 title: str, body: str, run_id: str, *, base_sha=None, previous_sha=None,
-                prior_intent=None, on_intent=None, before_write=None, strict_previous=False):
+                prior_intent=None, on_intent=None, before_write=None, strict_previous=False, previous_number=None):
         candidate_sha = sha(candidate_sha)
         base_branch = safe_ref(base_branch)
         branch = safe_ref(branch)
@@ -1101,7 +1101,11 @@ class FactoryLive:
                             and prior_intent.get("base") == base_branch and prior_intent.get("base_sha") == verified_base
                             and prior_intent.get("candidate_sha") == candidate_sha and candidate_marker in lines)
             repair = strict_previous and (candidate_marker in lines or f"<!-- factory-candidate:{previous_sha} -->" in lines)
-            if matches_draft(draft, candidate_sha) and (repair or first_create and self.branch_sha(branch, token) == candidate_sha):
+            known_repair = (strict_previous and previous_number == draft.get("number") and previous_sha not in (None, candidate_sha)
+                            and not any(line.startswith("<!-- factory-candidate:") for line in lines))
+            if matches_draft(draft, candidate_sha) and (
+                repair or (first_create or known_repair) and self.branch_sha(branch, token) == candidate_sha
+            ):
                 raise PublishedDraftEdited(branch, draft["number"])
             raise RuntimeError(message)
 
@@ -1114,7 +1118,8 @@ class FactoryLive:
             if previous_sha is not None:
                 owned_heads.add(previous_sha)
             old_head = entry["head"]["sha"]
-            if strict_previous and (old_head not in {previous_sha, candidate_sha}
+            if strict_previous and (previous_number is not None and previous_number != entry["number"]
+                                    or old_head not in {previous_sha, candidate_sha}
                                     or entry["base"]["ref"] != base_branch or entry["head"]["ref"] != branch):
                 raise RuntimeError("CI repair draft changed outside Factory")
             if (entry["state"] != "open" or not entry.get("draft") or old_head not in owned_heads
@@ -1286,6 +1291,10 @@ class FactoryLive:
                 ):
                     if not intent.get("previous_body_sha256") or actual_digest == intent["previous_body_sha256"]:
                         return pending
+                    pending["description_conflict"] = True
+                elif (number is not None and intent.get("previous_body_sha256")
+                      and isinstance(previous := intent.get("previous_pr_commit"), str) and SHA.fullmatch(previous)
+                      and previous != candidate and not any(line.startswith("<!-- factory-candidate:") for line in body_lines)):
                     pending["description_conflict"] = True
                 else:
                     return None

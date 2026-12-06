@@ -999,6 +999,46 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.forge.pull["body"], edited)
         self.assertEqual(self.forge.writes, ["POST"])
 
+    def test_markerless_description_after_repair_push_preserves_only_the_confirmed_draft(self):
+        _, _, previous, candidate = self.prepare_draft_repair()
+        request = self.forge.request
+        edited = f"Operator edit\n<!-- factory-run:{candidate['id']} -->"
+
+        def edit_after_push(method, url, token, data=None):
+            if (method == "GET" and url == f"{self.forge.repo_api}/pulls/{previous['number']}"
+                    and self.forge.ref(previous["head"]) == candidate["candidate_sha"]):
+                self.forge.pull["body"] = edited
+            return request(method, url, token, data)
+
+        with patch.object(self.forge, "request", side_effect=edit_after_push):
+            self.assertTrue(self.controller.step())
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"reason": "draft_description", "branch": previous["head"],
+                                        "pull_number": previous["number"], "candidate_sha": candidate["candidate_sha"]})
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(candidate["id"], "retry")
+        self.assertEqual(self.run_row()["candidate_sha"], self.forge.ref(previous["head"]))
+        self.assertEqual(self.forge.pull["body"], edited)
+        self.assertEqual(self.forge.writes, ["POST"])
+
+        intent = next(e["data"] for e in reversed(self.controller.detail(candidate["id"])["events"])
+                      if e["kind"] == "publish_intent")
+        intent = {**intent, "previous_pr_commit": previous["commit"]}
+        self.assertTrue(self.live.recover_published_draft(intent, candidate["id"])["description_conflict"])
+        for body in ("Human edit only", edited + "\n<!-- factory-candidate:" + "a" * 40 + " -->"):
+            self.forge.pull["body"] = body
+            self.assertIsNone(self.live.recover_published_draft(intent, candidate["id"]))
+        self.forge.pull["body"] = edited
+        self.assertIsNone(self.live.recover_published_draft({**intent, "number": previous["number"] + 1}, candidate["id"]))
+        advanced = git(self.forge.bare, "commit-tree", f"{candidate['base_sha']}^{{tree}}", "-p",
+                       candidate["base_sha"], "-m", "Advance base independently")
+        git(self.forge.bare, "update-ref", f"refs/heads/{candidate['base_branch']}", advanced)
+        lookup = self.live.recover_published_draft(intent, candidate["id"])
+        self.assertEqual((lookup["description_conflict"], lookup["observed_base_sha"]), (True, advanced))
+        git(self.forge.bare, "update-ref", f"refs/heads/{previous['head']}", previous["commit"])
+        self.assertIsNone(self.live.recover_published_draft(intent, candidate["id"]))
+
     def check_repair_description_conflict(self, *, expired):
         profiles, project, previous, candidate = self.prepare_draft_repair()
         request = self.forge.request

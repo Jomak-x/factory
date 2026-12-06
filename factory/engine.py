@@ -4088,7 +4088,8 @@ class Controller:
                                         previous_sha=(run["pr"] or {}).get("commit"),
                                         prior_intent=prior_intent, on_intent=record_intent,
                                         before_write=require_budget,
-                                        **({"strict_previous": True} if run["pr"] and run["pr"].get("ci_required")
+                                        **({"strict_previous": True, "previous_number": run["pr"]["number"]}
+                                           if run["pr"] and run["pr"].get("ci_required")
                                            and run["pr"].get("ci") == "failed" else {}))
             if not project["required_ci"]:
                 receipt = self.native_review(receipt, run["pr"], project=project)

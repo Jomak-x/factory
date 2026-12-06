@@ -372,16 +372,16 @@ index 0000000..2224ea9
 +  }));
 +});
 +
-+it.each(["approve_new_plan", "renew_time_window", "confirm_worker_stopped"])(
++it.each(["approve_new_plan", "renew_time_window", "confirm_worker_stopped", "restore_neon_gateway"])(
 +  "does not offer approval when the checkpoint calls for %s",
 +  async (action) => {
 +    const run: FactoryRun = { ...reviewRun, account_pause: { ...reviewRun.account_pause!, action, reviewer_fallbacks: [] } };
 +    const project = pausedReviewProject(run);
 +    vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
 +    renderPausedReview(project);
-+    expect(await screen.findByText("Neon spend cap reached")).toBeVisible();
++    expect(await screen.findByText(action === "restore_neon_gateway" ? "Neon cap support unavailable" : "Neon spend cap reached")).toBeVisible();
 +    expect(screen.queryByRole("button", { name: "Approve $20 more" })).toBeNull();
-+    expect(screen.queryByRole("button", { name: "Resume saved stage" })).toBeNull();
++    expect(screen.queryByRole("button", { name: /Resume (saved stage|checkpoint)/ })).toBeNull();
 +    expect(screen.queryByRole("button", { name: "Retry approved accounts" })).toBeNull();
 +    expect(screen.queryByRole("button", { name: /Review with/ })).toBeNull();
 +  },
@@ -4727,7 +4727,7 @@ new file mode 100644
 index 0000000..f578c8d
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,290 @@
 +import { useId, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
@@ -4844,6 +4844,7 @@ index 0000000..f578c8d
 +const CHECKPOINT_ACTIONS: Record<string, string> = {
 +  approve_neon_extension: "Refresh the checkpoint to see the budget approval.",
 +  resume_funded_neon: "Refresh the checkpoint to resume the saved stage.",
++  restore_neon_gateway: "Restore a Neon gateway that supports the approved cap, then refresh to resume the saved stage.",
 +  approve_new_plan: "Approve a new Send off plan to run with the current account policy.",
 +  renew_time_window: "Renew the time window, then resume this checkpoint.",
 +  confirm_worker_stopped: "Confirm the prior worker has stopped before resuming.",
@@ -4911,6 +4912,7 @@ index 0000000..f578c8d
 +    <form className="space-y-2 rounded-lg border border-border p-2" onSubmit={resume}>
 +      <p className="break-words text-sm font-medium">
 +        {waiting ? "Waiting for shared Neon funds"
++          : action === "restore_neon_gateway" ? "Neon cap support unavailable"
 +          : neonCheckpoint ? (funded ? "Neon checkpoint ready" : "Neon budget approval needed")
 +          : (reason && PAUSE_REASONS[reason]) || event.message}
 +      </p>

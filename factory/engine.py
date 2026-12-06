@@ -1563,7 +1563,7 @@ class Controller:
             AND json_extract(data,'$.attempt')=? ORDER BY idx
         """, (run["id"], run["attempt"]))}
 
-    def account_catalog(self, run_id=None):
+    def account_catalog(self, run_id=None, *, neon_ready=None):
         selected = None
         if run_id:
             with self.connect() as db:
@@ -1573,7 +1573,7 @@ class Controller:
                 selected = max(history.values(), key=lambda event: event["event_id"])["route_id"]
         if self.accounts.fixture and self.live:
             return {"selected_route": selected, "accounts": [], "neon": dict(self.accounts.neon)}
-        return self.accounts.catalog(selected)
+        return self.accounts.catalog(selected, neon_ready=neon_ready)
 
     def account_binding(self, run):
         with self.connect() as db:
@@ -1696,7 +1696,7 @@ class Controller:
             return None
         return route, draining, admitted.get("model") if draining else None
 
-    def neon_checkpoint_offer(self, db, project, run, pause):
+    def neon_checkpoint_offer(self, db, project, run, pause, *, display_health=None):
         context = self.neon_checkpoint_context(db, project, run, pause)
         if context is None:
             return None
@@ -1709,22 +1709,27 @@ class Controller:
         balance = budget.balance_snapshot(f"{project['id']}:{project['approved_revision']}", original_cap_cents=original)
         if balance is None:
             return None
-        raised = budget.supports_cap_extension()
+        ready, _, raised = self.accounts.neon_health() if display_health is None else display_health()
+        if not ready:
+            return None
         active = original if current > original and not raised else current
         ceiling = active if draining or not raised else self.accounts.neon_cap_cents
+        restore = display_health is not None and not raised and current > active
         stage = {**run, "state": pause["stage"]}
         fields = {"route_id": route.id, "revision": project["approved_revision"],
                   "checkpoint_event_id": pause["event_id"], "previous_cap_cents": current,
                   "active_cap_cents": active}
         # Prefer a model covered now. Only quote a higher ceiling once all
         # approved choices on this route exceed the current allowance.
-        for limit in dict.fromkeys((active, ceiling)):
+        for limit in dict.fromkeys((active, ceiling, current if restore else active)):
+            restore_only = restore and limit == current
             try:
-                account, _ = self.bind_workload(project, stage, cap=limit, required_route=route.id, quote_balance=balance)
+                account, _ = self.bind_workload(project, stage, cap=limit, required_route=route.id, quote_balance=balance,
+                                                quote_ready=ready)
             except AccountPause as exc:
                 if exc.reason != "paid_cap":
                     return None
-                if (exc.required_after_pending_cents is not None and exc.required_after_pending_cents <= limit
+                if (not restore_only and exc.required_after_pending_cents is not None and exc.required_after_pending_cents <= limit
                         and (not draining or exc.model == admitted_model)):
                     return {**fields, "waiting_for_funds": True, "model": exc.model,
                             **({"wait_requires_increase": True} if exc.required_after_pending_cents > active else {})}
@@ -1733,6 +1738,8 @@ class Controller:
                 return None
             if account.route.id != route.id or draining and account.model != admitted_model:
                 return None
+            if restore_only:
+                return {**fields, "restore_neon_gateway": True}
             if account.required_after_pending_cents <= active < account.required_cap_cents:
                 return {**fields, "waiting_for_funds": True, "model": account.model}
             target = current if limit == active or account.required_cap_cents <= active else min(
@@ -1744,7 +1751,7 @@ class Controller:
         offer = self.neon_checkpoint_offer(db, project, run, pause)
         return bool(offer and offer.get("increase_cents"))
 
-    def bind_workload(self, project, run, *, cap=None, required_route=None, quote_balance=None):
+    def bind_workload(self, project, run, *, cap=None, required_route=None, quote_balance=None, quote_ready=None):
         role = "reviewer" if run["state"] == "review" else "builder"
         if role == "builder" and run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"]:
             role = "repair"
@@ -1752,6 +1759,7 @@ class Controller:
         scope = {"project_id": project["id"], "revision": project["approved_revision"], "run_id": run["id"]}
         if quote_balance is not None:
             scope["quote_balance"] = quote_balance
+            scope["quote_ready"] = quote_ready
         original = receipt.get("neon_cap_cents")
         if original is not None:
             if cap is not None and cap > original:

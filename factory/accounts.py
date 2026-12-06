@@ -491,12 +491,13 @@ class AccountRoutes:
         return list(dict.fromkeys(choice["route"] for role, choice in self.roles_for(builder).items()
                                   if role != "planner"))
 
-    def public_account_pool(self):
+    def public_account_pool(self, *, neon_ready=None):
         candidates = self.smart_candidates(self.role_routes)
         ids = {item["route"] for choices in candidates.values() for item in choices}
         if not ids:
             return None
-        neon_ready = self.neon_budget and self.neon_budget.ready()
+        if neon_ready is None:
+            neon_ready = self.neon_health()[0]
         return {"routes": [route.id for route in self.routes.values() if route.id in ids],
                 "default_accounts": self.default_account_pool(),
                 "unavailable": [route.id for route in self.routes.values() if route.id in ids and
@@ -541,24 +542,25 @@ class AccountRoutes:
         account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
         return replace(account, model=choice["model"])
 
-    def bind_approved_role(self, receipt, role, *, project_id, revision, run_id, require_raised=False, quote_balance=None):
+    def bind_approved_role(self, receipt, role, *, project_id, revision, run_id, require_raised=False,
+                           quote_balance=None, quote_ready=None):
         return self.bind_choice(receipt, receipt["roles"][role], project_id=project_id, revision=revision, run_id=run_id,
-                                require_raised=require_raised, quote_balance=quote_balance)
+                                require_raised=require_raised, quote_balance=quote_balance, quote_ready=quote_ready)
 
-    def bind_choice(self, receipt, choice, *, project_id, revision, run_id, included_only=False, require_raised=False, quote_balance=None):
+    def bind_choice(self, receipt, choice, *, project_id, revision, run_id, included_only=False, require_raised=False,
+                    quote_balance=None, quote_ready=None):
         route = self.routes[choice["route"]]
         if included_only and route.kind != "subscription":
             raise ValueError("Choose an included subscription")
         if route.provider == "neon":
             budget_scope = f"{project_id}:{revision}"
-            snapshot = self.snapshot(route)
+            snapshot = self.snapshot(route, neon_ready=quote_ready) if quote_balance is not None else self.snapshot(route)
             if snapshot["status"] != "connected":
                 raise AccountPause("neon_gateway", snapshot)
             budget = self.neon_budget
             cap, original = receipt["neon_cap_cents"], receipt.get("original_neon_cap_cents")
             if quote_balance is not None:
-                if original is not None and not budget.supports_cap_extension():
-                    raise AccountPause("neon_gateway", snapshot)
+                # Read-only pricing can describe a saved cap even while gateway support is unavailable.
                 required, after_pending = quote_balance.cap_requirements(budget.config.models[choice["model"][5:]])
                 if required > cap:
                     blocked = AccountPause("paid_cap", snapshot)
@@ -700,13 +702,17 @@ class AccountRoutes:
         result["resets_at"] = max((window["resets_at"] for window in low if window["resets_at"]), default=None)
         return result
 
-    def snapshot(self, route):
+    def neon_health(self):
+        return self.neon_budget.gateway_health() if self.neon_budget else (False, False, False)
+
+    def snapshot(self, route, *, neon_ready=None):
         result = self.unknown_snapshot(route)
         if route.broker:
             return self.broker_snapshot(route, result)
         if route.kind != "subscription":
             if route.provider == "neon":
-                result.update(status="connected" if self.neon_budget and self.neon_budget.ready() else "unavailable",
+                ready = self.neon_health()[0] if neon_ready is None else neon_ready
+                result.update(status="connected" if ready else "unavailable",
                               limit_status="not_applicable")
             else:
                 result["status"] = "approval_required"
@@ -801,16 +807,17 @@ class AccountRoutes:
         for job in jobs:
             job.join()
 
-    def catalog(self, route_id=None):
+    def catalog(self, route_id=None, *, neon_ready=None):
         if self.fixture:
             return {**FIXTURE, "neon": dict(self.neon)}
         if self.broker_probe:
-            snapshots = [self.broker_catalog_snapshot(route) if route.broker else self.snapshot(route)
+            snapshots = [self.broker_catalog_snapshot(route) if route.broker else self.snapshot(route, neon_ready=neon_ready)
                          for route in self.routes.values()]
         else:
             with ThreadPoolExecutor(max_workers=len(self.routes)) as pool:
                 snapshots = list(pool.map(
-                    lambda route: self.cache_snapshot(route, allow_cache=True), self.routes.values(),
+                    lambda route: self.snapshot(route, neon_ready=neon_ready) if route.provider == "neon" and neon_ready is not None
+                    else self.cache_snapshot(route, allow_cache=True), self.routes.values(),
                 ))
         return {"selected_route": route_id or self.default, "neon": dict(self.neon),
                 "accounts": snapshots}

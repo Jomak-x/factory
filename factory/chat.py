@@ -1,4 +1,5 @@
 """Chat-scoped plan editing and structured run updates."""
+from functools import cache
 from hashlib import sha256
 import json
 import time
@@ -255,7 +256,7 @@ class ChatFactory:
             raise KeyError("Editable draft not found in this chat")
         return drafts
 
-    def account_checkpoint(self, db, run, project):
+    def account_checkpoint(self, db, run, project, *, neon_health=None):
         if run["state"] != "needs_you":
             return None
         history = self.svc.account_history(db, run)
@@ -267,6 +268,7 @@ class ChatFactory:
         reason = pause["reason"]
         cap = self.svc.effective_neon_cap(db, project) if reason in {"paid_cap", "neon_gateway"} else None
         budget = self.svc.accounts.neon_budget if cap else None
+        neon_health = neon_health or cache(self.svc.accounts.neon_health)
         offer = None
         additional = {}
         if run["worker_fence"]:
@@ -277,8 +279,10 @@ class ChatFactory:
             action = "approve_new_plan"
         elif (expires := deadline(project)) is not None and expires <= time.time():
             action = "renew_time_window"
-        elif budget and (offer := self.svc.neon_checkpoint_offer(db, project, run, pause)) is not None:
-            if offer.get("waiting_for_funds"):
+        elif budget and (offer := self.svc.neon_checkpoint_offer(db, project, run, pause, display_health=neon_health)) is not None:
+            if offer.get("restore_neon_gateway"):
+                action = "restore_neon_gateway"
+            elif offer.get("waiting_for_funds"):
                 action = "wait_for_neon_funds"
                 additional.update(pick(offer, ("wait_requires_increase",)))
                 if self.svc.can_retry_undispatched_builder(db, project, run, pause):
@@ -292,14 +296,14 @@ class ChatFactory:
         elif routing and reason in {"paid_cap", "neon_gateway"}:
             if self.svc.can_retry_undispatched_builder(db, project, run, pause):
                 action = "retry_approved_pool"
-            elif reason == "paid_cap" or (budget and budget.ready()):
+            elif reason == "paid_cap" or (budget and neon_health()[0]):
                 action = "approve_new_plan"
             else:
                 action = "resume_checkpoint"
         else:
             action = "resume_checkpoint"
         if budget and (reason == "paid_cap" or offer):
-            active_cap = offer["active_cap_cents"] if offer else cap
+            active_cap = offer["active_cap_cents"] if offer and not offer.get("restore_neon_gateway") else cap
             scope = f"{project['id']}:{project['approved_revision']}"
             additional.update(neon_cap_cents=cap, neon_remaining_cents=budget.remaining(scope, active_cap) // 10_000)
         fallbacks = self.svc.reviewer_checkpoint_fallbacks(db, run, project, history)
@@ -335,6 +339,7 @@ class ChatFactory:
             }
 
     def control_status(self, project_id=None):
+        neon_health = cache(self.svc.accounts.neon_health)
         with self.svc.connect() as db:
             db.execute("BEGIN")
             drafts = [dict(row) for row in db.execute("""SELECT id,title,revision,substr(goal,1,240) AS goal,
@@ -387,6 +392,7 @@ class ChatFactory:
                     if run["state"] == "needs_you":
                         checkpoint = self.account_checkpoint(
                             db, self.svc.row(db, "runs", run["id"]), self.svc.row(db, "projects", project["id"]),
+                            neon_health=neon_health,
                         )
                         if checkpoint:
                             run["account_pause"] = checkpoint
@@ -507,12 +513,12 @@ class ChatFactory:
         elif action in {"takeover", "sync", "reverify"}:
             self.svc.run_action(run_id, action)
 
-    def run_receipt(self, db, row, project, writers):
+    def run_receipt(self, db, row, project, writers, *, neon_health):
         run = self.svc.run_with_duration(db, row)
         output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
         if project["status"] == "active" and not run["worker_fence"] and self.svc.rejected_claim(db, run):
             output["retry_claim"] = True
-        checkpoint = self.account_checkpoint(db, run, project)
+        checkpoint = self.account_checkpoint(db, run, project, neon_health=neon_health)
         if checkpoint:
             output["account_pause"] = checkpoint
         output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
@@ -559,6 +565,7 @@ class ChatFactory:
 
     def state(self):
         projects = []
+        neon_health = cache(self.svc.accounts.neon_health)
         now = time.time()
         with self.svc.connect() as db:
             db.execute("BEGIN")
@@ -570,7 +577,7 @@ class ChatFactory:
                 project = decode(row, "tasks", "chat_snapshot", "routing", "model_accounts")
                 expires = deadline(project)
                 run_rows = db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],)).fetchall()
-                runs = {run["task_key"]: self.run_receipt(db, run, project, writers) for run in run_rows}
+                runs = {run["task_key"]: self.run_receipt(db, run, project, writers, neon_health=neon_health) for run in run_rows}
                 mayhem_draining = self.svc.mayhem_has_drain(db, project, run_rows)
                 cap = self.svc.effective_neon_cap(db, project)
                 project = {
@@ -595,11 +602,12 @@ class ChatFactory:
                               if task["run"] and task["run"]["state"] in {
                                   "build", "review", "verify", "ready_to_publish", "publish", "needs_you", "draft",
                               }), None)
+        catalog_options = {"neon_ready": neon_health()[0]} if self.svc.accounts.neon_budget else {}
         return {
             "backend": "live" if self.svc.live else "demo", "projects": projects,
             "mayhem_enabled": mayhem_enabled,
             "repository": self.svc.repository_receipt(), "profiles": self.svc.public_profiles(),
-            "accounts": self.svc.account_catalog(active_run_id),
+            "accounts": self.svc.account_catalog(active_run_id, **catalog_options),
             "model_accounts": self.svc.accounts.selectable_model_accounts(),
             "send_off_accounts": {
                 "default_route": self.svc.accounts.default,
@@ -607,7 +615,7 @@ class ChatFactory:
                 "routes": [route.id for route in self.svc.accounts.routes.values()
                            if route.kind == "subscription" and (not self.svc.accounts.role_routes or route.broker)],
             },
-            "send_off_account_pool": self.svc.accounts.public_account_pool(),
+            "send_off_account_pool": self.svc.accounts.public_account_pool(**catalog_options),
             "send_off_neon_cap_cents": self.svc.accounts.neon_cap_cents,
             "send_off_neon_default_cap_cents": self.svc.accounts.neon_default_cap_cents,
             "send_off_model_choices": self.svc.accounts.public_model_choices(),

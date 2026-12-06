@@ -1127,6 +1127,17 @@ class RoutingTests(unittest.TestCase):
             with self.engine.connect() as db:
                 checkpoints = {r["id"]: self.engine.account_history(db, r)["account_pause"]["event_id"] for r in runs}
 
+            with patch.object(budget, "gateway_health", return_value=(True, False, True)) as health:
+                state = chat.state()
+                health.assert_called_once_with()
+                self.assertEqual([task["run"]["account_pause"]["action"] for task in state["projects"][0]["tasks"]],
+                                 ["approve_neon_extension", "approve_neon_extension"])
+                self.assertEqual(next(route for route in state["accounts"]["accounts"] if route["id"] == "paid")["status"],
+                                 "connected")
+                health.reset_mock()
+                chat.control_status()
+                health.assert_called_once_with()
+
             with self.engine.connect() as db:
                 paused_project = self.engine.row(db, "projects", project["id"])
                 paused_run = self.engine.row(db, "runs", runs[0]["id"])
@@ -1245,6 +1256,18 @@ class RoutingTests(unittest.TestCase):
                 other_pause = self.engine.account_history(db, other)["account_pause"]
                 funded = self.engine.neon_checkpoint_offer(db, saved, other, other_pause)
                 self.assertEqual((funded["increase_cents"], funded["approved_cap_cents"]), (0, 2_001))
+            with patch.object(budget, "gateway_health", return_value=(True, False, False)) as health:
+                checkpoint = chat.control_run(project["id"], sibling["id"], 0)["account_pause"]
+                health.assert_called_once_with()
+                self.assertEqual(checkpoint["action"], "restore_neon_gateway")
+                self.assertNotIn("neon_resume", checkpoint)
+                self.assertNotIn("neon_extension", checkpoint)
+                with self.assertRaises(Conflict):
+                    self.engine.resume_account(sibling["id"], "paid", model=funded["model"], policy_scope="native:owner",
+                                               chat_id=owner, revision=1, checkpoint_event_id=other_pause["event_id"])
+                with patch.object(type(budget.config.models["fixture"]), "price", return_value=100_000_000):
+                    self.assertEqual(chat.control_run(project["id"], sibling["id"], 0)["account_pause"]["action"],
+                                     "approve_new_plan")
             self.engine.resume_account(other["id"], "paid", model=funded["model"], policy_scope="native:owner", chat_id=owner, revision=1,
                                        checkpoint_event_id=other_pause["event_id"])
             with self.engine.connect() as db:

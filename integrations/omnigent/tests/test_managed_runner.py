@@ -704,6 +704,54 @@ class RunnerTests(unittest.TestCase):
                              "retained checkpoint" if reject_snapshot else "partial work")
             self.assertEqual(len(list(self.spool.iterdir())), int(fail_cleanup))
 
+    def test_cleanup_failure_does_not_discard_a_validated_continuation_handback(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
+                                self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98), snapshot={"id": "codex"},
+        )
+        stopped = False
+        remove_tree = shutil.rmtree
+
+        def remove(path):
+            if Path(path).parent == self.spool:
+                raise OSError("Fixture cleanup failed")
+            remove_tree(path)
+
+        async def finish(host_id, prompt, interrupted, on_session, **_):
+            nonlocal stopped
+            job = runner.control.job(host_id)
+            (job / "snapshot" / "app.py").write_text("validated handback")
+            if outcome is FencedTurnDeadline:
+                (job / "account").mkdir(mode=0o700)
+                record_turn_deadline(job / "account", host_id)
+                raise RuntimeError("Fixture turn failed")
+            if outcome is Interrupted:
+                stopped = True
+                raise Interrupted()
+            return {}
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        for outcome in (None, Interrupted, FencedTurnDeadline):
+            stopped = False
+            expires = None if outcome is FencedTurnDeadline else time.time() + 20
+            with (self.subTest(outcome=outcome), patch.object(runner, "cancellable", side_effect=finish),
+                  patch.object(runner.control, "call", return_value=absent),
+                  patch("factory.omnigent_runner.shutil.rmtree", side_effect=remove)):
+                if outcome is None:
+                    self.assertEqual(runner.build(self.workspace, "Approved prompt", lambda: stopped, account=account,
+                                                  continuation_deadline=expires, capture_interrupted=lambda: True), {})
+                else:
+                    with self.assertRaises(outcome):
+                        runner.build(self.workspace, "Approved prompt", lambda: stopped, account=account,
+                                     continuation_deadline=expires, capture_interrupted=lambda: True)
+            self.assertEqual((self.workspace / "app.py").read_text(), "validated handback")
+            retained, = self.spool.iterdir()
+            self.assertEqual(runner.control.state(retained)["state"], "fenced")
+            remove_tree(retained)
+
     def test_continuation_uses_remaining_time_for_spool_and_runner(self):
         runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
                                 self.live, client_factory=object)

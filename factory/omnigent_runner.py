@@ -801,6 +801,8 @@ class OmnigentRunner:
         monitor = bool(on_activity and (lease or binding.get("split_route")))
         pause = None
         continuation_pause = None
+        deadline_attested = False
+        handback_validated = False
         failure = None
         stopped = False
         seeded = False
@@ -874,7 +876,6 @@ class OmnigentRunner:
                 if not pause and (stopped or failure):
                     pause = split_account_pause()
                 continuation_pause = pause
-            deadline_attested = False
             if fenced and failure is not None and deadline_receipt and worker_state.get("deadline_receipt") is True:
                 from omnigent_factory_extension.codex_split_pause import read_turn_deadline
 
@@ -927,6 +928,7 @@ class OmnigentRunner:
                 if continuation_pause:
                     raise continuation_pause from None
                 raise
+            handback_validated = True
             if stopped and not continuation_pause:
                 raise Interrupted()
             if pause:
@@ -941,9 +943,10 @@ class OmnigentRunner:
                 if self.control.state(job).get("state") == "fenced":
                     shutil.rmtree(job)
             except OSError:
-                if not continuation_pause:
+                recovery_handback = handback_validated and (continuation_deadline is not None or deadline_attested)
+                if not (continuation_pause or recovery_handback):
                     raise
-                LOGGER.warning("Could not clean up a fenced continuation after a confirmed account stop")
+                LOGGER.warning("Could not clean up the fenced Codex job. Startup cleanup can retry.")
 
     def attach_pr(self, pr_url):
         """Attach an already-published draft to the configured online review chat."""

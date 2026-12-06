@@ -1615,10 +1615,11 @@ class Controller:
 
     def worker_checkout_prompt(self, checkout, approved_brief, task, role, account, *, public=False):
         """Return the prepared prompt and whether Factory included its checkout record."""
-        prompt = f"{checkout}\n\n{approved_brief}"
+        include_checkout = not (role == "researcher" and public)
+        prompt = f"{checkout}\n\n{approved_brief}" if include_checkout else approved_brief
         runner = getattr(self.live, "omnigent", None)
         if not account or not isinstance(runner, OmnigentRunner):
-            return prompt, True
+            return prompt, include_checkout
         if role == "helper":
             # read_only_model passes the helper prompt directly to the worker.
             wrap = str
@@ -1626,7 +1627,7 @@ class Controller:
             renderer_role = "builder" if role == "repair" else role
             renderer = getattr(self.live, f"{renderer_role}_instructions", None)
             if not renderer:
-                return prompt, True
+                return prompt, include_checkout
 
             def wrap(brief):
                 if renderer_role == "builder":
@@ -1639,9 +1640,11 @@ class Controller:
             try:
                 runner.split_prompt_bytes(wrap(prompt))
             except SplitPromptTooLarge:
+                if not include_checkout:
+                    raise
                 runner.split_prompt_bytes(wrap(approved_brief))
                 return approved_brief, False
-        return prompt, True
+        return prompt, include_checkout
 
     def account_history(self, db, run):
         return {row["kind"]: {**json.loads(row["data"]), "message": row["message"], "event_id": row["idx"]}

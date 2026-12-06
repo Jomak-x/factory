@@ -17,6 +17,11 @@ FRONT_MATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*\r?\n", re.S)
 # their signatures while making a change to that previously implicit pin visible.
 LEGACY_UI_REVIEW_DIGEST = "170bf09c5b4267b5d2bd8ae0f65a4bc3666fb511aaf8d3c53261b0daf58010de"
 LEGACY_DEFAULT_SIGNATURE = hashlib.sha256(b"[]").hexdigest()
+BUNDLED_POLICY_SKILLS = (
+    {"file": "docs-sync-audit/SKILL.md",
+     "sha256": "3b7d6f878651a03526821b6a92058305892ef3d4f095c45c5e6ca95c05d8baca",
+     "roles": ["reviewer"]},
+)
 
 
 def skill_identity(skill):
@@ -55,6 +60,7 @@ class Profiles:
     def __init__(self, config=None):
         config = config or {}
         self.items = {"default": {"id": "default", "title": "Default", "skills": [], "checks": None}}
+        self.bundled_policy_skills = [self.load_skill(BUNDLED_SKILLS, entry) for entry in BUNDLED_POLICY_SKILLS]
         custom = config.get("profiles", {})
         if not isinstance(custom, dict) or len(custom) > 20:
             raise ValueError("Configure no more than 20 Factory profiles")
@@ -179,6 +185,7 @@ class Profiles:
 
     def skill_catalog(self, registered=()):
         catalog = {skill_identity(skill): skill for skill in registered}
+        catalog.update((skill_identity(skill), skill) for skill in self.bundled_policy_skills)
         for profile in self.items.values():
             for skill in profile["skills"]:
                 if "paths" not in skill and "researcher" not in skill["roles"]:

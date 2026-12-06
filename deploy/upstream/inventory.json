@@ -886,6 +886,29 @@
       "check": "Compare the reuse-first instruction and run paired builder checks before refreshing the profile."
     },
     {
+      "id": "awesome-copilot-docs-sync-audit",
+      "label": "GitHub Awesome Copilot docs-sync-audit text adaptation",
+      "upstream": {
+        "kind": "ref",
+        "name": "github/awesome-copilot",
+        "ref": "main",
+        "file": "skills/docs-sync-audit/SKILL.md",
+        "blob": "e5d8135cf46aef5bb1aa2093b385fae5d83c0957",
+        "sha256": "c21b20dcc59ac43449ef02ed7f69bfa222a241cdf46b870675ac10aac736a203"
+      },
+      "mode": "review",
+      "pins": [
+        {
+          "file": "docs/upstream-inventory.md",
+          "pattern": "github/awesome-copilot/blob/([0-9a-f]{40})/skills/docs-sync-audit/SKILL.md"
+        }
+      ],
+      "license": "MIT",
+      "license_file": "skills/docs-sync-audit/LICENSE",
+      "copyright": "Copyright (c) 2025 GitHub, Inc.",
+      "check": "Verify the upstream blob and source SHA-256 separately from the approved local text SHA-256. Review the attribution and run the docs-sync-audit profile regression before updating."
+    },
+    {
       "id": "pstack",
       "label": "Cursor P-Stack research and reviewer guidance",
       "upstream": {
@@ -921,6 +944,14 @@
     }
   ],
   "skills": [
+    {
+      "file": "skills/docs-sync-audit/SKILL.md",
+      "owner": "awesome-copilot-docs-sync-audit",
+      "used_by": [],
+      "policy_catalog": "factory/profiles.py",
+      "local_sha256": "3b7d6f878651a03526821b6a92058305892ef3d4f095c45c5e6ca95c05d8baca",
+      "reviewed_candidate": "f4adf0df5e63db8565a9db0bb8fc79f14a6e7f88"
+    },
     {
       "file": "skills/dependency-planning/SKILL.md",
       "owner": "factory",

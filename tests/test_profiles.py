@@ -712,6 +712,30 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(run["state"], "needs_you")
         self.assertIn("current skill profile", run["error"])
 
+    def test_docs_sync_audit_is_opt_in_and_reviewer_only(self):
+        name = "docs-sync-audit"
+        digest = "3b7d6f878651a03526821b6a92058305892ef3d4f095c45c5e6ca95c05d8baca"
+        document = (BUNDLED_SKILLS / name / "SKILL.md").read_bytes()
+        self.assertEqual(hashlib.sha256(document).hexdigest(), digest)
+        policy = self.service.policy_state()
+        skill_id, = (key for key, skill in policy["skills"].items() if skill["name"] == name)
+        self.assertEqual(policy["skills"][skill_id]["roles"], ["reviewer"])
+        self.assertEqual(policy["skills"][skill_id]["digest"], digest)
+        self.assertEqual(policy["defaults"]["skills"], [])
+        self.assertEqual(self.service.profiles.signature("default"), hashlib.sha256(b"[]").hexdigest())
+
+        _, control_policy = self.service.prepare_policy_plan(self.plan("default"))
+        self.service.save_policy("global", policy["global"]["revision"], {"skills": [skill_id]})
+        _, selected_policy = self.service.prepare_policy_plan(self.plan("default"))
+        selected = {"profile": "default", "policy_snapshot": selected_policy}
+        control = {"profile": "default", "policy_snapshot": control_policy}
+        text, receipts = self.service.worker_instructions(selected, "reviewer", ui_changed=False)
+        self.assertEqual(text.encode("utf-8"), document)
+        self.assertEqual(receipts, [{"name": name, "digest": digest}])
+        for project, role in ((selected, "builder"), (control, "builder"), (control, "reviewer")):
+            with self.subTest(project=project, role=role):
+                self.assertEqual(self.service.worker_instructions(project, role, ui_changed=False), ("", []))
+
     def test_ui_skill_selection_preserves_a_same_named_approved_custom_skill(self):
         approved = self.service.register_skill("unslop-ui-review", "Orders project review",
                                                ["reviewer"], "Check the integer rounding contract.")["skill_id"]

@@ -726,17 +726,21 @@ class RoutingTests(unittest.TestCase):
         self.check_failed_review_resume(draining=True)
 
     def check_failed_review_resume(self, *, draining):
-        self.configure_account_pool()
+        self.configure_account_pool(maximum=3_000 if draining else 5)
         budget = self.engine.accounts.neon_budget
         self.config["send_off_model_choices"]["reviewer"].append({"route": "paid", "model": "neon/fixture"})
         self.config["send_off_model_tiers"]["neon/fixture"] = "routine"
         self.configure()
         self.engine.accounts.neon_budget = budget
+        if draining:
+            capability = patch.object(budget, "gateway_health", return_value=(True, False, True))
+            capability.start()
+            self.addCleanup(capability.stop)
         chat = ChatFactory(self.engine, "conv_failed_review")
         if draining:
             self.engine.set_mayhem(chat.chat_id, True)
         project = chat.stage({"title": "Fix initials", "goal": "Correct initials", "mode": "mayhem" if draining else "pr",
-                              "send_off_account_pool": ["codex", "paid", "alternate"], "tasks": [demo.TASKS[1]]})
+                              "neon_cap_cents": 5, "send_off_account_pool": ["codex", "paid", "alternate"], "tasks": [demo.TASKS[1]]})
         chat.action("start_mayhem" if draining else "send", project["id"], project["revision"])
         run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
         original = self.engine.demo_checks
@@ -749,6 +753,19 @@ class RoutingTests(unittest.TestCase):
             with patch.object(self.engine, "review_finding", side_effect=AccountPause("paid_cap", {"id": "paid"})):
                 self.assertTrue(self.engine.step())
             if draining:
+                scope = f"{project['id']}:1"
+                with budget.lease(scope, "neon/fixture", 5, time.time() + 60) as lease:
+                    while budget.affords(scope, "neon/fixture", 5):
+                        budget.reserve(lease.key, "fixture", 128)
+                with self.engine.connect() as db:
+                    run = self.engine.row(db, "runs", run_id)
+                    pause = self.engine.account_history(db, run)["account_pause"]
+                self.engine.resume_account(run_id, "paid", 2_005, previous_cap_cents=5, model="neon/fixture",
+                                           chat_id=chat.chat_id, revision=1, checkpoint_event_id=pause["event_id"])
+                with budget.lease(scope, "neon/fixture", 2_005, time.time() + 60, original_cap_cents=5) as raised:
+                    budget.reserve(raised.key, "fixture", 128)
+                with patch.object(self.engine, "review_finding", side_effect=AccountPause("paid_cap", {"id": "paid"})):
+                    self.assertTrue(self.engine.step())
                 self.engine.set_mayhem(chat.chat_id, False)
             with self.engine.connect() as db:
                 run = self.engine.row(db, "runs", run_id)
@@ -762,6 +779,11 @@ class RoutingTests(unittest.TestCase):
                 offer = self.engine.neon_checkpoint_offer(db, project, run, pause)
                 self.assertIsNotNone(offer)
                 self.assertEqual((offer["model"], offer["increase_cents"]), ("neon/fixture", 0))
+                self.assertEqual(offer["active_cap_cents"], 2_005 if draining else 5)
+                if draining:
+                    self.assertEqual(budget.remaining(scope, 5), 0)
+                    with patch.object(budget, "gateway_health", return_value=(True, False, False)):
+                        self.assertIsNone(self.engine.neon_checkpoint_offer(db, project, run, pause))
                 with patch.object(budget, "affords", return_value=False):
                     self.assertIsNone(self.engine.neon_checkpoint_offer(db, project, run, pause))
             with self.assertRaises(Conflict):
@@ -776,6 +798,88 @@ class RoutingTests(unittest.TestCase):
             self.assertTrue(any(event["kind"] == "check_reproduction_started" for event in events))
             self.assertFalse(any(event["kind"] == "draft" for event in events))
             self.assertNotIn(self.engine.detail(run_id)["run"]["state"], {"publish", "ready_to_publish"})
+
+    def test_grant_stays_on_the_same_checkpoint_if_a_sibling_spends_before_resume(self):
+        self.configure_account_pool(maximum=3_000)
+        config = self.engine.accounts.neon_budget.config.model_dump()
+        config["models"]["small"] = {**config["models"]["fixture"], "input_microdollars_per_million": 6_000_000}
+        config["models"]["fixture"].update(context_tokens=1_000_000, input_microdollars_per_million=20_005_000,
+                                           output_microdollars_per_million=1)
+        budget = self.engine.accounts.neon_budget = NeonBudget(self.root, config)
+        chat = ChatFactory(self.engine, "conv_grant_race")
+        plan = {"title": "Fix totals", "goal": "Correct totals", "mode": "pr", "neon_cap_cents": 1,
+                "send_off_account_pool": ["paid", "codex"],
+                "send_off_models": {"builder": {"route": "paid", "model": "neon/fixture"}}}
+        project = chat.stage(plan)
+        chat.action("send", project["id"], 1)
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        self.engine.step()
+        self.engine.step()
+        with self.engine.connect() as db:
+            run = self.engine.row(db, "runs", run_id)
+            pause = self.engine.account_history(db, run)["account_pause"]
+        self.assertEqual(pause["reason"], "paid_cap")
+        scope = f"{project['id']}:1"
+        lookup = self.engine.neon_checkpoint_offer
+        readings = []
+        with patch.object(budget, "gateway_health", return_value=(True, False, True)), budget.lease(
+                scope, "neon/small", 1, time.time() + 60) as sibling:
+            def spend_after_final_quote(*args):
+                offer = lookup(*args)
+                readings.append(offer)
+                if len(readings) == 2:
+                    budget.reserve(sibling.key, "small", 128)
+                return offer
+            request = {"route_id": "paid", "model": "neon/fixture", "chat_id": chat.chat_id,
+                       "revision": 1, "checkpoint_event_id": pause["event_id"]}
+            with patch.object(self.engine, "neon_checkpoint_offer", side_effect=spend_after_final_quote):
+                self.engine.resume_account(run_id, **request, previous_cap_cents=1, approved_cap_cents=2_001)
+            self.assert_state(run_id, "needs_you")
+            with self.engine.connect() as db:
+                saved = self.engine.row(db, "projects", project["id"])
+                self.assertEqual(self.engine.effective_neon_cap(db, saved), 2_001)
+                self.assertEqual(self.engine.account_history(db, run)["account_pause"], pause)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM events WHERE run_id=? AND kind='account_budget_grant'",
+                                            (run_id,)).fetchone()[0], 1)
+                self.assertNotIn("account_resume", self.engine.account_history(db, run))
+            with self.assertRaises(Conflict):
+                self.engine.resume_account(run_id, **request, previous_cap_cents=1, approved_cap_cents=2_001)
+            budget.settle(scope, 6272, "small", 128, {"prompt_tokens": 1, "completion_tokens": 1}, lease_key=sibling.key)
+            self.engine.resume_account(run_id, **request)
+            self.assert_state(run_id, "build")
+
+    def test_unqualified_resume_retries_the_unstarted_smart_builder(self):
+        self.configure_account_pool(maximum=1)
+        budget = self.engine.accounts.neon_budget
+        chat = ChatFactory(self.engine, "conv_prebind_builder")
+        draft = chat.stage({"title": "Migrate the orders schema", "goal": "Migrate the schema", "mode": "pr",
+                            "tasks": [{**demo.TASKS[0], "title": "Migrate the orders schema"}],
+                            "neon_cap_cents": 1, "send_off_account_pool": ["codex", "paid"]})
+        chat.action("send", draft["id"], 1)
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        scope = f"{draft['id']}:1"
+        with budget.lease(scope, "neon/fixture", 1, time.time() + 60) as lease:
+            while budget.affords(scope, "neon/fixture", 1):
+                budget.reserve(lease.key, "fixture", 128)
+        self.report["ordinary_usage_allowed"] = False
+        self.engine.step()
+        self.engine.step()
+        self.assert_state(run_id, "needs_you")
+        self.report["ordinary_usage_allowed"] = True
+        with self.engine.connect(True) as db:
+            run = self.engine.row(db, "runs", run_id)
+            project = self.engine.row(db, "projects", draft["id"])
+            pause = self.engine.account_history(db, run)["account_pause"]
+            self.assertTrue(self.engine.can_retry_undispatched_builder(db, project, run, pause))
+            db.execute("SAVEPOINT retained")
+            self.engine.event(db, run_id, "account_route", "Earlier admission", attempt=run["attempt"], role="builder")
+            self.assertFalse(self.engine.can_retry_undispatched_builder(db, project, run, pause))
+            db.execute("ROLLBACK TO retained")
+        self.engine.resume_account(run_id, chat_id=chat.chat_id)
+        self.assert_state(run_id, "build")
+        self.engine.step()
+        self.assertEqual([e["data"]["route_id"] for e in self.engine.detail(run_id)["events"]
+                          if e["kind"] == "account_route"], ["codex"])
 
     def test_checkpoint_extension_preserves_revision_and_reservations_across_siblings(self):
         self.configure_account_pool(maximum=6_001)
@@ -919,7 +1023,8 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual(current["state"], "build")
                 for key in ("attempt", "round", "base_sha", "candidate_sha", "repair_round"):
                     self.assertEqual(current[key], winner[key])
-                receipt = self.engine.account_history(db, current)["account_resume"]
+                receipt = json.loads(db.execute("SELECT data FROM events WHERE run_id=? AND kind='account_budget_grant'",
+                                                (current["id"],)).fetchone()[0])
                 self.assertEqual((receipt["previous_cap_cents"], receipt["approved_cap_cents"]), (1, 2_001))
                 self.assertEqual((receipt["routing_sha256"], receipt["model"]), (original["sha256"], choice["model"]))
             sibling, = [r for r in runs if r != winner]

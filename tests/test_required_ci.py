@@ -2807,6 +2807,32 @@ class RequiredCILifecycleTests(TestCase):
             restarted.run_action(repair["id"], "reverify", **identity)
         self.assertEqual((workspace / "operator.txt").read_text(), "unfinished operator edits")
 
+    def test_promotion_journal_blocks_only_new_private_handback(self):
+        repair, _ = self.refuse_dispatched_split_repair()
+        self.controller.repository_write_reservations = True
+        identity = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
+        workspace = self.controller.takeover_path(repair["id"], repair["attempt"])
+        release_root = self.root / "custom-release-root"
+        release = release_root / "releases" / ("a" * 40)
+        module = release / "factory" / "factory" / "engine.py"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        (release_root / "current").symlink_to(release)
+        journal = release_root / "promotion.json"
+        with patch("factory.engine.__file__", str(release_root / "current" / "factory" / "factory" / "engine.py")):
+            journal.write_text("{}")
+            with self.assertRaisesRegex(Conflict, "release promotion"):
+                self.controller.run_action(repair["id"], "takeover", **identity)
+            self.assertFalse(workspace.exists())
+            self.assertFalse(self.controller.detail(repair["id"])["run"].get("repository_reserved"))
+            journal.unlink()
+            self.controller.run_action(repair["id"], "takeover", **identity)
+            self.assertTrue(workspace.is_dir())
+            journal.write_text("{}")
+            self.controller.run_action(repair["id"], "takeover", **identity)
+            self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])
+            ensure_private_workspaces_released(self.controller.root)
+
     def test_expired_private_claim_and_released_ordinary_handback(self):
         repair, _ = self.refuse_dispatched_split_repair()
         self.controller.repository_write_reservations = True

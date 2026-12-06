@@ -2404,6 +2404,9 @@ class Controller:
                     fields = {"infra_retries": 0, "retry_after": None, "capacity_wait": 0, **fields}
                 clause = ",".join(f"{key}=?" for key in fields)
                 db.execute(f"UPDATE runs SET {clause} WHERE id=?", (*fields.values(), run["id"]))
+                if fields.get("state") in {"taken_over", "cancelled"}:
+                    db.execute("UPDATE projects SET account_pause_owner=NULL WHERE id=? AND account_pause_owner=?",
+                               (run["project_id"], run["id"]))
             if release_takeover:
                 repository_writes.release(db, run, "takeover")
             elif kind == "taken_over":

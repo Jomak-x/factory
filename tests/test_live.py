@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from subprocess import CompletedProcess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
@@ -15,8 +16,9 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from factory.gitops import DraftBaseMoved, Interrupted, TransientFailure, git
-from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited, GitHubUser, copy_tree
+from factory import live as live_module
+from factory.gitops import DraftBaseMoved, Interrupted, TransientFailure, WorkerFenceError, git
+from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited, GitHubUser, bounded_runner, copy_tree
 
 
 class MockGitHub:
@@ -243,6 +245,31 @@ class LivePublishTest(TestCase):
             self.assertEqual(args[args.index("--network") + 1], "none")
             self.assertIn("--read-only", args)
             stop.assert_called_once()
+
+    def test_process_exit_124_cannot_impersonate_a_verifier_deadline(self):
+        command = [sys.executable, "-c", 'print("Command timed out"); raise SystemExit(124)']
+        self.assertEqual(bounded_runner(command, 5, lambda: False), (124, "Command timed out\n"))
+        command = [sys.executable, "-c", "import time; time.sleep(30)"]
+        with self.assertRaises(TimeoutError) as timeout:
+            bounded_runner(command, 0.02, lambda: False)
+        self.live.stop_container = lambda _: None
+        check = self.live.verify_checks[0]
+        with patch("factory.live.bounded_runner", return_value=(124, "Command timed out")):
+            with self.assertRaisesRegex(RuntimeError, "Verifier could not complete") as check_failure:
+                self.live.run_verifier_check(self.repo, check, lambda: False)
+        self.assertNotIsInstance(check_failure.exception, TransientFailure)
+        self.assertIsInstance(timeout.exception, live_module.ContainerDeadline)
+
+    def test_unconfirmed_verifier_cleanup_wins_over_the_process_deadline(self):
+        deadline = live_module.ContainerDeadline("Command timed out")
+        check = self.live.verify_checks[0]
+        with (
+            patch("factory.live.bounded_runner", side_effect=deadline),
+            patch("factory.live.execute", side_effect=OSError("unconfirmed Docker removal")) as stop,
+            self.assertRaises(WorkerFenceError),
+        ):
+            self.live.run_verifier_check(self.repo, check, lambda: False)
+        self.assertEqual(stop.call_args.args[0][1:3], ["rm", "--force"])
 
     def test_rejects_invalid_verifier_pids_limit(self):
         for value in (False, "256", 0, -1, 4097):

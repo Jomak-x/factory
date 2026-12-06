@@ -13,7 +13,7 @@ Use a dedicated, quota-limited scratch filesystem. Set GitHub Actions for Factor
 branches to run with read-only credentials and no privileged secrets.
 """
 import base64
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from copy import deepcopy
 import hashlib
 from http.client import HTTPException, IncompleteRead
@@ -497,6 +497,10 @@ def workspace_handoff(workspace: Path):
         shutil.rmtree(temporary)
 
 
+class ContainerDeadline(TimeoutError):
+    """The local runner stopped waiting for its container command."""
+
+
 def bounded_runner(command, timeout, interrupted, output_lines=None):
     """Preserve a small receipt without buffering attacker-controlled stdout."""
     if interrupted():
@@ -514,7 +518,7 @@ def bounded_runner(command, timeout, interrupted, output_lines=None):
                 if interrupted():
                     raise Interrupted()
                 if time.monotonic() >= deadline:
-                    return 124, "Command timed out"
+                    raise ContainerDeadline("Command timed out")
                 if not selector.select(0.2):
                     continue
                 chunk = os.read(proc.stdout.fileno(), 4096)
@@ -531,7 +535,8 @@ def bounded_runner(command, timeout, interrupted, output_lines=None):
                     del tail[:-16000]
         finally:
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
 
 
 class FactoryLive:
@@ -697,7 +702,10 @@ class FactoryLive:
             self.omnigent.clean_orphans()
 
     def stop_container(self, name):
-        code, output = execute([*self.docker, "rm", "--force", name], timeout=20)
+        try:
+            code, output = execute([*self.docker, "rm", "--force", name], timeout=20)
+        except OSError:
+            raise WorkerFenceError("Could not confirm the live container stopped") from None
         if code and "No such container" not in output:
             raise WorkerFenceError("Could not confirm the live container stopped")
 
@@ -759,15 +767,18 @@ class FactoryLive:
                 "--env", "OPENAI_API_KEY=factory-gateway-placeholder",
                 "--env", "GOOSE_MODE=auto",
             ]
-            code, output = self.run_container(
-                snapshot, self.goose_image,
-                ["run", "--instructions", "/factory-instructions.md", "--provider", "openai",
-                 "--model", self.goose_model, "--with-builtin", "developer", "--no-session",
-                 "--output-format", "stream-json", "--max-turns", "16", "--max-tool-repetitions", "3"],
-                interrupted=interrupted, network=self.goose_network, extra=extra,
-                executable=self.config.get("goose_executable", "goose"),
-                workspace_readonly=read_only,
-            )
+            try:
+                code, output = self.run_container(
+                    snapshot, self.goose_image,
+                    ["run", "--instructions", "/factory-instructions.md", "--provider", "openai",
+                     "--model", self.goose_model, "--with-builtin", "developer", "--no-session",
+                     "--output-format", "stream-json", "--max-turns", "16", "--max-tool-repetitions", "3"],
+                    interrupted=interrupted, network=self.goose_network, extra=extra,
+                    executable=self.config.get("goose_executable", "goose"),
+                    workspace_readonly=read_only,
+                )
+            except ContainerDeadline:
+                code, output = 124, "Command timed out"
             if code:
                 raise RuntimeError(f"Goose exited with status {code}. Check the provisioned gateway and image.")
             if not read_only:
@@ -960,10 +971,13 @@ class FactoryLive:
                 code, output = self.remote_verifier.check(snapshot, commit, check, self.timeout,
                                                           self.verifier_pids_limit, interrupted, **output_options)
             else:
-                code, output = self.run_container(
-                    snapshot, self.verifier_image, command[1:], executable=command[0],
-                    interrupted=interrupted, **container_options, **output_options,
-                )
+                try:
+                    code, output = self.run_container(
+                        snapshot, self.verifier_image, command[1:], executable=command[0],
+                        interrupted=interrupted, **container_options, **output_options,
+                    )
+                except ContainerDeadline:
+                    raise TransientFailure(f"Verifier reached the local runner time limit for {check['name']}") from None
         if code in (124, 125, 126, 127):
             raise RuntimeError(f"Verifier could not complete {check['name']}: {output[:500]}")
         evidence = {}

@@ -15,8 +15,8 @@ from factory import demo
 from factory.capacity import Capacity
 from factory.chat import ChatFactory
 from factory.engine import BUDGET_ERROR, Conflict, Controller
-from factory.gitops import WorkerFenceError, execute, git
-from factory.live import FactoryLive
+from factory.gitops import TransientFailure, WorkerFenceError, execute, git
+from factory.live import FactoryLive, bounded_runner
 
 
 class CheckGate:
@@ -212,6 +212,95 @@ class ParallelVerificationTests(TestCase):
         self.assertEqual([check["name"] for check in proof["candidate"]], approved)
         self.assertEqual(proof["base"], [])
         self.assertTrue(proof["base_controls_deferred"])
+
+    def test_fenced_verifier_timeout_retries_the_pinned_checks_before_publication(self):
+        self.start(parallel=False)
+        check = {"name": "orders fixture", "command": ["python", "orders.py"], "base_failure_contains": "baseline fails"}
+        verifier = object.__new__(FactoryLive)
+        verifier.config = {"runner_cpus": 2, "runner_memory": "2048m", "verifier_pids_limit": 256}
+        verifier.timeout = 300
+        verifier.verifier_image = f"fixture/orders@sha256:{'b' * 64}"
+        verifier.verifier_pids_limit = 256
+        verifier.verify_checks = self.live.verify_checks = [check]
+        verifier.repo_path = self.root / "fixture-mirror"
+        verifier.docker, verifier.container_label, verifier.container_user = ["fixture-docker"], "fixture", "1000:1000"
+        self.live.verify = verifier.verify
+        self.live.verifier_checks_for = verifier.verifier_checks_for
+        self.live.baseline_check_ids = verifier.baseline_check_ids
+        run_id, = self.send(demo.TASKS[0])
+        pinned = self.advance(run_id, "verify")
+        expected_heads = [pinned["base_sha"], pinned["candidate_sha"]] * 2
+        launches, stops, heads = [], [], []
+
+        def verify(work, check, interrupted, **options):
+            heads.append(git(work, "rev-parse", "HEAD"))
+            return run_check(work, check, interrupted, **options)
+
+        def launch(command, timeout, interrupted, lines):
+            self.assertEqual(len(stops), len(launches))
+            launches.append(command)
+            self.assertEqual(timeout, 300)
+            if len(launches) == 2:
+                return bounded_runner([sys.executable, "-c", "import time; time.sleep(30)"], 0.02, interrupted, lines)
+            return (1, "baseline fails") if len(launches) % 2 else (0, "checks passed")
+
+        def remove(command, *, timeout):
+            self.assertEqual(command, ["fixture-docker", "rm", "--force", launches[-1][3]])
+            stops.append(command[-1])
+            return 0, ""
+
+        run_check = verifier.run_verifier_check
+        with (
+            patch.object(verifier, "run_verifier_check", side_effect=verify),
+            patch("factory.live.bounded_runner", side_effect=launch),
+            patch("factory.live.execute", side_effect=remove),
+        ):
+            self.assertTrue(self.controller.step())
+            waiting = self.row(run_id)
+            self.assertEqual((waiting["state"], waiting["infra_retries"]), ("verify", 1))
+            self.assertEqual(self.proofs(run_id), [])
+            self.assertEqual(self.live.published, [])
+            self.controller.telemetry.close()
+            self.controller = Controller(self.root, self.live)
+            self.controller.chat_fixture_model = True
+            with patch("factory.engine.time.time", return_value=waiting["retry_after"] - 1):
+                self.assertFalse(self.controller.step())
+            with patch("factory.engine.time.time", return_value=waiting["retry_after"]):
+                self.assertTrue(self.controller.step())
+            self.assertEqual(self.row(run_id)["state"], "review")
+            self.assertEqual(self.live.published, [])
+            draft = self.advance(run_id, "draft")
+
+        self.assertEqual(heads, expected_heads)
+        self.assertEqual(len(set(stops)), 4)
+        for cmd in launches:
+            self.assertEqual((cmd[cmd.index("--cpus") + 1], cmd[cmd.index("--memory") + 1],
+                              cmd[cmd.index("--pids-limit") + 1], cmd[cmd.index("--network") + 1]),
+                             ("2", "2048m", "256", "none"))
+            self.assertEqual(cmd[-3:], ["python", verifier.verifier_image, "orders.py"])
+        proof, = self.proofs(run_id)
+        self.assertTrue(proof["passed"])
+        self.assertEqual((proof["base_sha"], proof["candidate_sha"], proof["attempt"], proof["round"]),
+                         (pinned["base_sha"], pinned["candidate_sha"], pinned["attempt"], pinned["round"]))
+        self.assertEqual(self.live.built, [demo.TASKS[0]["key"]])
+        self.assertEqual(draft["pr"]["commit"], pinned["candidate_sha"])
+
+    def test_project_deadline_takes_precedence_over_verifier_timeout_backoff(self):
+        self.start(parallel=False)
+        run_id, = self.send(demo.TASKS[0])
+        pinned = self.advance(run_id, "verify")
+        with patch.object(self.live, "verify", side_effect=TransientFailure("Verifier reached its runner time limit")) as check:
+            self.assertTrue(self.controller.step())
+            self.assertEqual(self.row(run_id)["infra_retries"], 1)
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET approved_at=0 WHERE id=?", (pinned["project_id"],))
+            self.assertTrue(self.controller.step())
+            check.assert_called_once()
+        paused = self.row(run_id)
+        self.assertEqual((paused["state"], paused["budget_stage"], paused["candidate_sha"]),
+                         ("needs_you", "verify", pinned["candidate_sha"]))
+        self.assertEqual(self.proofs(run_id), [])
+        self.assertEqual(self.live.published, [])
 
     def test_one_verifier_overlaps_another_chat_build_and_reserves_replay(self):
         self.start()

@@ -46,3 +46,8 @@ When required GitHub checks are enabled, one failed run on the pinned draft can 
 When a newer CI observation supersedes a repair before builder admission, Factory returns the reserved round and waits for current CI. Once the controller records admission, the round remains assigned to that repair across restarts. A confirmed account checkpoint or answered worker question can continue it. An interrupted controller with no confirmed worker outcome requires an operator-approved follow-up.
 
 The run records the role, route, model, attempt and round for each admitted dispatch. Worker and reviewer sessions and provider-reported usage remain accessible from the run. Runtime model availability and comparative quality require validation with the operator’s actual subscription.
+
+
+### Checkout identity in worker prompts
+
+Factory keeps the pinned repository, branch, base commit, and workspace commit in its internal checkout record. Public research requests omit that record from the worker prompt. Repository-only research can include it when the approved prompt fits. On internal session and CI-repair admission events, `checkout_in_prompt` records whether Factory included the record in the prepared prompt. Session creation and CI-repair admission precede worker submission and do not attest provider delivery.

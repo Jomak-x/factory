@@ -1616,7 +1616,7 @@ class Controller:
 
     def worker_checkout_prompt(self, checkout, approved_brief, task, role, account, *, public=False, expanded_brief=None):
         """Return the prepared prompt and whether Factory included its checkout record."""
-        prefix = f"{checkout}\n\n"
+        prefix = "" if role == "researcher" and public else f"{checkout}\n\n"
         brief = approved_brief if expanded_brief is None else expanded_brief
         runner = getattr(self.live, "omnigent", None)
         if not account or not isinstance(runner, OmnigentRunner):
@@ -1641,6 +1641,8 @@ class Controller:
             try:
                 runner.split_prompt_bytes(wrap(prefix + approved_brief))
             except SplitPromptTooLarge:
+                if not prefix:
+                    raise
                 runner.split_prompt_bytes(wrap(approved_brief))
                 prefix = ""
             if expanded_brief is not None:

@@ -2585,10 +2585,43 @@ class RequiredCILifecycleTests(TestCase):
                 self.assertEqual(fit, (required, False))
                 self.assertEqual(deliver(fit[0]), expected)
                 short = self.controller.worker_checkout_prompt(checkout, "skill", task, role, account, public=public)
-                self.assertTrue(short[1])
-                self.assertEqual(deliver(short[0]), deliver(checkout + "\n\nskill"))
+                self.assertIs(short[1], not public)
+                self.assertEqual(deliver(short[0]), deliver("skill" if public else checkout + "\n\nskill"))
                 with self.assertRaises(SplitPromptTooLarge):
                     self.controller.worker_checkout_prompt(checkout, required + "x", task, role, account, public=public)
+
+    def test_public_research_prepares_prompt_without_private_checkout_identity(self):
+        self.controller.project_action(self.project_id, "approve", 1)
+        self.advance("build")
+        run = self.run_row()
+        project = self.controller.run_record(run["id"])["project"]
+        project["chat_snapshot"] = {"approval_preview": {"research": "public"}}
+        runner, _ = self.use_split_codex()
+        runner.public_research = runner.subscription_split = True
+        account = self.controller.account_binding(run)
+        account.route.broker = SimpleNamespace(allow_prepaid_credits=False)
+        account.policy = SimpleNamespace(low_percent=90)
+        checkout = self.controller.checkout_brief("private-topic-name", self.base, "b" * 40)
+        seen = []
+
+        def launch(host, workspace, prompt, interrupted, on_session, *args, **kwargs):
+            seen.append(prompt)
+            on_session("https://fixture.test/session/public-research")
+            return {"reply": {"approach": "reuse", "summary": "Reuse orders.", "paths": ["orders.py"], "sources": []}}
+
+        runner._build.side_effect = launch
+        with patch.object(self.controller, "worker_instructions", return_value=("Inspect the supplied files.", [])):
+            self.controller.research(self.controller.repo, run, project, project["tasks"][0],
+                                     account, lambda: False, checkout)
+        prompt, = seen
+        self.assertIn("Use the public web search tool", prompt)
+        self.assertIn("Inspect the supplied files.", prompt)
+        for private in (self.live.repository, "private-topic-name", self.base, "b" * 40):
+            self.assertNotIn(private, prompt)
+        session, = [e["data"] for e in self.controller.detail(run["id"])["events"]
+                    if e["kind"] == "session" and e["data"]["role"] == "researcher"]
+        self.assertEqual(session["checkout"], checkout)
+        self.assertIs(session["checkout_in_prompt"], False)
 
     def test_ordinary_split_workers_deliver_the_pre_checkout_prompt_and_record_the_checkout(self):
         self.controller.project_action(self.project_id, "approve", 1)

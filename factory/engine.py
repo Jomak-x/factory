@@ -1911,27 +1911,33 @@ class Controller:
             AND (status='active' OR (status='paused' AND account_pause_owner IS NOT ?))""",
             (CONTINUATION_PROJECT_HOLD, project_id, CONTINUATION_PROJECT_HOLD)).rowcount == 1
 
-    def pause_account(self, run, error, *, stage_project=None, recovery_only=False):
+    def pause_continuation_account(self, run, error, approved_project, *, record_error=True):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
-            stopping = recovery_only and current["state"] == "stopping" and current["stop_action"] in {"cancel", "takeover"}
+            stopping = current["state"] == "stopping" and current["stop_action"] in {"cancel", "takeover"}
             expected = {**run, "state": "stopping"} if stopping else run
             if any(current[key] != expected[key] for key in STAGE_IDENTITY):
                 return
-            if recovery_only:
-                project = self.row(db, "projects", run["project_id"])
-                # Recording a terminal stop requires the original authority but admits no new worker.
-                if (project["status"] not in {"active", "paused"} or not self.policy_current(db, project)
-                        or project["revision"] != stage_project["approved_revision"]
-                        or any(project[key] != stage_project[key] for key in STAGE_APPROVAL)):
-                    return
-                paused = self.hold_continuation_project(db, run["project_id"])
-                message = f"The fenced Codex continuation stopped. {error} Choose Take over to recover the saved work."
-                if not stopping:
-                    db.execute("UPDATE runs SET state='needs_you',error=?,retry_after=NULL WHERE id=?", (message, run["id"]))
+            project = self.row(db, "projects", run["project_id"])
+            # A policy change can stop a worker but cannot undo a confirmed account stop.
+            if (project["status"] not in {"active", "paused"}
+                    or project["revision"] != approved_project["approved_revision"]
+                    or any(project[key] != approved_project[key] for key in STAGE_APPROVAL)):
+                return
+            paused = self.hold_continuation_project(db, run["project_id"])
+            message = f"The fenced Codex continuation stopped. {error} Choose Take over to recover the saved work."
+            if not stopping:
+                db.execute("UPDATE runs SET state='needs_you',error=?,retry_after=NULL WHERE id=?", (message, run["id"]))
+            if record_error:
                 self.event(db, run["id"], "error", message, **self.continuation_identity(run), stage="build",
                            workspace_sha=error.workspace_sha, reason=error.reason, project_paused=paused)
-                return not stopping
+            return not stopping
+
+    def pause_account(self, run, error, *, stage_project=None):
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            if any(current[key] != run[key] for key in STAGE_IDENTITY):
+                return
             if stage_project is not None and self.stage_obsolete(db, run, current, stage_project):
                 return
             # Stop queued siblings at the same project boundary while preserving the current stage.
@@ -2962,8 +2968,10 @@ class Controller:
                     if run["pr"]:
                         fields["pr"] = json_dump({**run["pr"], "ci": "stale", "ci_checks": []})
                     self.update(run, "stale", str(exc), fields=fields)
+                except UnrecordedContinuationStop:
+                    account_stop_unrecorded = True
+                    outcome = "needs_you"
                 except Exception as exc:
-                    account_stop_unrecorded = isinstance(exc, UnrecordedContinuationStop)
                     if getattr(exc, "retryable", False) and run["infra_retries"] < 2:
                         count = run["infra_retries"] + 1
                         delay = (8, 25)[count - 1]
@@ -2987,8 +2995,8 @@ class Controller:
                     self.telemetry.stage_result(span, current, project, outcome)
         finally:
             with self.connect(True) as db:
-                if run["state"] == "build":
-                    self.finish_build_continuations(db, run["id"], account_stop_unrecorded=account_stop_unrecorded)
+                if run["state"] == "build" and not account_stop_unrecorded:
+                    self.finish_build_continuations(db, run["id"])
                 if mayhem_build:
                     self.mayhem_builds.discard(run["id"])
                     current_project = self.row(db, "projects", project["id"])
@@ -3571,7 +3579,7 @@ class Controller:
             (run_id,) if run_id is not None else (),
         ).fetchall()
 
-    def finish_build_continuations(self, db, run_id=None, *, restarted=False, account_stop_unrecorded=False):
+    def finish_build_continuations(self, db, run_id=None, *, restarted=False):
         for receipt in self.pending_build_continuations(db, run_id):
             run = self.row(db, "runs", receipt["run_id"])
             saved = json.loads(receipt["data"])
@@ -3591,7 +3599,7 @@ class Controller:
             same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
             unknown_dispatch = restarted and receipt["dispatched"] and run["state"] in {"build", "stopping", "needs_you"}
             project_paused = False
-            if not candidate and same_build and (unknown_dispatch or run["worker_fence"] or account_stop_unrecorded):
+            if not candidate and same_build and (unknown_dispatch or run["worker_fence"]):
                 # An uncertain dispatch or stop cannot rule out an earlier broker account stop.
                 project_paused = self.hold_continuation_project(db, run["project_id"])
             if not candidate and same_build and run["state"] == "build":
@@ -3610,7 +3618,7 @@ class Controller:
             self.event(db, run["id"], "build_continuation_outcome", "Recorded the fenced Codex continuation outcome",
                        checkpoint_event_id=receipt["idx"], dispatched=bool(receipt["dispatched"]),
                        outcome=outcome, restarted=restarted, project_paused=project_paused,
-                       account_stop_unrecorded=account_stop_unrecorded, attempt=saved["attempt"], round=saved["round"],
+                       attempt=saved["attempt"], round=saved["round"],
                        workspace_sha=saved["workspace_sha"], base_sha=saved["base_sha"],
                        original_candidate_sha=saved["candidate_sha"],
                        candidate_sha=json.loads(candidate["data"])["candidate_sha"] if candidate else None)
@@ -3841,9 +3849,16 @@ class Controller:
                         needs_review = False
                         receipt_error = None
                         try:
-                            needs_review = self.pause_account(run, error, stage_project=stage_project, recovery_only=True)
-                        except sqlite3.Error as exc:
-                            receipt_error = exc
+                            needs_review = self.pause_continuation_account(run, error, stage_project)
+                        except sqlite3.Error:
+                            try:
+                                needs_review = self.pause_continuation_account(run, error, stage_project, record_error=False)
+                            except sqlite3.Error as exc:
+                                receipt_error = exc
+                                self.last_worker_error = "The Codex account stop could not be recorded. Restart on the same runtime."
+                                self.halt.set()
+                                self.wakeup.set()
+                                self.github_wakeup.set()
                         try:
                             try:
                                 saved = self.fenced_build_checkpoint(

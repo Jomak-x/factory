@@ -98,6 +98,16 @@ class ContinuationTests(TestCase):
         receipt, = self.receipts("taken_over")
         return Path(receipt["workspace"])
 
+    def fail_account_stop_receipt(self):
+        original = self.controller.event
+
+        def event(db, run_id, kind, message, **data):
+            if kind == "error" and data.get("reason") == "quota":
+                raise OperationalError("Fixture ledger busy")
+            return original(db, run_id, kind, message, **data)
+
+        return patch.object(self.controller, "event", side_effect=event)
+
     def test_exact_checkpoint_goes_through_verification_and_explicit_publication(self):
         original = self.current()
         ready = self.advance("ready_to_publish")
@@ -306,19 +316,69 @@ class ContinuationTests(TestCase):
         self.assertIn("# latest checkpoint during takeover", (Path(receipt["workspace"]) / "orders.py").read_text())
 
     def test_failed_account_stop_transaction_still_holds_siblings_and_keeps_the_checkpoint(self):
+        original_checkpoint = self.controller.fenced_build_checkpoint
+
         def stop(work):
             with (work / "orders.py").open("a") as source:
                 source.write("# retained after a failed account-stop transaction\n")
             raise AccountPause("quota", {"id": "codex"})
 
+        def checkpoint(work, run, paths, name, **options):
+            if name == "continuation-pause":
+                self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+            return original_checkpoint(work, run, paths, name, **options)
+
         self.continue_result = stop
-        with patch.object(self.controller, "pause_account", side_effect=OperationalError("Fixture ledger busy")):
+        with (
+            self.fail_account_stop_receipt(),
+            patch.object(self.controller, "fenced_build_checkpoint", side_effect=checkpoint),
+        ):
             self.advance("needs_you")
         self.assertEqual(self.current()["project"]["status"], "paused")
         self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
-        outcome, = self.receipts("build_continuation_outcome")
-        self.assertTrue(outcome["project_paused"])
+        self.assertTrue(self.receipts("build_continuation_outcome"))
         self.assertIn("# retained after a failed account-stop transaction", (self.takeover() / "orders.py").read_text())
+
+    def test_account_stop_hold_survives_unreadable_checkpoint_repository(self):
+        original_checkpoint = self.controller.fenced_build_checkpoint
+        original_ref = self.controller.checkpoint_at_ref
+
+        def stop(_):
+            raise AccountPause("quota", {"id": "codex"})
+
+        def checkpoint(work, run, paths, name, **options):
+            if name == "continuation-pause":
+                raise RuntimeError("Fixture Git unavailable")
+            return original_checkpoint(work, run, paths, name, **options)
+
+        def read_ref(ref):
+            if "/continuation-" in ref:
+                raise RuntimeError("Fixture Git unavailable")
+            return original_ref(ref)
+
+        self.continue_result = stop
+        with (
+            self.fail_account_stop_receipt(),
+            patch.object(self.controller, "fenced_build_checkpoint", side_effect=checkpoint),
+            patch.object(self.controller, "checkpoint_at_ref", side_effect=read_ref),
+            self.assertRaisesRegex(RuntimeError, "Fixture Git unavailable"),
+        ):
+            self.controller.step()
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+        with self.controller.connect() as db:
+            pending, = self.controller.pending_build_continuations(db, self.run)
+        self.assertTrue(pending["dispatched"])
+
+    def test_confirmed_account_stop_holds_after_a_policy_change(self):
+        def stop(_):
+            self.controller.save_policy("global", 1, {"publish": "auto"})
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("needs_you")
+        self.controller.save_policy("global", 2, {"publish": "ask"})
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+        self.assertTrue(any(entry.get("reason") == "quota" for entry in self.receipts("error")))
 
     def test_account_stop_survives_failed_checkpoint_receipt(self):
         def stop(work):
@@ -328,12 +388,32 @@ class ContinuationTests(TestCase):
 
         self.continue_result = stop
         with (
-            patch.object(self.controller, "pause_account", side_effect=OperationalError("Fixture ledger busy")),
+            self.fail_account_stop_receipt(),
             patch.object(self.controller, "build_continuation_checkpoint", side_effect=OperationalError("Fixture ledger busy")),
         ):
             self.advance("needs_you")
         self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
         self.assertIn("# retained after two failed ledger writes", (self.takeover() / "orders.py").read_text())
+
+    def test_account_stop_that_cannot_be_written_halts_until_restart(self):
+        def stop(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# saved while the account stop could not be written\n")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        with patch.object(self.controller, "pause_continuation_account", side_effect=OperationalError("Fixture ledger busy")):
+            self.assertTrue(self.controller.step())
+        self.assertTrue(self.controller.halt.is_set())
+        self.assertFalse(self.controller.step())
+        with self.controller.connect() as db:
+            pending, = self.controller.pending_build_continuations(db, self.run)
+        self.assertTrue(pending["dispatched"])
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        self.controller.recover_repository_writer()
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+        self.assertIn("# saved while the account stop could not be written", (self.takeover() / "orders.py").read_text())
 
     def test_account_stop_survives_restart_before_the_new_checkpoint_receipt(self):
         class LostController(BaseException):

@@ -167,6 +167,7 @@ class Controller:
         self.telemetry = Telemetry()
         self.git_guard = threading.RLock()
         self.execution_guard = threading.Lock()
+        self.last_dispatch_was_timed_admission = False
         self.publish_guard = threading.RLock()
         self.sendoff_deletion_guard = threading.Lock()
         self.mayhem_builds = set()
@@ -936,9 +937,12 @@ class Controller:
             return False
         return not capacity or capacity.model_ready()
 
+    def uses_root_claim_admission(self, project):
+        return (self.parallel_workers and self.repository_write_reservations
+                and project["mode"] == "pr" and project["max_minutes"])
+
     def waits_for_root_claim(self, db, project):
-        if not (self.parallel_workers and self.repository_write_reservations
-                and project["mode"] == "pr" and project["max_minutes"]):
+        if not self.uses_root_claim_admission(project):
             return False
         writers = self.repository_writers(db)
         return self.worker_fenced(db) or all(
@@ -1060,7 +1064,7 @@ class Controller:
                         if project["status"] == "queued":
                             self.show_queued_capacity(db, project_id)
                         db.execute("UPDATE projects SET queue_wait_chat=0 WHERE id=?", (project_id,))
-                    elif claim_wait:
+                    elif self.uses_root_claim_admission(project):
                         if project["status"] == "queue_blocked":
                             self.validate_queued_approval(db, project)
                             db.execute("UPDATE projects SET status='queued',queue_error=NULL WHERE id=?", (project_id,))
@@ -2577,7 +2581,7 @@ class Controller:
                    (CLAIM_ADMISSION_WAIT, project_id, CLAIM_ADMISSION_WAIT))
         db.execute("UPDATE runs SET capacity_wait=0 WHERE project_id=? AND capacity_wait=1", (project_id,))
 
-    def promote_queued(self, side, *, sent_prs_only=False):
+    def promote_queued(self, side, *, sent_prs_only=False, dispatch_timed=True):
         with self.connect(True) as db:
             # Explicit Queue and Auto intake keep their original admission order.
             scope = " AND mode='pr' AND max_minutes>0 AND queue_wait_chat=0" if sent_prs_only else ""
@@ -2614,6 +2618,14 @@ class Controller:
                     if not route or not self.different_brokers(side.route, route):
                         continue
                 try:
+                    if self.uses_root_claim_admission(project):
+                        if not dispatch_timed:
+                            continue
+                        self.validate_queued_approval(db, project)
+                        root = self.queued_timed_root(db, project)
+                        if root:
+                            return root
+                        continue
                     self.start_queued_project(db, project)
                 except Conflict as exc:
                     db.execute("UPDATE projects SET status='queue_blocked',queue_error=? WHERE id=?",
@@ -2622,6 +2634,54 @@ class Controller:
                 else:
                     return True
             return changed
+
+    def queued_timed_root(self, db, project):
+        roots = {task["key"]: task for task in project["tasks"] if not task["depends"]}
+        writers = self.repository_writers(db)
+        for row in db.execute("SELECT * FROM runs WHERE project_id=? AND state='queued' ORDER BY rowid",
+                              (project["id"],)):
+            run = decode(row, "pr")
+            task = roots.get(run["task_key"])
+            if (task and not repository_writes.run_status(run, task_paths(project, run), writers).get("repository_wait")
+                    and (dep := self.dependencies(db, project, task))):
+                return run, project, task, dep
+        return None
+
+    def admit_timed_root(self, item):
+        run, project, task, dep = item
+        branch = dep[0]
+        try:
+            base = self.resolve_queued_base(project, task, dep)
+        except RuntimeError:
+            with self.connect(True) as db:
+                db.execute("""UPDATE projects SET status='queue_blocked',queue_error=?
+                    WHERE id=? AND status='queued' AND approved_revision=?""",
+                    ("Could not prepare the approved base. Send again to retry.", project["id"], project["approved_revision"]))
+            return None
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            latest = self.row(db, "projects", project["id"])
+            if (latest["status"] != "queued" or self.halt.is_set() or self.worker_fenced(db)
+                    or any(current[key] != run[key] for key in (*STAGE_IDENTITY, "stop_action"))
+                    or any(latest[key] != project[key] for key in STAGE_APPROVAL)):
+                return None
+            if not self.model_capacity_ready():
+                self.show_queued_capacity(db, project["id"])
+                return None
+            if not repository_writes.reserve(db, run, "builder", task_paths(latest, run)):
+                self.show_queued_claim(db, project["id"])
+                return None
+            try:
+                self.start_queued_project(db, latest)
+            except Conflict as exc:
+                repository_writes.release(db, run, "builder")
+                db.execute("UPDATE projects SET status='queue_blocked',queue_error=? WHERE id=?",
+                           (str(exc), project["id"]))
+                return None
+            db.execute("UPDATE runs SET state='build',base_branch=?,base_sha=? WHERE id=?", (branch, base, run["id"]))
+            self.event(db, run["id"], "pinned", "Pinned the approved plan and base commit",
+                       **self.queued_pin_receipt(latest, branch, base))
+            return self.row(db, "runs", run["id"]), self.row(db, "projects", project["id"]), task, None
 
     def stage_obsolete(self, db, run, current, approved_project):
         project = self.row(db, "projects", run["project_id"])
@@ -2885,12 +2945,20 @@ class Controller:
             next_item = self.next_run
         item = next_item()
         free_slot = self.parallel_workers and self.repository_write_reservations and len(running) < self.parallel_workers
-        if (not item or (free_slot and item[0]["state"] != "stopping")) and self.promote_queued(
-            side, sent_prs_only=item is not None,
-        ):
-            item = next_item()
-            if not item:
-                return True
+        timed_admission = False
+        # Alternate admissions with ready builds without delaying verification or review.
+        can_promote = (free_slot and not self.last_dispatch_was_timed_admission
+                       and item and item[0]["state"] in {"queued", "build"})
+        if not item or can_promote:
+            promoted = self.promote_queued(side, sent_prs_only=item is not None, dispatch_timed=bool(free_slot))
+            if isinstance(promoted, tuple):
+                if admitted := self.admit_timed_root(promoted):
+                    item = admitted
+                    timed_admission = True
+            elif promoted:
+                item = next_item()
+                if not item:
+                    return True
         if not item:
             return False
         run, project, _, _ = item
@@ -2903,7 +2971,7 @@ class Controller:
         legacy_stage = not self.parallel_workers and side is None and (route is not None or verify_in_background)
         if pooled_stage or legacy_stage:
             writer_reserved = pooled_stage and self.repository_write_reservations and run["state"] == "build"
-            if writer_reserved and not self.reserve_stage_writer(run, project):
+            if writer_reserved and not timed_admission and not self.reserve_stage_writer(run, project):
                 return False
             try:
                 future = self.side_executor.submit(self.run_stage, item, writer_reserved=writer_reserved)
@@ -2911,11 +2979,20 @@ class Controller:
                 if writer_reserved:
                     with self.connect(True) as db:
                         repository_writes.release(db, run, "builder")
+                        if timed_admission:
+                            updated = db.execute("""UPDATE projects SET status='queued',approved_at=NULL
+                                WHERE id=? AND status='active' AND approved_at=? AND EXISTS (
+                                    SELECT 1 FROM runs WHERE id=? AND state='build' AND attempt=? AND base_sha=?
+                                )""", (project["id"], project["approved_at"], run["id"], run["attempt"], run["base_sha"]))
+                            if updated.rowcount:
+                                db.execute("UPDATE runs SET state='queued',base_branch=NULL,base_sha=NULL WHERE id=?",
+                                           (run["id"],))
                 raise
             self.side_stages[run["id"]] = SideStage(run["id"], project["id"], route, future, run["state"])
             future.add_done_callback(lambda _: self.wakeup.set())
         else:
             self.run_stage(item)
+        self.last_dispatch_was_timed_admission = timed_admission
         return True
 
     def reserve_stage_writer(self, run, project):
@@ -3031,6 +3108,21 @@ class Controller:
                 self.github_wakeup.set()
                 raise
 
+    def resolve_queued_base(self, project, task, dep):
+        branch, pinned, _ = dep
+        with self.git_guard:
+            snapshot = project["chat_snapshot"]
+            approved = snapshot["base_sha"] if snapshot and not task["depends"] and project["mode"] != "mayhem" else None
+            root_sha = self.live.prepare() if self.live and not (pinned or approved) else None
+            return pinned or approved or root_sha or git(self.repo, "rev-parse", "--verify", f"refs/heads/{branch}")
+
+    @staticmethod
+    def queued_pin_receipt(project, branch, base):
+        snapshot = project["chat_snapshot"] or {}
+        return dict(plan_revision=project["approved_revision"], base_sha=base, base_branch=branch,
+                    profile=project["profile"], profile_signature=project["profile_signature"],
+                    checks_sha256=project["approved_checks_sha256"] or snapshot.get("checks_sha256"))
+
     def advance(self, run, project, task, dep):
         stage = run["state"]
         if stage == "stopping":
@@ -3061,11 +3153,7 @@ class Controller:
                 "state": "needs_you", "error": BUDGET_ERROR, "budget_stage": stage})
         elif stage == "queued":
             branch, pinned, merged_commits = dep
-            with self.git_guard:
-                snapshot = project["chat_snapshot"]
-                approved = snapshot["base_sha"] if snapshot and not task["depends"] and project["mode"] != "mayhem" else None
-                root_sha = self.live.prepare() if self.live and not (pinned or approved) else None
-                base = pinned or approved or root_sha or git(self.repo, "rev-parse", "--verify", f"refs/heads/{branch}")
+            base = self.resolve_queued_base(project, task, dep)
             with self.publish_guard, self.git_guard:
                 # Sync can invalidate a prerequisite between queue selection and pinning.
                 if task["depends"]:
@@ -3073,16 +3161,14 @@ class Controller:
                         if self.dependencies(db, project, task) != dep:
                             return
                 if project["mode"] == "mayhem" and self.live:
-                    merged_commits = [snapshot["base_sha"], *merged_commits]
+                    merged_commits = [project["chat_snapshot"]["base_sha"], *merged_commits]
                 if not pinned and not self.base_contains_merges(base, merged_commits):
                     message = "The selected base no longer contains the recorded merged prerequisites."
                     self.update(run, "stale", message, fields={"state": "needs_you", "error": message})
                     return
                 self.update(run, "pinned", "Pinned the approved plan and base commit",
                             fields={"base_sha": base, "base_branch": branch, "state": "build"},
-                            plan_revision=project["approved_revision"], base_sha=base, base_branch=branch,
-                            profile=project["profile"], profile_signature=project["profile_signature"],
-                            checks_sha256=project["approved_checks_sha256"] or (snapshot or {}).get("checks_sha256"))
+                            **self.queued_pin_receipt(project, branch, base))
         elif stage == "build":
             reservation_id = None
             if project["required_ci"] and run["pr"] and run["pr"].get("ci") == "failed" and (

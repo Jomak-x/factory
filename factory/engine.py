@@ -4250,7 +4250,7 @@ class Controller:
                        "Factory could not confirm a pull request for that branch.")
         elif reason == "previous_description":
             details.update(previous_sha=previous_sha, previous_digest=previous_digest)
-            message = (f"Draft #{pull_number} still has {previous_sha} and an edited description. "
+            message = (f"Draft #{pull_number} still has {previous_sha}. Its description was edited on GitHub. "
                        f"Factory retained verified repair {run['candidate_sha']} before pushing it.")
         elif reason == "draft_metadata":
             message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "

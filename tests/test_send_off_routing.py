@@ -509,7 +509,9 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual([event["data"]["reason"] for event in run["events"] if event["kind"] == "account_pause"],
                          ["paid_cap"])
         self.assertFalse(any(event["kind"] == "account_route" for event in run["events"]))
-        self.assertEqual(run["account_pause"]["action"], "approve_new_plan")
+        self.assertEqual(run["account_pause"]["action"], "restore_neon_gateway")
+        self.assertNotIn("neon_extension", run["account_pause"])
+        self.assertNotIn("neon_resume", run["account_pause"])
         overview = chat.control_status(project["id"])["send_offs"][0]["runs"][0]
         self.assertEqual(overview["account_pause"], run["account_pause"])
         with self.engine.connect(True) as db:

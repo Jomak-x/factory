@@ -4437,7 +4437,7 @@ class Controller:
         if not self.live and run["base_branch"] != f"demo/{project['id']}":
             return "Merge the parent draft and reverify this child first"
         try:
-            delivery = change_evidence.inspect_evidence(self.repo, run) if automatic and self.live else None
+            delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
         except RuntimeError:
             return "Factory could not verify the current draft evidence"
         if self.accepted_verification(db, run, evidence=delivery) is None:

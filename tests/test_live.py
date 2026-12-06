@@ -875,6 +875,7 @@ class LivePublishTest(TestCase):
             self.live.critique(self.repo, task, "Changed areas and check results", lambda: False, account=account)
             review_prompt = runner.build.call_args.args[1]
             self.assertIn("test-gap review", review_prompt)
+            self.assertIn("If the change affects a rendered view, find the relevant browser fixture", review_prompt)
             self.assertIn("Run repository and browser checks yourself", review_prompt)
             self.assertIn("Confirm blocking findings yourself", review_prompt)
             self.assertNotIn("Codex explorer", review_prompt)

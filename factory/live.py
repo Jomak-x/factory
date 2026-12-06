@@ -85,8 +85,8 @@ def delegation_brief(role, task, account):
     paths = task.get("write_paths") or ()
     planned_ui = "ui" in classify(paths) or any(UI_DIRS.intersection(path.lower().split("/")) for path in paths)
     if planned_ui:
-        assignments += (" For this UI scope, find the relevant browser fixture and check the affected interaction "
-                        "at applicable viewport sizes and input modes.")
+        assignments += (" If the change affects a rendered view, find the relevant browser fixture and check "
+                        "the affected interaction at applicable viewport sizes and input modes.")
     provider = account.route.provider if account else None
     if provider == "neon":
         harness = ("On Pi, use factory_delegate when available. Give each helper a narrow question and compact "

@@ -284,12 +284,15 @@ class PolicyTest(unittest.TestCase):
             git(repo, "commit", "-m", "Base overlay")
             run = {"id": "fixture", "base_sha": git(repo, "rev-parse", "HEAD")}
             attachments = change_evidence.attachment_paths(run["id"])
+            changed_backend = backend.replace("original", "changed")
+            changed_ui = ui.replace("original", "changed")
             for candidate, missing in (
-                (backend.replace("original", "changed") + ui, ["architecture.mmd"]),
-                (backend + ui.replace("original", "changed"), ["after.png"]),
-                (backend.replace("original", "changed") + ui.replace("original", "changed"), ["after.png", "architecture.mmd"]),
+                (changed_backend + ui, ["architecture.mmd"]),
+                (backend + changed_ui, ["after.png"]),
+                (changed_backend + changed_ui, ["after.png", "architecture.mmd"]),
                 (backend, ["after.png"]),
                 (backend + ui + section("tests/test_routes.py", "test"), []),
+                (backend + ui.replace("@@ -1 +1 @@", "@@ -1 +1,10 @@"), ["after.png"]),
                 ("unreadable overlay\n", ["after.png"]),
             ):
                 with self.subTest(missing=missing):

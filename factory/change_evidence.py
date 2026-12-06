@@ -3,6 +3,7 @@ from pathlib import PurePosixPath
 import re
 import stat
 import struct
+from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 
 from .gitops import git, git_prefix
@@ -72,7 +73,7 @@ def builder_requirements(run_id):
         f"For backend, API, or database changes, save a short Mermaid diagram to {paths['architecture.mmd']}. "
         "Show the changed flow, including the important decision or failure path when it changes.",
         "For mixed changes, provide both attachments. The three listed evidence files are allowed alongside any "
-        "approved edit paths.",
+        "approved edit paths. For native overlay edits, use the changed target files inside the patch to choose evidence.",
     ]}
 
 
@@ -82,6 +83,32 @@ def evidence_blob(repo, commit, path, byte_limit):
         return b""
     raw, truncated = git_prefix(repo, "cat-file", "blob", entry[2], byte_limit=byte_limit)
     return b"" if truncated else raw
+
+
+def native_overlay_sections(repo, commit):
+    """Map each ordinary Git patch target to its complete section at this commit."""
+    raw = evidence_blob(repo, commit, NATIVE_UI_PATCH, 8 * 1024 * 1024)
+    if not raw:
+        return None if git(repo, "ls-tree", commit, "--", NATIVE_UI_PATCH) else {}
+    prefix, *sections = re.split(br"(?m)^diff --git ", raw)
+    if prefix or not sections:
+        return None
+    with NamedTemporaryFile() as patch:
+        patch.write(raw)
+        patch.flush()
+        try:
+            stats, truncated = git_prefix(repo, "apply", "--numstat", "-z", "--", patch.name, byte_limit=65_536)
+        except RuntimeError:
+            return None
+    targets = [row.split(b"\t", 2)[-1] for row in stats.split(b"\0")[:-1]]
+    if truncated or len(targets) != len(sections) or len(set(targets)) != len(targets):
+        return None
+    result = {}
+    for target, section in zip(targets, sections):
+        if section.partition(b"\n")[0] != b"a/" + target + b" b/" + target:
+            return None
+        result[target.decode(errors="surrogateescape")] = section
+    return result
 
 
 def screenshot(raw):
@@ -110,7 +137,16 @@ def inspect_evidence(repo, run):
     if truncated or (changed and not changed.endswith(b"\x00")):
         raise RuntimeError("Factory could not classify all changed paths for PR evidence")
     paths = set(changed.decode(errors="surrogateescape").split("\x00")[:-1])
-    kinds = classify(paths)
+    kinds = classify(paths - {NATIVE_UI_PATCH})
+    if NATIVE_UI_PATCH in paths:
+        before = native_overlay_sections(repo, run["base_sha"])
+        after = native_overlay_sections(repo, commit)
+        if before is None or after is None:
+            # Keep the screenshot requirement when Git cannot identify every target.
+            kinds.add("ui")
+        else:
+            kinds.update(classify(target for target in before.keys() | after.keys()
+                                  if before.get(target) != after.get(target)))
     if not kinds:
         return None
     attachments = attachment_paths(run["id"])

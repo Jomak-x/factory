@@ -265,10 +265,14 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(recovered["state"], "awaiting_ci")
         saved = [event["data"] for event in self.controller.detail(run["id"])["events"] if event["kind"] == "draft"]
         self.assertTrue(saved[0]["recovered_after_approval_change"])
-        with patch.object(self.live, "merge_policy_draft", wraps=self.live.merge_policy_draft) as merge:
-            self.sync()
-        self.assertEqual(self.run_row()["state"], "draft")
+        with (
+            patch.object(self.controller, "merge_with_policy", wraps=self.controller.merge_with_policy) as auto_merge,
+            patch.object(self.live, "merge_policy_draft", return_value=None) as merge,
+        ):
+            self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        auto_merge.assert_called_once_with(run["id"], automatic=True)
         merge.assert_not_called()
+        self.assertEqual(self.run_row()["state"], "draft")
         self.assertEqual(self.forge.writes, ["POST"])
         self.assertEqual(len(self.build_prompts), 1)
 

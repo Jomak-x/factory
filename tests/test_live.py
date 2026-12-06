@@ -875,6 +875,7 @@ class LivePublishTest(TestCase):
             self.live.critique(self.repo, task, "Changed areas and check results", lambda: False, account=account)
             review_prompt = runner.build.call_args.args[1]
             self.assertIn("test-gap review", review_prompt)
+            self.assertIn("If the change affects a rendered view, find the relevant browser fixture", review_prompt)
             self.assertIn("Run repository and browser checks yourself", review_prompt)
             self.assertIn("Confirm blocking findings yourself", review_prompt)
             self.assertNotIn("Codex explorer", review_prompt)
@@ -906,6 +907,8 @@ class WorkspaceSnapshotTest(TestCase):
             copy_tree(source, snapshot)
             self.assertTrue((snapshot / "app.py").exists())
             self.assertFalse((snapshot / ".git").exists())
-            (source / "link").symlink_to(root / "somewhere")
-            with self.assertRaisesRegex(ValueError, "symlink"):
+            scratch = source / "scratch"
+            scratch.mkdir()
+            (scratch / "link\nname").symlink_to(root / "somewhere")
+            with self.assertRaisesRegex(ValueError, r"symlink or nonregular file: 'scratch/link\\nname'$"):
                 copy_tree(source, root / "invalid")

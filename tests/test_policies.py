@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -267,6 +267,57 @@ class PolicyTest(unittest.TestCase):
             for path in ("frontend", "frontend/components", "frontend/proposed"):
                 with self.subTest(path=path):
                     self.assertFalse(change_evidence.builder_scope_includes_ui(work, [path]))
+
+    def test_native_overlay_evidence_follows_changed_targets(self):
+        def section(path, value):
+            return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+{value}\n"
+
+        with TemporaryDirectory() as root:
+            repo = Path(root)
+            git(repo, "init")
+            overlay = repo / change_evidence.NATIVE_UI_PATCH
+            overlay.parent.mkdir(parents=True)
+            backend = section("server/dispatch.py", "original")
+            ui = section("web/app.tsx", "original")
+            overlay.write_text(backend + ui)
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "Base overlay")
+            run = {"id": "fixture", "base_sha": git(repo, "rev-parse", "HEAD")}
+            attachments = change_evidence.attachment_paths(run["id"])
+            changed_backend = backend.replace("original", "changed")
+            changed_ui = ui.replace("original", "changed")
+            for candidate, missing in (
+                (changed_backend + ui, ["architecture.mmd"]),
+                (backend + changed_ui, ["after.png"]),
+                (changed_backend + changed_ui, ["after.png", "architecture.mmd"]),
+                (backend, ["after.png"]),
+                (backend + ui + section("tests/test_routes.py", "test"), []),
+                (backend + ui.replace("@@ -1 +1 @@", "@@ -1 +1,10 @@"), ["after.png"]),
+                ("unreadable overlay\n", ["after.png"]),
+            ):
+                with self.subTest(missing=missing):
+                    overlay.write_text(candidate)
+                    git(repo, "commit", "-am", "Candidate overlay")
+                    run["candidate_sha"] = git(repo, "rev-parse", "HEAD")
+                    evidence = change_evidence.inspect_evidence(repo, run)
+                    self.assertEqual(evidence["missing"] if evidence else [], [attachments[name] for name in missing])
+
+    def test_overlay_section_requires_consistent_file_headers(self):
+        target = b"notes.txt"
+        start = b"diff --git a/notes.txt b/notes.txt\n"
+        for old, new in ((b"a/other.txt", b"b/notes.txt"), (b"a/notes.txt", b"b/other.txt")):
+            raw = start + b"--- " + old + b"\n+++ " + new + b"\n@@ -1 +1 @@\n-old\n+new\n"
+            with (self.subTest(old=old, new=new),
+                  patch.object(change_evidence, "evidence_blob", return_value=raw),
+                  patch.object(change_evidence, "git_prefix", return_value=(b"1\t1\t" + target + b"\0", False))):
+                self.assertIsNone(change_evidence.native_overlay_sections(None, "fixture"))
+
+    def test_overlay_extended_path_headers_use_conservative_evidence(self):
+        for heading in (b"rename from", b"rename to", b"rename old", b"rename new", b"copy from", b"copy to"):
+            raw = b"diff --git a/notes.txt b/notes.txt\n" + heading + b" other.txt\n"
+            with (self.subTest(heading=heading), patch.object(change_evidence, "evidence_blob", return_value=raw),
+                  patch.object(change_evidence, "git_prefix", return_value=(b"0\t0\tnotes.txt\0", False))):
+                self.assertIsNone(change_evidence.native_overlay_sections(None, "fixture"))
 
     def test_mixed_changes_include_both_attachments_and_use_the_ui_reviewer_skill(self):
         reviewer, = [key for key, skill in self.client.get("/api/policies").json()["skills"].items()

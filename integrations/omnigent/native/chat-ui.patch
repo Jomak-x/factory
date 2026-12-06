@@ -6772,10 +6772,10 @@ index 0000000..0af758b
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..f769978
+index 0000000..925e6fe
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,357 @@
 +import { useState, type Dispatch, type SetStateAction } from "react";
 +import { useMutation } from "@tanstack/react-query";
 +import { Button } from "@/components/ui/button";
@@ -6923,6 +6923,8 @@ index 0000000..f769978
 +          { operation: "getRun", id: run.id },
 +          signal,
 +        )) as { run: FactoryRun };
++        const retryPublication = action === "retry" ? run.retry_publication : undefined;
++        const observedRetry = action === "retry" ? observed.run.retry_publication : undefined;
 +        if (
 +          observed.run.id !== run.id ||
 +          observed.run.attempt !== run.attempt ||
@@ -6930,14 +6932,17 @@ index 0000000..f769978
 +          observed.run.worker_fence !== run.worker_fence ||
 +          observed.run.base_sha !== run.base_sha ||
 +          observed.run.candidate_sha !== run.candidate_sha ||
-+          observed.run.pr?.commit !== run.pr?.commit
++          observed.run.pr?.commit !== run.pr?.commit ||
++          observedRetry?.attempt !== retryPublication?.attempt ||
++          observedRetry?.candidate_sha !== retryPublication?.candidate_sha
 +        ) {
 +          throw new Error(
 +            "The run changed. Review the current attempt before continuing.",
 +          );
 +        }
++        const body = action === "release" ? { action, attempt: run.attempt ?? 0 } : { action, ...retryPublication };
 +        return boardRequest(
-+          { operation: "runAction", id: run.id, body: action === "release" ? { action, attempt: run.attempt ?? 0 } : { action } },
++          { operation: "runAction", id: run.id, body },
 +          signal,
 +        );
 +      }

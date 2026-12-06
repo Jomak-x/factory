@@ -1257,6 +1257,8 @@ class Controller:
                 }
                 project["mayhem_draining"] = self.mayhem_has_drain(db, project, runs.values())
                 for run in runs.values():
+                    if checkpoint := self.publication_lookup_checkpoint(db, run, project):
+                        run["retry_publication"] = checkpoint
                     if run["state"] == "ready_to_publish":
                         approval = self.row(db, "projects", project["id"])
                         if error := self.ready_publication_error(run, approval):
@@ -1390,6 +1392,8 @@ class Controller:
             project = self.row(db, "projects", run["project_id"])
             run.update(repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db),
                                                     include_blockers=True))
+            if checkpoint := self.publication_lookup_checkpoint(db, run, project):
+                run["retry_publication"] = checkpoint
             run.pop("edit_paths", None)
             events = [self.run_event(run_id, row) for row in db.execute(
                 "SELECT kind,created_at,message,data FROM events WHERE run_id=? ORDER BY idx", (run_id,)
@@ -1794,7 +1798,7 @@ class Controller:
             return self.reverify_takeover(run_id)
         if action == "release":
             return self.release_takeover(run_id, attempt)
-        if action == "retry" and self.retry_publication_lookup(run_id):
+        if action == "retry" and self.retry_publication_lookup(run_id, attempt=attempt, candidate_sha=candidate_sha):
             return {"id": run_id}
         guard = self.publish_guard if action in {"retry", "retry_claim"} else nullcontext()
         with guard, self.connect(True) as db:
@@ -1873,7 +1877,7 @@ class Controller:
             return None
         recovery = self.publication_recovery_block(db, run)
         if recovery and recovery["reason"] == "lookup_unavailable" and run["error"] == recovery["message"]:
-            return recovery
+            return {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"]}
         return None
 
     def retry_publication_lookup(self, run_id, *, attempt=None, candidate_sha=None):
@@ -1882,11 +1886,10 @@ class Controller:
                 run = self.row(db, "runs", run_id)
                 project = self.row(db, "projects", run["project_id"])
                 checkpoint = self.publication_lookup_checkpoint(db, run, project)
-                if attempt is not None or candidate_sha is not None:
-                    if not checkpoint or attempt != run["attempt"] or candidate_sha != run["candidate_sha"]:
-                        raise Conflict("This draft lookup changed. Refresh the Sendoff before retrying.")
-                if not checkpoint:
+                if not checkpoint and attempt is None and candidate_sha is None:
                     return False
+                if checkpoint != {"attempt": attempt, "candidate_sha": candidate_sha}:
+                    raise Conflict("This draft lookup changed. Refresh the Sendoff before retrying.")
                 if self.halt.is_set():
                     raise Conflict("Factory is stopping")
                 if project["approved_revision"] != project["revision"] or self.stage_approval_change(project):

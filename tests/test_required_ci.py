@@ -560,19 +560,39 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual((blocked["state"], blocked["pr"]), ("needs_you", None))
         self.assertIn("could not confirm", blocked["error"])
         self.assertIn("retry the GitHub lookup from the run", blocked["error"])
+        checkpoint = {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"]}
+        password = "local-fixture-owner-password"
+        with patch.dict("os.environ", FACTORY_USER="factory", FACTORY_PASSWORD=password):
+            app = make_app(config={}, worker=False)
+        app.state.service = self.controller
+        client = TestClient(app)
+        client.auth = ("factory", password)
+        self.addCleanup(client.close)
+        path = f"/api/runs/{run['id']}"
+
+        def post_retry(identity):
+            return client.post(f"{path}/action", json={"action": "retry", **identity})
+
         with patch.object(self.forge, "request") as read:
             with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
-                self.controller.run_action(run["id"], "retry")
+                self.controller.run_action(run["id"], "retry", **checkpoint)
         read.assert_not_called()
         self.controller.profiles = approved_profiles
         with patch.object(self.forge, "request") as read:
-            with self.assertRaisesRegex(Conflict, "draft lookup changed"):
-                self.controller.retry_publication_lookup(run["id"], attempt=run["attempt"] + 1,
-                                                         candidate_sha=run["candidate_sha"])
+            for identity in ({**checkpoint, "attempt": run["attempt"] + 1},
+                             {**checkpoint, "candidate_sha": "f" * 40}, {}):
+                response = post_retry(identity)
+                self.assertEqual(response.status_code, 409, response.json())
+                self.assertIn("draft lookup changed", response.json()["detail"])
+            for name, value in checkpoint.items():
+                self.assertEqual(post_retry({name: value}).status_code, 422)
         read.assert_not_called()
+        self.assertEqual(client.get(path).json()["run"]["retry_publication"], checkpoint)
+        board_run = client.get("/api/state").json()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual(board_run["retry_publication"], checkpoint)
         with patch.object(self.forge, "request", side_effect=limited):
             with self.assertRaisesRegex(Conflict, "GitHub lookup is unavailable"):
-                self.controller.run_action(run["id"], "retry")
+                self.controller.run_action(run["id"], "retry", **checkpoint)
         latest = self.run_row()
         self.assertEqual(latest["state"], "needs_you")
         for field in ("attempt", "round", "base_sha", "candidate_sha"):
@@ -581,17 +601,11 @@ class RequiredCILifecycleTests(TestCase):
         body = self.forge.pull["body"]
         self.forge.pull["body"] = "Unrecognized draft"
         with self.assertRaisesRegex(Conflict, "could not confirm an exact draft"):
-            self.controller.run_action(run["id"], "retry")
+            self.controller.run_action(run["id"], "retry", **checkpoint)
         self.assertEqual(self.run_row(), latest)
         self.forge.pull["body"] = body
-        password = "local-fixture-owner-password"
-        with patch.dict("os.environ", FACTORY_USER="factory", FACTORY_PASSWORD=password):
-            app = make_app(config={}, worker=False)
-        app.state.service = self.controller
-        client = TestClient(app)
-        self.addCleanup(client.close)
         with patch.object(self.forge, "request", wraps=self.forge.request) as read:
-            response = client.post(f"/api/runs/{run['id']}/action", json={"action": "retry"}, auth=("factory", password))
+            response = post_retry(checkpoint)
         self.assertEqual((response.status_code, response.json()), (200, {"id": run["id"]}))
         self.assertGreater(read.call_count, 0)
         self.assertTrue(all(call.args[0] == "GET" for call in read.call_args_list))
@@ -609,7 +623,8 @@ class RequiredCILifecycleTests(TestCase):
         failed = self.run_row()
         self.assertEqual((failed["state"], failed["candidate_sha"]), ("needs_you", run["candidate_sha"]))
         self.assertIn("needs operator review", failed["error"])
-        self.controller.run_action(run["id"], "retry")
+        self.assertEqual(post_retry(checkpoint).status_code, 409)
+        self.assertEqual(post_retry({}).status_code, 200)
         retried = self.run_row()
         self.assertEqual((retried["state"], retried["attempt"]), ("queued", run["attempt"] + 1))
         self.assertEqual(self.forge.writes, ["POST"])
@@ -638,7 +653,8 @@ class RequiredCILifecycleTests(TestCase):
             return request(method, path, *args)
 
         with patch.object(self.forge, "request", side_effect=delay_read), ThreadPoolExecutor(max_workers=2) as lanes:
-            retry = lanes.submit(self.controller.run_action, run["id"], "retry")
+            retry = lanes.submit(self.controller.run_action, run["id"], "retry", attempt=run["attempt"],
+                                 candidate_sha=run["candidate_sha"])
             try:
                 self.assertTrue(read_started.wait(3))
                 sibling_stop = lanes.submit(self.controller.project_action, sibling["id"], "stop")

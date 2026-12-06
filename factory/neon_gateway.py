@@ -1,6 +1,6 @@
 """Private, job-scoped chat completions gateway for Factory's Pi workers."""
 import argparse
-from asyncio import FIRST_COMPLETED, create_task, gather, sleep, timeout, to_thread, wait
+from asyncio import FIRST_COMPLETED, create_task, gather, shield, sleep, timeout, to_thread, wait
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 import json
@@ -222,17 +222,20 @@ def create_gateway(budget, token, *, transport=None):
         payload["max_tokens"] = maximum
         payload["stream_options"] = {"include_usage": True}
 
-        settlement_attempted = False
+        settlement = None
         upstream = response = outgoing = None
 
+        async def record_settlement(usage):
+            try:
+                await to_thread(budget.settle, scope, charge, model, maximum, usage, lease_key=match[1])
+            except SQLiteError:
+                LOGGER.warning("Could not record Neon request settlement")
+
         async def settle(usage):
-            nonlocal settlement_attempted
-            if not settlement_attempted:
-                settlement_attempted = True
-                try:
-                    await to_thread(budget.settle, scope, charge, model, maximum, usage, lease_key=match[1])
-                except SQLiteError:
-                    LOGGER.warning("Could not record Neon request settlement")
+            nonlocal settlement
+            if settlement is None:
+                settlement = create_task(record_settlement(usage))
+            await shield(settlement)
 
         async def close():
             try:

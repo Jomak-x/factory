@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
@@ -18,7 +19,7 @@ from starlette.requests import ClientDisconnect
 
 from factory.accounts import AccountPause, AccountRoutes
 from factory.neon_budget import BudgetDenied, Lease, NeonBudget, NeonGatewayUnavailable, SETTLEMENT_GRACE_SECONDS
-from factory.neon_gateway import create_gateway
+from factory.neon_gateway import NeonStream, create_gateway
 from factory.omnigent_runner import OmnigentRunner
 
 
@@ -302,6 +303,56 @@ class NeonGatewayTests(unittest.TestCase):
                 self.assertEqual(budget.cap_requirements(case, "neon/fixture", original_cap_cents=1),
                                  (final_required, final_required))
                 self.assertEqual(budget.remaining(case, 1), 9_380 if case == "reported" else 3_728)
+
+    def test_disconnect_before_settlement_dispatch_preserves_reported_refund(self):
+        budget = self.budget
+        def upstream(_request):
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=(
+                'data: {"usage":{"prompt_tokens":100,"completion_tokens":20}}\n\ndata: [DONE]\n\n'
+            ))
+        app = create_gateway(budget, "fictional-neon-token", transport=httpx.MockTransport(upstream))
+
+        async def exercise(lease):
+            loop = asyncio.get_running_loop()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                loop.set_default_executor(pool)
+                release = Event()
+                busy = pool.submit(release.wait)
+                queued = asyncio.Event()
+                submit = pool.submit
+                def queue_settlement(*args, **kwargs):
+                    future = submit(*args, **kwargs)
+                    queued.set()
+                    return future
+
+                closing = asyncio.Event()
+                init_stream = NeonStream.__init__
+                def watch_cleanup(stream, content, close):
+                    async def cleanup():
+                        closing.set()
+                        await close()
+                    init_stream(stream, content, cleanup)
+
+                with (patch.object(NeonStream, "__init__", watch_cleanup),
+                      patch.object(pool, "submit", side_effect=queue_settlement),
+                      patch.object(budget, "settle", wraps=budget.settle) as settle):
+                    turn = asyncio.create_task(post_gateway(app, lease.key))
+                    try:
+                        await asyncio.wait_for(queued.wait(), 2)
+                        turn.cancel()
+                        await asyncio.wait_for(closing.wait(), 2)
+                        settle.assert_not_called()
+                    finally:
+                        release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await turn
+                    await asyncio.wrap_future(busy)
+                    settle.assert_called_once()
+                    self.assertEqual(settle.call_args.args[4], {"prompt_tokens": 100, "completion_tokens": 20})
+
+        with budget.lease("cancelled", "neon/fixture", 1, time.time() + 30) as lease:
+            asyncio.run(exercise(lease))
+        self.assertEqual(budget.remaining("cancelled", 1), 9_380)
 
     def test_gateway_health_responds_while_settlement_waits_for_sqlite(self):
         budget = self.budget

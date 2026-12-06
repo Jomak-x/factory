@@ -540,11 +540,11 @@ class AccountRoutes:
         account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
         return replace(account, model=choice["model"])
 
-    def bind_approved_role(self, receipt, role, *, project_id, revision, run_id, require_raised=False):
+    def bind_approved_role(self, receipt, role, *, project_id, revision, run_id, require_raised=False, quote=False):
         return self.bind_choice(receipt, receipt["roles"][role], project_id=project_id, revision=revision, run_id=run_id,
-                                require_raised=require_raised)
+                                require_raised=require_raised, quote=quote)
 
-    def bind_choice(self, receipt, choice, *, project_id, revision, run_id, included_only=False, require_raised=False):
+    def bind_choice(self, receipt, choice, *, project_id, revision, run_id, included_only=False, require_raised=False, quote=False):
         route = self.routes[choice["route"]]
         if included_only and route.kind != "subscription":
             raise ValueError("Choose an included subscription")
@@ -555,6 +555,17 @@ class AccountRoutes:
                 raise AccountPause("neon_gateway", snapshot)
             budget = self.neon_budget
             cap, original = receipt["neon_cap_cents"], receipt.get("original_neon_cap_cents")
+            if quote:
+                if original is not None and not budget.supports_cap_extension():
+                    raise AccountPause("neon_gateway", snapshot)
+                required = budget.required_cap_cents(budget_scope, choice["model"], original_cap_cents=original or cap)
+                if required is None:
+                    raise AccountPause("neon_gateway", snapshot)
+                if required > cap:
+                    blocked = AccountPause("paid_cap", snapshot)
+                    blocked.model = choice["model"]
+                    raise blocked
+                return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, cap, original, required)
             if original is not None and not budget.supports_cap_extension():
                 if require_raised or not budget.affords(budget_scope, choice["model"], original):
                     raise AccountPause("neon_gateway", snapshot)
@@ -839,6 +850,7 @@ class BoundAccount:
     budget_scope: str | None = None
     neon_cap_cents: int | None = None
     original_neon_cap_cents: int | None = None
+    required_cap_cents: int | None = None
 
     def check(self):
         """Recheck the same route while its worker is active."""

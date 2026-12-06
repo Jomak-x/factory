@@ -2529,6 +2529,58 @@ class RequiredCILifecycleTests(TestCase):
         self.enterContext(patch.object(self.controller, "account_binding", return_value=account))
         return repair, runner, builder
 
+    def test_split_workers_keep_complete_recent_answers_at_the_real_utf8_limit(self):
+        _, runner, _ = self.stage_split_codex_repair(routed=True)
+        from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
+        from factory.worker_evidence import render_worker_brief
+
+        account = self.controller.account_binding(self.run_row())
+        task = {"title": "Check totals"}
+        exchanges = [{"question_id": str(number), "worker_question": "é" * 500, "operator_answer": "🐕" * 2500}
+                     for number in range(3)]
+        evidence = {"recorded_operator_answers": {"exchanges": exchanges, "earlier_exchanges_omitted": 2}}
+        smallest = {"recorded_operator_answers": {"exchanges": exchanges[-1:], "earlier_exchanges_omitted": 4}}
+        for role in ("reviewer", "repair"):
+            def wrap(prompt):
+                if role == "reviewer":
+                    return self.live.reviewer_instructions(task, prompt, account)
+                return self.live.builder_instructions(task, prompt, role, account)
+
+            prefix = "a" * (MAX_PROMPT - len(wrap(render_worker_brief(task, smallest)).encode("utf-8")))
+            original = prefix + render_worker_brief(task, evidence)
+            with self.subTest(role=role):
+                with self.assertRaisesRegex(ValueError, "Codex prompt is too large"):
+                    runner.split_prompt_bytes(wrap(original))
+                short = render_worker_brief(task, evidence)
+                self.assertEqual(self.controller.fit_operator_answers(task, evidence, "", short, role, account), short)
+                fitted = self.controller.fit_operator_answers(task, evidence, prefix, original, role, account)
+                self.assertEqual(len(runner.split_prompt_bytes(wrap(fitted))), MAX_PROMPT)
+                self.assertEqual(json.loads(fitted.split("## Run evidence\n\n")[-1]), smallest)
+                with self.assertRaisesRegex(ValueError, "question 2.*UTF-8 bytes by 1"):
+                    self.controller.fit_operator_answers(task, evidence, prefix + "a", "a" + original, role, account)
+        self.assertEqual(len(evidence["recorded_operator_answers"]["exchanges"]), 3)
+
+    def test_split_ci_repair_stops_before_dispatch_when_latest_answer_cannot_fit(self):
+        repair, runner, _ = self.stage_split_codex_repair(routed=True)
+        receipt = {"recorded_operator_answers": {"exchanges": [{"question_id": "abc", "operator_answer": "🦉" * 2500}]}}
+        real_wrapper = self.live.builder_instructions
+
+        def wrapped(task, prompt, role, account):
+            return ("a" * 127000) + real_wrapper(task, prompt, role, account)
+
+        with (patch("factory.engine.recorded_operator_answers", return_value=receipt),
+              patch.object(self.live, "builder_instructions", side_effect=wrapped)):
+            self.assertTrue(self.controller.step())
+        runner._build.assert_not_called()
+        current = self.run_row()
+        self.assertEqual((current["state"], current["repair_round"], current["repair_attempt"]), ("needs_you", None, None))
+        self.assertIn("complete answer to question abc", current["error"])
+        self.assertIn("Start a new Send off", current["error"])
+        visible = ChatFactory(self.controller, "conv_split_codex_repair").state()["projects"][0]["tasks"][0]["run"]
+        self.assertIn("latest complete operator answer", visible["error"])
+        self.assertIn("Start a new Send off", visible["error"])
+        self.assertFalse(any(event["kind"] == "ci_repair_dispatched" for event in self.controller.detail(repair["id"])["events"]))
+
     def test_oversize_final_codex_prompt_does_not_dispatch_ci_repair(self):
         repair, runner, builder = self.stage_split_codex_repair(routed=True)
         self.assertEqual((repair["repair_round"], repair["repair_attempt"]), (repair["round"], repair["attempt"]))

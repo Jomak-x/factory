@@ -2849,8 +2849,8 @@ class Controller:
             hold = self.held_ci_repair(db, run) if run["state"] != "taken_over" else None
             if (run["state"] != "taken_over" and not (hold and hold.get("workspace"))) or run["worker_fence"]:
                 raise Conflict("Only a stopped, handed-back workspace can release the repository")
-            if repository_writes.release(db, run, "takeover"):
-                self.event(db, run_id, "repository_released", "Operator released the edit paths")
+            if repository_writes.release(db, run, "takeover") or run["state"] == "merged":
+                self.event(db, run_id, "repository_released", "Operator released editing access")
                 if run["state"] == "needs_you" and hold and hold.get("invalidated"):
                     self.stale(db, run, hold["invalidated"])
         self.wakeup.set()
@@ -4367,6 +4367,12 @@ class Controller:
             if (all(hold[key] == run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
                     and all(hold[key] == pr.get(key) for key in ("number", "head", "base"))
                     and pr.get("commit") == run["candidate_sha"]):
+                if run["state"] == "merged" and hold.get("workspace") and not self.owns_takeover(db, run):
+                    latest = db.execute("""SELECT kind FROM events WHERE run_id=?
+                        AND kind IN ('ci_repair_takeover','repository_released') ORDER BY idx DESC LIMIT 1""",
+                        (run["id"],)).fetchone()
+                    if latest and latest["kind"] == "repository_released":
+                        return None
                 return hold
         return None
 

@@ -78,7 +78,7 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..ef72953
+index 0000000..6e2e378
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
 @@ -0,0 +1,615 @@
@@ -143,14 +143,14 @@ index 0000000..ef72953
 +  );
 +}
 +
-+it.each([["takeover", "awaiting_ci"], ["takeover", "merged"], ["reverify", "awaiting_ci"]] as const)(
++it.each([["takeover", "awaiting_ci"], ["takeover", "merged"], ["reverify", "awaiting_ci"], ["release", "merged"]] as const)(
 +  "binds private repair %s in %s to the exact published attempt", async (action, state) => {
 +  const candidate = "a".repeat(40);
 +  const run: FactoryRun = {
 +    id: reviewRun.id, title: "Repair checkout", round: 1, attempt: 2, state,
 +    base_sha: "b".repeat(40), candidate_sha: candidate,
 +    ci_repair_workspace: { attempt: 2, candidate_sha: candidate,
-+      ...(action === "reverify" ? { workspace: "/workspaces/repair" } : {}) },
++      ...(action !== "takeover" ? { workspace: "/workspaces/repair" } : {}) },
 +  };
 +  const project = { ...pausedReviewProject(run), status: state === "merged" ? "complete" : "active", account_pause_owner: null };
 +  vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
@@ -160,10 +160,10 @@ index 0000000..ef72953
 +    await user.click(await screen.findByRole("button", { name: "Take over" }));
 +    await user.click(screen.getByRole("button", { name: "Take over private repair" }));
 +  } else {
-+    await user.click(await screen.findByRole("button", { name: "Reverify workspace" }));
++    await user.click(await screen.findByRole("button", { name: action === "release" ? "Release editing access" : "Reverify workspace" }));
 +  }
 +  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", {
-+    action, project_id: project.id, run_id: run.id, attempt: 2, candidate_sha: candidate,
++    action, project_id: project.id, run_id: run.id, attempt: 2, ...(action === "release" ? {} : { candidate_sha: candidate }),
 +  }));
 +});
 +
@@ -2302,7 +2302,7 @@ index 0000000..9e1c72d
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..cd013a4
+index 0000000..f206697
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
 @@ -0,0 +1,722 @@
@@ -2853,15 +2853,15 @@ index 0000000..cd013a4
 +                Reverify workspace
 +              </Button>
 +            )}
-+            {run.repository_reserved && onRelease && (
++            {(run.repository_reserved || run.state === "merged") && onRelease && (
 +              <Button type="button" variant="ghost" size="sm" loading={busy} onClick={onRelease}>
 +                Release editing access
 +              </Button>
 +            )}
 +          </div>
-+          {run.repository_reserved && (
++          {(run.repository_reserved || run.state === "merged") && (
 +            <p className="text-muted-foreground">
-+              Stop editing before you release access. Factory keeps this checkout for later review.
++              Finish editing and save a copy of work you need before releasing access.
 +            </p>
 +          )}
 +        </div>
@@ -7290,7 +7290,7 @@ index 0000000..0af758b
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..2ca2f97
+index 0000000..086e59e
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
 @@ -0,0 +1,365 @@
@@ -7353,7 +7353,7 @@ index 0000000..2ca2f97
 +  const actions: Action[] = [];
 +  if (run.state === "draft" && run.pr) actions.push(demo ? "merge" : "sync");
 +  if ((run.state === "awaiting_ci" || run.can_recheck_ready_pr) && run.pr && !demo) actions.push("sync");
-+  if (run.repository_reserved && !run.worker_fence) actions.push("release");
++  if ((run.repository_reserved || (run.state === "merged" && workspace)) && !run.worker_fence) actions.push("release");
 +  if (run.state === "merged" && run.ci_repair_workspace && !workspace && !run.worker_fence) actions.push("takeover");
 +  if (project.status === "complete" || run.worker_fence) return actions;
 +  if (

@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from fastapi.testclient import TestClient
 
+from deploy.release.main_release import ensure_private_workspaces_released
 from evidence_fixture import write_fixture_evidence
 
 from factory.accounts import AccountPause, AccountRoutes
@@ -2700,11 +2701,22 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.controller.detail(repair["id"])["run"].get("ci_repair_workspace"), identity)
         self.controller.run_action(repair["id"], "takeover", **identity)
         run = self.controller.detail(repair["id"])["run"]
-        self.assertIn(partial, (Path(run["ci_repair_workspace"]["workspace"]) / "orders.py").read_text())
+        workspace = Path(run["ci_repair_workspace"]["workspace"])
+        self.assertIn(partial, (workspace / "orders.py").read_text())
+        (workspace / "operator.txt").write_text("Save this private follow-up")
         self.assertFalse(run.get("repository_reserved"))
         with self.assertRaises(Conflict):
             self.controller.run_action(repair["id"], "reverify", **identity)
         self.assertEqual(self.run_row()["state"], "merged")
+
+        with self.assertRaisesRegex(ValueError, "private repair workspace"):
+            ensure_private_workspaces_released(self.controller.root)
+        self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])
+        ensure_private_workspaces_released(self.controller.root)
+        self.assertNotIn("ci_repair_workspace", self.controller.detail(repair["id"])["run"])
+        with self.assertRaises(Conflict):
+            self.controller.run_action(repair["id"], "takeover", **identity)
+        self.assertEqual((workspace / "operator.txt").read_text(), "Save this private follow-up")
 
     def test_expired_private_claim_and_released_ordinary_handback(self):
         repair, _ = self.refuse_dispatched_split_repair()

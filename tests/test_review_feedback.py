@@ -69,6 +69,8 @@ class ReviewFeedbackTest(TestCase):
             ("unknown inside control", [{**current, "body": layout + row + checkbox.replace("Ask CodeRabbit", "Inspect")}],
              [anchor], threads(True), "unknown"),
             ("extra body finding", [{**current, "body": layout + row + nitpicks}], [anchor], threads(True), "unknown"),
+            ("metadata follows finding on same line", [{**current, "body": layout + row + nitpicks
+              + "<details><summary>Review info</summary>Metadata</details>"}], [anchor], threads(True), "unknown"),
             ("unknown after metadata", [{**current, "body": layout + row + footer + unknown_section}],
              [anchor], threads(True), "unknown"),
             ("approved with unknown content", [{**current, "state": "APPROVED", "body": unknown_section}],
@@ -89,6 +91,39 @@ class ReviewFeedbackTest(TestCase):
                 result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
                                        login_pattern=GITHUB_LOGIN, gate_token="read")
                 self.assertEqual(result, {"state": expected, **({"review_id": 10} if expected == "findings" else {})})
+
+    def test_only_later_trusted_same_head_approval_supersedes_change_request(self):
+        requested = review(10, user=RABBIT, state="CHANGES_REQUESTED", body="")
+        approved = {**review(12, user=RABBIT, state="APPROVED", body=""), "submitted_at": "2026-01-02T00:00:00Z"}
+        root = {**inline(11, user=RABBIT), "node_id": "PRRC_11"}
+        for later, resolved, expected in (
+            (approved, True, "clear"),
+            (approved, False, "findings"),
+            ({**approved, "state": "COMMENTED"}, True, "findings"),
+            ({**approved, "user": HUMAN}, True, "findings"),
+            ({**approved, "commit_id": OLD}, True, "findings"),
+            ({**approved, "submitted_at": "2025-12-31T23:59:59Z"}, True, "findings"),
+            ({**approved, "submitted_at": requested["submitted_at"]}, True, "findings"),
+            ({**approved, "submitted_at": "unknown"}, True, "findings"),
+        ):
+            with self.subTest(later=later, resolved=resolved):
+                thread = {"comments": {"nodes": [{"id": "PRRC_11"}]}, "isResolved": resolved}
+                graph = {"data": {"repository": {"nameWithOwner": "test-org/sample", "databaseId": 9,
+                         "pullRequest": {"number": 7, "headRefOid": HEAD, "reviewThreads": {"nodes": [thread]}}}}}
+                self.live.github.request.side_effect = [([later, requested], ""), [root], graph]
+                result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
+                                       login_pattern=GITHUB_LOGIN, gate_token="read")
+                self.assertEqual(result["state"], expected)
+
+        for independent, expected in (
+            ("Unrecognized outstanding concern", "unknown"),
+            ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->\n\n"
+             "## Actionable comments\n<li><!-- actionable-architecture-row:start -->Concern</li>", "findings"),
+        ):
+            with self.subTest(independent=independent):
+                self.live.github.request.side_effect = [([approved, {**requested, "body": independent}], ""), []]
+                self.assertEqual(read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
+                                 login_pattern=GITHUB_LOGIN, gate_token="read")["state"], expected)
 
     def test_prior_inline_root_is_checked_on_the_current_pr(self):
         previous = review(9, user=RABBIT, commit=OLD, body="Historical body-only finding")

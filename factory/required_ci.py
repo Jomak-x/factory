@@ -109,6 +109,11 @@ def coderabbit_result(receipt, page, pr):
     return "unknown"
 
 
+def awaiting_review_read(pr):
+    return (pr.get("ci") == "blocked" and pr.get("external_review") == {"state": "unknown"}
+            and bool(pr.get("ci_checks")) and all(check["state"] == "passed" for check in pr["ci_checks"]))
+
+
 def external_review_message(pr):
     review = pr.get("external_review") or {}
     if pr.get("ci") != "blocked":

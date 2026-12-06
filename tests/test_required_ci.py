@@ -327,6 +327,47 @@ class RequiredCILifecycleTests(TestCase):
             self.assertEqual(self.run_row()["state"], "draft")
             self.assertEqual(len(self.build_prompts), 1)
 
+    def test_unreadable_review_preserves_pinned_stack_until_confirmed_finding(self):
+        chat, project_id = self.send_chat_stack("conv_stack_review")
+        parent, child = [task["run"]["id"] for task in chat.state()["projects"][0]["tasks"]]
+
+        def run(run_id):
+            return self.controller.detail(run_id)["run"]
+
+        for _ in range(12):
+            if run(parent)["state"] == "awaiting_ci":
+                break
+            self.assertTrue(self.controller.step())
+        chat.action("sync", project_id, run_id=parent)
+        self.assertEqual(run(parent)["state"], "draft")
+        self.assertTrue(self.controller.step())
+        pinned = run(child)
+        self.assertEqual((pinned["state"], pinned["base_sha"]), ("build", run(parent)["candidate_sha"]))
+
+        observe = self.live.verified_draft_status
+        review = {"state": "unknown"}
+
+        def observe_with_review(*args, **kwargs):
+            receipt = observe(*args, **kwargs)
+            self.assertEqual(receipt["ci"], "passed")
+            return {**receipt, "ci": "passed" if review["state"] == "clear" else "blocked",
+                    "external_review": dict(review)}
+
+        with patch.object(self.live, "verified_draft_status", side_effect=observe_with_review):
+            for state in ("unknown", "clear", "unknown"):
+                review["state"] = state
+                chat.action("sync", project_id, run_id=parent)
+                self.assertEqual(run(parent)["state"], "draft" if state == "clear" else "awaiting_ci")
+                self.assertEqual(run(child), pinned)
+                with self.controller.connect() as db:
+                    project = self.controller.row(db, "projects", project_id)
+                    available = self.controller.dependencies(db, project, project["tasks"][1])
+                self.assertEqual(available is not None, state == "clear")
+            review.update(state="findings", review_id=10)
+            chat.action("sync", project_id, run_id=parent)
+        self.assertEqual((run(child)["state"], run(child)["attempt"], run(child)["base_sha"]),
+                         ("queued", pinned["attempt"] + 1, None))
+
     def test_auto_merge_rechecks_prewrite_review_failure_but_never_repeats_uncertain_write(self):
         rabbit = {"name": "CodeRabbit", "app_id": 347564}
         self.live.required_ci_checks = [rabbit]

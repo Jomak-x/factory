@@ -26,7 +26,7 @@ from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
                        select_checks, skill_identity, skill_instructions)
-from .required_ci import PendingReviewEvidence, external_review_message, repeated_failed_check
+from .required_ci import PendingReviewEvidence, awaiting_review_read, external_review_message, repeated_failed_check
 from .research import research_receipt
 from .sqlite_snapshot import read_stopped_database
 from .telemetry import Telemetry
@@ -4508,7 +4508,10 @@ class Controller:
                 error = error or review_message
             if receipt == previous and state == run["state"] and error == run["error"]:
                 return
-            if (state != "draft" and run["state"] == "draft") or kind == "stale":
+            # A read hold blocks new admissions but preserves work pinned to the verified parent.
+            was_ready = run["state"] == "draft" or (run["state"] == "awaiting_ci" and awaiting_review_read(previous))
+            read_hold = state == "awaiting_ci" and awaiting_review_read(receipt)
+            if kind == "stale" or (was_ready and state != "draft" and not read_hold):
                 self.invalidate_children(db, project, run["task_key"])
             changes.update(state=state, error=error, pr=json_dump(receipt))
             db.execute("UPDATE runs SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=?",

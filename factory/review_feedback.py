@@ -1,5 +1,6 @@
 """Read-only GitHub review evidence pinned to the reviewed revision."""
 
+from datetime import datetime
 from hashlib import sha256
 import re
 from time import monotonic
@@ -16,7 +17,7 @@ REVIEW_TIMEOUT = 35  # Leave time for the native chat bridge to return its 45-se
 CODERABBIT_ID = 136622811
 REVIEW_STATES = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
 RABBIT_PROMPT = re.compile(r"<!-- ai-agent-prompt:start -->.*?<!-- ai-agent-prompt:end -->", re.DOTALL)
-RABBIT_FOOTER = re.compile(r"<details>\s*<summary>[^\r\n]*?(?:Prompt to fix all issues|Review info)</summary>")
+RABBIT_FOOTER = re.compile(r"<details>\s*<summary>[^<>\r\n]*?(?:Prompt to fix all issues|Review info)</summary>")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
@@ -130,11 +131,21 @@ def only_inline_items(body):
     return not LAYOUT_TAG.sub("", remainder).strip()
 
 
+def submitted_time(review):
+    try:
+        return datetime.strptime(review["submitted_at"], "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+
+
 def external_review(live, number, commit, token, deadline, reviews, comments, truncated):
     """Summarize machine-marked findings without retaining or dispatching review prose."""
     unknown = {"state": "unknown"}
     roots = {}
     incomplete = truncated
+    latest_approval = max((stamp for raw, author, head in reviews.values()
+                           if head == commit and author[0] == "coderabbit" and raw["state"] == "APPROVED"
+                           and (stamp := submitted_time(raw)) is not None), default=None)
     for rid, (raw, author, reviewed_head) in reviews.items():
         if author[0] != "coderabbit":
             continue
@@ -156,11 +167,20 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
         body = RABBIT_PROMPT.sub("", body).strip()
         body = without_review_details(body).strip()
         marked = body.startswith(LAYOUT)
-        if raw["state"] == "CHANGES_REQUESTED" or (marked and ARCHITECTURE_ROW in body):
+        requested = raw["state"] == "CHANGES_REQUESTED"
+        if requested:
+            stamp = submitted_time(raw)
+            if stamp is None or latest_approval is None or stamp >= latest_approval:
+                return {"state": "findings", "review_id": rid}
+        if marked and ARCHITECTURE_ROW in body:
             return {"state": "findings", "review_id": rid}
         count = len(INLINE_ROW.findall(body)) if marked else 0
         if count:
             incomplete |= len(matched) != count or len(matched) != len(thread_ids) or not only_inline_items(body)
+            roots.update((t, rid) for t in matched)
+        elif requested and not body:
+            # A later approval supersedes only the decision. Check every inline thread.
+            incomplete |= len(matched) != len(thread_ids)
             roots.update((t, rid) for t in matched)
         elif thread_ids or body:
             incomplete = True

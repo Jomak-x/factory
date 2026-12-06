@@ -2295,6 +2295,8 @@ class Controller:
             else:
                 if state not in (WORKING - {"stopping", "publish"}) | {"needs_you", "ready_to_publish"}:
                     raise Conflict("This run has no active work to stop")
+                if action == "takeover" and self.owns_takeover(db, run):
+                    raise Conflict("Release the handed-back workspace before requesting another takeover.")
                 if action == "takeover" and not run["base_sha"]:
                     raise Conflict("Wait for the run to pin a base before taking over")
                 db.execute("UPDATE runs SET state='stopping', stop_action=? WHERE id=?", (action, run_id))
@@ -2766,16 +2768,24 @@ class Controller:
                 work.rename(path)
         return path
 
+    @staticmethod
+    def owns_takeover(db, run):
+        return db.execute("""SELECT 1 FROM repository_reservations
+            WHERE run_id=? AND attempt=? AND kind='takeover'""", (run["id"], run["attempt"])).fetchone() is not None
+
     def takeover_ci_repair(self, run_id, attempt, candidate_sha):
         with self.publish_guard, self.git_guard, self.connect(True) as db:
             run = self.row(db, "runs", run_id)
             project = self.row(db, "projects", run["project_id"])
             hold = self.held_ci_repair(db, run)
+            merged = run["state"] == "merged"
             if (attempt != run["attempt"] or candidate_sha != run["candidate_sha"] or not hold
                     or not hold["workspace_sha"] or self.worker_fenced(db)
-                    or run["state"] not in {"awaiting_ci", "draft"} or project["status"] not in {"active", "paused"}):
+                    or not merged and (run["state"] not in {"awaiting_ci", "draft"}
+                                       or project["status"] not in {"active", "paused"})):
                 raise Conflict("The private repair changed. Refresh before taking over its workspace.")
-            if self.repository_write_reservations and not repository_writes.reserve(db, run, "takeover", task_paths(project, run)):
+            if (not merged and self.repository_write_reservations
+                    and not repository_writes.reserve(db, run, "takeover", task_paths(project, run))):
                 raise Conflict("Another task holds overlapping edit paths. Wait before taking over this workspace.")
             if not hold.get("workspace"):
                 path = self.materialize_takeover(run, hold["workspace_sha"])
@@ -2836,11 +2846,13 @@ class Controller:
             run = self.row(db, "runs", run_id)
             if type(attempt) is not int or run["attempt"] != attempt:
                 raise Conflict("The handed-back workspace changed. Refresh before releasing it.")
-            private = self.ci_repair_workspace(db, run)
-            if (run["state"] != "taken_over" and not (private and private.get("workspace"))) or run["worker_fence"]:
+            hold = self.held_ci_repair(db, run) if run["state"] != "taken_over" else None
+            if (run["state"] != "taken_over" and not (hold and hold.get("workspace"))) or run["worker_fence"]:
                 raise Conflict("Only a stopped, handed-back workspace can release the repository")
             if repository_writes.release(db, run, "takeover"):
                 self.event(db, run_id, "repository_released", "Operator released the edit paths")
+                if run["state"] == "needs_you" and hold and hold.get("invalidated"):
+                    self.stale(db, run, hold["invalidated"])
         self.wakeup.set()
         return {"id": run_id}
 
@@ -4348,7 +4360,7 @@ class Controller:
         pr = run["pr"]
         if not pr:
             return None
-        row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind IN ('ci_prompt_hold','ci_repair_takeover')
+        row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind IN ('ci_prompt_hold','ci_repair_takeover','ci_repair_invalidated')
             ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
         if row:
             hold = json.loads(row["data"])
@@ -4359,9 +4371,12 @@ class Controller:
         return None
 
     def ci_repair_workspace(self, db, run):
+        if run["state"] == "taken_over":
+            return None
         hold = self.held_ci_repair(db, run)
         if hold and hold["workspace_sha"] and (
-            hold.get("workspace") or (run["state"] in {"awaiting_ci", "draft"} and not run["worker_fence"])
+            (hold.get("workspace") and self.owns_takeover(db, run))
+            or (run["state"] in {"awaiting_ci", "draft", "merged"} and not run["worker_fence"])
         ):
             return {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"],
                     **({"workspace": hold["workspace"]} if hold.get("workspace") else {})}
@@ -4777,6 +4792,13 @@ class Controller:
             db.execute("UPDATE projects SET status='complete' WHERE id=?", (project["id"],))
 
     def stale(self, db, run, message):
+        if self.owns_takeover(db, run) and (hold := self.held_ci_repair(db, run)) and hold.get("workspace"):
+            if not hold.get("invalidated"):
+                error = f"{message} Release the private repair workspace to rebuild against the new base."
+                db.execute("""UPDATE runs SET state='needs_you',error=?,budget_stage=NULL,pr=? WHERE id=?""",
+                           (error, json_dump({**run["pr"], "ci": "stale", "ci_checks": []}), run["id"]))
+                self.event(db, run["id"], "ci_repair_invalidated", error, **hold, invalidated=message)
+            return
         complete = self.row(db, "projects", run["project_id"])["status"] == "complete"
         db.execute("""UPDATE runs SET state=?,error=?,base_sha=NULL,candidate_sha=NULL,
             round=0, infra_retries=0, retry_after=NULL, attempt=attempt+1 WHERE id=?""",
@@ -4792,6 +4814,7 @@ class Controller:
             row = db.execute("SELECT * FROM runs WHERE project_id=? AND task_key=?",
                              (project["id"], task["key"])).fetchone()
             if row and (row["state"] not in TERMINAL | {"queued", "stopping", "needs_you"}
+                        or row["state"] == "needs_you" and self.owns_takeover(db, row)
                         or row["error"] == STALE_BASE_ERROR and row["base_branch"] != (
                             self.live.base_branch if self.live else f"demo/{project['id']}"
                         )):

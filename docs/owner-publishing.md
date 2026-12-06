@@ -32,6 +32,6 @@ Use the repository's actual required check name and check publisher ID. Combine 
 1. Open the source chat, review the plan, and choose **Send off**.
 2. Wait for the offline verifier and independent review. Open the candidate diff in the source chat.
 3. Select **Publish as** for the displayed GitHub identity. Factory pushes the reviewed SHA to a managed branch, opens or updates its draft, and records the result.
-4. Wait for the required head checks. Review the draft and decide when to mark it ready or merge in GitHub.
+4. Wait for the required head checks. Marking the PR ready ends automatic CI repair. The approved merge policy still applies. With manual merging, the owner merges in GitHub. With automatic merging, Factory can merge the exact verified head once the required checks and GitHub protections permit it.
 
 The publisher targets branches in the configured repository. Contributions through a fork require a separate publication path. Commit authorship is recorded when Git creates the verified commit. GitHub attributes the draft itself to the configured GitHub user.

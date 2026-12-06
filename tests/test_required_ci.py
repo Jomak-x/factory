@@ -363,6 +363,17 @@ class RequiredCILifecycleTests(TestCase):
                     project = self.controller.row(db, "projects", project_id)
                     available = self.controller.dependencies(db, project, project["tasks"][1])
                 self.assertEqual(available is not None, state == "clear")
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET budget_renewed_at=? WHERE id=?", (time.time() - 86401, project_id))
+            chat.action("sync", project_id, run_id=parent)
+            self.assertEqual((run(parent)["state"], run(parent)["budget_stage"]), ("needs_you", "awaiting_ci"))
+            self.assertEqual(run(child), pinned)
+            self.controller = Controller(self.controller.root, self.live, profiles=self.controller.profiles)
+            chat = ChatFactory(self.controller, chat.chat_id)
+            chat.action("renew", project_id, minutes=5, only_if_expired=True)
+            chat.action("sync", project_id, run_id=parent)
+            self.assertEqual(run(parent)["state"], "awaiting_ci")
+            self.assertEqual(run(child), pinned)
             review.update(state="findings", review_id=10)
             chat.action("sync", project_id, run_id=parent)
         self.assertEqual((run(child)["state"], run(child)["attempt"], run(child)["base_sha"]),
@@ -409,6 +420,8 @@ class RequiredCILifecycleTests(TestCase):
 
             sync()  # First observation clear, prewrite observation unavailable.
             self.assertEqual(writes, [])
+            self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["external_review"]),
+                             ("awaiting_ci", {"state": "unknown"}))
             sync()  # A confirmed finding still blocks.
             self.assertEqual(writes, [])
             sync()  # Fresh exact clear evidence now reaches the merge.

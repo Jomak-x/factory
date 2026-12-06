@@ -1368,7 +1368,7 @@ class FactoryLive:
         if current["state"] == "merged":
             return sha(current["merge_commit_sha"])
         if current["state"] == "open" and (message := external_review_message(current)):
-            raise PendingReviewEvidence(message)
+            raise PendingReviewEvidence(message, current)
         if current["state"] != "open" or current.get("ci") != "passed":
             raise RuntimeError("Required GitHub checks or the verified head and base are no longer current")
         raw = self.github.request("GET", endpoint, publish)

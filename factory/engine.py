@@ -4508,9 +4508,9 @@ class Controller:
                 error = error or review_message
             if receipt == previous and state == run["state"] and error == run["error"]:
                 return
-            # A read hold blocks new admissions but preserves work pinned to the verified parent.
+            # A read hold preserves pinned work even if the budget separately pauses the parent.
             was_ready = run["state"] == "draft" or (run["state"] == "awaiting_ci" and awaiting_review_read(previous))
-            read_hold = state == "awaiting_ci" and awaiting_review_read(receipt)
+            read_hold = awaiting_review_read(receipt)
             if kind == "stale" or (was_ready and state != "draft" and not read_hold):
                 self.invalidate_children(db, project, run["task_key"])
             changes.update(state=state, error=error, pr=json_dump(receipt))
@@ -4626,6 +4626,7 @@ class Controller:
                                                       still_authorized, **options)
             except PendingReviewEvidence as error:
                 self.update(run, "merge_pending_review", str(error), candidate_sha=run["candidate_sha"])
+                self.sync_required_ci(run, project, error.receipt, active_only=automatic)
                 raise Conflict(str(error)) from None
             except (RuntimeError, ValueError) as error:
                 self.update(run, "merge_blocked", str(error), candidate_sha=run["candidate_sha"])

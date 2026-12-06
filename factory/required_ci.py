@@ -5,6 +5,10 @@ import re
 class PendingReviewEvidence(RuntimeError):
     """The fresh pre-write review check did not authorize a merge."""
 
+    def __init__(self, message, receipt):
+        super().__init__(message)
+        self.receipt = receipt
+
 
 def required_checks(config):
     checks = config.get("required_ci_checks", [])

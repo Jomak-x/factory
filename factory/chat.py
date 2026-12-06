@@ -264,9 +264,10 @@ class ChatFactory:
                 or history.get("account_resume", {}).get("event_id", 0) > pause["event_id"]):
             return None
         routing = project["routing"] or {}
-        cap = self.svc.effective_neon_cap(db, project) if pause["reason"] == "paid_cap" else None
-        active_cap = cap
-        budget = self.svc.accounts.neon_budget if cap and pause["reason"] == "paid_cap" else None
+        reason = pause["reason"]
+        cap = self.svc.effective_neon_cap(db, project) if reason in {"paid_cap", "neon_gateway"} else None
+        budget = self.svc.accounts.neon_budget if cap else None
+        offer = None
         additional = {}
         if run["worker_fence"]:
             action = "confirm_worker_stopped"
@@ -277,7 +278,6 @@ class ChatFactory:
         elif (expires := deadline(project)) is not None and expires <= time.time():
             action = "renew_time_window"
         elif budget and (offer := self.svc.neon_checkpoint_offer(db, project, run, pause)) is not None:
-            active_cap = offer["active_cap_cents"]
             if offer.get("waiting_for_funds"):
                 action = ("retry_approved_pool" if self.svc.can_retry_undispatched_builder(db, project, run, pause)
                           else "wait_for_neon_funds")
@@ -287,12 +287,13 @@ class ChatFactory:
             else:
                 action = "resume_funded_neon"
                 additional["neon_resume"] = offer
-        elif pause["reason"] == "paid_cap" and routing:
+        elif routing and (reason == "paid_cap" or (reason == "neon_gateway" and budget and budget.ready())):
             action = ("retry_approved_pool" if self.svc.can_retry_undispatched_builder(db, project, run, pause)
                       else "approve_new_plan")
         else:
             action = "resume_checkpoint"
-        if budget:
+        if budget and (reason == "paid_cap" or offer):
+            active_cap = offer["active_cap_cents"] if offer else cap
             scope = f"{project['id']}:{project['approved_revision']}"
             additional.update(neon_cap_cents=cap, neon_remaining_cents=budget.remaining(scope, active_cap) // 10_000)
         fallbacks = self.svc.reviewer_checkpoint_fallbacks(db, run, project, history)

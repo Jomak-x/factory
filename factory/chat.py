@@ -469,12 +469,14 @@ class ChatFactory:
             self.svc.resume_account(
                 run_id, options["route_id"], options["approved_cap_cents"],
                 chat_id=self.chat_id, revision=revision, checkpoint_event_id=options.get("checkpoint_event_id"),
-                previous_cap_cents=options.get("previous_cap_cents"),
+                previous_cap_cents=options.get("previous_cap_cents"), model=options.get("model"),
+                policy_scope=self.policy_scope,
             )
         elif action == "account_resume_review":
             self.svc.resume_review_on_included_route(
                 self.chat_id, project_id, run_id, revision,
                 options["checkpoint_event_id"], options["route_id"], options["model"],
+                policy_scope=self.policy_scope,
             )
         elif action == "answer":
             self.svc.answer_question(run_id, options["question_id"], options["answer"])

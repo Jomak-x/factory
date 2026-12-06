@@ -20,7 +20,7 @@ from factory.app import make_app
 from factory.board_workflow import BoardWorkflow
 from factory.chat import ChatFactory
 from factory.collaboration import Collaboration
-from factory import demo
+from factory import change_evidence, demo
 from factory.engine import Conflict, Controller, STALE_BASE_ERROR
 from factory.gitops import DraftBaseMoved, Interrupted, execute, git
 from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited
@@ -248,49 +248,41 @@ class RequiredCILifecycleTests(TestCase):
         self.advance("ready_to_publish" if ask else "publish")
         return profiles, project, self.run_row()
 
-    def stage_externally_published_draft(self, merge_policy):
-        _, _, run = self.stage_legacy_publication(merge=merge_policy)
-        with patch.object(self.controller, "record_draft", side_effect=SystemExit()), self.assertRaises(SystemExit):
-            self.controller.step()
-        return run
-
-    def test_recovered_draft_requires_current_evidence_before_automatic_merge(self):
-        run = self.stage_externally_published_draft("auto")
-        with (
-            patch("factory.engine.change_evidence.inspect_evidence", return_value={"kinds": ["ui"], "missing": ["after.png"]}),
-            patch.object(self.live, "merge_policy_draft", return_value=None) as merge,
-        ):
+    def test_verification_pins_reviewed_evidence_across_publication_and_recovery(self):
+        _, project, run = self.stage_legacy_publication(ask=True)
+        chat = ChatFactory(self.controller, "conv_legacy_publication")
+        events = self.controller.detail(run["id"])["events"]
+        verified = next(event for event in events if event["kind"] == "verification")
+        reviewed = next(event for event in events if event["kind"] == "review")
+        self.assertEqual(verified["data"]["delivery_evidence"]["kinds"], ["backend"])
+        self.assertEqual(reviewed["data"]["reviewed_verification"], verified["event_id"])
+        self.assertNotIn("delivery_evidence_checked", reviewed["data"])
+        with patch("factory.engine.change_evidence.inspect_evidence", side_effect=OSError("unavailable")) as inspect:
+            self.assertIsNotNone(chat.state()["projects"][0]["tasks"][0]["run"]["publish_review"])
+            chat.action("publish_as_user", project["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
+            with patch.object(self.controller, "record_draft", side_effect=SystemExit()), self.assertRaises(SystemExit):
+                self.controller.step()
             self.assertTrue(self.controller.step())
-            self.assertEqual(self.run_row()["state"], "awaiting_ci")
-            self.controller.merge_or_sync(run["id"], "sync", active_only=True)
-            self.controller.merge_or_sync(run["id"], "sync", active_only=True)
-        blocked = [event for event in self.controller.detail(run["id"])["events"]
-                   if event["kind"] == "merge_evidence_blocked"]
-        self.assertEqual(len(blocked), 1)
-        self.assertEqual(blocked[0]["data"], {key: run[key] for key in ("base_sha", "candidate_sha", "attempt", "round")})
-        self.assertIn("after.png", blocked[0]["message"])
-        self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("draft", "passed"))
-        merge.assert_not_called()
-        with patch.object(self.live, "merge_policy_draft", return_value=None) as merge:
-            self.controller.merge_or_sync(run["id"], "sync", active_only=True)
-        merge.assert_called_once()
+            self.assertEqual(self.run_row()["pr"]["commit"], run["candidate_sha"])
+            inspect.assert_not_called()
         self.assertEqual(self.forge.writes, ["POST"])
 
-    def test_recovered_draft_requires_current_evidence_for_owner_confirmed_merge(self):
-        run = self.stage_externally_published_draft("ask")
-        with (
-            patch("factory.engine.change_evidence.inspect_evidence", return_value={"kinds": ["ui"], "missing": ["after.png"]}),
-            patch.object(self.live, "merge_policy_draft", return_value=None) as merge,
-        ):
-            self.assertTrue(self.controller.step())
-            self.controller.merge_or_sync(run["id"], "sync")
-            with self.assertRaisesRegex(Conflict, "after.png"):
-                self.controller.merge_with_policy(run["id"], candidate=run["candidate_sha"])
-        self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("draft", "passed"))
-        merge.assert_not_called()
-        with patch.object(self.live, "merge_policy_draft", return_value=None) as merge:
-            self.controller.merge_with_policy(run["id"], candidate=run["candidate_sha"])
-        merge.assert_called_once()
+    def test_legacy_review_cannot_approve_a_new_verification_without_reading_its_evidence(self):
+        _, _, run = self.stage_legacy_publication(ask=True)
+        chat = ChatFactory(self.controller, "conv_legacy_publication")
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_set(json_remove(data,'$.reviewed_verification'),
+                '$.delivery_evidence_checked',json('true')) WHERE run_id=? AND kind='review'""", (run["id"],))
+        self.assertIsNone(chat.state()["projects"][0]["tasks"][0]["run"]["publish_review"])
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_remove(data,'$.delivery_evidence')
+                WHERE run_id=? AND kind='verification'""", (run["id"],))
+        with patch("factory.engine.change_evidence.inspect_evidence", wraps=change_evidence.inspect_evidence) as inspect:
+            self.assertIsNotNone(chat.state()["projects"][0]["tasks"][0]["run"]["publish_review"])
+            self.assertTrue(all(call.kwargs == {"legacy": True} for call in inspect.call_args_list))
+            inspect.assert_called()
+        with patch("factory.engine.change_evidence.inspect_evidence", side_effect=OSError("unavailable")):
+            self.assertIsNone(chat.state()["projects"][0]["tasks"][0]["run"]["publish_review"])
 
     def test_restored_research_recovers_the_already_written_draft_without_new_writes(self):
         profiles, _, run = self.stage_legacy_publication(merge="auto")
@@ -1032,20 +1024,7 @@ class RequiredCILifecycleTests(TestCase):
         chat.action("publish_as_user", project["id"], **action)
         self.advance("awaiting_ci")
         self.sync()
-        with patch("factory.engine.change_evidence.inspect_evidence", side_effect=OSError("fixture")) as inspect:
-            visible = chat.state()["projects"][0]["tasks"][0]["run"]
-            inspect.assert_not_called()
-            with self.assertRaisesRegex(Conflict, "could not inspect"):
-                chat.action("approve_merge", project["id"], **action)
-            visible = chat.state()["projects"][0]["tasks"][0]["run"]
-            self.assertIn("could not inspect", visible["error"])
-            self.assertEqual(inspect.call_count, 1)
-        with self.controller.connect(True) as db:
-            db.execute("UPDATE runs SET round=round+1 WHERE id=?", (run["id"],))
-        renewed = chat.state()["projects"][0]["tasks"][0]["run"]
-        self.assertNotIn("error", renewed)
-        with self.controller.connect(True) as db:
-            db.execute("UPDATE runs SET round=? WHERE id=?", (run["round"], run["id"]))
+        visible = chat.state()["projects"][0]["tasks"][0]["run"]
         self.assertEqual(visible["merge_approval"], {"candidate_sha": run["candidate_sha"]})
 
         self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))

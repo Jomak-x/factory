@@ -95,13 +95,13 @@ def native_overlay_sections(repo, commit):
     prefix, *sections = re.split(br"(?m)^diff --git ", raw)
     if prefix or not sections:
         return None
-    with NamedTemporaryFile() as patch:
-        patch.write(raw)
-        patch.flush()
-        try:
+    try:
+        with NamedTemporaryFile() as patch:
+            patch.write(raw)
+            patch.flush()
             stats, truncated = git_prefix(repo, "apply", "--numstat", "-z", "--", patch.name, byte_limit=65_536)
-        except RuntimeError:
-            return None
+    except (RuntimeError, OSError):
+        return None
     targets = [row.split(b"\t", 2)[-1] for row in stats.split(b"\0")[:-1]]
     if truncated or len(targets) != len(sections) or len(set(targets)) != len(targets):
         return None
@@ -112,6 +112,8 @@ def native_overlay_sections(repo, commit):
         for line in section.split(b"\n"):
             if line.startswith(b"@@ ") or line == b"GIT binary patch":
                 break
+            if line.startswith((b"rename from ", b"rename to ", b"copy from ", b"copy to ")):
+                return None
             if line.startswith(b"--- ") and line[4:] not in (b"a/" + target, b"/dev/null"):
                 return None
             if line.startswith(b"+++ ") and line[4:] not in (b"b/" + target, b"/dev/null"):
@@ -139,15 +141,15 @@ def mermaid(raw):
     return diagram
 
 
-def inspect_evidence(repo, run):
+def inspect_evidence(repo, run, *, legacy=False):
     commit = run["candidate_sha"]
     changed, truncated = git_prefix(repo, "diff", "--name-only", "--no-renames", "-z",
                                     run["base_sha"], commit, "--", byte_limit=65_536)
     if truncated or (changed and not changed.endswith(b"\x00")):
         raise RuntimeError("Factory could not classify all changed paths for PR evidence")
     paths = set(changed.decode(errors="surrogateescape").split("\x00")[:-1])
-    kinds = classify(paths - {NATIVE_UI_PATCH})
-    if NATIVE_UI_PATCH in paths:
+    kinds = classify(paths if legacy else paths - {NATIVE_UI_PATCH})
+    if not legacy and NATIVE_UI_PATCH in paths:
         before = native_overlay_sections(repo, run["base_sha"])
         after = native_overlay_sections(repo, commit)
         if before is None or after is None:

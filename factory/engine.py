@@ -1407,7 +1407,7 @@ class Controller:
                 run["retry_publication"] = checkpoint
             run.pop("edit_paths", None)
             events = [self.run_event(run_id, row) for row in db.execute(
-                "SELECT kind,created_at,message,data FROM events WHERE run_id=? ORDER BY idx", (run_id,)
+                "SELECT idx AS event_id,kind,created_at,message,data FROM events WHERE run_id=? ORDER BY idx", (run_id,)
             )]
         return {"run": run, "events": events, "project": project}
 
@@ -1464,10 +1464,20 @@ class Controller:
             **({"policy": project["policy_snapshot"]} if project.get("policy_snapshot") else {}),
         }
 
+    def verified_delivery(self, run, verification):
+        if "delivery_evidence" in verification:
+            return verification["delivery_evidence"]
+        return change_evidence.inspect_evidence(self.repo, run, legacy=True) if self.live else None
+
+    def publication_delivery(self, db, run):
+        row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='verification'
+            ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+        return self.verified_delivery(run, json.loads(row["data"])) if row else None
+
     def accepted_verification(self, db, run, *, evidence=None, allow_legacy=False):
         if not run["base_sha"] or not run["candidate_sha"]:
             return None
-        rows = db.execute("""SELECT kind,data FROM events WHERE run_id=?
+        rows = db.execute("""SELECT idx,kind,data FROM events WHERE run_id=?
             AND kind IN ('review','challenge','verification','candidate','verification_started')
             ORDER BY idx DESC LIMIT 2""", (run["id"],)).fetchall()
         if [row["kind"] for row in rows] != ["review", "verification"]:
@@ -1481,6 +1491,11 @@ class Controller:
             if not all(receipt.get(key) == run[key] for key in ("attempt", "round")):
                 if not allow_legacy or "attempt" in receipt or "round" in receipt:
                     return None
+        pinned_delivery = "delivery_evidence" in verification
+        if pinned_delivery:
+            if review.get("reviewed_verification") != rows[1]["idx"]:
+                return None
+            evidence = verification["delivery_evidence"]
         checks = verification.get("candidate") or []
         required = {check_identity(check) for check in self.acceptance_checks([run["task_key"]])}
         proven = {check_identity(check) for check in checks
@@ -1490,7 +1505,7 @@ class Controller:
             and verification.get("passed") is True and checks
             and all(check.get("code") == 0 for check in checks) and required <= proven
             and (not evidence or (
-                not evidence["missing"] and review.get("delivery_evidence_checked") is True
+                not evidence["missing"] and (pinned_delivery or review.get("delivery_evidence_checked") is True)
                 and ("ui" not in evidence["kinds"] or review.get("ui_review_skill") == self.profiles.ui_review_skill["digest"])
             ))
         ):
@@ -1513,8 +1528,8 @@ class Controller:
         if not eligible:
             return False
         try:
-            delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
-        except RuntimeError:
+            delivery = self.publication_delivery(db, run)
+        except (RuntimeError, OSError):
             return False
         return self.accepted_verification(db, run, evidence=delivery) is not None
 
@@ -3754,8 +3769,9 @@ class Controller:
         fields = {"state": "review"}
         if absent:
             fields = {"state": "needs_you", "error": "Base did not fail as specified: " + ", ".join(absent)}
+        evidence = {"delivery_evidence": change_evidence.inspect_evidence(self.repo, run)} if self.live else {}
         if not self.update(run, "verification", "Independent verification recorded", fields=fields,
-                           stage_project=project,
+                           stage_project=project, **evidence,
                            base_sha=run["base_sha"], candidate_sha=run["candidate_sha"], base=baseline,
                            candidate=observed, passed=passed, missing_regressions=absent,
                            base_controls_deferred=names is not None and len(names) < len(observed),
@@ -3776,6 +3792,7 @@ class Controller:
                 evidence = {**({"rebuttal": rebuttal} if rebuttal else {}),
                             **({"prior_challenges": prior} if prior else {}), **receipt,
                             "controller_comparison": comparison}
+                evidence.pop("delivery_evidence", None)
                 research = self.retained_research(run)
                 if research:
                     evidence["research"] = research
@@ -3812,8 +3829,11 @@ class Controller:
                     options.update(self.worker_continuity(run, account, "reviewer"))
                 finding = self.live.critique(work, task, prompt, lambda: self.interrupted(run), **options)
                 self.record_model_usage(run, account, finding.pop("usage", None), role="reviewer", worker_url=worker_url)
+                if "delivery_evidence" in receipt:
+                    finding["reviewed_verification"] = receipt["event_id"]
                 if delivery and not delivery["missing"]:
-                    finding["delivery_evidence_checked"] = True
+                    if "delivery_evidence" not in receipt:
+                        finding["delivery_evidence_checked"] = True
                     if ui_changed:
                         finding["ui_review_skill"] = self.profiles.ui_review_skill["digest"]
         else:
@@ -3830,7 +3850,11 @@ class Controller:
         for event in reversed(events):
             data = event["data"]
             if event["kind"] == "verification" and data["candidate_sha"] == run["candidate_sha"]:
-                receipt = data
+                if "delivery_evidence" in data and any(
+                    data.get(key) != run[key] for key in ("base_sha", "attempt", "round")
+                ):
+                    raise RuntimeError("Verification receipt does not match the current review attempt")
+                receipt = {**data, "event_id": event["event_id"]}
                 break
             if (pending is None and event["kind"] == "check_reproduction_started"
                     and all(data.get(key) == run[key] for key in ("base_sha", "candidate_sha", "attempt", "round"))):
@@ -3838,7 +3862,7 @@ class Controller:
         else:
             raise RuntimeError("Missing verification receipt for the review candidate")
         checks_failed = not receipt["passed"]
-        delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
+        delivery = self.verified_delivery(run, receipt)
         if delivery and delivery["missing"] and not checks_failed:
             message = "PR evidence missing or invalid. Add these files, then verify the candidate again: " + ", ".join(delivery["missing"])
             self.update(run, "delivery_evidence", message, fields={"state": "needs_you", "error": message},
@@ -3947,9 +3971,9 @@ class Controller:
     def publish(self, run, project, task):
         if self.approval_context_changed(project) or not self.has_publication_approval(run, project):
             raise Conflict("This candidate needs exact publication approval in its originating chat")
-        delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
-        scoped_review = delivery or self.acceptance_checks([run["task_key"]])
         with self.connect() as db:
+            delivery = self.publication_delivery(db, run)
+            scoped_review = delivery or self.acceptance_checks([run["task_key"]])
             proof = self.accepted_verification(db, run, evidence=delivery, allow_legacy=not scoped_review)
             intent = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='publish_intent'
                 ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
@@ -3959,8 +3983,6 @@ class Controller:
                 (run["id"], run["attempt"])).fetchall() if self.live and proof is not None else ())
         if proof is None:
             if delivery:
-                if intent and self.recover_publication(run, project, task, recovery="evidence"):
-                    return
                 raise Conflict("The approved candidate needs valid PR evidence and an accepted review")
             if scoped_review:
                 raise Conflict("The approved candidate needs complete acceptance checks and an accepted review")
@@ -4021,8 +4043,6 @@ class Controller:
             recovered = {"recovered_after_approval_change": True}
         elif recovery == "retry":
             message = "Recovered the existing draft after the operator retried its GitHub lookup"
-        elif recovery == "evidence":
-            message = "Recovered the existing draft after evidence requirements changed"
         recorded = self.update(run, "draft", message, fields={"state": state, "pr": json_dump(receipt), "error": None},
                                stage_project=project if recovery == "retry" else None,
                                **receipt, **recovered)
@@ -4044,8 +4064,6 @@ class Controller:
         if row is None or self.halt.is_set():
             return False
         intent = json.loads(row["data"])
-        if recovery == "evidence" and intent.get("description_pinned") is not True:
-            return False
         expected = {"branch": f"factory/{project['id']}/{task['key']}", "candidate_sha": run["candidate_sha"],
                     "base": run["base_branch"], "base_sha": run["base_sha"]}
         if any(intent.get(key) != value for key, value in expected.items()):
@@ -4426,7 +4444,8 @@ class Controller:
                 or time.time() >= deadline(project) or not self.policy_current(db, project)):
             return "The run must be active under its approved policy and time limit"
         if (run["state"] != "draft" or not run["pr"] or run["pr"].get("commit") != run["candidate_sha"]
-                or (not automatic and candidate != run["candidate_sha"])):
+                or (not automatic and candidate != run["candidate_sha"])
+                or self.accepted_verification(db, run) is None):
             return "Review the current verified draft before merging"
         if self.stage_approval_change(project):
             return "The approved repository, checks or policy changed"
@@ -4436,19 +4455,6 @@ class Controller:
             return "Merge stacked drafts in GitHub"
         if not self.live and run["base_branch"] != f"demo/{project['id']}":
             return "Merge the parent draft and reverify this child first"
-        if self.accepted_verification(db, run) is None:
-            return "Review the current verified draft before merging"
-        return None
-
-    def merge_evidence_error(self, db, run):
-        try:
-            delivery = change_evidence.inspect_evidence(self.repo, run)
-        except (RuntimeError, OSError):
-            return "Factory could not inspect the draft evidence. Retry the merge when the checkout is available."
-        if delivery and delivery["missing"]:
-            return "Merge blocked. Add the missing or invalid PR evidence and reverify: " + ", ".join(delivery["missing"])
-        if delivery and self.accepted_verification(db, run, evidence=delivery) is None:
-            return "Merge blocked. The candidate needs an accepted review covering its current PR evidence."
         return None
 
     def merge_with_policy(self, run_id, *, candidate=None, chat_id=None, automatic=False):
@@ -4465,14 +4471,6 @@ class Controller:
                     AND json_extract(data,'$.candidate_sha')=? LIMIT 1""",
                     (run_id, run["candidate_sha"])).fetchone():
                     return {"id": run_id}
-                if self.live and (error := self.merge_evidence_error(db, run)):
-                    binding = {key: run[key] for key in ("base_sha", "candidate_sha", "attempt", "round")}
-                    previous = db.execute("""SELECT message,data FROM events WHERE run_id=? AND kind='merge_evidence_blocked'
-                        ORDER BY idx DESC LIMIT 1""", (run_id,)).fetchone()
-                    if not previous or previous["message"] != error or json.loads(previous["data"]) != binding:
-                        self.event(db, run_id, "merge_evidence_blocked", error, **binding)
-            if error:
-                raise Conflict(error)
             def still_authorized(*, record_intent=False):
                 with self.connect(record_intent) as db:
                     current = self.row(db, "projects", project["id"])

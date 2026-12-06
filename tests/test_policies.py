@@ -312,6 +312,13 @@ class PolicyTest(unittest.TestCase):
                   patch.object(change_evidence, "git_prefix", return_value=(b"1\t1\t" + target + b"\0", False))):
                 self.assertIsNone(change_evidence.native_overlay_sections(None, "fixture"))
 
+    def test_overlay_extended_path_headers_use_conservative_evidence(self):
+        for heading in (b"rename from", b"rename to", b"copy from", b"copy to"):
+            raw = b"diff --git a/notes.txt b/notes.txt\n" + heading + b" other.txt\n"
+            with (self.subTest(heading=heading), patch.object(change_evidence, "evidence_blob", return_value=raw),
+                  patch.object(change_evidence, "git_prefix", return_value=(b"0\t0\tnotes.txt\0", False))):
+                self.assertIsNone(change_evidence.native_overlay_sections(None, "fixture"))
+
     def test_mixed_changes_include_both_attachments_and_use_the_ui_reviewer_skill(self):
         reviewer, = [key for key, skill in self.client.get("/api/policies").json()["skills"].items()
                      if skill["name"] == "evidence-first"]

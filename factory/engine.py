@@ -2512,6 +2512,15 @@ class Controller:
             return False
         return not (first_home.is_relative_to(second_home) or second_home.is_relative_to(first_home))
 
+    def project_allows_stage(self, project, run):
+        state = run["state"]
+        return (project["status"] == "active" or self.mayhem_work_may_finish(project, run) or (
+            project["status"] == "paused" and state != "queued" and not project["chat_snapshot"]
+            and not (run["pr"] or {}).get("ci_required")
+            and not (state == "verify" and self.parallel_verification)
+            and not (self.parallel_workers and state in {"build", "verify", "review"})
+        ))
+
     def next_run(self, side=None, *, running=()):
         running_ids = {stage.run_id for stage in running}
         pool_full = self.parallel_workers and len(running) >= self.parallel_workers
@@ -2538,12 +2547,7 @@ class Controller:
                     return run, project, None, None
                 if fenced:
                     continue
-                if project["status"] != "active" and not self.mayhem_work_may_finish(project, run) and (
-                    project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]
-                    or (run["pr"] or {}).get("ci_required")
-                    or (run["state"] == "verify" and self.parallel_verification)
-                    or (self.parallel_workers and run["state"] in {"build", "verify", "review"})
-                ):
+                if not self.project_allows_stage(project, run):
                     continue
                 if side is not None and side.route is not None:
                     route = self.parallel_builder_route(run, project)

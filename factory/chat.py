@@ -383,12 +383,18 @@ class ChatFactory:
             if checkpoint:
                 receipt["workspace_sha"] = checkpoint
         failed = self.failed_build_checkpoint(db, run) if receipt.get("workspace_sha") else None
+        paused = (project["status"] == "paused" and state in {"queued", "build"}
+                  and not self.svc.project_allows_stage(project, run))
+        resume = ("Resolve the account pause in this Sendoff to resume its queue."
+                  if project["account_pause_owner"] not in (None, "operator", "worker_fence")
+                  else "Choose Resume queue in this Sendoff.")
         if fenced:
             cause = "worker_fence"
             step = "The controller must confirm worker termination on its original runtime before recovery."
         elif claim.get("repository_wait"):
-            cause = "claim_wait"
-            step = "Factory continues this attempt automatically when the overlapping edit paths are released."
+            cause = "paused_claim_wait" if paused else "claim_wait"
+            step = (f"Wait for the overlapping edit paths to be released. {resume}"
+                    if paused else "Factory continues this attempt automatically when the overlapping edit paths are released.")
             receipt["blocked_paths"] = claim["repository_blocked_paths"]
             owners = []
             for blocker in claim["repository_blocker_run_ids"]:
@@ -400,6 +406,8 @@ class ChatFactory:
                 if row["attempt"] != row["claim_attempt"] or (row["kind"] == "builder" and row["state"] in {"merged", "cancelled", "taken_over"}):
                     cause = "claim_cleanup"
                     step = "An edit claim remains after its worker attempt ended. Confirm cleanup on the original runtime."
+                    if paused:
+                        step = f"{step} {resume}"
                 if row["source_session"] == self.chat_id:
                     owner = pick(dict(row), ("project_id", "id", "state", "attempt", "kind"))
                     if row["kind"] == "takeover":
@@ -411,6 +419,9 @@ class ChatFactory:
             cause = "takeover_pending" if run["stop_action"] == "takeover" else "stop_pending"
             step = "Factory is waiting for worker cleanup to finish the requested handback." if cause == "takeover_pending" else (
                 "Factory is waiting for the worker to stop.")
+        elif paused:
+            cause = "project_paused"
+            step = resume
         elif state == "build" and any(w["run_id"] == run["id"] and w["kind"] == "builder" for w in writers):
             cause = "builder_claim"
             step = "The builder holds these edit paths and Factory releases them when its work and cleanup finish."

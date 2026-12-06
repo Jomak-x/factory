@@ -530,6 +530,72 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(agent({"plan": plan, "request_id": request_id}).json()["state"], "active")
         self.assertEqual({draft["id"] for draft in agent({}).json()["drafts"]}, {second, third})
 
+    def test_control_paused_claim_wait_requires_release_and_resume(self):
+        service = self.factory.state.service
+
+        def agent(**body):
+            response = self.client.post("/v1/extensions/factory-orbit/conv_first/draft", json=body,
+                                        headers={"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        def owner(**body):
+            response = self.client.post("/v1/extensions/factory-chat/conv_first", json=body,
+                                        headers={"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        def send(title):
+            draft = agent(plan={"title": title, "goal": "Preserve totals", "tasks": [
+                {"key": "totals", "title": "Totals", "description": "Handle empty totals", "write_paths": ["orders.py"]},
+            ]})
+            project = next(project for project in owner(action="send", project_id=draft["id"],
+                                                       revision=draft["revision"])["projects"]
+                           if project["id"] == draft["id"])
+            return {"project_id": project["id"], "run_id": project["tasks"][0]["run"]["id"]}
+
+        def read(target):
+            return agent(view="control", **target)["run"]
+
+        holder = send("Owner workspace")
+        self.assertTrue(service.step())
+        owner(action="takeover", **holder)
+        self.assertTrue(service.step())
+        held = read(holder)
+        self.assertTrue(held["recovery"]["repository_reserved"])
+
+        active = send("Active contender")
+        paused = send("Paused contender")
+        self.assertEqual(read(active)["recovery"]["cause"], "claim_wait")
+        self.assertIn("automatically", read(active)["recovery"]["next_step"])
+        owner(action="pause", project_id=paused["project_id"])
+        blocked = read(paused)["recovery"]
+        self.assertEqual(blocked["cause"], "paused_claim_wait")
+        self.assertEqual(blocked["blocked_paths"], ["orders.py"])
+        self.assertIn("Resume queue", blocked["next_step"])
+        self.assertNotIn("automatically", blocked["next_step"])
+
+        owner(action="release", attempt=held["attempt"], **holder)
+        self.assertFalse(read(holder)["recovery"]["repository_reserved"])
+        self.assertTrue(service.takeover_path(holder["run_id"]).is_dir())
+        released = read(paused)
+        self.assertEqual(released["state"], "queued")
+        self.assertEqual(released["recovery"]["cause"], "project_paused")
+        self.assertNotIn("blocked_paths", released["recovery"])
+        self.assertIn("Resume queue", released["recovery"]["next_step"])
+        self.assertTrue(service.step())
+        self.assertEqual(read(active)["state"], "build")
+        for _ in range(16):
+            if not service.step():
+                break
+        self.assertEqual(read(active)["state"], "draft")
+        self.assertFalse(service.step())
+        self.assertEqual(read(paused)["state"], "queued")
+
+        owner(action="resume", project_id=paused["project_id"])
+        self.assertTrue(service.step())
+        self.assertEqual(read(paused)["state"], "build")
+
     def test_control_recovers_exact_failed_workspace_after_competing_writer_releases(self):
         c = self.factory.state.service
         def agent(body, chat="conv_first"):

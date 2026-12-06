@@ -3487,11 +3487,16 @@ class Controller:
         return git(self.repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
 
     def unrecorded_build_deadline(self, db, run):
-        if run["base_sha"] and not db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='build_deadline_checkpoint'
-            AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
-            AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha') IS ?""",
-            (run["id"], run["attempt"], run["round"], run["base_sha"], run["candidate_sha"]),
-        ).fetchone():
+        if not run["base_sha"]:
+            return None
+        recovery = db.execute("""SELECT kind FROM events WHERE run_id=:id
+            AND kind IN ('build_deadline_eligible','build_deadline_checkpoint')
+            AND json_extract(data,'$.attempt')=:attempt AND json_extract(data,'$.round')=:round
+            AND json_extract(data,'$.base_branch')=:base_branch AND json_extract(data,'$.base_sha')=:base_sha
+            AND json_extract(data,'$.candidate_sha') IS :candidate_sha ORDER BY idx DESC LIMIT 1""",
+            {"id": run["id"], **self.continuation_identity(run)},
+        ).fetchone()
+        if recovery and recovery["kind"] == "build_deadline_eligible":
             return self.checkpoint_at_ref(self.build_deadline_ref(run))
         return None
 
@@ -3832,6 +3837,7 @@ class Controller:
                 role = ("repair" if run["repair_round"] == run["round"] and
                         run["repair_attempt"] == run["attempt"] else "builder")
                 ordinary_builder = project["mode"] != "mayhem" and role == "builder" and ci_repair_reservation is None
+                deadline_recovery = bool(ordinary_builder and account and account.model and original_repo and original_repo[1])
                 worker_url = None
 
                 def on_session(url):
@@ -3840,6 +3846,11 @@ class Controller:
                     self.record_worker_session(run, "session", "Opened a native Omnigent worker session",
                                 builder=True, url=url, round=run["round"], attempt=run["attempt"],
                                 role=role, stage="build", model=account.model if account else None, skills=applied_skills)
+
+                def on_deadline_recovery():
+                    if not self.update(run, "build_deadline_eligible", "Enabled deadline recovery for this split Codex build",
+                                       **self.continuation_identity(run), stage="build"):
+                        raise Interrupted()
 
                 try:
                     options = {"account": account} if account else {}
@@ -3867,9 +3878,11 @@ class Controller:
                             return
                     self.admit_mayhem_build(run, project)
                     if isinstance(managed, OmnigentRunner):
-                        options["deadline_recovery"] = ordinary_builder
-                        if ordinary_builder:
+                        options["deadline_recovery"] = deadline_recovery
+                        if deadline_recovery:
                             options["project_deadline"] = deadline(project)
+                    if deadline_recovery and not continuation:
+                        options["on_deadline_recovery"] = on_deadline_recovery
                     if continuation:
                         managed.split_prompt_bytes(self.live.builder_instructions(task, prompt, role, account))
                         options["continuation_deadline"] = self.admit_build_continuation(
@@ -3938,8 +3951,7 @@ class Controller:
                         checkpoint = checkpoint or continuation[0]
                         if not self.build_continuation_checkpoint(work, run, continuation, checkpoint):
                             return
-                    elif (isinstance(error, FencedTurnDeadline) and ordinary_builder
-                          and account and account.model and original_repo and original_repo[1]):
+                    elif isinstance(error, FencedTurnDeadline) and deadline_recovery:
                         try:
                             checkpoint = self.fenced_build_checkpoint(
                                 work, run, task_paths(project, run), "turn-deadline", ref=self.build_deadline_ref(run),

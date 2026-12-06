@@ -69,7 +69,10 @@ class ContinuationTests(TestCase):
     def receipts(self, kind):
         return [event["data"] for event in self.current()["events"] if event["kind"] == kind]
 
-    def build(self, work, task, prompt, interrupted, *, account, continuation_deadline=None, capture_interrupted=None, **_):
+    def build(self, work, task, prompt, interrupted, *, account, continuation_deadline=None, capture_interrupted=None,
+              on_deadline_recovery=None, **_):
+        if self.live.omnigent.split_codex and on_deadline_recovery:
+            on_deadline_recovery()
         self.starts.append((git(work, "rev-parse", "HEAD"), account, continuation_deadline, prompt))
         if len(self.starts) == 1:
             if self.first_edit:
@@ -526,6 +529,16 @@ class ContinuationTests(TestCase):
         self.first_error = FencedBuildFailure("Fixture transport failed")
         self.advance("needs_you")
         self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+
+    def test_ineligible_builder_takeover_does_not_probe_a_deadline_ref(self):
+        self.live.omnigent.split_codex = False
+        self.first_error = FencedBuildFailure("Fixture non-split worker failed")
+        self.advance("needs_you")
+        with patch.object(self.controller, "checkpoint_at_ref", side_effect=RuntimeError("Unused ref lookup failed")) as lookup:
+            workspace = self.takeover()
+        lookup.assert_not_called()
+        self.assertIn("sum(items or [])", (workspace / "orders.py").read_text())
         self.assertEqual(self.receipts("build_continuation_dispatch"), [])
 
     def test_unapproved_checkpoint_does_not_continue(self):

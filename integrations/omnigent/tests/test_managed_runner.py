@@ -632,8 +632,10 @@ class RunnerTests(unittest.TestCase):
                                   user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
             model="fixture-codex", policy=SimpleNamespace(low_percent=98),
         )
+        eligible = []
 
         async def fail(host_id, prompt, interrupted, on_session, **_):
+            self.assertEqual(eligible, ["builder"] if role == "builder" else [])
             job = runner.control.job(host_id)
             (job / "snapshot" / "app.py").write_text("rejected work" if unsafe else "partial work")
             (job / "account").mkdir(mode=0o700)
@@ -648,8 +650,10 @@ class RunnerTests(unittest.TestCase):
                                                   (True, False, "repair", FencedBuildFailure),
                                                   (True, False, "builder", FencedTurnDeadline),
                                                   (True, True, "builder", RuntimeError)):
+                eligible.clear()
                 with self.subTest(exact=exact, unsafe=unsafe, role=role), self.assertRaises(expected) as error:
-                    runner.build(self.workspace, "Approved prompt", lambda: False, account=account, role=role)
+                    runner.build(self.workspace, "Approved prompt", lambda: False, account=account, role=role,
+                                 on_deadline_recovery=lambda: eligible.append(role))
                 self.assertIs(type(error.exception), expected)
         self.assertEqual((self.workspace / "app.py").read_text(), "partial work")
         self.assertEqual(list(self.spool.iterdir()), [])
@@ -826,7 +830,8 @@ class RunnerTests(unittest.TestCase):
         absent = SimpleNamespace(returncode=1, stderr="No such object")
         with patch.object(runner, "cancellable", side_effect=complete), patch.object(runner.control, "call", return_value=absent):
             self.assertEqual(runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
-                                          project_deadline=time.time() + 25), {})
+                                          project_deadline=time.time() + 25,
+                                          on_deadline_recovery=lambda: self.fail("No receipt window remains")), {})
 
     def test_split_codex_rejects_oversized_prompt_before_launch(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,

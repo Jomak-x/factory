@@ -675,7 +675,8 @@ class OmnigentRunner:
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
               public_research=False, on_activity=None, sendoff_labels=None, worker_context=None,
-              on_context_resume=None, continuation_deadline=None, project_deadline=None, deadline_recovery=True):
+              on_context_resume=None, continuation_deadline=None, project_deadline=None, deadline_recovery=True,
+              on_deadline_recovery=None):
         if interrupted():
             raise Interrupted()
         binding = {}
@@ -722,7 +723,7 @@ class OmnigentRunner:
                              role, read_only, capture_interrupted, binding, source_chat, task_title,
                              on_activity=on_activity, sendoff_labels=sendoff_labels, context=context,
                              continuation_deadline=continuation_deadline, deadline_receipt=deadline_receipt,
-                             project_deadline=project_deadline)
+                             project_deadline=project_deadline, on_deadline_recovery=on_deadline_recovery)
         if on_context_resume and result.get("context_resumed"):
             on_context_resume(result["session_url"])
         return result
@@ -730,7 +731,7 @@ class OmnigentRunner:
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
                role, read_only, capture_interrupted, binding, source_chat, task_title, *,
                lease=None, on_activity=None, sendoff_labels=None, context=None, continuation_deadline=None,
-               deadline_receipt=False, project_deadline=None):
+               deadline_receipt=False, project_deadline=None, on_deadline_recovery=None):
         from .live import copy_tree, workspace_handoff
 
         if interrupted():
@@ -745,6 +746,8 @@ class OmnigentRunner:
         reserve_receipt_time = deadline_receipt and (
             continuation_deadline is not None or project_deadline is None or project_deadline > expires_at
         )
+        if reserve_receipt_time and on_deadline_recovery:
+            on_deadline_recovery()
         if deadline_receipt:
             binding = {**binding, "deadline_receipt": True}
         if reserve_receipt_time:

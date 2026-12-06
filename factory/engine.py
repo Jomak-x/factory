@@ -4426,8 +4426,7 @@ class Controller:
                 or time.time() >= deadline(project) or not self.policy_current(db, project)):
             return "The run must be active under its approved policy and time limit"
         if (run["state"] != "draft" or not run["pr"] or run["pr"].get("commit") != run["candidate_sha"]
-                or (not automatic and candidate != run["candidate_sha"])
-                or self.accepted_verification(db, run) is None):
+                or (not automatic and candidate != run["candidate_sha"])):
             return "Review the current verified draft before merging"
         if self.stage_approval_change(project):
             return "The approved repository, checks or policy changed"
@@ -4437,6 +4436,12 @@ class Controller:
             return "Merge stacked drafts in GitHub"
         if not self.live and run["base_branch"] != f"demo/{project['id']}":
             return "Merge the parent draft and reverify this child first"
+        try:
+            delivery = change_evidence.inspect_evidence(self.repo, run) if automatic and self.live else None
+        except RuntimeError:
+            return "Factory could not verify the current draft evidence"
+        if self.accepted_verification(db, run, evidence=delivery) is None:
+            return "Review the current verified draft before merging"
         return None
 
     def merge_with_policy(self, run_id, *, candidate=None, chat_id=None, automatic=False):

@@ -248,6 +248,24 @@ class RequiredCILifecycleTests(TestCase):
         self.advance("ready_to_publish" if ask else "publish")
         return profiles, project, self.run_row()
 
+    def test_recovered_draft_requires_current_evidence_before_automatic_merge(self):
+        _, _, run = self.stage_legacy_publication(merge="auto")
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()), self.assertRaises(SystemExit):
+            self.controller.step()
+        with (
+            patch("factory.engine.change_evidence.inspect_evidence", return_value={"kinds": ["ui"], "missing": ["after.png"]}),
+            patch.object(self.live, "merge_policy_draft", return_value=None) as merge,
+        ):
+            self.assertTrue(self.controller.step())
+            self.assertEqual(self.run_row()["state"], "awaiting_ci")
+            self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("draft", "passed"))
+        merge.assert_not_called()
+        with patch.object(self.live, "merge_policy_draft", return_value=None) as merge:
+            self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        merge.assert_called_once()
+        self.assertEqual(self.forge.writes, ["POST"])
+
     def test_restored_research_recovers_the_already_written_draft_without_new_writes(self):
         profiles, _, run = self.stage_legacy_publication(merge="auto")
         approved_profiles = self.controller.profiles

@@ -870,6 +870,113 @@ class TrustedProfileTest(TestCase):
                     self.live.build.assert_called_once()
                     self.assertEqual(self.live.run_container.call_count, verifier_calls)
 
+    def selected_audit_draft(self, **plan):
+        skills = self.root.resolve() / "skills"
+        copytree(BUNDLED_SKILLS, skills)
+        bundled = patch("factory.profiles.BUNDLED_SKILLS", skills)
+        bundled.start()
+        self.addCleanup(bundled.stop)
+        config = deepcopy(self.config)
+        config["profiles"] = {}
+        config["live"]["checks"] = [{"name": "Stock", "command": ["/trusted"]}]
+        self.connect(config)
+
+        def build(work, task, prompt, *_args, **_options):
+            (work / f"{task['key']}.py").write_text("candidate = True\n")
+            write_fixture_evidence(work, prompt)
+            return {}
+
+        self.live.build = Mock(side_effect=build)
+        self.live.run_container = Mock(return_value=(0, "Passed"))
+        policy = self.service.policy_state()
+        skill_id, = (key for key, skill in policy["skills"].items() if skill["name"] == "docs-sync-audit")
+        self.service.save_policy("global", policy["global"]["revision"], {"skills": [skill_id]})
+        draft = self.chat.stage({**self.plan("default"), **plan})
+        self.chat.action("send", draft["id"], draft["revision"])
+        return draft["id"], skills / "docs-sync-audit" / "SKILL.md"
+
+    def test_reviewer_skill_retry_preserves_pending_check_reproduction(self):
+        project_id, document = self.selected_audit_draft()
+        approved = document.read_bytes()
+        self.live.critique = Mock(return_value={"verdict": "challenge", "finding": "Recheck the totals", "check": 0})
+        self.live.reproduce_check = Mock(side_effect=Interrupted)
+        for expected in ("build", "verify", "review", "review"):
+            self.assertTrue(self.service.step())
+            self.assertEqual(self.run_for(project_id)["state"], expected)
+        initial = self.run_for(project_id)
+        events = self.service.detail(initial["id"])["events"]
+        verification, = (event for event in events if event["kind"] == "verification")
+        pending, = (event for event in events if event["kind"] == "check_reproduction_started")
+        document.unlink()
+        self.assertTrue(self.service.step())
+        held = self.run_for(project_id)
+        self.assertEqual(held["state"], "needs_you")
+        document.write_bytes(approved)
+        self.service.run_action(initial["id"], "retry")
+        resumed = self.run_for(project_id)
+        self.assertEqual(resumed["state"], "review")
+        for key in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(resumed[key], initial[key])
+        events = self.service.detail(initial["id"])["events"]
+        restored, = (event for event in events if event["kind"] == "review_skill_restored")
+        self.assertEqual(restored["data"]["verification_event_id"], verification["event_id"])
+        self.assertEqual(restored["data"]["reproduction_event_id"], pending["event_id"])
+        self.live.reproduce_check.side_effect = None
+        self.live.reproduce_check.return_value = verification["data"]["candidate"][0]
+        self.assertTrue(self.service.step())
+        events = self.service.detail(initial["id"])["events"]
+        challenged, = (event for event in events if event["kind"] == "challenge")
+        self.assertEqual(challenged["data"]["candidate_sha"], initial["candidate_sha"])
+        self.live.critique.assert_called_once()
+        self.live.build.assert_called_once()
+        self.assertEqual(self.live.reproduce_check.call_count, 2)
+
+    def test_reviewer_skill_retry_rejects_changed_stacked_prerequisite(self):
+        project_id, document = self.selected_audit_draft(stack=True, tasks=[demo.TASKS[0], demo.TASKS[2]])
+        approved = document.read_bytes()
+        self.live.critique = Mock(return_value={"verdict": "accept", "finding": "Reviewed"})
+        self.live.publish = Mock(side_effect=lambda repo, branch, base, commit, *_args, **_options: {
+            "number": 1, "url": "https://example.invalid/1", "head": branch, "base": base, "commit": commit,
+            "state": "open",
+        })
+
+        def runs():
+            project = next(project for project in self.service.state()["projects"] if project["id"] == project_id)
+            return tuple(task["run"] for task in project["tasks"])
+
+        with patch.object(self.service, "native_review", side_effect=lambda receipt, *_args, **_options: receipt):
+            for expected in ("build", "verify", "review", "publish", "draft"):
+                self.assertTrue(self.service.step())
+                self.assertEqual(runs()[0]["state"], expected)
+        for expected in ("build", "verify", "review"):
+            self.assertTrue(self.service.step())
+            self.assertEqual(runs()[1]["state"], expected)
+        parent, child = runs()
+        self.assertEqual(child["base_sha"], parent["candidate_sha"])
+        document.unlink()
+        self.assertTrue(self.service.step())
+        held = runs()[1]
+        self.assertEqual(held["state"], "needs_you")
+        document.write_bytes(approved)
+        with self.service.connect(True) as db:
+            db.execute("UPDATE runs SET state='merged' WHERE id=?", (parent["id"],))
+        with self.assertRaisesRegex(Conflict, "prerequisite changed"):
+            self.service.run_action(child["id"], "retry")
+        self.assertEqual(runs()[1], held)
+
+        with self.service.connect(True) as db:
+            db.execute("UPDATE runs SET state='draft' WHERE id=?", (parent["id"],))
+        self.live.status = Mock(return_value={**parent["pr"], "state": "merged", "merge_commit_sha": self.base})
+        with patch.object(self.service, "native_review", side_effect=lambda receipt, *_args, **_options: receipt):
+            self.service.run_action(parent["id"], "sync")
+        self.assertEqual(runs()[0]["state"], "merged")
+        stale = runs()[1]
+        self.assertEqual(stale["state"], "queued")
+        self.assertEqual(stale["attempt"], 1 + held["attempt"])
+        self.assertIsNone(stale["base_sha"])
+        self.assertIsNone(stale["candidate_sha"])
+        self.live.critique.assert_called_once()
+
     def test_ui_skill_selection_preserves_a_same_named_approved_custom_skill(self):
         approved = self.service.register_skill("unslop-ui-review", "Orders project review",
                                                ["reviewer"], "Check the integer rounding contract.")["skill_id"]

@@ -1960,10 +1960,13 @@ class Controller:
             db.execute("UPDATE projects SET status='active',account_pause_owner=NULL WHERE id=?", (project["id"],))
 
     @staticmethod
-    def review_checkpoint_verification(db, run, *, passed=True):
-        check = db.execute("""SELECT kind,data,idx FROM events WHERE run_id=? AND kind IN (
+    def latest_review_checkpoint_event(db, run, *, before=None):
+        return db.execute("""SELECT kind,data,idx FROM events WHERE run_id=? AND kind IN (
             'candidate','verification_started','verification','review','challenge','check_reproduction_started'
-            ) ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+            ) AND (? IS NULL OR idx<?) ORDER BY idx DESC LIMIT 1""", (run["id"], before, before)).fetchone()
+
+    def review_checkpoint_verification(self, db, run, *, passed=True, before=None):
+        check = self.latest_review_checkpoint_event(db, run, before=before)
         if not check or check["kind"] != "verification":
             return None
         verification = json.loads(check["data"])
@@ -2277,7 +2280,7 @@ class Controller:
                         and project["chat_snapshot"] and not task["depends"]):
                     raise Conflict("The approved base moved. Approve a follow-up plan to retry this task.")
                 if state == "needs_you" and run["error"] == REVIEW_SKILL_RETRY_ERROR:
-                    self.retry_review_skill(db, run, project)
+                    self.retry_review_skill(db, run, project, task)
                 else:
                     db.execute("""UPDATE runs SET state='queued', round=0, stop_action=NULL, error=NULL,
                         base_sha=NULL, candidate_sha=NULL, budget_stage=NULL, retry_after=NULL,
@@ -2294,17 +2297,36 @@ class Controller:
         return {"id": run_id}
 
     def review_skill_checkpoint(self, db, run):
-        return self.review_checkpoint_verification(db, run) or self.review_checkpoint_verification(db, run, passed=False)
+        last = self.latest_review_checkpoint_event(db, run)
+        pending_id = None
+        if last and last["kind"] == "check_reproduction_started":
+            data = json.loads(last["data"])
+            finding = data.get("review_finding")
+            if (any(data.get(key) != run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
+                    or not isinstance(finding, dict) or finding.get("verdict") != "challenge"
+                    or not isinstance(finding.get("finding"), str) or not finding["finding"]):
+                return None
+            pending_id = last["idx"]
+        verification = (self.review_checkpoint_verification(db, run, before=pending_id)
+                        or self.review_checkpoint_verification(db, run, passed=False, before=pending_id))
+        if verification is None:
+            return None
+        return {"verification_event_id": verification, "reproduction_event_id": pending_id}
 
     def pause_for_review_skill(self, run, project):
         with self.connect() as db:
-            verification = self.review_skill_checkpoint(db, run)
+            checkpoint = self.review_skill_checkpoint(db, run)
+        if checkpoint is None:
+            error = "The saved verification no longer matches this review. Approve a follow-up plan."
+            self.update(run, "approval_changed", error, fields={"state": "needs_you", "error": error},
+                        stage_project=project, require_unexpired=True, stage="review")
+            return
         self.update(run, "review_skill_unavailable", REVIEW_SKILL_RETRY_ERROR,
                     fields={"state": "needs_you", "error": REVIEW_SKILL_RETRY_ERROR}, stage_project=project,
                     require_unexpired=True, stage="review", plan_revision=project["approved_revision"],
-                    verification_event_id=verification, **{key: run[key] for key in STAGE_IDENTITY if key != "state"})
+                    **checkpoint, **{key: run[key] for key in STAGE_IDENTITY if key != "state"})
 
-    def retry_review_skill(self, db, run, project):
+    def retry_review_skill(self, db, run, project, task):
         if (project["status"] != "active" or project["approved_revision"] != project["revision"]
                 or self.halt.is_set() or self.worker_fenced(db)):
             raise Conflict("Resume the active approved Sendoff before retrying the review")
@@ -2312,19 +2334,27 @@ class Controller:
             raise Conflict("Renew the project time window before retrying the review")
         if change := self.stage_approval_change(project, stage="review"):
             raise Conflict(change[2])
+        if task["depends"]:
+            prerequisites = self.dependencies(db, project, task)
+            if prerequisites is None:
+                raise Conflict("A prerequisite changed. Approve a follow-up plan to review a current candidate.")
+            branch, pinned_base, merged_commits = prerequisites
+            if (branch != run["base_branch"] or (pinned_base and pinned_base != run["base_sha"])
+                    or not self.base_contains_merges(run["base_sha"], merged_commits)):
+                raise Conflict("A prerequisite changed. Approve a follow-up plan to review a current candidate.")
         hold = db.execute("SELECT data FROM events WHERE run_id=? AND kind='review_skill_unavailable' ORDER BY idx DESC LIMIT 1",
                           (run["id"],)).fetchone()
-        verification = self.review_skill_checkpoint(db, run)
-        checkpoint = json.loads(hold["data"]) if hold else {}
+        saved = json.loads(hold["data"]) if hold else {}
+        checkpoint = self.review_skill_checkpoint(db, run)
         identity = {key: run[key] for key in STAGE_IDENTITY if key != "state"}
-        if (not verification or verification != checkpoint.get("verification_event_id")
-                or checkpoint.get("plan_revision") != project["approved_revision"]
-                or any(checkpoint.get(key) != value for key, value in identity.items())):
+        if (not checkpoint or any(saved.get(key) != value for key, value in checkpoint.items())
+                or saved.get("plan_revision") != project["approved_revision"]
+                or any(saved.get(key) != value for key, value in identity.items())):
             raise Conflict("The saved verification no longer matches this review. Approve a follow-up plan.")
         db.execute("""UPDATE runs SET state='review',error=NULL,infra_retries=0,retry_after=NULL,capacity_wait=0
             WHERE id=?""", (run["id"],))
         self.event(db, run["id"], "review_skill_restored", "Retrying review of the saved verified candidate",
-                   stage="review", verification_event_id=verification, **identity)
+                   stage="review", **checkpoint, **identity)
 
     @staticmethod
     def publication_recovery_block(db, run):
@@ -4707,6 +4737,7 @@ class Controller:
             row = db.execute("SELECT * FROM runs WHERE project_id=? AND task_key=?",
                              (project["id"], task["key"])).fetchone()
             if row and (row["state"] not in TERMINAL | {"queued", "stopping", "needs_you"}
+                        or row["state"] == "needs_you" and row["error"] == REVIEW_SKILL_RETRY_ERROR
                         or row["error"] == STALE_BASE_ERROR and row["base_branch"] != (
                             self.live.base_branch if self.live else f"demo/{project['id']}"
                         )):

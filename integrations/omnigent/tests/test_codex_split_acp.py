@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from factory.omnigent_runner import FencedBuildFailure, FencedCodexTurnDeadline, OmnigentFenceError, OmnigentRunner
+from factory.omnigent_runner import (
+    CodexTurnDeadline, FencedBuildFailure, FencedCodexTurnDeadline, OmnigentFenceError, OmnigentRunner,
+)
 
 try:
     from acp.exceptions import RequestError
@@ -259,6 +261,49 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertFalse((workspace / "retained.txt").exists())
             self.assertTrue(job.exists())
+
+    def test_deadline_without_a_valid_installed_snapshot_keeps_the_controller_workspace(self):
+        for outcome in ("missing", "invalid", "install_failed", "unfenced"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as scratch:
+                host_id = self.agent.binding.job_id
+                root = Path(scratch)
+                workspace, job = root / "workspace", root / "job"
+                workspace.mkdir()
+                (workspace / "previous.txt").write_text("trusted")
+                (job / "account").mkdir(parents=True)
+                runner = object.__new__(OmnigentRunner)
+                runner.timeout = 2
+                runner.control = Mock()
+                runner.control.create.return_value = job
+                runner.control.state.return_value = {"state": "revoked" if outcome == "unfenced" else "fenced"}
+                runner.cancellable = AsyncMock(side_effect=RuntimeError("turn failed"))
+
+                def retire(_):
+                    snapshot = job / "snapshot"
+                    (snapshot / "late.txt").write_text("late edits")
+                    if outcome != "missing":
+                        snapshot.rename(job / "sealed")
+                    if outcome == "invalid":
+                        (job / "sealed" / "link").symlink_to(workspace / "previous.txt")
+                    codex_split_pause.record_turn_deadline(job / "account", host_id)
+
+                rename = Path.rename
+
+                def fail_install(path, destination):
+                    if outcome == "install_failed" and path.name == "staged":
+                        raise OSError("fixture install failure")
+                    return rename(path, destination)
+
+                runner.fence = Mock(side_effect=retire)
+                expected = OmnigentFenceError if outcome == "unfenced" else CodexTurnDeadline
+                with patch.object(Path, "rename", fail_install), self.assertRaises(expected) as raised:
+                    runner._build(host_id, workspace, "Approved task", lambda: False, None, None,
+                                  "builder", False, None, {"split_route": True}, None, None)
+                self.assertIs(type(raised.exception), expected)
+                self.assertIn("Codex turn reached its time limit", str(raised.exception))
+                self.assertEqual((workspace / "previous.txt").read_text(), "trusted")
+                self.assertFalse((workspace / "late.txt").exists())
+                self.assertEqual(job.exists(), outcome == "unfenced")
 
     async def test_turn_event_volume_limit_identifies_the_refusal(self):
         self.client.turn.side_effect = CodexToolEventLimit()

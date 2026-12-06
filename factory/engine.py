@@ -3677,21 +3677,46 @@ class Controller:
                         self.record_ci_repair_interruption(run, ci_repair_dispatch)
                     retain_interrupted_work(work)
                     raise
-                except FencedBuildFailure as error:
+                except (FencedBuildFailure, CodexTurnDeadline) as error:
+                    fenced_handoff = isinstance(error, FencedBuildFailure)
+                    turn_deadline = isinstance(error, CodexTurnDeadline)
+                    prior = checkpoint if checkpoint not in {run["base_sha"], previous} else None
                     if cancel():
-                        retain_interrupted_work(work)
+                        if fenced_handoff:
+                            retain_interrupted_work(work)
+                        elif prior:
+                            retain_interrupted_work(work, checkpoint=prior)
                         raise Interrupted() from None
-                    checkpoint = self.save_checkpoint(work, run, "worker-failure")
-                    if not checkpoint:
+                    saved = None
+                    message = str(error)
+                    if fenced_handoff:
+                        try:
+                            saved = self.save_checkpoint(work, run, "worker-failure")
+                        except (RuntimeError, ValueError):
+                            if not turn_deadline:
+                                raise
+                            message += " Factory could not validate or save the returned edits."
+                    if saved:
+                        message += " Partial changes were saved. Choose Take over to recover them."
+                    elif turn_deadline:
+                        saved = prior
+                        message += " No new workspace edits were recovered."
+                        if saved:
+                            message += " Choose Take over to recover the earlier saved edits."
+                        elif previous:
+                            message += " Choose Take over to recover the previous candidate."
+                        else:
+                            message += " Review the worker session before retrying."
+                    else:
                         raise
-                    message = f"{error} Partial changes were saved. Choose Take over to recover them."
-                    classification = {"reason": "turn_deadline"} if isinstance(error, CodexTurnDeadline) else {}
+                    evidence = {"workspace_sha": saved} if saved else {}
+                    if turn_deadline:
+                        evidence["reason"] = "turn_deadline"
                     if not self.update(run, "error", message, fields={"state": "needs_you", "error": message},
-                                       workspace_sha=checkpoint, stage="build", attempt=run["attempt"],
-                                       stage_project=stage_project,
-                                       round=run["round"], base_sha=run["base_sha"], candidate_sha=previous,
-                                       **classification):
-                        self.capture_takeover(work, run, checkpoint=checkpoint)
+                                       stage="build", attempt=run["attempt"], stage_project=stage_project,
+                                       round=run["round"], base_sha=run["base_sha"], candidate_sha=previous, **evidence):
+                        if saved:
+                            self.capture_takeover(work, run, checkpoint=saved)
                     return
                 self.record_model_usage(run, account, result.get("usage"), role=role, worker_url=worker_url)
             else:

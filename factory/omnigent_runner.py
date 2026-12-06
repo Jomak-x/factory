@@ -838,6 +838,8 @@ class OmnigentRunner:
 
                 if read_turn_deadline(job / "account", host_id):
                     failure = CodexTurnDeadline(TURN_DEADLINE_MESSAGE)
+                    if self.control.state(job).get("state") != "fenced":
+                        raise OmnigentFenceError(f"{failure} Worker termination could not be confirmed.") from None
             if monitor:
                 final_activity = poll_activity(stopped=True)
                 if final_activity and failure is None and pause is None and not stopped:
@@ -869,13 +871,13 @@ class OmnigentRunner:
                 if failure:
                     raise failure from None
                 raise RuntimeError("No fenced Omnigent candidate workspace was returned")
-            with workspace_handoff(workspace) as staged:
-                try:
+            try:
+                with workspace_handoff(workspace) as staged:
                     copy_tree(sealed, staged)
-                except (OSError, ValueError):
-                    if failure and not stopped:
-                        raise failure from None
-                    raise
+            except (OSError, ValueError):
+                if failure and not stopped:
+                    raise failure from None
+                raise
             if stopped:
                 raise Interrupted()
             if pause:

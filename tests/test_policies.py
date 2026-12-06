@@ -15,7 +15,7 @@ from factory.app import make_app
 from factory.engine import Controller, deadline
 from factory.gitops import Interrupted, git
 from factory.live import FactoryLive
-from factory.omnigent_runner import FencedCodexTurnDeadline
+from factory.omnigent_runner import CodexTurnDeadline, FencedCodexTurnDeadline
 
 
 CHAT = "a" * 32
@@ -195,6 +195,55 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(self.current_run()["state"], "taken_over")
         workspace = self.service.takeover_path(run_id, run["attempt"])
         self.assertEqual((workspace / "notes.txt").read_text(), "Fenced partial work\n")
+
+    def test_deadline_without_handoff_keeps_only_the_earlier_saved_changes(self):
+        self.assert_deadline_without_handoff(retained=True)
+
+    def test_deadline_without_handoff_or_checkpoint_reports_no_recovered_changes(self):
+        self.assert_deadline_without_handoff(retained=False)
+
+    def assert_deadline_without_handoff(self, *, retained):
+        project = self.staged()
+        self.assertEqual(self.send(project).status_code, 200)
+        self.assertTrue(self.service.step())
+        run_id = self.current_run()["id"]
+        with self.service.connect() as db:
+            approved = self.service.row(db, "projects", project["id"])
+            run = self.service.row(db, "runs", run_id)
+        checkpoint = None
+        if retained:
+            with TemporaryDirectory(dir=self.service.root) as temporary:
+                work = Path(temporary) / "builder"
+                self.service.worktree(work, run["base_sha"])
+                (work / "notes.txt").write_text("Earlier validated edits\n")
+                checkpoint = self.service.save_checkpoint(work, run, "fixture")
+            self.service.update(run, "budget_checkpoint", "Previously saved work", workspace_sha=checkpoint,
+                                stage="build", attempt=run["attempt"], round=run["round"],
+                                base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
+
+        def timed_out(work, *_args, **_options):
+            self.assertEqual(git(work, "rev-parse", "HEAD"), checkpoint or run["base_sha"])
+            (work / "untrusted.txt").write_text("Never handed back by the managed runner\n")
+            raise CodexTurnDeadline("The Factory Codex turn reached its time limit.")
+
+        self.service.live = SimpleNamespace(omnigent=True, build=timed_out)
+        with patch.object(self.service, "save_checkpoint") as save:
+            self.service.build(run, approved, project["tasks"][0])
+        save.assert_not_called()
+        self.service.live = None
+        paused = self.current_run()
+        self.assertEqual(paused["state"], "needs_you")
+        failure, = (event for event in paused["events"] if event["kind"] == "error")
+        self.assertEqual(failure["data"]["reason"], "turn_deadline")
+        self.assertIn("No new workspace edits were recovered.", failure["message"])
+        self.assertEqual(failure["data"].get("workspace_sha"), checkpoint)
+        self.assertEqual("Take over" in failure["message"], retained)
+        if retained:
+            self.service.run_action(run_id, "takeover")
+            self.assertTrue(self.service.step())
+            workspace = self.service.takeover_path(run_id, run["attempt"])
+            self.assertEqual(git(workspace, "rev-parse", "HEAD"), checkpoint)
+            self.assertFalse((workspace / "untrusted.txt").exists())
 
     def test_expired_build_resumes_its_saved_edits_after_an_explicit_extension(self):
         self.save(SCOPE, {"max_minutes": 10})

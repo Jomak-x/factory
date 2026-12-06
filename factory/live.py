@@ -115,6 +115,10 @@ def sha(value):
     return value
 
 
+def published_description(body, run_id, candidate_sha):
+    return f"{body}\n\n<!-- factory-run:{run_id} -->\n<!-- factory-candidate:{candidate_sha} -->"
+
+
 def assistant_json(output):
     for line in reversed(output.splitlines()):
         try:
@@ -1075,7 +1079,7 @@ class FactoryLive:
         token = self.github.token("publish")
         marker = f"<!-- factory-run:{run_id} -->"
         candidate_marker = f"<!-- factory-candidate:{candidate_sha} -->"
-        wire_body = f"{body}\n\n{marker}\n{candidate_marker}"
+        wire_body = published_description(body, run_id, candidate_sha)
         body_digest = hashlib.sha256(wire_body.encode()).hexdigest()
         query = urlencode({"state": "all", "head": f"{self.github.owner}:{branch}", "per_page": 100})
         endpoint = f"{self.github.repo_api}/pulls"
@@ -1218,7 +1222,7 @@ class FactoryLive:
         self.require_publish_base(base_branch, verified_base, token)
         return {**self.github.pr(result), "base_sha": verified_base}
 
-    def recover_published_draft(self, intent, run_id, *, confirm_absence=False):
+    def recover_published_draft(self, intent, run_id, *, confirm_absence=False, approved_body=None):
         """Read and classify the existing publication without writing to GitHub."""
         if not isinstance(intent, dict) or intent.get("repository") != self.repository:
             return None
@@ -1284,10 +1288,11 @@ class FactoryLive:
             marks_candidate = f"<!-- factory-candidate:{candidate} -->" in body_lines
             pending = {"pending_branch": branch, "pending_pull_number": actual_number, "candidate_sha": candidate}
             actual_digest = hashlib.sha256(body.encode()).hexdigest()
-            if (marks_candidate and intent.get("description_sha256")
-                    and actual_digest != intent["description_sha256"]):
-                pending["description_conflict"] = True
-            elif intent.get("description_pinned") is True and not marks_candidate:
+            if marks_candidate:
+                if ((intent.get("description_sha256") and actual_digest != intent["description_sha256"])
+                        or (approved_body is not None and body != published_description(approved_body, run_id, candidate))):
+                    pending["description_conflict"] = True
+            elif intent.get("description_pinned") is True or approved_body is not None:
                 previous_heads = (intent.get("previous_pr_commit"), intent.get("observed_head"))
                 if number is not None and any(
                     isinstance(previous, str) and SHA.fullmatch(previous)

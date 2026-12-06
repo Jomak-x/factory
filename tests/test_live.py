@@ -609,6 +609,9 @@ class LivePublishTest(TestCase):
         self.assertEqual(updated["number"], first["number"])
         self.assertEqual(updated["commit"], newer)
         self.assertIn(f"<!-- factory-candidate:{newer} -->", self.remote.entries[0]["body"].splitlines())
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1", approved_body="New owner description"),
+                         {**pending, "description_conflict": True})
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1", approved_body="Demo body"), updated)
         self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), updated)
         self.remote.base = "c" * 40
         self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"),

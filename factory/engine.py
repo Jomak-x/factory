@@ -4037,6 +4037,15 @@ class Controller:
         sections.append("<details><summary>Factory provenance</summary>\n\n" + "\n\n".join(details) + "\n\n</details>")
         return "\n\n".join(sections)
 
+    def approved_publication_body(self, db, run, project):
+        if self.approval_needed_to_publish(project):
+            approval = db.execute("""SELECT json_extract(data,'$.approved_body') FROM events
+                WHERE run_id=? AND kind='user_publication_approved' ORDER BY idx DESC LIMIT 1""",
+                (run["id"],)).fetchone()
+            if approval:
+                return approval[0]
+        return None
+
     def publish(self, run, project, task):
         if self.approval_context_changed(project) or not self.has_publication_approval(run, project):
             raise Conflict("This candidate needs exact publication approval in its originating chat")
@@ -4054,12 +4063,7 @@ class Controller:
                 same_publication = (prior_intent.get("repository") is not None
                                     and prior_intent["repository"] == getattr(self.live, "repository", None)
                                     and all(prior_intent.get(key) == value for key, value in scope.items()))
-                approved_body = None
-                if self.approval_needed_to_publish(project):
-                    approval = db.execute("""SELECT json_extract(data,'$.approved_body') FROM events
-                        WHERE run_id=? AND kind='user_publication_approved' ORDER BY idx DESC LIMIT 1""",
-                        (run["id"],)).fetchone()
-                    approved_body = approval[0] if approval else None
+                approved_body = self.approved_publication_body(db, run, project)
                 body = approved_body or (same_publication and prior_intent.get("fallback_body"))
                 if not body:
                     body = self.pr_description(db, run, project, proof, delivery, self.candidate_comparison(run))
@@ -4128,6 +4132,7 @@ class Controller:
         if not self.has_publication_approval(run, project):
             return False
         with self.connect() as db:
+            approved_body = self.approved_publication_body(db, run, project)
             row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='publish_intent'
                 ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
         if row is None or self.halt.is_set():
@@ -4147,9 +4152,9 @@ class Controller:
                 with self.github_read_slots:
                     if self.interrupted(run, stage_project=project):
                         raise Conflict("The Sendoff changed before GitHub was checked. Refresh before retrying.")
-                    receipt = self.live.recover_published_draft(intent, run["id"], confirm_absence=True)
+                    receipt = self.live.recover_published_draft(intent, run["id"], confirm_absence=True, approved_body=approved_body)
             else:
-                receipt = self.live.recover_published_draft(intent, run["id"])
+                receipt = self.live.recover_published_draft(intent, run["id"], approved_body=approved_body)
         except (RuntimeError, ValueError) as error:
             if recovery == "budget":
                 return False
@@ -4170,11 +4175,11 @@ class Controller:
             return self.block_publication_recovery(run, expected["branch"], reason="lookup_unavailable")
         if receipt is None:
             return False
-        if recovery != "retry":
-            return self.apply_publication_recovery(run, project, expected, receipt, recovery)
         with self.publish_guard:
             with self.connect() as db:
-                if (self.observed_draft_project(db, run, project, active_only=True) is None
+                if self.approved_publication_body(db, run, project) != approved_body:
+                    return False
+                if recovery == "retry" and (self.observed_draft_project(db, run, project, active_only=True) is None
                         or time.time() >= deadline(project) or self.stage_approval_change(project)):
                     raise Conflict("The Sendoff changed while GitHub was checked. Refresh before retrying.")
             return self.apply_publication_recovery(run, project, expected, receipt, recovery)
@@ -4223,7 +4228,7 @@ class Controller:
         elif reason in ("draft_description", "draft_base"):
             message = f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}."
             if reason == "draft_description":
-                message += " Its description differs from the saved publication intent."
+                message += " Its description differs from the recorded publication intent or approved text."
             if observed_base_sha is not None:
                 message += f" Its base moved from {run['base_sha']} to {observed_base_sha}."
                 details.update(base_sha=run["base_sha"], observed_base_sha=observed_base_sha)

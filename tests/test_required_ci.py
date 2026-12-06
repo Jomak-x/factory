@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 from pathlib import Path
 import threading
@@ -1119,6 +1120,34 @@ class RequiredCILifecycleTests(TestCase):
 
     def test_expired_budget_reports_edited_description_marking_the_repair_candidate(self):
         self.check_repair_description_conflict(expired=True)
+
+    def test_recovery_refuses_a_saved_description_after_new_owner_approval(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        chat = ChatFactory(self.controller, "conv_legacy_publication")
+        def approve(body):
+            with patch.object(self.controller, "pr_description", return_value=body):
+                chat.action("publish_as_user", project["id"], run_id=run["id"], candidate_sha=run["candidate_sha"],
+                            description_sha256=sha256(body.encode()).hexdigest())
+
+        approve("First public description")
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        saved = self.forge.pull["body"]
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET state='ready_to_publish' WHERE id=?", (run["id"],))
+        approve("Second public description")
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        with patch.object(self.live, "publish", wraps=self.live.publish) as publish:
+            self.assertTrue(self.controller.step())
+            publish.assert_not_called()
+        result = self.run_row()
+        self.assertEqual(result["state"], "needs_you")
+        self.assertIsNone(result["pr"])
+        event = self.controller.detail(run["id"])["events"][-1]
+        self.assertEqual((event["kind"], event["data"]["reason"], event["data"]["pull_number"]),
+                         ("publication_recovery_blocked", "draft_description", 1))
+        self.assertEqual((self.forge.pull["body"], self.forge.writes), (saved, ["POST"]))
 
     def test_expiry_identifies_the_edited_first_draft_before_its_number_is_recorded(self):
         self.check_edited_first_draft(moved_base=False)

@@ -4219,13 +4219,13 @@ class Controller:
         elif reason == "draft_metadata":
             message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
                        "Its description still records the previous commit.")
-        elif reason == "draft_description":
-            message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
-                       "Its description differs from the saved publication intent.")
-        elif reason == "draft_base":
-            message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
-                       f"Its base moved from {run['base_sha']} to {observed_base_sha}.")
-            details.update(base_sha=run["base_sha"], observed_base_sha=observed_base_sha)
+        elif reason in ("draft_description", "draft_base"):
+            message = f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}."
+            if reason == "draft_description":
+                message += " Its description differs from the saved publication intent."
+            if observed_base_sha is not None:
+                message += f" Its base moved from {run['base_sha']} to {observed_base_sha}."
+                details.update(base_sha=run["base_sha"], observed_base_sha=observed_base_sha)
         else:
             message = f"Factory could not confirm whether the approved draft for {branch} exists."
         guidance = PUBLICATION_LOOKUP_RETRY_GUIDANCE if reason == "lookup_unavailable" else PUBLICATION_RECOVERY_GUIDANCE

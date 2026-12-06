@@ -1013,21 +1013,40 @@ class RequiredCILifecycleTests(TestCase):
         self.check_repair_description_conflict(expired=True)
 
     def test_expiry_identifies_the_edited_first_draft_before_its_number_is_recorded(self):
-        _, project, candidate = self.stage_legacy_publication()
+        self.check_edited_first_draft(moved_base=False)
+
+    def test_stale_approval_reports_both_edits_and_moved_base_on_an_unrecorded_first_draft(self):
+        self.check_edited_first_draft(moved_base=True)
+
+    def check_edited_first_draft(self, *, moved_base):
+        profiles, project, candidate = self.stage_legacy_publication()
         with patch.object(self.controller, "record_draft", side_effect=SystemExit), self.assertRaises(SystemExit):
             self.controller.step()
         draft = self.forge.pull
         edited = "Human edits after the first POST\n" + draft["body"]
         draft["body"] = edited
-        with self.controller.connect(True) as db:
-            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+        extra = {}
+        if moved_base:
+            advanced = git(self.forge.bare, "commit-tree", f"{candidate['base_sha']}^{{tree}}", "-p",
+                           candidate["base_sha"], "-m", "Advance verified base")
+            git(self.forge.bare, "update-ref", f"refs/heads/{candidate['base_branch']}", advanced)
+            extra = {"base_sha": candidate["base_sha"], "observed_base_sha": advanced}
+            self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        else:
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
         self.assertTrue(self.controller.step())
         stopped = self.run_row()
         self.assertEqual((stopped["state"], stopped["pr"]), ("needs_you", None))
         event = self.controller.detail(candidate["id"])["events"][-1]
         self.assertEqual(event["kind"], "publication_recovery_blocked")
         self.assertEqual(event["data"], {"reason": "draft_description", "branch": draft["head"],
-                                        "pull_number": draft["number"], "candidate_sha": candidate["candidate_sha"]})
+                                        "pull_number": draft["number"], "candidate_sha": candidate["candidate_sha"], **extra})
+        self.assertIn("description differs", stopped["error"])
+        if moved_base:
+            self.assertIn(f"base moved from {candidate['base_sha']} to {advanced}", stopped["error"])
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(candidate["id"], "retry")
         self.assertEqual(self.forge.writes, ["POST"])
         self.assertEqual(draft["body"], edited)
 

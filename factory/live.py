@@ -1259,8 +1259,10 @@ class FactoryLive:
             actual_digest = hashlib.sha256(body.encode()).hexdigest()
             if (marks_candidate and intent.get("description_sha256")
                     and intent.get("recorded_candidate_pr") != actual_number and actual_digest != intent["description_sha256"]):
-                if number is None and self.branch_sha(base_branch, token) != verified_base:
-                    return None
+                if number is None:
+                    observed_base = self.branch_sha(base_branch, token)
+                    if observed_base != verified_base:
+                        pending["observed_base_sha"] = observed_base
                 return {**pending, "description_conflict": True}
             if intent.get("description_pinned") is True and not marks_candidate:
                 previous_heads = (intent.get("previous_pr_commit"), intent.get("observed_head"))

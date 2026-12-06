@@ -2547,7 +2547,7 @@ class RequiredCILifecycleTests(TestCase):
             remaining = MAX_PROMPT - len(wrap(checkout + "\n\n").encode()) - spare
             brief = "é" * (remaining // 2) + "x" * (remaining % 2)
             self.assertEqual(self.controller.worker_checkout_prompt(checkout, brief, task, "builder", account),
-                             checkout + "\n\n" + brief)
+                             (checkout + "\n\n" + brief, True))
         remaining = MAX_PROMPT + 1 - len(wrap("").encode())
         with self.assertRaises(SplitPromptTooLarge):
             self.controller.worker_checkout_prompt(checkout, "é" * (remaining // 2) + "x" * (remaining % 2),
@@ -2582,9 +2582,11 @@ class RequiredCILifecycleTests(TestCase):
                 expected = deliver(required)
                 self.assertEqual(len(expected.encode()), MAX_PROMPT)
                 fit = self.controller.worker_checkout_prompt(checkout, required, task, role, account, public=public)
-                self.assertEqual(deliver(fit), expected)
+                self.assertEqual(fit, (required, False))
+                self.assertEqual(deliver(fit[0]), expected)
                 short = self.controller.worker_checkout_prompt(checkout, "skill", task, role, account, public=public)
-                self.assertEqual(deliver(short), deliver(checkout + "\n\nskill"))
+                self.assertTrue(short[1])
+                self.assertEqual(deliver(short[0]), deliver(checkout + "\n\nskill"))
                 with self.assertRaises(SplitPromptTooLarge):
                     self.controller.worker_checkout_prompt(checkout, required + "x", task, role, account, public=public)
 
@@ -2624,8 +2626,9 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(delivered, expected)
         self.assertTrue(all(len(prompt.encode()) == MAX_PROMPT for prompt in delivered.values()))
         run = self.run_row()
-        sessions = {e["data"]["role"]: e["data"]["checkout"] for e in self.controller.detail(run["id"])["events"]
-                    if e["kind"] == "session"}
+        records = [e["data"] for e in self.controller.detail(run["id"])["events"] if e["kind"] == "session"]
+        self.assertTrue(all(record["checkout_in_prompt"] is False for record in records))
+        sessions = {record["role"]: record["checkout"] for record in records}
         self.assertEqual(sessions["builder"], self.controller.checkout_brief("main", self.base, self.base))
         self.assertEqual(sessions["reviewer"], self.controller.checkout_brief("main", self.base, run["candidate_sha"]))
 
@@ -2662,6 +2665,7 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(runner._build.call_args.args[2], approved[0])
         events = self.controller.detail(repair["id"])["events"]
         dispatch, = [event["data"] for event in events if event["kind"] == "ci_repair_dispatched"]
+        self.assertIs(dispatch["checkout_in_prompt"], False)
         self.assertIn(f'"workspace_sha": "{repair["candidate_sha"]}"', dispatch["checkout"])
         self.assertIn(f'"base_sha": "{repair["base_sha"]}"', dispatch["checkout"])
 
@@ -2755,6 +2759,8 @@ class RequiredCILifecycleTests(TestCase):
         def launch(host_id, work, instructions, interrupted, on_session, *args, **options):
             events = self.controller.detail(repair["id"])["events"]
             dispatched, = (event["data"] for event in events if event["kind"] == "ci_repair_dispatched")
+            self.assertIs(dispatched["checkout_in_prompt"], True)
+            self.assertIn(dispatched["checkout"], instructions)
             self.assertEqual(dispatched["candidate_sha"], repair["candidate_sha"])
             self.assertIn("Implement the approved task in this disposable workspace.", instructions)
             self.assertIn("required_ci_failure", instructions)

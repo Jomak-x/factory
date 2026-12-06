@@ -392,6 +392,10 @@ class TrustedProfileTest(TestCase):
         self.live.build.side_effect = Interrupted()
         self.assertTrue(self.service.step())
         self.live.research.assert_called_once()
+        sessions = [event["data"] for event in self.service.detail(self.run_for(staged["id"])["id"])["events"]
+                    if event["kind"] == "session" and event["data"]["role"] == "researcher"]
+        self.assertIs(sessions[0]["checkout_in_prompt"], True)
+        self.assertIn(sessions[0]["checkout"], self.live.research.call_args.args[2])
         self.assertIn(f'"workspace_sha": "{self.base}"', self.live.research.call_args.args[2])
         self.assertIn("Reuse the existing Orders check.", self.live.build.call_args.args[2])
         self.connect(self.config)

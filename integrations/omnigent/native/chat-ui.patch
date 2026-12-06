@@ -78,10 +78,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..145c605
+index 0000000..944e2a5
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,591 @@
+@@ -0,0 +1,620 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -673,6 +673,35 @@ index 0000000..145c605
 +    .toEqual([["ordinary", exactDelete], ["ordinary", exactDelete]]);
 +  expect(screen.queryByRole("button", { name: "Delete Sendoff" })).toBeNull();
 +});
++
++it.each(["ready", "expired", "missing"] as const)(
++  "offers only the exact saved review retry in a completed Mayhem sendoff (%s)",
++  async (state) => {
++    const checkpoint = { attempt: 2, candidate_sha: "c".repeat(40), checkpoint_event_id: 47 };
++    const guidance = "Restore the pinned reviewer skill, then choose Retry review in the source chat.";
++    const run: FactoryRun = {
++      ...reviewRun, candidate_sha: checkpoint.candidate_sha, events: [], account_pause: undefined,
++      error: guidance,
++      retry_review_skill: state === "missing" ? undefined : checkpoint,
++    };
++    const project: ChatProject = {
++      ...pausedReviewProject(run), mode: "mayhem", status: "complete",
++      mayhem_draining: state !== "missing", time_window_expired: state === "expired",
++    };
++    vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
++    renderPausedReview(project, false, run.id);
++    await screen.findByText(guidance);
++    const name = "Retry review";
++    if (state === "ready") {
++      await userEvent.setup().click(screen.getByRole("button", { name }));
++      await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", {
++        action: "retry_review_skill", project_id: project.id, run_id: run.id, ...checkpoint,
++      }));
++    } else {
++      expect(screen.queryByRole("button", { name })).toBeNull();
++    }
++  },
++);
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
 index 0000000..3f5b8b8

@@ -752,6 +752,36 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(runner.control.state(retained)["state"], "fenced")
             remove_tree(retained)
 
+    def test_local_cleanup_error_does_not_discard_an_installed_continuation(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
+                                self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98), snapshot={"id": "codex"},
+        )
+        remove_tree = shutil.rmtree
+
+        def remove(path):
+            if Path(path).name.startswith(".handoff-"):
+                raise OSError("Fixture controller cleanup failed")
+            remove_tree(path)
+
+        async def finish(host_id, prompt, interrupted, on_session, **_):
+            snapshot = runner.control.job(host_id) / "snapshot"
+            (snapshot / "app.py").write_text("installed handback")
+            return {}
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        with (patch.object(runner, "cancellable", side_effect=finish),
+              patch.object(runner.control, "call", return_value=absent),
+              patch("factory.live.shutil.rmtree", side_effect=remove)):
+            self.assertEqual(runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                                          continuation_deadline=time.time() + 20), {})
+        self.assertEqual((self.workspace / "app.py").read_text(), "installed handback")
+        self.assertTrue((self.workspace / ".git").is_dir())
+        self.assertEqual(list(self.spool.iterdir()), [])
+
     def test_continuation_uses_remaining_time_for_spool_and_runner(self):
         runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
                                 self.live, client_factory=object)

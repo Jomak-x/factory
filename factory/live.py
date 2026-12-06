@@ -476,12 +476,13 @@ def copy_tree(source: Path, destination: Path):
 
 
 @contextmanager
-def workspace_handoff(workspace: Path):
+def workspace_handoff(workspace: Path, *, on_installed_cleanup_error=None):
     """Stage a validated copy on the controller filesystem, then install it."""
     temporary = Path(tempfile.mkdtemp(prefix=".handoff-", dir=workspace.parent))
     staged = temporary / "staged"
     previous = temporary / "previous"
     git_metadata = previous / ".git"
+    installed = False
     try:
         yield staged
         shutil.copymode(workspace, staged)
@@ -489,12 +490,18 @@ def workspace_handoff(workspace: Path):
         if os.path.lexists(git_metadata):
             git_metadata.rename(staged / ".git")
         staged.rename(workspace)
+        installed = True
     finally:
         if previous.exists() and not workspace.exists():
             if os.path.lexists(staged / ".git"):
                 (staged / ".git").rename(git_metadata)
             previous.rename(workspace)
-        shutil.rmtree(temporary)
+        try:
+            shutil.rmtree(temporary)
+        except OSError:
+            if not installed or on_installed_cleanup_error is None:
+                raise
+            on_installed_cleanup_error()
 
 
 def bounded_runner(command, timeout, interrupted, output_lines=None):

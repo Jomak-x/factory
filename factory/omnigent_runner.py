@@ -915,8 +915,13 @@ class OmnigentRunner:
                 if failure:
                     raise failure from None
                 raise RuntimeError("No fenced Omnigent candidate workspace was returned")
+            handoff_options = {}
+            if continuation_deadline is not None or deadline_attested:
+                handoff_options["on_installed_cleanup_error"] = lambda: LOGGER.warning(
+                    "Could not clean up the staging directory after installing a fenced Codex workspace"
+                )
             try:
-                with workspace_handoff(workspace) as staged:
+                with workspace_handoff(workspace, **handoff_options) as staged:
                     try:
                         copy_tree(sealed, staged)
                     except (OSError, ValueError):

@@ -10,6 +10,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from factory.accounts import Route
 from factory.app import make_app
 from factory.gitops import git
 from omnigent_factory_board.routes import Settings, create_board_router
@@ -711,6 +712,43 @@ class RouterTests(unittest.TestCase):
         fresh = self.client.post(path, headers=headers, json={"plan": edit["plan"]})
         self.assertEqual(fresh.status_code, 200, fresh.text)
         self.assertNotEqual(fresh.json()["id"], project_id)
+
+    def test_orbit_plan_edit_explains_an_inherited_pool_rejected_by_new_routing_policy(self):
+        orbit = "/v1/extensions/factory-orbit/conv_first/draft"
+        runner = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        browser = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        plan = {"title": "Fix totals", "goal": "Preserve totals", "tasks": [
+            {"key": "totals", "title": "Check totals", "description": "Cover empty orders."}
+        ]}
+        accounts = self.factory.state.service.accounts
+        primary, secondary, replacement = "private-primary", "private-secondary", "private-replacement"
+        accounts.routes = {name: Route(name, name, "subscription", "fixture")
+                           for name in (primary, secondary, replacement)}
+        roles = {role: {"route": secondary if role == "repair" else primary, "model": f"private-{role}-model"}
+                 for role in ("planner", "builder", "reviewer", "repair")}
+        accounts.role_routes = roles
+        saved = self.client.post("/v1/extensions/factory-chat/conv_first", headers=browser, json={
+            "action": "stage", "plan": {**plan, "mode": "pr", "send_off_account_pool": [primary, secondary]},
+        })
+        self.assertEqual(saved.status_code, 200, saved.text)
+        project_id = saved.json()["draft_receipt"]["id"]
+        before = self.client.post(orbit, headers=runner, json={"project_id": project_id}).json()
+        edit = {"project_id": project_id, "revision": 1, "plan": {**plan, "goal": "Cover missing totals"}}
+        for repair_route in (replacement, primary, None):
+            with self.subTest(repair_route=repair_route):
+                repair = {**roles["repair"], "route": repair_route}
+                accounts.role_routes = {**roles, "repair": repair} if repair_route else {}
+                rejected = self.client.post(orbit, headers=runner, json=edit)
+                self.assertEqual(rejected.status_code, 422)
+                self.assertNotIn("private-", rejected.text)
+                self.assertEqual(self.client.post(orbit, headers=runner, json={"project_id": project_id}).json(), before)
+                self.assertEqual(rejected.json(), {"detail": (
+                    "The saved account pool no longer meets Factory's Send off routing policy. "
+                    "Ask the Factory operator to restore compatible routing, or create a new plan under the current policy."
+                )})
+        accounts.role_routes = roles
+        retry = self.client.post(orbit, headers=runner, json=edit)
+        self.assertEqual(retry.json(), {"id": project_id, "revision": 2, "state": "planning"})
 
     def test_orbit_plan_can_retry_when_policy_changes_during_save(self):
         path = "/v1/extensions/factory-orbit/conv_first/draft"

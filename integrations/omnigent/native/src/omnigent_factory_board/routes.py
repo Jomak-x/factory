@@ -42,6 +42,10 @@ ORBIT_PLAN_SHAPE = (
     "Use plan with title, goal and tasks. For edits, provide project_id and the current revision together. "
     "Use stack or request_id only when creating a draft."
 )
+ORBIT_ACCOUNT_POOL_RECOVERY = (
+    "The saved account pool no longer meets Factory's Send off routing policy. "
+    "Ask the Factory operator to restore compatible routing, or create a new plan under the current policy."
+)
 # Match exact controller diagnostics and render only fixed messages at the bridge.
 ORBIT_PLAN_REJECTIONS = {
     (422, "Use literal repository-relative file or directory paths"):
@@ -57,6 +61,9 @@ ORBIT_PLAN_REJECTIONS = {
     (422, "Choose only configured included Codex accounts for this plan"):
         "A saved Codex account is no longer available. Ask the Factory operator to restore access "
         "before retrying, or create a new plan using configured included Codex accounts.",
+    (422, "Select accounts that cover build, review, and repair under the routing policy"): ORBIT_ACCOUNT_POOL_RECOVERY,
+    (422, "Select only accounts allowed by the Send off policy"): ORBIT_ACCOUNT_POOL_RECOVERY,
+    (422, "Select at least one distinct Send off account"): ORBIT_ACCOUNT_POOL_RECOVERY,
     (409, "The draft changed. Reload it before saving your revision."):
         "Reload the latest draft, reapply only your intended changes, and retry with the revision you loaded.",
     (409, "The Send off policy changed. Save the plan again."):

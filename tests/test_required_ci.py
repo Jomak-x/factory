@@ -2723,7 +2723,23 @@ class RequiredCILifecycleTests(TestCase):
             authorize()
             self.assertEqual(pr["commit"], repair["candidate_sha"])
             return pr["commit"]
+        observe = self.live.verified_draft_status
+
+        def reported_finding(*args, **kwargs):
+            receipt = observe(*args, **kwargs)
+            self.assertEqual(receipt["ci"], "passed")
+            return {**receipt, "ci": "blocked", "external_review": {"state": "findings", "review_id": 6209813016}}
+
         with patch.object(self.live, "merge_policy_draft", side_effect=merge) as write:
+            with patch.object(self.live, "verified_draft_status", side_effect=reported_finding):
+                self.controller.merge_or_sync(repair["id"], "sync", active_only=True)
+            write.assert_not_called()
+            current = self.run_row()
+            self.assertEqual((current["state"], current["pr"]["ci_checks"][0]["state"]), ("awaiting_ci", "passed"))
+            visible = ChatFactory(self.controller, "conv_split_codex_repair").state()["projects"][0]["tasks"][0]["run"]
+            self.assertIn("latest complete operator answer", visible["error"])
+            self.assertIn("#pullrequestreview-6209813016", visible["error"])
+            self.assertEqual(visible["ci_repair_workspace"], {**identity, "workspace": str(workspace)})
             self.controller.merge_or_sync(repair["id"], "sync", active_only=True)
         write.assert_called_once()
         self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("merged", repair["round"]))

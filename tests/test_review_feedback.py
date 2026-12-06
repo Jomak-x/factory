@@ -46,6 +46,11 @@ class ReviewFeedbackTest(TestCase):
         row = "<li><!-- actionable-inline:" + "a" * 64 + " --><a>Worker-provided prose</a></li>"
         architecture = "<li><!-- actionable-architecture-row:start --><div>Run a tool</div><!-- actionable-architecture-row:end --></li>"
         current = review(10, user=RABBIT, body=layout + row)
+        footer = "<details>\n<summary>Review info</summary><details>Read info</details></details>"
+        checkbox = ('<!-- autofix_checkbox_start -->\n- [ ] <!-- {"checkboxId":"4b0d0e0a-96d7-4f10-b296-3a18ea78f0b9"} --> '
+                    'Ask CodeRabbit to fix comments on this review\n<!-- autofix_checkbox_end -->')
+        unknown_section = "<details><summary>Additional reported issues</summary>Inspect the edge case.</details>"
+        nitpicks = "<details><summary>🧹 Nitpick comments (1)</summary>Check this assertion.</details>"
         anchor = {**inline(11, user=RABBIT), "node_id": "PRRC_11"}
 
         def threads(resolved, head=HEAD):
@@ -59,10 +64,20 @@ class ReviewFeedbackTest(TestCase):
             ("inline only", [current], [anchor], threads(False), "findings"),
             ("45 architecture", [{**current, "body": layout + architecture}], [], None, "findings"),
             ("resolved", [current], [anchor], threads(True), "clear"),
+            ("resolved with metadata", [{**current, "body": layout + row + checkbox + footer}], [anchor], threads(True), "clear"),
+            ("unknown inside control", [{**current, "body": layout + row + checkbox.replace("Ask CodeRabbit", "Inspect")}],
+             [anchor], threads(True), "unknown"),
+            ("extra body finding", [{**current, "body": layout + row + nitpicks}], [anchor], threads(True), "unknown"),
+            ("unknown after metadata", [{**current, "body": layout + row + footer + unknown_section}],
+             [anchor], threads(True), "unknown"),
+            ("approved with unknown content", [{**current, "state": "APPROVED", "body": unknown_section}],
+             [], None, "unknown"),
+            ("empty approval", [{**current, "state": "APPROVED", "body": ""}], [], None, "clear"),
             ("moved while reading", [current], [anchor], threads(True, OLD), "unknown"),
             ("unmapped thread", [current], [], None, "unknown"),
             ("new layout", [{**current, "body": "New format"}], [], None, "unknown"),
-            ("no review comments", [], [], None, "clear"),
+            ("47 no review comments", [], [], None, "clear"),
+            ("49 exact inline without its submitted review", [], [anchor], None, "unknown"),
             ("dismissed", [{**current, "state": "DISMISSED"}], [anchor], None, "clear"),
             ("previous commit", [{**current, "commit_id": OLD}], [anchor], None, "clear"),
             ("wrong author", [{**current, "user": {**RABBIT, "id": 12}}], [anchor], None, "clear"),

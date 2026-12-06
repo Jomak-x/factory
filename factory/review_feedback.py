@@ -97,6 +97,38 @@ INLINE_ROW = re.compile(r"<li><!-- actionable-inline:[0-9a-f]{64} -->")
 ARCHITECTURE_ROW = "<li><!-- actionable-architecture-row:start -->"
 LAYOUT = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->\n\n## Actionable comments"
 
+# An inline-only review can clear after thread resolution only if its entire
+# findings section is understood. Other sections may contain body-only findings.
+INLINE_ITEM = re.compile(INLINE_ROW.pattern + r'<a(?: href="[^"<>]*")?>[^<>]+</a></li>')
+SEVERITY = re.compile(r'<summary><sub><picture>(?:<source [^<>]+/>)*<img [^<>]+/></picture></sub> [1-9][0-9]*</summary>')
+LAYOUT_TAG = re.compile(r'</?(?:details|ol|dl|dd|h6)>|<br>|---')
+
+DETAILS_TAG = re.compile(r"</?details>")
+AUTOFIX_CONTROL = re.compile(r'<!-- autofix_checkbox_start -->\s*- \[([ xX])\] <!-- \{"checkboxId":"[a-f0-9-]{36}"\} --> '
+                             r"Ask CodeRabbit to fix comments on this review\s*<!-- autofix_checkbox_end -->")
+PUBLICATION_FOOTER = re.compile(r"<!-- This is an auto-generated comment by CodeRabbit for review status -->"
+                                r"|<!-- coderabbit-review-publication v1 [^<>\n]* -->")
+
+
+def without_review_details(body):
+    """Discard only complete controller-irrelevant vendor sections, keeping later siblings."""
+    while match := RABBIT_FOOTER.search(body):
+        depth = 1
+        for tag in DETAILS_TAG.finditer(body, match.end()):
+            depth += 1 if tag[0] == "<details>" else -1
+            if depth == 0:
+                body = body[:match.start()] + body[tag.end():]
+                break
+        else:
+            break
+    return AUTOFIX_CONTROL.sub("", PUBLICATION_FOOTER.sub("", body))
+
+
+def only_inline_items(body):
+    remainder = INLINE_ITEM.sub("", body[len(LAYOUT):])
+    remainder = SEVERITY.sub("", remainder)
+    return not LAYOUT_TAG.sub("", remainder).strip()
+
 
 def external_review(live, number, commit, token, deadline, reviews, comments, truncated):
     """Summarize machine-marked findings without retaining or dispatching review prose."""
@@ -111,7 +143,8 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
             incomplete = True
             continue
         # Generated fix prompts and footer examples are outside the actionable layout.
-        body = RABBIT_PROMPT.sub("", body).split("<details><summary>Review info", 1)[0].strip()
+        body = RABBIT_PROMPT.sub("", body).strip()
+        body = without_review_details(body).strip()
         marked = body.startswith(LAYOUT)
         if raw["state"] == "CHANGES_REQUESTED" or (marked and ARCHITECTURE_ROW in body):
             return {"state": "findings", "review_id": rid}
@@ -121,9 +154,9 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
         count = len(INLINE_ROW.findall(body)) if marked else 0
         if count:
             matched = {t for t in thread_ids if isinstance(t, str) and t}
-            incomplete |= len(matched) != count or len(matched) != len(thread_ids)
+            incomplete |= len(matched) != count or len(matched) != len(thread_ids) or not only_inline_items(body)
             roots.update((t, rid) for t in matched)
-        elif thread_ids or marked or (raw["state"] != "APPROVED" and body):
+        elif thread_ids or body:
             incomplete = True
     if roots:
         owner, repo = live.repository.split("/")
@@ -220,7 +253,9 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
         raise StaleReviewFeedback("The pull request head no longer matches the selected commit")
 
     reviews = {}
+    listed_review_ids = set()
     for raw in list_endpoint("reviews"):
+        listed_review_ids.add(raw["id"])
         author = identity(object_field(raw, "user"), login_pattern)
         review_commit = raw.get("commit_id")
         if gate and author and author[0] == "coderabbit":
@@ -229,7 +264,8 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
             except ValueError:
                 truncated = True
             if (review_commit == commit and raw.get("state") != "DISMISSED"
-                    and (raw.get("state") not in REVIEW_STATES or not raw.get("submitted_at"))):
+                    and (raw.get("state") not in REVIEW_STATES or not isinstance(raw.get("submitted_at"), str)
+                         or not raw["submitted_at"])):
                 truncated = True
         if retrospective:
             try:
@@ -249,6 +285,14 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
         author = identity(object_field(raw, "user"), login_pattern)
         review_id = raw.get("pull_request_review_id")
         parent = reviews.get(review_id) if valid_id(review_id) else None
+        if (gate and author and author[0] == "coderabbit" and raw.get("in_reply_to_id") is None
+                and raw.get("original_commit_id") == commit):
+            if not valid_id(review_id) or review_id not in listed_review_ids:
+                truncated = True
+            elif parent and parent[1][0] == "coderabbit" and (
+                not inline_path(raw.get("path")) or raw.get("commit_id") != commit
+            ):
+                truncated = True
         if not (author and parent and inline_path(raw.get("path"))):
             continue
         review_commit = parent[2]

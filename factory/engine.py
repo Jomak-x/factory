@@ -4464,8 +4464,6 @@ class Controller:
                 error = hold["error"]
             elif run["state"] == "awaiting_ci" and (run["error"] or "").endswith(SPLIT_ANSWER_GUIDANCE):
                 error = run["error"]
-            elif review_message := external_review_message(receipt):
-                message = error = review_message
             elif receipt["ci"] == "failed" and project["mayhem_exited"]:
                 state, kind, message = "draft", "ci_blocked", "Required CI failed after Mayhem exited"
                 error = message
@@ -4490,6 +4488,9 @@ class Controller:
                     state, kind = "build", "ci_repair"
                     message = "Required GitHub check failed. Repair the published candidate."
                     changes["round"] = run["round"] + 1
+            if state == "awaiting_ci" and (review_message := external_review_message(receipt)):
+                message = review_message
+                error = error or review_message
             if receipt == previous and state == run["state"] and error == run["error"]:
                 return
             if (state != "draft" and run["state"] == "draft") or kind == "stale":

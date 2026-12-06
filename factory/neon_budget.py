@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 CAP_EXTENSION_HEADER = "X-Factory-Neon-Cap-Extension"
 CAP_EXTENSION_VERSION = "per-lease-v1"
+# Allow one 45s gateway I/O timeout and 10s SQLite write timeout for final settlement.
+SETTLEMENT_GRACE_SECONDS = 60
 
 
 class Model(BaseModel):
@@ -170,7 +172,7 @@ class NeonBudget:
         return requirements[0] if requirements is not None else None
 
     def cap_requirements(self, scope, model, *, original_cap_cents):
-        """Quote the cap needed now and if the active holds could be fully refunded."""
+        """Quote the cap needed now and if outstanding holds could be fully refunded."""
         spec = self.config.models[model[5:]]
         balance = self.balance_snapshot(scope, original_cap_cents=original_cap_cents)
         return balance.cap_requirements(spec) if balance is not None else None
@@ -180,7 +182,8 @@ class NeonBudget:
         with closing(sqlite3.connect(self.path, timeout=10)) as db:
             budget = db.execute("""SELECT cap,reserved,(SELECT COALESCE(SUM(pending),0) FROM leases
                                   WHERE leases.scope=budget.scope AND config_digest=? AND expires>?)
-                                  FROM budget WHERE scope=?""", (self.config_digest, time.time(), scope)).fetchone()
+                                  FROM budget WHERE scope=?""",
+                                (self.config_digest, time.time() - SETTLEMENT_GRACE_SECONDS, scope)).fetchone()
         if budget is not None and budget[0] != original_cap_cents * 10_000:
             return None
         reserved, pending = budget[1:] if budget else (0, 0)
@@ -198,7 +201,9 @@ class NeonBudget:
         model_id = model[5:]
         spec = self.config.models[model_id]
         with self.write() as db:
-            db.execute("DELETE FROM leases WHERE expires<=?", (time.time(),))
+            now = time.time()
+            db.execute("DELETE FROM leases WHERE expires<=? AND (pending=0 OR expires<=?)",
+                       (now, now - SETTLEMENT_GRACE_SECONDS))
             base_cap = (original_cap_cents if original_cap_cents is not None else cents) * 10_000
             db.execute("INSERT OR IGNORE INTO budget(scope,cap) VALUES (?,?)", (scope, base_cap))
             if db.execute("SELECT cap FROM budget WHERE scope=?", (scope,)).fetchone()[0] != base_cap:
@@ -209,7 +214,8 @@ class NeonBudget:
             yield Lease(model_id, self.config.worker_origin, raw_key, spec.context_tokens, spec.output_tokens, retries)
         finally:
             with self.write() as db:
-                db.execute("DELETE FROM leases WHERE token=?", (digest,))
+                db.execute("DELETE FROM leases WHERE token=? AND pending=0", (digest,))
+                db.execute("UPDATE leases SET expires=MIN(expires,?) WHERE token=?", (time.time(), digest))
 
     def reserve(self, key, model, requested_output):
         digest = sha256(key.encode()).hexdigest()

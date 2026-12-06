@@ -17,7 +17,7 @@ import httpx
 from starlette.requests import ClientDisconnect
 
 from factory.accounts import AccountPause, AccountRoutes
-from factory.neon_budget import BudgetDenied, Lease, NeonBudget, NeonGatewayUnavailable
+from factory.neon_budget import BudgetDenied, Lease, NeonBudget, NeonGatewayUnavailable, SETTLEMENT_GRACE_SECONDS
 from factory.neon_gateway import create_gateway
 from factory.omnigent_runner import OmnigentRunner
 
@@ -323,9 +323,29 @@ class NeonGatewayTests(unittest.TestCase):
                 self.assertEqual(logs.output, ["WARNING:factory.neon_gateway:Could not record Neon request settlement"])
                 self.assertNotIn("private fixture detail", response.text)
                 self.assertEqual(budget.remaining(scope, 1), 3_728)
-            self.assertEqual(budget.cap_requirements(scope, "neon/fixture", original_cap_cents=1), (2, 2))
+            with patch("factory.neon_budget.time.time", return_value=time.time() + SETTLEMENT_GRACE_SECONDS + 1):
+                self.assertEqual(budget.cap_requirements(scope, "neon/fixture", original_cap_cents=1), (2, 2))
 
-    def test_released_and_expired_leases_stop_counting_as_refundable(self):
+    def test_late_settlement_after_close_or_expiry_preserves_quote_and_revocation(self):
+        budget = self.budget
+        for case in ("closed", "expired"):
+            with self.subTest(case=case), patch("factory.neon_budget.time.time", return_value=100) as clock:
+                with budget.lease(case, "neon/fixture", 1, 130) as lease:
+                    scope, charge, maximum = budget.reserve(lease.key, "fixture", 128)
+                    if case == "expired":
+                        clock.return_value = 135
+                with budget.lease("other", "neon/fixture", 1, 200):
+                    self.assertFalse(budget.lease_is_active(lease.key, "fixture"))
+                    with self.assertRaises(BudgetDenied):
+                        budget.reserve(lease.key, "fixture", 128)
+                    self.assertEqual(budget.cap_requirements(case, "neon/fixture", original_cap_cents=1), (2, 1))
+                    self.assertFalse(budget.affords(case, "neon/fixture", 1))
+                    budget.settle(scope, charge, "fixture", maximum, {"prompt_tokens": 100, "completion_tokens": 20},
+                                  lease_key=lease.key)
+                    self.assertEqual(budget.cap_requirements(case, "neon/fixture", original_cap_cents=1), (1, 1))
+                    self.assertEqual(budget.remaining(case, 1), 9_380)
+
+    def test_only_recent_outstanding_holds_count_as_refundable(self):
         budget = self.budget
         with budget.lease("plan:1", "neon/fixture", 2, time.time() + 30) as first, (
             budget.lease("plan:1", "neon/fixture", 2, time.time() + 30)

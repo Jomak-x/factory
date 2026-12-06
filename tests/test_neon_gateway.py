@@ -194,6 +194,26 @@ class NeonGatewayTests(unittest.TestCase):
             restarted.reserve(first.key, "fixture", 128)
         self.assertFalse(restarted.affords("plan:1", "neon/fixture", 1))
 
+    def test_required_cap_rounds_up_against_the_original_scope_without_reserving(self):
+        budget = self.budget
+        model = "neon/fixture"
+        with budget.lease("plan:1", model, 2, time.time() + 30) as lease:
+            for _ in range(2):
+                budget.reserve(lease.key, "fixture", 128)
+            self.assertEqual(budget.required_cap_cents("plan:1", model, original_cap_cents=2), 2)
+
+            # Another request fits under the ceiling but raises the following quote above it.
+            budget.reserve(lease.key, "fixture", 128)
+            self.assertEqual(budget.required_cap_cents("plan:1", model, original_cap_cents=2), 3)
+            self.assertFalse(budget.affords("plan:1", model, 2))
+            self.assertTrue(budget.affords("plan:1", model, 3, original_cap_cents=2))
+            self.assertIsNone(budget.required_cap_cents("plan:1", model, original_cap_cents=3))
+            self.assertEqual(budget.required_cap_cents("plan:2", model, original_cap_cents=2), 1)
+            with budget.write() as db:
+                self.assertEqual(db.execute("SELECT scope,cap,reserved FROM budget").fetchall(),
+                                 [("plan:1", 20_000, 18_816)])
+                self.assertEqual(db.execute("SELECT requests FROM leases").fetchall(), [(3,)])
+
     def test_extended_lease_admits_requests_only_within_its_own_ceiling(self):
         calls = []
         def upstream(request):

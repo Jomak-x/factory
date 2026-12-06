@@ -148,15 +148,19 @@ class NeonBudget:
         return self.config_digest
 
     def affords(self, scope, model, cents, *, original_cap_cents=None):
+        original = cents if original_cap_cents is None else original_cap_cents
+        required = self.required_cap_cents(scope, model, original_cap_cents=original)
+        return required is not None and required <= cents
+
+    def required_cap_cents(self, scope, model, *, original_cap_cents):
+        """Quote one maximum request against one ledger snapshot without reserving spend."""
         spec = self.config.models[model[5:]]
         with closing(sqlite3.connect(self.path, timeout=10)) as db:
             budget = db.execute("SELECT cap,reserved FROM budget WHERE scope=?", (scope,)).fetchone()
-        cap = cents * 10_000
-        minimum = spec.price(spec.context_tokens, spec.output_tokens)
-        base_cap = (original_cap_cents if original_cap_cents is not None else cents) * 10_000
-        return (budget is None and minimum <= cap) or (
-            budget is not None and budget[0] == base_cap and budget[1] + minimum <= cap
-        )
+        if budget is not None and budget[0] != original_cap_cents * 10_000:
+            return None
+        reserved = budget[1] if budget else 0
+        return (reserved + spec.price(spec.context_tokens, spec.output_tokens) + 9_999) // 10_000
 
     @contextmanager
     def lease(self, scope, model, cents, expires, *, original_cap_cents=None):

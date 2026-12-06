@@ -890,12 +890,12 @@ asyncio.run(main())
     return json.loads(result.stdout)
 
 
-def approve_mayhem(page, start, origin, source, draft):
+def approve_mayhem(page, start, origin, source, draft, *, touch=True):
     endpoint = f"{origin}/v1/extensions/factory-chat/{source}"
     action = {"action": "start_mayhem", "project_id": draft["id"], "revision": draft["revision"]}
     with page.expect_response(lambda reply: reply.url == endpoint and reply.request.method == "POST"
                               and reply.request.post_data_json == action) as approved:
-        start.tap()
+        (start.tap if touch else start.click)()
     response = approved.value
     assert response.ok, response.text()
     project = next(project for project in response.json()["projects"] if project["id"] == draft["id"])
@@ -964,13 +964,14 @@ def check_stale_mayhem_exit(browser, mobile, origin, checkout, width, mode, plan
 
 
 def check_mayhem(browser, context, origin, checkout, output):
-    for width in (390, 320):
+    for width, height in ((1540, 1000), (390, 844), (320, 844)):
+        touch = width != 1540
         with browser.new_context(base_url=origin, storage_state=context.storage_state(),
-                                 viewport={"width": width, "height": 844}, is_mobile=True, has_touch=True) as mobile:
-            page = mobile.new_page()
-            source = chat(mobile.request, origin, "Mayhem order milestones", labels={"factory_chat_mode": "orbit"})
+                                 viewport={"width": width, "height": height}, is_mobile=touch, has_touch=touch) as chooser:
+            page = chooser.new_page()
+            source = chat(chooser.request, origin, "Mayhem order milestones", labels={"factory_chat_mode": "orbit"})
             briefing = "First fix order totals. Then update tags once the totals change has merged."
-            seeded = mobile.request.post(
+            seeded = chooser.request.post(
                 f"/v1/sessions/{source}/events", headers={"Origin": origin},
                 data={"type": "external_assistant_message", "data": {"agent": "fixture", "text": briefing}},
             )
@@ -980,18 +981,23 @@ def check_mayhem(browser, context, origin, checkout, output):
             cockpit = page.get_by_test_id("factory-chat-cockpit")
             selector = cockpit.get_by_role("group", name="Orbit mode")
             panel = page.get_by_test_id("factory-orbit-cockpit")
-            plan, mayhem, control = (selector.get_by_role("button", name=name, exact=True)
-                                     for name in ("Plan", "Mayhem", "Control"))
+            names = ["Plan", "Control", "Mayhem"]
+            buttons = [selector.get_by_role("button", name=name, exact=True) for name in names]
+            plan, control, mayhem = buttons
             send_offs = cockpit.get_by_role("button", name="Send offs", exact=True)
+
+            def activate(button):
+                (button.tap if touch else button.click)()
 
             def dismiss():
                 expect(panel).to_be_visible()
-                page.keyboard.press("Escape")
+                page.keyboard.press("Escape" if touch else ("Meta" if page.evaluate("navigator.platform.startsWith('Mac')") else "Control") + "+Alt+BracketRight")
                 expect(panel).to_be_hidden()
 
             def check_layout():
                 assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
-                for button in (plan, mayhem, control, send_offs):
+                expect(selector.locator("button")).to_have_text(names)
+                for button in (*buttons, send_offs):
                     expect(button).to_be_visible()
                     assert button.evaluate("""node => {
                         const r = node.getBoundingClientRect();
@@ -999,6 +1005,10 @@ def check_mayhem(browser, context, origin, checkout, output):
                             node.scrollWidth <= node.clientWidth &&
                             node.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
                     }"""), (width, button.inner_text())
+                boxes = [button.bounding_box() for button in buttons]
+                for left, right in zip(boxes, boxes[1:]):
+                    assert left["x"] + left["width"] <= right["x"], (width, boxes)
+                    assert abs(left["y"] - right["y"]) <= 1, (width, boxes)
 
             def check_red():
                 expect(mayhem).to_have_attribute("aria-pressed", "true")
@@ -1018,12 +1028,13 @@ def check_mayhem(browser, context, origin, checkout, output):
                         style.outlineStyle !== "none";
                 }""")
 
-            send_offs.tap()
+            activate(send_offs)
             dismiss()
             check_layout()
             expect(plan).to_have_attribute("aria-pressed", "true")
-            screenshot(page, output / ("before.png" if width == 390 else "mayhem-before-320.png"))
-            mayhem.tap()
+            if touch:
+                screenshot(page, output / ("before.png" if width == 390 else "mayhem-before-320.png"))
+            activate(mayhem)
             check_red()
             page.reload()
             check_red()
@@ -1036,24 +1047,26 @@ def check_mayhem(browser, context, origin, checkout, output):
                      "depends": ["totals"]},
                 ],
             }
-            draft = call_orbit_tool(mobile, origin, checkout, source, {"mayhem": True, "plan": plan_data})["result"]
+            draft = call_orbit_tool(chooser, origin, checkout, source, {"mayhem": True, "plan": plan_data})["result"]
             assert draft["state"] == "planning", draft
-            send_offs.tap()
-            panel.get_by_role("button", name=heading, exact=True).tap()
+            activate(send_offs)
+            activate(panel.get_by_role("button", name=heading, exact=True))
             start = panel.get_by_role("button", name="Start Mayhem", exact=True)
             expect(start).to_be_visible()
-            snapshot = receipt(mobile.request, origin, source)
+            snapshot = receipt(chooser.request, origin, source)
             assert snapshot["approved_revision"] is None
             assert all(task["run"] is None for task in snapshot["tasks"])
-            approve_mayhem(page, start, origin, source, draft)
-            snapshot = receipt(mobile.request, origin, source)
+            approve_mayhem(page, start, origin, source, draft, touch=touch)
+            snapshot = receipt(chooser.request, origin, source)
             assert snapshot["approved_revision"] == draft["revision"]
             assert snapshot["tasks"][1]["run"]["state"] == "queued"
             assert snapshot["tasks"][1]["run"]["base_sha"] is None
             dismiss()
-            mode, choice = ("control", control) if width == 390 else ("plan", plan)
+            mode, choice = ("control", control) if width != 320 else ("plan", plan)
             path = f"/v1/extensions/factory-chat/{source}"
             exit_action = {"action": "orbit_mode", "mode": mode}
+            rejected = []
+            mode_requests = []
             reject_exit = True
             exit_succeeded = False
             dependent_id = snapshot["tasks"][1]["run"]["id"]
@@ -1061,9 +1074,11 @@ def check_mayhem(browser, context, origin, checkout, output):
             def intercept_exit(route):
                 nonlocal exit_succeeded
                 action = route.request.post_data_json
+                if action.get("action") == "orbit_mode":
+                    mode_requests.append(action)
                 if action == exit_action:
                     if reject_exit:
-                        route.fulfill(status=503, json={"detail": "Exit unavailable. Try again."})
+                        rejected.append(route)
                     else:
                         response = route.fetch()
                         exit_succeeded = response.ok
@@ -1075,10 +1090,21 @@ def check_mayhem(browser, context, origin, checkout, output):
 
             page.route(f"**{path}", intercept_exit)
             check_red()
-            choice.tap()
+            with page.expect_request(lambda r: r.url == origin + path and r.post_data_json == exit_action):
+                activate(choice)
+            for button in buttons:
+                expect(button).to_have_attribute("aria-disabled", "true")
+            check_red()
+            page.keyboard.press("Space")
+            assert len(rejected) == 1
+            rejected.pop().fulfill(status=503, json={"detail": "Exit unavailable. Try again."})
             expect(cockpit.get_by_role("alert")).to_have_text("Exit unavailable. Try again.")
             check_red()
-            before_retry = chat_state(mobile.request, origin, source)
+            expect(choice).to_be_focused()
+            for button in buttons:
+                expect(button).to_be_enabled()
+            assert mode_requests == [exit_action], mode_requests
+            before_retry = chat_state(chooser.request, origin, source)
             assert before_retry["mayhem_enabled"] is True
             queued = before_retry["projects"][0]["tasks"][1]["run"]
             assert queued["id"] == dependent_id and queued["state"] == "queued"
@@ -1086,11 +1112,11 @@ def check_mayhem(browser, context, origin, checkout, output):
             reject_exit = False
             with page.expect_response(lambda r: r.url == origin + path and
                                       r.request.post_data_json == exit_action) as exit_post:
-                choice.tap()
+                activate(choice)
             assert exit_post.value.ok and exit_post.value.json()["mayhem_enabled"] is False
             expect(panel.get_by_role("alert")).to_contain_text("Status refresh unavailable.")
             expect(panel.get_by_role("button", name="Retry refresh")).to_be_visible()
-            after_exit = chat_state(mobile.request, origin, source)
+            after_exit = chat_state(chooser.request, origin, source)
             assert after_exit["mayhem_enabled"] is False
             cancelled = after_exit["projects"][0]["tasks"][1]["run"]
             assert cancelled["id"] == dependent_id and cancelled["state"] == "cancelled"
@@ -1099,32 +1125,43 @@ def check_mayhem(browser, context, origin, checkout, output):
             dismiss()
             focused(choice)
             page.unroute(f"**{path}", intercept_exit)
-            plan.tap()
+            activate(plan)
             expect(plan).to_have_attribute("aria-pressed", "true")
             dismiss()
 
             plan.focus()
+            for button in (control, mayhem):
+                page.keyboard.press("Tab")
+                focused(button)
             page.keyboard.press("Tab")
-            focused(mayhem)
+            expect(send_offs).to_be_focused()
+            for button in (mayhem, control, plan):
+                page.keyboard.press("Shift+Tab")
+                focused(button)
+            for button in (control, mayhem):
+                page.keyboard.press("Tab")
+                focused(button)
             page.keyboard.press("Space")
             check_red()
             check_layout()
-            screenshot(page, output / ("after.png" if width == 390 else "mayhem-after-320.png"))
-            page.keyboard.press("Tab")
+            screenshot(page, output / ("after.png" if width == 390 else f"mayhem-after-{width}.png"))
+            page.keyboard.press("Shift+Tab")
             focused(control)
             page.keyboard.press("Enter")
             expect(control).to_have_attribute("aria-pressed", "true")
             dismiss()
-            control.focus()
-            page.keyboard.press("Shift+Tab")
+            focused(control)
             page.keyboard.press("Shift+Tab")
             focused(plan)
             page.keyboard.press("Enter")
             expect(plan).to_have_attribute("aria-pressed", "true")
             dismiss()
-            check_stale_mayhem_exit(browser, mobile, origin, checkout, width,
-                                    "control" if width == 390 else "plan", plan_data)
-    print("Mayhem owner approval, dependency queue, exit, and tap and keyboard selector passed at 390 and 320 px.")
+            focused(plan)
+            if touch:
+                page.close()
+                check_stale_mayhem_exit(browser, chooser, origin, checkout, width, mode, plan_data)
+            print(f"Mayhem approval, queue, exit, and {'tap' if touch else 'click'} and keyboard selector "
+                  f"passed at {width} × {height}.")
 
 
 def check_orbit(browser, context, origin, checkout, output):

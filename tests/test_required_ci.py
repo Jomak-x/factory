@@ -2690,6 +2690,70 @@ class RequiredCILifecycleTests(TestCase):
         self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])
         self.assertFalse(self.controller.run_record(repair["id"])["run"].get("repository_reserved"))
 
+    def test_private_repair_can_be_recovered_after_external_merge(self):
+        repair, partial = self.refuse_dispatched_split_repair()
+        self.controller.repository_write_reservations = True
+        self.forge.pull.update(state="closed", merged=True, merge_commit_sha=repair["candidate_sha"])
+        self.sync()
+        self.assertEqual(self.run_row()["state"], "merged")
+        identity = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
+        self.assertEqual(self.controller.detail(repair["id"])["run"].get("ci_repair_workspace"), identity)
+        self.controller.run_action(repair["id"], "takeover", **identity)
+        run = self.controller.detail(repair["id"])["run"]
+        self.assertIn(partial, (Path(run["ci_repair_workspace"]["workspace"]) / "orders.py").read_text())
+        self.assertFalse(run.get("repository_reserved"))
+        with self.assertRaises(Conflict):
+            self.controller.run_action(repair["id"], "reverify", **identity)
+        self.assertEqual(self.run_row()["state"], "merged")
+
+    def test_expired_private_claim_and_released_ordinary_handback(self):
+        repair, _ = self.refuse_dispatched_split_repair()
+        self.controller.repository_write_reservations = True
+        identity = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
+        self.controller.run_action(repair["id"], "takeover", **identity)
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET approved_at=0 WHERE id=?", (repair["project_id"],))
+        self.sync()
+        with self.assertRaises(Conflict):
+            self.controller.run_action(repair["id"], "takeover")
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])
+        self.controller.run_action(repair["id"], "takeover")
+        self.advance("taken_over")
+        self.assertNotIn("ci_repair_workspace", self.controller.detail(repair["id"])["run"])
+        with self.assertRaises(Conflict):
+            self.controller.run_action(repair["id"], "reverify", **identity)
+        self.controller.run_action(repair["id"], "reverify")
+        self.assertEqual(self.run_row()["state"], "verify")
+
+    def test_prerequisite_invalidation_retains_private_edits_until_release(self):
+        repair, _ = self.refuse_dispatched_split_repair()
+        self.controller.repository_write_reservations = True
+        identity = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
+        self.controller.run_action(repair["id"], "takeover", **identity)
+        workspace = self.controller.takeover_path(repair["id"], repair["attempt"])
+        (workspace / "operator.txt").write_text("in progress")
+        with self.controller.connect(True) as db:
+            project = self.controller.row(db, "projects", repair["project_id"])
+            project["tasks"][0]["depends"] = ["prerequisite"]
+            self.controller.after_merge(db, project, {"task_key": "prerequisite"})
+        self.controller.recover_repository_writer()
+        self.forge.report = lambda commit: [check_run(commit, id=45)]
+        self.controller.merge_or_sync(repair["id"], "sync", active_only=True)
+        current = self.controller.detail(repair["id"])["run"]
+        self.assertEqual((current["state"], current["attempt"]), ("needs_you", repair["attempt"]))
+        self.assertEqual(current["ci_repair_workspace"]["workspace"], str(workspace))
+        self.assertTrue(current["repository_reserved"])
+        with self.assertRaises(Conflict):
+            self.controller.run_action(repair["id"], "reverify", **identity)
+        self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])
+        current = self.controller.detail(repair["id"])["run"]
+        self.assertFalse(current.get("repository_reserved"))
+        self.assertEqual((current["state"], current["attempt"], current["candidate_sha"]), ("queued", repair["attempt"] + 1, None))
+        self.assertEqual((workspace / "operator.txt").read_text(), "in progress")
+        with self.assertRaises(Conflict):
+            self.controller.run_action(repair["id"], "reverify", **identity)
+
     def test_split_answer_ci_hold_survives_renewal_and_records_later_green(self):
         repair = self.refuse_split_answer_repair()
         with self.controller.connect(True) as db:

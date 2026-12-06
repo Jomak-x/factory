@@ -268,6 +268,37 @@ class PolicyTest(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertFalse(change_evidence.builder_scope_includes_ui(work, [path]))
 
+    def test_native_overlay_evidence_follows_changed_targets(self):
+        def section(path, value):
+            return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+{value}\n"
+
+        with TemporaryDirectory() as root:
+            repo = Path(root)
+            git(repo, "init")
+            overlay = repo / change_evidence.NATIVE_UI_PATCH
+            overlay.parent.mkdir(parents=True)
+            backend = section("server/dispatch.py", "original")
+            ui = section("web/app.tsx", "original")
+            overlay.write_text(backend + ui)
+            git(repo, "add", ".")
+            git(repo, "commit", "-m", "Base overlay")
+            run = {"id": "fixture", "base_sha": git(repo, "rev-parse", "HEAD")}
+            attachments = change_evidence.attachment_paths(run["id"])
+            for candidate, missing in (
+                (backend.replace("original", "changed") + ui, ["architecture.mmd"]),
+                (backend + ui.replace("original", "changed"), ["after.png"]),
+                (backend.replace("original", "changed") + ui.replace("original", "changed"), ["after.png", "architecture.mmd"]),
+                (backend, ["after.png"]),
+                (backend + ui + section("tests/test_routes.py", "test"), []),
+                ("unreadable overlay\n", ["after.png"]),
+            ):
+                with self.subTest(missing=missing):
+                    overlay.write_text(candidate)
+                    git(repo, "commit", "-am", "Candidate overlay")
+                    run["candidate_sha"] = git(repo, "rev-parse", "HEAD")
+                    evidence = change_evidence.inspect_evidence(repo, run)
+                    self.assertEqual(evidence["missing"] if evidence else [], [attachments[name] for name in missing])
+
     def test_mixed_changes_include_both_attachments_and_use_the_ui_reviewer_skill(self):
         reviewer, = [key for key, skill in self.client.get("/api/policies").json()["skills"].items()
                      if skill["name"] == "evidence-first"]

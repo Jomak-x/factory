@@ -33,6 +33,22 @@ def contains(parent, path):
     return parent == "." or path == parent or path.startswith(parent + "/")
 
 
+def protected_publication_scope(tasks, protected):
+    scopes = [task.get("write_paths") or ALL_PATHS for task in tasks]
+    matches = {}
+    for scope in scopes:
+        for path in scope:
+            if path == ".":
+                continue
+            for prefix in protected:
+                if contains(prefix.casefold(), path.casefold()):
+                    matches.setdefault(path.casefold(), path)
+                elif contains(path.casefold(), prefix.casefold()):
+                    matches.setdefault(prefix.casefold(), prefix)
+    unknown = any(scope == ALL_PATHS for scope in scopes)
+    return {"paths": list(matches.values()), "unknown": unknown} if matches or unknown else None
+
+
 def approved_paths(paths):
     if paths is None or paths == []:
         return []

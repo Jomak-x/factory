@@ -98,6 +98,28 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(self.chat.project(plan["id"])["approved_revision"], plan["revision"])
         self.assertIsNone(self.run_for(plan["id"]))
 
+    def test_draft_warns_about_protected_paths_before_send_off(self):
+        config = deepcopy(self.config)
+        config["live"]["protected_paths"] = ["deploy", "ops/releases"]
+        self.connect(config)
+        cases = (
+            (["Deploy/upstream/inventory.json", "ops", "deployment/config.py"],
+             {"paths": ["Deploy/upstream/inventory.json", "ops/releases"], "unknown": False}),
+            ([".GITHUB/workflows/ci.yml"], {"paths": [".GITHUB/workflows/ci.yml"], "unknown": False}),
+            (["deployment/config.py", "ops/releases-next/config.py"], None),
+            (["."], {"paths": [], "unknown": True}),
+            (None, {"paths": [], "unknown": True}),
+        )
+        for paths, expected in cases:
+            with self.subTest(paths=paths):
+                plan = self.plan()
+                plan["tasks"] = [{**plan["tasks"][0], "write_paths": paths}]
+                self.chat.stage(plan)
+                draft = self.chat.state()["projects"][0]
+                self.assertIsNone(draft["approved_revision"])
+                self.assertIsNone(draft["tasks"][0]["run"])
+                self.assertEqual(draft.get("protected_publication"), expected)
+
     def test_scoped_duplicate_check_names_keep_the_baseline_definition(self):
         config = deepcopy(self.config)
         config["profiles"] = {}

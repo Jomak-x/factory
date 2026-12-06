@@ -41,6 +41,7 @@ from .gitops import (DraftBaseMoved, Interrupted, RequiredOutputLines, Transient
                      execute, git, git_prefix, safe_ref)
 from .profiles import check_applies, check_identity, select_checks
 from .remote_verifier import RemoteVerifier
+from .repository_writes import contains
 from .required_ci import check_receipt, combined_state, required_checks
 from .review_feedback import github_timeout, read_feedback
 
@@ -1020,8 +1021,7 @@ class FactoryLive:
         if truncated or (names and not names.endswith(b"\x00")):
             raise RuntimeError("Candidate contains too many changed paths for automatic publication")
         for path in names.decode(errors="surrogateescape").split("\x00")[:-1]:
-            if any(path.casefold() == protected.casefold() or
-                   path.casefold().startswith(protected.casefold() + "/") for protected in self.protected):
+            if any(contains(protected.casefold(), path.casefold()) for protected in self.protected):
                 raise RuntimeError("Candidate changes a protected path. Route it to human review instead.")
 
     def branch_sha(self, branch, token):

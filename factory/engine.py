@@ -499,10 +499,11 @@ class Controller:
                              "publish": "ask" if self.user_publisher() else "auto", "merge": "manual"},
             }
 
-    def validate_policy_skills(self, db, settings):
+    def validate_policy_skills(self, db, settings, *, stage=None):
         selected = settings.get("skills", ())
         if selected:
-            self.profiles.policy_skills(selected, self.registered_skills(db))
+            roles = {"planner", "researcher", "builder"} if stage in {"queued", "build", "verify"} else None
+            self.profiles.policy_skills(selected, self.registered_skills(db), required_roles=roles)
 
     def save_policy(self, scope, revision, settings):
         with self.publish_guard, self.connect(True) as db:
@@ -897,11 +898,11 @@ class Controller:
         if self.issue_consumer_in_use(db, project):
             raise Conflict("Labeled issues already feed an approved Auto project")
 
-    def validate_project_approval(self, db, project):
+    def validate_project_approval(self, db, project, *, stage=None):
         if not self.policy_current(db, project):
             raise Conflict("The Send off policy changed. Save and review a new plan revision.")
         try:
-            self.validate_policy_skills(db, project["policy_snapshot"] or {})
+            self.validate_policy_skills(db, project["policy_snapshot"] or {}, stage=stage)
         except ValueError as exc:
             raise Conflict(str(exc)) from exc
         if not self.routing_is_current(project):
@@ -938,7 +939,7 @@ class Controller:
     def start_queued_project(self, db, project):
         if project["approved_revision"] != project["revision"]:
             raise Conflict("Review the current plan revision before starting")
-        signature, checks, rules = self.validate_project_approval(db, project)
+        signature, checks, rules = self.validate_project_approval(db, project, stage="queued")
         if (signature != project["profile_signature"] or checks != project["approved_checks_sha256"]
                 or rules != (project["required_ci"] or [])):
             raise Conflict("The approved checks or skill profile changed. Review a new plan before starting.")
@@ -1677,7 +1678,7 @@ class Controller:
                 or not run["base_sha"] or pause.get("workspace_sha") != run["base_sha"]
                 or any(pause.get(key) != run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
                 or self.halt.is_set() or self.worker_fenced(db) or time.time() >= deadline(project)
-                or not self.routing_is_current(project) or self.approval_context_changed(project)):
+                or not self.routing_is_current(project) or self.approval_context_changed(project, stage="build")):
             return False
         choices = routing.get("candidates", {}).get("builder", [])
         if (not any(choice["route"] == pause["route_id"] for choice in choices)
@@ -1710,7 +1711,7 @@ class Controller:
                 or any(pause.get(key) != run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
                 or self.halt.is_set() or run["worker_fence"] or self.worker_fenced(db)
                 or time.time() >= deadline(project) or not self.routing_is_current(project)
-                or self.approval_context_changed(project)):
+                or self.approval_context_changed(project, stage=pause["stage"])):
             return None
         if (history.get("account_pause") != pause
                 or history.get("account_resume", {}).get("event_id", 0) >= pause["event_id"]
@@ -3000,7 +3001,7 @@ class Controller:
         if self.side_executor is not None and self.model_work_interrupted():
             raise Interrupted()
         expired = time.time() >= deadline(project)
-        if (stage == "publish" or not expired) and (change := self.stage_approval_change(project)):
+        if (stage == "publish" or not expired) and (change := self.stage_approval_change(project, stage=stage)):
             if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="approval"):
                 return
             kind, message, error = change
@@ -3072,7 +3073,7 @@ class Controller:
                     raise Interrupted()
                 self.publish(run, project, task)
 
-    def stage_approval_change(self, project):
+    def stage_approval_change(self, project, *, stage=None):
         profile = project["profile"]
         if profile not in self.profiles.items:
             return ("profile_changed", "The approved Factory profile is unavailable",
@@ -3083,7 +3084,7 @@ class Controller:
         if self.profiles.signature(profile) != (project["profile_signature"] or LEGACY_DEFAULT_SIGNATURE):
             return ("profile_changed", "Approved skill configuration has changed",
                     "Start a new plan to approve the current skill profile")
-        if self.approval_context_changed(project):
+        if self.approval_context_changed(project, stage=stage):
             return ("approval_changed", "The approved repository, base branch, or checks changed",
                     "Start a new plan to approve the current repository and checks")
         return None
@@ -3095,12 +3096,12 @@ class Controller:
                 or (snapshot.get("approval_preview") or {}).get("research")
                 != (current.get("approval_preview") or {}).get("research"))
 
-    def approval_context_changed(self, project):
+    def approval_context_changed(self, project, *, stage=None):
         with self.connect() as db:
             if not self.policy_current(db, project):
                 return True
             try:
-                self.validate_policy_skills(db, project["policy_snapshot"] or {})
+                self.validate_policy_skills(db, project["policy_snapshot"] or {}, stage=stage)
             except ValueError:
                 return True
         snapshot = project["chat_snapshot"]
@@ -4356,7 +4357,7 @@ class Controller:
             elif receipt["ci"] == "failed" and project["mayhem_exited"]:
                 state, kind, message = "draft", "ci_blocked", "Required CI failed after Mayhem exited"
                 error = message
-            elif receipt["ci"] == "failed" and self.stage_approval_change(project):
+            elif receipt["ci"] == "failed" and self.stage_approval_change(project, stage="build"):
                 kind, message, error = "ci_approval_changed", STALE_CI_REPAIR_ERROR, STALE_CI_REPAIR_ERROR
             elif receipt["ci"] == "failed" and project["status"] == "active":
                 attempted = db.execute("""SELECT 1 FROM events AS reserved WHERE reserved.run_id=?

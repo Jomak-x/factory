@@ -18,7 +18,7 @@ FRONT_MATTER = re.compile(r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*\r?\n", re.S)
 LEGACY_UI_REVIEW_DIGEST = "170bf09c5b4267b5d2bd8ae0f65a4bc3666fb511aaf8d3c53261b0daf58010de"
 LEGACY_DEFAULT_SIGNATURE = hashlib.sha256(b"[]").hexdigest()
 BUNDLED_POLICY_SKILLS = (
-    {"file": "docs-sync-audit/SKILL.md",
+    {"name": "docs-sync-audit", "file": "docs-sync-audit/SKILL.md",
      "sha256": "3b7d6f878651a03526821b6a92058305892ef3d4f095c45c5e6ca95c05d8baca",
      "roles": ["reviewer"]},
 )
@@ -201,17 +201,24 @@ class Profiles:
         return {key: {field: value for field, value in skill.items() if field != "content"}
                 for key, skill in self.skill_catalog(registered).items()}
 
-    def policy_skills(self, ids, registered=()):
+    def policy_skills(self, ids, registered=(), *, required_roles=None):
         if not ids:
             return []
         catalog = self.skill_catalog(registered)
-        if any(key not in catalog for key in ids):
+        missing = set(ids).difference(catalog)
+        if missing and required_roles is not None:
+            # Only an exact bundled pin can establish the role of a missing document.
+            for entry in BUNDLED_POLICY_SKILLS:
+                if not required_roles.intersection(entry["roles"]):
+                    missing.discard(skill_identity({"name": entry["name"], "digest": entry["sha256"],
+                                                    "roles": sorted(set(entry["roles"]))}))
+        if missing:
             raise ValueError("A selected skill is unavailable. Update the Send off policy.")
-        return [catalog[key] for key in ids]
+        return [catalog[key] for key in ids if key in catalog]
 
-    def selected_skills(self, profile, skills=(), *, registered=()):
+    def selected_skills(self, profile, skills=(), *, registered=(), required_roles=None):
         selected = {skill_identity(skill): skill for skill in self.require(profile)["skills"]}
-        for skill in self.policy_skills(skills, registered):
+        for skill in self.policy_skills(skills, registered, required_roles=required_roles):
             selected[skill.get("original_id") or skill_identity(skill)] = skill
         return list(selected.values())
 
@@ -220,7 +227,8 @@ class Profiles:
 
     def instruction_skills(self, profile, role, skills=(), *, registered=(), changed_paths=(),
                            paths_incomplete=False, ui_changed=None):
-        documents = [skill for skill in self.selected_skills(profile, skills, registered=registered) if role in skill["roles"]
+        selected = self.selected_skills(profile, skills, registered=registered, required_roles={role})
+        documents = [skill for skill in selected if role in skill["roles"]
                      and not (ui_changed is not None and self.is_ui_review_skill(skill)) and (
             "paths" not in skill or paths_incomplete or any(
                 fnmatchcase(path, pattern) for path in changed_paths for pattern in skill["paths"]

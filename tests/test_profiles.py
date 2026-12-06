@@ -772,6 +772,51 @@ class TrustedProfileTest(TestCase):
                     with self.assertRaisesRegex(ValueError, "selected skill is unavailable"):
                         controller.worker_instructions(selected, "reviewer")
 
+    def test_unavailable_reviewer_skill_blocks_review_after_earlier_stages_finish(self):
+        config = deepcopy(self.config)
+        config["profiles"] = {}
+        config["live"]["checks"] = [{"name": "Stock", "command": ["/trusted"]}]
+        self.connect(config)
+
+        def build(work, task, prompt, *_args, **_options):
+            self.assertNotIn("name: docs-sync-audit", prompt)
+            (work / "candidate.py").write_text("candidate = True\n")
+            write_fixture_evidence(work, prompt)
+            return {}
+
+        for contents in (None, b"unapproved instructions\n"):
+            with self.subTest(contents=contents), TemporaryDirectory() as directory:
+                skills = Path(directory).resolve() / "skills"
+                copytree(BUNDLED_SKILLS, skills)
+                document = skills / "docs-sync-audit" / "SKILL.md"
+                self.live.build = Mock(side_effect=build)
+                self.live.run_container = Mock(return_value=(0, "Passed"))
+                self.live.critique = Mock()
+                with patch("factory.profiles.BUNDLED_SKILLS", skills):
+                    policy = self.service.policy_state()
+                    skill_id, = (key for key, skill in policy["skills"].items() if skill["name"] == "docs-sync-audit")
+                    settings = {"skills": [skill_id]}
+                    revision = self.service.save_policy("global", policy["global"]["revision"], settings)["global"]["revision"]
+                    draft = self.chat.stage(self.plan("default"))
+                    self.chat.action("queue", draft["id"], draft["revision"])
+                    unapproved = self.chat.stage({**self.plan("default"), "title": "A separate draft"})
+                    if contents is None:
+                        document.unlink()
+                    else:
+                        document.write_bytes(contents)
+                    with self.assertRaisesRegex(ValueError, "selected skill is unavailable"):
+                        self.service.save_policy("global", revision, settings)
+                    with self.assertRaisesRegex(Conflict, "selected skill is unavailable"):
+                        self.chat.action("send", unapproved["id"], unapproved["revision"])
+                    self.chat.action("send", draft["id"], draft["revision"])
+                    for expected in ("build", "verify", "review", "needs_you"):
+                        self.assertTrue(self.service.step())
+                        self.assertEqual(self.run_for(draft["id"])["state"], expected)
+                    self.live.build.assert_called_once()
+                    self.live.critique.assert_not_called()
+                    events = self.service.detail(self.run_for(draft["id"])["id"])["events"]
+                    self.assertTrue(next(event["data"]["passed"] for event in events if event["kind"] == "verification"))
+
     def test_ui_skill_selection_preserves_a_same_named_approved_custom_skill(self):
         approved = self.service.register_skill("unslop-ui-review", "Orders project review",
                                                ["reviewer"], "Check the integer rounding contract.")["skill_id"]

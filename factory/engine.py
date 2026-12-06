@@ -1797,15 +1797,12 @@ class Controller:
 
     def reviewer_checkpoint_fallbacks(self, db, run, project, history):
         pause = history.get("account_pause") or {}
-        reviewer = history.get("account_route") or {}
         routing = project["routing"] or {}
         paused_route = self.accounts.routes.get(pause.get("route_id"))
         if (run["state"] != "needs_you" or not pause or run["error"] != pause["message"]
                 or history.get("account_resume", {}).get("event_id", 0) >= pause["event_id"]
                 or pause.get("stage") != "review" or pause.get("reason") not in {"paid_cap", "neon_gateway"}
                 or not paused_route or paused_route.provider != "neon"
-                or reviewer.get("role") != "reviewer" or reviewer.get("route_id") != paused_route.id
-                or reviewer.get("round") != run["round"] or reviewer["event_id"] >= pause["event_id"]
                 or any(pause.get(key) != run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
                 or not run["base_sha"] or not run["candidate_sha"] or not routing.get("smart")
                 or project["status"] not in {"active", "paused"} or project["approved_revision"] != project["revision"]
@@ -1816,20 +1813,33 @@ class Controller:
                 or not self.routing_is_current(project) or self.approval_context_changed(project)):
             return []
         verification_id = self.review_checkpoint_verification(db, run)
-        if verification_id is None or verification_id >= reviewer["event_id"]:
+        if verification_id is None or verification_id >= pause["event_id"]:
             return []
-        builder = db.execute("""SELECT json_extract(data,'$.model') FROM events WHERE run_id=? AND kind='account_route'
+        choices = routing["candidates"]["reviewer"]
+        reviewer = db.execute("""SELECT idx,data FROM events WHERE run_id=?
+            AND (kind='account_route' OR (kind='account_resume' AND json_extract(data,'$.budget_revision') IS NOT NULL))
+            AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
+            AND json_extract(data,'$.role')='reviewer' ORDER BY idx DESC LIMIT 1""", (
+            run["id"], run["attempt"], run["round"],
+        )).fetchone()
+        if reviewer:
+            selected = json.loads(reviewer["data"])
+            if (not verification_id < reviewer["idx"] < pause["event_id"] or selected.get("route_id") != paused_route.id
+                    or history.get("account_route", {}).get("event_id", 0) > reviewer["idx"]
+                    or {"route": paused_route.id, "model": selected.get("model")} not in choices):
+                return []
+        elif not any(choice["route"] == paused_route.id for choice in choices):
+            return []
+        builder = db.execute("""SELECT json_extract(data,'$.route_id'),json_extract(data,'$.model')
+            FROM events WHERE run_id=? AND kind='account_route'
             AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=? AND idx<?
             AND json_extract(data,'$.role') IN ('builder','repair') ORDER BY idx DESC LIMIT 1""", (
             run["id"], run["attempt"], run["round"], verification_id,
         )).fetchone()
-        if not builder or not builder[0]:
-            return []
-        choices = routing["candidates"]["reviewer"]
-        if {"route": paused_route.id, "model": reviewer.get("model")} not in choices:
+        if not builder or builder[0] not in self.accounts.routes or not builder[1]:
             return []
         return [{"route_id": route.id, "label": route.label, "model": choice["model"]}
-                for choice in choices if choice["model"] != builder[0]
+                for choice in choices if choice["model"] != builder[1]
                 and (route := self.accounts.routes.get(choice["route"])) and route.kind == "subscription"]
 
     def resume_review_on_included_route(self, chat_id, project_id, run_id, revision, checkpoint_event_id, route_id, model):

@@ -493,7 +493,7 @@ class RoutingTests(unittest.TestCase):
         with self.assertRaisesRegex(Conflict, "within its spend cap"):
             self.engine.resume_account(run["id"])
 
-    def test_neon_review_resumes_on_an_exact_approved_included_reviewer(self):
+    def stage_neon_review_checkpoint(self):
         self.configure_account_pool()
         budget = self.engine.accounts.neon_budget
         self.config["routes"][2]["codex_broker"]["allow_prepaid_credits"] = True
@@ -511,6 +511,10 @@ class RoutingTests(unittest.TestCase):
         for state in ("build", "verify", "review"):
             self.assertTrue(self.engine.step())
             self.assert_state(run_id, state)
+        return chat, draft, run_id, budget
+
+    def test_neon_review_resumes_on_an_exact_approved_included_reviewer(self):
+        chat, draft, run_id, budget = self.stage_neon_review_checkpoint()
         with patch.object(self.engine, "review_finding", side_effect=AccountPause("paid_cap", {"id": "paid"})):
             self.assertTrue(self.engine.step())
         original = self.engine.run_record(run_id)["run"]
@@ -524,6 +528,12 @@ class RoutingTests(unittest.TestCase):
             choices = self.engine.reviewer_checkpoint_fallbacks(db, original, project, history)
             self.assertIn({"route_id": "alternate", "label": "Fixture subscription", "model": "fixture-reviewer"}, choices)
             self.assertNotIn("fixture-builder", {item["model"] for item in choices})
+            route_event = history["account_route"]
+            db.execute("UPDATE events SET data=json_set(data,'$.model','neon/unapproved') WHERE idx=?",
+                       (route_event["event_id"],))
+            self.assertFalse(self.engine.reviewer_checkpoint_fallbacks(db, original, project, history))
+            db.execute("UPDATE events SET data=json_set(data,'$.model',?) WHERE idx=?",
+                       (route_event["model"], route_event["event_id"]))
             for changed in ({"candidate_sha": "0" * 40}, {"worker_fence": "old"}, {"round": original["round"] + 1}):
                 self.assertFalse(self.engine.reviewer_checkpoint_fallbacks(db, {**original, **changed}, project, history))
             mayhem = {**project, "mode": "mayhem"}
@@ -567,6 +577,35 @@ class RoutingTests(unittest.TestCase):
                          ("alternate", "fixture-reviewer", checkpoint))
         self.assertEqual(sum(event["kind"] == "verification" for event in final["events"]), 1)
         self.assertEqual(verification_id, resumed["verification_event_id"])
+
+    def test_neon_review_can_select_an_included_reviewer_after_a_prebind_pause(self):
+        chat, draft, run_id, budget = self.stage_neon_review_checkpoint()
+        original_probe = self.engine.accounts.broker_probe
+        self.engine.accounts.broker_probe = lambda *_: {**self.report, "ordinary_usage_allowed": False}
+        with patch.object(budget, "ready", return_value=False):
+            self.assertTrue(self.engine.step())
+        self.engine.accounts.broker_probe = original_probe
+        with self.engine.connect() as db:
+            run = self.engine.row(db, "runs", run_id)
+            project = self.engine.row(db, "projects", draft["id"])
+            history = self.engine.account_history(db, run)
+            pause = history["account_pause"]
+            self.assertEqual((pause["stage"], pause["reason"], pause["route_id"]), ("review", "neon_gateway", "paid"))
+            self.assertEqual(history["account_route"]["role"], "builder")
+            choices = self.engine.reviewer_checkpoint_fallbacks(db, run, project, history)
+            self.assertIn({"route_id": "alternate", "label": "Fixture subscription", "model": "fixture-reviewer"}, choices)
+            self.assertNotIn("fixture-builder", {choice["model"] for choice in choices})
+        request = {"action": "account_resume_review", "project_id": draft["id"], "run_id": run_id,
+                   "revision": draft["revision"], "checkpoint_event_id": pause["event_id"],
+                   "route_id": "alternate", "model": "fixture-reviewer"}
+        with self.assertRaisesRegex(Conflict, "approved included reviewer"):
+            chat.action(**(request | {"checkpoint_event_id": pause["event_id"] - 1}))
+        with self.assertRaisesRegex(Conflict, "approved included reviewer"):
+            chat.action(**(request | {"model": "fixture-builder"}))
+        chat.action(**request)
+        self.assertTrue(self.engine.step())
+        result = self.engine.run_record(run_id)
+        self.assertEqual((result["run"]["state"], result["run"]["candidate_sha"]), ("publish", run["candidate_sha"]))
 
     def test_checkpoint_extension_preserves_revision_and_reservations_across_siblings(self):
         self.configure_account_pool(maximum=2_001)

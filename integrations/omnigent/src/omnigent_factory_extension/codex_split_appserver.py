@@ -23,7 +23,9 @@ WORKSPACE = "/workspace"
 MAX_LINE = 1024 * 1024
 MAX_PROMPT = 128 * 1024
 MAX_ASSISTANT_TEXT = 128 * 1024
-MAX_TURN_EVENTS = 256
+MAX_RETAINED_TOOL_EVENTS = 256
+MAX_TOOL_EVENTS_PER_TURN = 4096
+MAX_CHILD_TURNS = 256
 POLL_SECONDS = 0.1
 TERMINATE_SECONDS = 2.0
 WORKSPACE_POLICY = {"type": "externalSandbox", "networkAccess": "restricted"}
@@ -68,6 +70,13 @@ class CodexProtocolError(RuntimeError):
 
 class CodexCancelled(RuntimeError):
     """The caller cancelled the job and its AppServer attachment was closed."""
+
+
+class CodexToolEventLimit(CodexProtocolError):
+    """The turn exceeded the volume of tool activity the broker can forward."""
+
+    def __init__(self):
+        super().__init__(f"The Factory Codex turn exceeded {MAX_TOOL_EVENTS_PER_TURN} tool activity events")
 
 
 class CodexAccountPreflightFailed(CodexProtocolError):
@@ -142,6 +151,8 @@ class CodexTurnResult:
     usage: dict[str, int]
     tool_events: tuple[CodexToolEvent, ...]
     model: str | None = None
+    omitted_tool_events: int = 0
+    public_search_used: bool = False
 
 
 def _identifier(value):
@@ -790,6 +801,8 @@ class CodexSplitAppServer:
         usage_samples = 0
         peak_request = 0
         tool_events = []
+        tool_event_count = 0
+        public_search_used = False
         children = set()
         child_turns = set()
         child_baselines = {}
@@ -834,7 +847,7 @@ class CodexSplitAppServer:
             if thread != self._thread_id:
                 if method == "turn/started":
                     child_turn = _object(params.get("turn"), "started turn").get("id")
-                    if _identifier(child_turn) and len(child_turns) < MAX_TURN_EVENTS:
+                    if _identifier(child_turn) and len(child_turns) < MAX_CHILD_TURNS:
                         child_turns.add((thread, child_turn))
                 elif _identifier(child_turn := params.get("turnId")) and (thread, child_turn) in child_turns:
                     # Native totals include the child's history. Only accept usage
@@ -889,9 +902,13 @@ class CodexSplitAppServer:
                 else:
                     event = _tool_event(method, item)
                     if event:
-                        if len(tool_events) >= MAX_TURN_EVENTS:
-                            raise CodexProtocolError("Codex reported too many tool events")
-                        tool_events.append(event)
+                        tool_event_count += 1
+                        if tool_event_count > MAX_TOOL_EVENTS_PER_TURN:
+                            raise CodexToolEventLimit()
+                        if len(tool_events) < MAX_RETAINED_TOOL_EVENTS:
+                            tool_events.append(event)
+                        if event.kind == "webSearch" and event.event == "completed" and event.status in {None, "completed"}:
+                            public_search_used = True
                         if on_event is not None:
                             on_event(event)
                         new_children = set(event.started_agents) - children
@@ -910,5 +927,6 @@ class CodexSplitAppServer:
         self._previous_usage = totals
         return CodexTurnResult(
             self._thread_id, turn_id, text if final_text is None else final_text, usage, tuple(tool_events),
-            model=self._thread_model,
+            model=self._thread_model, omitted_tool_events=tool_event_count - len(tool_events),
+            public_search_used=public_search_used,
         )

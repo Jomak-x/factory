@@ -493,6 +493,20 @@ class ContinuationTests(TestCase):
         self.assertEqual(self.receipts("build_continuation_dispatch"), [])
         self.assertIn("sum(items or [])", (self.takeover() / "orders.py").read_text())
 
+    def test_broker_refusal_after_dispatch_does_not_pause_siblings_or_replay(self):
+        def refuse(_):
+            raise AccountPause("account_busy", {"id": "codex"})
+
+        self.continue_result = refuse
+        self.advance("needs_you")
+        self.assertEqual(self.current()["project"]["status"], "active")
+        dispatch, = self.receipts("build_continuation_dispatch")
+        outcome, = self.receipts("build_continuation_outcome")
+        self.assertEqual(outcome["checkpoint_event_id"], dispatch["checkpoint_event_id"])
+        self.assertEqual(len(self.starts), 2)
+        self.assertFalse(self.controller.step())
+        self.assertIn("sum(items or [])", (self.takeover() / "orders.py").read_text())
+
     def test_recorded_contention_stays_nonblocking_after_finalization_fails(self):
         def busy():
             raise AccountPause("account_busy", {"id": "codex"})
@@ -628,6 +642,9 @@ class ContinuationTests(TestCase):
         with patch.object(self.controller, "record_build_deadline", side_effect=LostController), self.assertRaises(LostController):
             self.controller.step()
         self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
+        other = self.controller.create({"title": "Other project", "goal": "Allow unrelated work", "mode": "pr",
+                                        "tasks": [{**demo.TASKS[0], "write_paths": ["unrelated.py"]}]})
+        self.controller.project_action(other["id"], "approve", other["revision"])
         self.controller = Controller(self.controller.root, self.live)
         self.attach(self.controller)
 
@@ -636,10 +653,14 @@ class ContinuationTests(TestCase):
                 raise RuntimeError("Fixture Git ref read failed")
             return git(path, *args)
 
-        with patch("factory.engine.git", side_effect=failed_ref_read), self.assertRaisesRegex(RuntimeError, "Git ref read failed"):
+        with patch("factory.engine.git", side_effect=failed_ref_read):
             self.controller.recover_repository_writer()
-        self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
-        self.controller.recover_repository_writer()
+            self.assertTrue(self.controller.step())
+            with self.controller.connect() as db:
+                self.assertEqual(db.execute("SELECT state FROM runs WHERE project_id=?", (other["id"],)).fetchone()[0], "build")
+            self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
+        self.controller.stop_project(other["id"])
+        self.assertTrue(self.controller.step())
         self.assertEqual(self.current()["run"]["state"], "needs_you")
         self.assertEqual(self.current()["project"]["status"], "active")
         self.assertFalse(self.controller.step())

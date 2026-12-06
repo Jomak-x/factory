@@ -180,6 +180,7 @@ class Controller:
         self.github_requests_guard = threading.Lock()
         self.github_requests = set()
         self.fence_recording = threading.Lock()
+        self.deferred_deadline_runs = {}
         self.github_lanes = 2 if getattr(live, "parallel_ci_observations", False) is True else 1
         self.github_read_slots = threading.BoundedSemaphore(self.github_lanes)
         self.parallel_verification = getattr(live, "parallel_verification", False) is True
@@ -2284,7 +2285,7 @@ class Controller:
                     attempt != run["attempt"] or candidate_sha != run["candidate_sha"]
                 ):
                     raise Conflict("The run changed. Review the current attempt before retrying.")
-                if self.pending_build_continuations(db, run_id):
+                if run_id in self.deferred_deadline_runs or self.pending_build_continuations(db, run_id):
                     raise Conflict("Wait for Factory to reconcile the fenced continuation before retrying this run")
                 recovery = self.publication_recovery_block(db, run)
                 if recovery is not None:
@@ -2509,8 +2510,8 @@ class Controller:
             fenced = self.worker_fenced(db)
             writers = self.repository_writers(db)
             pending_continuations = self.pending_build_continuations(db)
-            pending_runs = {receipt["run_id"] for receipt in pending_continuations}
-            pending_projects = {receipt["project_id"] for receipt in pending_continuations}
+            pending_runs = {receipt["run_id"] for receipt in pending_continuations} | self.deferred_deadline_runs.keys()
+            pending_projects = {receipt["project_id"] for receipt in pending_continuations} | set(self.deferred_deadline_runs.values())
             for row in db.execute("""SELECT runs.* FROM runs JOIN projects ON runs.project_id=projects.id
                 WHERE runs.state IN ('queued','build','verify','review','publish','stopping')
                 ORDER BY (runs.state='stopping') DESC, (runs.state!='queued') DESC, runs.rowid"""):
@@ -2895,6 +2896,8 @@ class Controller:
         if self.halt.is_set():
             return False
         running = self.active_side_stages()
+        if self.deferred_deadline_runs:
+            self.recover_unrecorded_build_deadlines(tuple(self.deferred_deadline_runs.items()))
         self.reconcile_idle_continuations(running)
         side = running[0] if running and not self.parallel_workers else None
         if self.parallel_workers:
@@ -3509,12 +3512,21 @@ class Controller:
             return self.checkpoint_at_ref(self.build_deadline_ref(run))
         return None
 
-    def recover_unrecorded_build_deadlines(self, db):
-        for row in db.execute("SELECT * FROM runs WHERE state IN ('build','stopping') AND base_sha IS NOT NULL"):
-            run = decode(row, "pr")
-            if checkpoint := self.unrecorded_build_deadline(db, run):
-                self.event(db, run["id"], "build_deadline_checkpoint", "Recovered a fenced deadline checkpoint from Git",
-                           **self.continuation_identity(run), stage="build", workspace_sha=checkpoint, recovered=True)
+    def recover_unrecorded_build_deadlines(self, runs):
+        for run_id, project_id in runs:
+            try:
+                with self.connect(True) as db:
+                    row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+                    if row and row["state"] in {"build", "stopping", "needs_you"}:
+                        run = decode(row, "pr")
+                        if checkpoint := self.unrecorded_build_deadline(db, run):
+                            self.event(db, run_id, "build_deadline_checkpoint", "Recovered a fenced deadline checkpoint from Git",
+                                       **self.continuation_identity(run), stage="build", workspace_sha=checkpoint, recovered=True)
+            except (OSError, RuntimeError, sqlite3.Error):
+                self.deferred_deadline_runs[run_id] = project_id
+                LOGGER.debug("Could not look up the initial fenced checkpoint for %s", run_id, exc_info=True)
+            else:
+                self.deferred_deadline_runs.pop(run_id, None)
 
     def fenced_build_checkpoint(self, work, run, paths, name, *, continuation=None, ref=None):
         git(work, "add", "--all")
@@ -3653,7 +3665,7 @@ class Controller:
             outcome = "candidate" if candidate else "quarantined" if run["worker_fence"] else "operator_review"
             same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
             unknown_outcome = (restarted or uncertain) and (receipt["preflight"] or receipt["dispatched"])
-            if unknown_outcome and not receipt["dispatched"] and db.execute("""SELECT 1 FROM events
+            if unknown_outcome and db.execute("""SELECT 1 FROM events
                 WHERE run_id=? AND kind='error' AND json_extract(data,'$.reason')='account_busy'
                     AND json_extract(data,'$.checkpoint_event_id')=?""", (run["id"], receipt["idx"])).fetchone():
                 unknown_outcome = False
@@ -3912,7 +3924,7 @@ class Controller:
                     result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
                     if continuation:
-                        if error.reason == "account_busy" and "continuation_deadline" not in options:
+                        if error.reason == "account_busy":
                             message = "The approved Codex account was busy. Choose Take over to recover the saved work."
                             if not self.update(run, "error", message, stage_project=stage_project,
                                                fields={"state": "needs_you", "error": message},
@@ -5347,11 +5359,14 @@ class Controller:
 
     def recover_repository_writer(self):
         """Run only after startup has confirmed worker cleanup on the original runtime."""
-        with self.connect(True) as db:
-            self.recover_unrecorded_build_deadlines(db)
+        with self.connect() as db:
+            runs = db.execute("""SELECT id,project_id FROM runs
+                WHERE state IN ('build','stopping','needs_you') AND base_sha IS NOT NULL""").fetchall()
+        self.recover_unrecorded_build_deadlines(runs)
         self.reconcile_idle_continuations((), restarted=True)
         with self.connect(True) as db:
             pending = [receipt["run_id"] for receipt in self.pending_build_continuations(db)]
+            pending.extend(self.deferred_deadline_runs)
             db.execute("""UPDATE repository_reservations SET kind='takeover' WHERE kind='builder' AND EXISTS (
                 SELECT 1 FROM runs WHERE runs.id=repository_reservations.run_id AND runs.attempt=repository_reservations.attempt
                     AND runs.state='taken_over'

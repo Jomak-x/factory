@@ -56,6 +56,10 @@ def check_identity(check):
             check.get("base_failure_contains", check.get("expected_base_failure")))
 
 
+class UnavailablePolicySkill(ValueError):
+    """A selected policy skill cannot be loaded at its approved digest."""
+
+
 class Profiles:
     def __init__(self, config=None):
         config = config or {}
@@ -213,7 +217,7 @@ class Profiles:
                     missing.discard(skill_identity({"name": entry["name"], "digest": entry["sha256"],
                                                     "roles": sorted(set(entry["roles"]))}))
         if missing:
-            raise ValueError("A selected skill is unavailable. Update the Send off policy.")
+            raise UnavailablePolicySkill("A selected skill is unavailable. Update the Send off policy.")
         return [catalog[key] for key in ids if key in catalog]
 
     def selected_skills(self, profile, skills=(), *, registered=(), required_roles=None):

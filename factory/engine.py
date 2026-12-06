@@ -24,7 +24,7 @@ from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
-from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
+from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, UnavailablePolicySkill, check_applies, check_identity,
                        select_checks, skill_identity, skill_instructions)
 from .required_ci import repeated_failed_check
 from .research import research_receipt
@@ -37,6 +37,7 @@ TERMINAL = {"merged", "taken_over", "cancelled"}
 KEY = re.compile(r"[a-z][a-z0-9-]{0,31}")
 BUDGET_ERROR = "Project time budget exhausted"
 QUESTION_ERROR = "The worker is waiting for your answer"
+REVIEW_SKILL_RETRY_ERROR = "Restore the pinned reviewer skill, then choose Retry run in Factory Board to resume this review."
 CAPACITY_ERROR = "Out of compute capacity. Queued until a worker is available."
 CAPACITY_RETRY_SECONDS = 15
 STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
@@ -2275,10 +2276,13 @@ class Controller:
                 if (run["error"] in {STALE_BASE_ERROR, DraftBaseMoved.message}
                         and project["chat_snapshot"] and not task["depends"]):
                     raise Conflict("The approved base moved. Approve a follow-up plan to retry this task.")
-                db.execute("""UPDATE runs SET state='queued', round=0, stop_action=NULL, error=NULL,
-                    base_sha=NULL, candidate_sha=NULL, budget_stage=NULL, retry_after=NULL,
-                    infra_retries=0, attempt=attempt+1 WHERE id=?""", (run_id,))
-                self.event(db, run_id, "retry", "Retry requested")
+                if state == "needs_you" and run["error"] == REVIEW_SKILL_RETRY_ERROR:
+                    self.retry_review_skill(db, run, project)
+                else:
+                    db.execute("""UPDATE runs SET state='queued', round=0, stop_action=NULL, error=NULL,
+                        base_sha=NULL, candidate_sha=NULL, budget_stage=NULL, retry_after=NULL,
+                        infra_retries=0, attempt=attempt+1 WHERE id=?""", (run_id,))
+                    self.event(db, run_id, "retry", "Retry requested")
             else:
                 if state not in (WORKING - {"stopping", "publish"}) | {"needs_you", "ready_to_publish"}:
                     raise Conflict("This run has no active work to stop")
@@ -2288,6 +2292,39 @@ class Controller:
                 self.event(db, run_id, "stop", "Waiting for the worker to stop", action=action)
         self.wakeup.set()
         return {"id": run_id}
+
+    def review_skill_checkpoint(self, db, run):
+        return self.review_checkpoint_verification(db, run) or self.review_checkpoint_verification(db, run, passed=False)
+
+    def pause_for_review_skill(self, run, project):
+        with self.connect() as db:
+            verification = self.review_skill_checkpoint(db, run)
+        self.update(run, "review_skill_unavailable", REVIEW_SKILL_RETRY_ERROR,
+                    fields={"state": "needs_you", "error": REVIEW_SKILL_RETRY_ERROR}, stage_project=project,
+                    require_unexpired=True, stage="review", plan_revision=project["approved_revision"],
+                    verification_event_id=verification, **{key: run[key] for key in STAGE_IDENTITY if key != "state"})
+
+    def retry_review_skill(self, db, run, project):
+        if (project["status"] != "active" or project["approved_revision"] != project["revision"]
+                or self.halt.is_set() or self.worker_fenced(db)):
+            raise Conflict("Resume the active approved Sendoff before retrying the review")
+        if time.time() >= deadline(project):
+            raise Conflict("Renew the project time window before retrying the review")
+        if change := self.stage_approval_change(project, stage="review"):
+            raise Conflict(change[2])
+        hold = db.execute("SELECT data FROM events WHERE run_id=? AND kind='review_skill_unavailable' ORDER BY idx DESC LIMIT 1",
+                          (run["id"],)).fetchone()
+        verification = self.review_skill_checkpoint(db, run)
+        checkpoint = json.loads(hold["data"]) if hold else {}
+        identity = {key: run[key] for key in STAGE_IDENTITY if key != "state"}
+        if (not verification or verification != checkpoint.get("verification_event_id")
+                or checkpoint.get("plan_revision") != project["approved_revision"]
+                or any(checkpoint.get(key) != value for key, value in identity.items())):
+            raise Conflict("The saved verification no longer matches this review. Approve a follow-up plan.")
+        db.execute("""UPDATE runs SET state='review',error=NULL,infra_retries=0,retry_after=NULL,capacity_wait=0
+            WHERE id=?""", (run["id"],))
+        self.event(db, run["id"], "review_skill_restored", "Retrying review of the saved verified candidate",
+                   stage="review", verification_event_id=verification, **identity)
 
     @staticmethod
     def publication_recovery_block(db, run):
@@ -3005,6 +3042,9 @@ class Controller:
             if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="approval"):
                 return
             kind, message, error = change
+            if kind == "review_skill_unavailable":
+                self.pause_for_review_skill(run, project)
+                return
             if stage != "publish":
                 self.update(run, kind, message, fields={"state": "needs_you", "error": error}, stage=stage)
                 return
@@ -3085,6 +3125,8 @@ class Controller:
             return ("profile_changed", "Approved skill configuration has changed",
                     "Start a new plan to approve the current skill profile")
         if self.approval_context_changed(project, stage=stage):
+            if stage == "review" and not self.approval_context_changed(project, stage="verify"):
+                return ("review_skill_unavailable", REVIEW_SKILL_RETRY_ERROR, REVIEW_SKILL_RETRY_ERROR)
             return ("approval_changed", "The approved repository, base branch, or checks changed",
                     "Start a new plan to approve the current repository and checks")
         return None
@@ -3874,8 +3916,14 @@ class Controller:
             slot = getattr(self.live, "local_slot", None)
             with slot("model") if slot else nullcontext():
                 self.capacity_ready(run, project)
-                finding = self.review_finding(run, project, task, account or self.account_binding(run),
-                                              events, receipt, delivery)
+                try:
+                    finding = self.review_finding(run, project, task, account or self.account_binding(run),
+                                                  events, receipt, delivery)
+                except UnavailablePolicySkill:
+                    if self.stage_approval_change(project, stage="verify"):
+                        raise
+                    self.pause_for_review_skill(run, project)
+                    return
         else:
             finding = pending
         if checks_failed and finding["verdict"] == "accept":

@@ -776,7 +776,6 @@ class TrustedProfileTest(TestCase):
         config = deepcopy(self.config)
         config["profiles"] = {}
         config["live"]["checks"] = [{"name": "Stock", "command": ["/trusted"]}]
-        self.connect(config)
 
         def build(work, task, prompt, *_args, **_options):
             self.assertNotIn("name: docs-sync-audit", prompt)
@@ -786,9 +785,15 @@ class TrustedProfileTest(TestCase):
 
         for contents in (None, b"unapproved instructions\n"):
             with self.subTest(contents=contents), TemporaryDirectory() as directory:
-                skills = Path(directory).resolve() / "skills"
+                root = Path(directory).resolve()
+                skills = root / "skills"
                 copytree(BUNDLED_SKILLS, skills)
                 document = skills / "docs-sync-audit" / "SKILL.md"
+                approved_document = document.read_bytes()
+                self.runtime = root / "runtime"
+                self.repo = Controller(self.runtime).repo
+                self.base = git(self.repo, "rev-parse", "HEAD")
+                self.connect(config)
                 self.live.build = Mock(side_effect=build)
                 self.live.run_container = Mock(return_value=(0, "Passed"))
                 self.live.critique = Mock()
@@ -809,13 +814,61 @@ class TrustedProfileTest(TestCase):
                     with self.assertRaisesRegex(Conflict, "selected skill is unavailable"):
                         self.chat.action("send", unapproved["id"], unapproved["revision"])
                     self.chat.action("send", draft["id"], draft["revision"])
-                    for expected in ("build", "verify", "review", "needs_you"):
+                    for expected in ("build", "verify", "review"):
                         self.assertTrue(self.service.step())
                         self.assertEqual(self.run_for(draft["id"])["state"], expected)
+                    if contents is None:
+                        self.assertTrue(self.service.step())
+                    else:
+                        document.write_bytes(approved_document)
+                        check_approval = self.service.stage_approval_change
+
+                        def corrupt_after_gate(project, *, stage=None):
+                            result = check_approval(project, stage=stage)
+                            if stage == "review":
+                                document.write_bytes(contents)
+                            return result
+
+                        with patch.object(self.service, "stage_approval_change", side_effect=corrupt_after_gate):
+                            self.assertTrue(self.service.step())
                     self.live.build.assert_called_once()
                     self.live.critique.assert_not_called()
-                    events = self.service.detail(self.run_for(draft["id"])["id"])["events"]
-                    self.assertTrue(next(event["data"]["passed"] for event in events if event["kind"] == "verification"))
+                    held = self.run_for(draft["id"])
+                    self.assertEqual(held["state"], "needs_you")
+                    chat_project = next(project for project in self.chat.state()["projects"] if project["id"] == draft["id"])
+                    self.assertIn("Restore the pinned reviewer skill", chat_project["tasks"][0]["run"]["error"])
+                    record = self.service.detail(held["id"])
+                    verification, = (event for event in record["events"] if event["kind"] == "verification")
+                    self.assertTrue(verification["data"]["passed"])
+                    verifier_calls = self.live.run_container.call_count
+                    self.assertIn("Restore the pinned reviewer skill", record["run"]["error"])
+                    document.write_bytes(b"wrong digest\n")
+                    with self.assertRaisesRegex(Conflict, "Restore the pinned reviewer skill"):
+                        self.service.run_action(held["id"], "retry")
+                    self.assertEqual(self.run_for(draft["id"]), held)
+                    document.write_bytes(approved_document)
+                    with patch.object(self.service, "routing_is_current", return_value=False):
+                        with self.assertRaisesRegex(Conflict, "routing and skill profile"):
+                            self.service.run_action(held["id"], "retry")
+                    checks = [{**check, "command": ["/trusted/changed"]} for check in self.live.verify_checks]
+                    with patch.object(self.live, "verify_checks", checks):
+                        with self.assertRaisesRegex(Conflict, "current repository and checks"):
+                            self.service.run_action(held["id"], "retry")
+                    with patch.object(self.service, "review_checkpoint_verification", return_value=None):
+                        with self.assertRaisesRegex(Conflict, "saved verification"):
+                            self.service.run_action(held["id"], "retry")
+
+                    self.service.run_action(held["id"], "retry")
+                    resumed = self.run_for(draft["id"])
+                    self.assertEqual(resumed["state"], "review")
+                    for key in ("attempt", "round", "base_sha", "candidate_sha"):
+                        self.assertEqual(resumed[key], held[key])
+                    self.live.critique.return_value = {"verdict": "accept", "finding": "Reviewed the pinned candidate"}
+                    self.assertTrue(self.service.step())
+                    self.assertEqual(self.run_for(draft["id"])["state"], "publish")
+                    self.assertIn(approved_document.decode(), self.live.critique.call_args.args[2])
+                    self.live.build.assert_called_once()
+                    self.assertEqual(self.live.run_container.call_count, verifier_calls)
 
     def test_ui_skill_selection_preserves_a_same_named_approved_custom_skill(self):
         approved = self.service.register_skill("unslop-ui-review", "Orders project review",

@@ -77,6 +77,8 @@ Factory records each check’s name, App ID, run ID when available, and outcome.
 
 Factory refreshes open drafts while other approved tasks build or run local checks. An optional second CI observer lets separate drafts refresh independently. Factory orders each draft’s CI receipts and serializes publication. [Parallel controller settings](deploy/README.md#parallel-controller-stages)
 
+A local verifier deadline can retry the same candidate up to twice when Docker confirms removal of the timed-out container. Factory pins the approved check digest, worker runtime and verifier settings. If the project expires during cleanup, the retry waits for renewal and local capacity. Older approvals without a check digest and ambiguous container removal stop for operator review. An empty Docker listing cannot establish whether an unregistered launch settled.
+
 ## Execution profiles
 
 `profiles.example.json` registers two example `SKILL.md` files. Set `FACTORY_CONFIG` to an operator-owned configuration with the absolute `skills_dir`. A profile pins the skill content by SHA-256 and selects the planner, researcher, builder, or reviewer roles that receive its instructions. Skill scripts and candidate-repository skill files are outside this registry's execution path.

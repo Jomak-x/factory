@@ -21,7 +21,7 @@ from weakref import WeakValueDictionary
 from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .capacity import CapacityWait
-from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
+from .gitops import DraftBaseMoved, Interrupted, LocalVerifierDeadline, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
@@ -152,6 +152,7 @@ class Controller:
         self.database = self.root / "factory.sqlite3"
         self.repo = self.root / "repository"
         self.live = live
+        self.worker_runtime = worker_runtime if isinstance(worker_runtime, str) else None
         self.board_workflow = None
         if isinstance(runner := getattr(live, "omnigent", None), OmnigentRunner):
             runner.record_sendoff_launch = self.record_sendoff_launch
@@ -2587,10 +2588,10 @@ class Controller:
                     return True
             return changed
 
-    def stage_obsolete(self, db, run, current, approved_project):
+    def stage_obsolete(self, db, run, current, approved_project, *, allow_expired=False):
         project = self.row(db, "projects", run["project_id"])
         return (
-            self.halt.is_set() or time.time() >= deadline(project)
+            self.halt.is_set() or (not allow_expired and time.time() >= deadline(project))
             or not self.policy_current(db, project)
             or any(current[key] != run[key] for key in STAGE_IDENTITY)
             or any(project[key] != approved_project[key] for key in STAGE_APPROVAL)
@@ -2601,14 +2602,14 @@ class Controller:
         )
 
     def update(self, run, kind, message, *, fields=None, require_expired=False, require_unexpired=False, stage_project=None,
-               release_takeover=False, **data):
+               release_takeover=False, allow_expired=False, **data):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
             if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
                 return False
             if run["state"] == "stopping" and current["stop_action"] != run["stop_action"]:
                 return False
-            if stage_project is not None and self.stage_obsolete(db, run, current, stage_project):
+            if stage_project is not None and self.stage_obsolete(db, run, current, stage_project, allow_expired=allow_expired):
                 return False
             if require_expired or require_unexpired:
                 expired = time.time() >= deadline(self.row(db, "projects", run["project_id"]))
@@ -2929,21 +2930,32 @@ class Controller:
                         fields["pr"] = json_dump({**run["pr"], "ci": "stale", "ci_checks": []})
                     self.update(run, "stale", str(exc), fields=fields)
                 except Exception as exc:
-                    if getattr(exc, "retryable", False) and run["infra_retries"] < 2:
-                        count = run["infra_retries"] + 1
+                    local_timeout = run["state"] == "verify" and isinstance(exc, LocalVerifierDeadline)
+                    prior = self.local_verifier_retry(run) if local_timeout else None
+                    retries = max(run["infra_retries"], prior["retry"] if prior else 0)
+                    approved_checks = project["approved_checks_sha256"]
+                    can_retry_timeout = (local_timeout and approved_checks and exc.signature and exc.runtime
+                                         and exc.runtime == self.worker_runtime)
+                    if (can_retry_timeout or getattr(exc, "retryable", False)) and retries < 2:
+                        count = retries + 1
                         delay = (8, 25)[count - 1]
                         if isinstance(hint := getattr(exc, "retry_after", None), (int, float)):
                             delay = max(delay, hint)
+                        placement = {}
+                        if local_timeout:
+                            placement = {key: run[key] for key in ("attempt", "round", "base_sha", "candidate_sha")}
+                            placement.update(worker="local", verifier_signature=exc.signature,
+                                             worker_runtime=exc.runtime, checks_sha256=approved_checks)
                         outcome = "retry"
                         self.update(run, "infra_retry", f"Temporary service failure. Retrying in {delay} seconds",
                                     fields={"infra_retries": count, "retry_after": time.time() + delay},
                                     stage_project=stage_project,
-                                    reason=str(exc)[:500], retry=count, stage=run["state"])
+                                    allow_expired=local_timeout, reason=str(exc)[:500], retry=count, stage=run["state"], **placement)
                     else:
                         outcome = "needs_you"
                         self.update(run, "error", "Stage stopped for operator review",
                                     fields={"state": "needs_you", "error": str(exc)[:1500]},
-                                    stage_project=stage_project)
+                                    stage_project=stage_project, allow_expired=local_timeout)
                 else:
                     outcome = "recorded"
                 if span and span.is_recording():
@@ -3727,10 +3739,31 @@ class Controller:
             options["worker"] = worker
         return partial(self.live.verify, **options) if options else self.live.verify
 
+    def local_verifier_retry(self, run):
+        with self.connect() as db:
+            row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='infra_retry'
+                AND json_extract(data,'$.stage')='verify' AND json_extract(data,'$.worker')='local'
+                AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
+                AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha')=?
+                ORDER BY idx DESC LIMIT 1""",
+                (run["id"], run["attempt"], run["round"], run["base_sha"], run["candidate_sha"])).fetchone()
+        return json.loads(row["data"]) if row else None
+
     def verify(self, run, project, task):
         slot = getattr(self.live, "verification_slot", None) if getattr(self.live, "capacity", None) else None
         selection = self.profiles.require(project["profile"])["checks"]
-        placement = slot(task, selection) if slot else nullcontext()
+        preferred = {}
+        if prior := self.local_verifier_retry(run):
+            signature = getattr(self.live, "local_verifier_signature", None)
+            if (not self.worker_runtime or self.worker_runtime != prior.get("worker_runtime")
+                    or not signature or signature() != prior.get("verifier_signature")):
+                raise RuntimeError("Restore the original local verifier environment before retrying this candidate")
+            approved = project["approved_checks_sha256"]
+            if (not approved or approved != prior.get("checks_sha256")
+                    or self.repository_receipt(profile=project["profile"])["checks_sha256"] != approved):
+                raise RuntimeError("Approve the exact verifier checks before retrying this candidate")
+            preferred["preferred"] = "local"
+        placement = slot(task, selection, **preferred) if slot else nullcontext()
         started = time.monotonic()
         with placement as worker, TemporaryDirectory(dir=self.root) as scratch:
             check = self.verification_for(project["profile"], worker)
@@ -3751,8 +3784,42 @@ class Controller:
                 self.worktree(candidate, run["candidate_sha"])
             cancel = lambda: self.interrupted(run)
             baseline_options = {"check_names": names} if names is not None else {}
-            baseline = check(base, task, cancel, **baseline_options) if names != [] else []
-            observed = check(candidate, task, cancel)
+            runtime_at_start = None
+            if worker != "oracle" and self.worker_runtime and project["approved_checks_sha256"]:
+                try:
+                    runtime_at_start = self.live.worker_runtime_fingerprint()
+                except (RuntimeError, OSError):
+                    pass  # An ordinary verification can run; its timeout cannot grant a retry.
+            if prior and runtime_at_start != self.worker_runtime:
+                raise RuntimeError("Restore the original local verifier environment before retrying this candidate")
+            baseline = []
+            checking_candidate = False
+            try:
+                baseline = check(base, task, cancel, **baseline_options) if names != [] else []
+                checking_candidate = True
+                observed = check(candidate, task, cancel)
+            except LocalVerifierDeadline as error:
+                if error.runtime != runtime_at_start:
+                    error.runtime = None
+                controls = baseline if checking_candidate else error.completed
+                failed = []
+                for result in controls:
+                    expected_failure = result.get("expected_base_failure")
+                    exit_code = result.get("process_exit_code", result["code"])
+                    if expected_failure:
+                        if not exit_code or expected_failure not in result["output"]:
+                            failed.append(result["name"])
+                    elif result["code"]:
+                        failed.append(result["name"])
+                if checking_candidate:
+                    failed.extend(result["name"] for result in error.completed if result["code"])
+                if not failed:
+                    raise
+                message = f"{error}. Earlier verifier checks failed: {', '.join(failed)}"
+                if not self.update(run, "error", message, fields={"state": "needs_you", "error": message},
+                                   stage_project=project, allow_expired=True, failed_checks=failed, stage="verify"):
+                    raise Interrupted() from None
+                return
         expected = len(observed) if names is None else len(names)
         if not observed or expected != len(baseline):
             raise RuntimeError("Verifier did not return a complete check set")

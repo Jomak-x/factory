@@ -16,6 +16,16 @@ class TransientFailure(RuntimeError):
     retryable = True
 
 
+class LocalVerifierDeadline(RuntimeError):
+    """A local verifier timed out. Bound retries require confirmed cleanup and runtime identity."""
+
+    def __init__(self, message, signature=None, runtime=None):
+        super().__init__(message)
+        self.signature = signature
+        self.runtime = runtime
+        self.completed = ()
+
+
 class DraftBaseMoved(RuntimeError):
     message = "GitHub base moved after verification. A fresh candidate and checks are required."
 

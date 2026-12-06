@@ -529,6 +529,82 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(agent({"plan": plan, "request_id": request_id}).json()["state"], "active")
         self.assertEqual({draft["id"] for draft in agent({}).json()["drafts"]}, {second, third})
 
+    def test_orbit_plan_errors_guide_corrections_in_the_same_draft(self):
+        path = "/v1/extensions/factory-orbit/conv_first/draft"
+        headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        secret = "https://private.example/fixture-secret"
+        task = {"key": "totals", "title": "Check totals", "description": "Cover missing lists."}
+        plan = {"title": "Fix totals", "goal": "Preserve totals", "tasks": [task]}
+
+        def agent(**body):
+            return self.client.post(path, headers=headers, json=body)
+
+        for body, hint in (
+            ({**plan, secret: "unknown property"}, "title, goal and tasks"),
+            ({**plan, "title": {"url": secret}}, "nonempty text of up to 100 characters for plan.title"),
+            ({**plan, "tasks": [{**task, secret: "unknown property"}]}, "description, depends and write_paths"),
+            ({**plan, "tasks": [{**task, "write_paths": "../" + secret}]}, "a list"),
+            ({**plan, "tasks": [{**task, "write_paths": ["../" + secret]}]}, "literal repository-relative"),
+        ):
+            with self.subTest(hint=hint):
+                rejected = agent(plan=body)
+                self.assertEqual(rejected.status_code, 422)
+                self.assertIn(hint, rejected.json()["detail"])
+                self.assertNotIn(secret, rejected.text)
+                self.assertEqual(agent().json(), {"drafts": []})
+
+        corrected = {**plan, "tasks": [{**task, "write_paths": ["orders.py"]}]}
+        saved = agent(plan=corrected)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        project_id = saved.json()["id"]
+        self.assertEqual(saved.json(), {"id": project_id, "revision": 1, "state": "planning"})
+        updated = agent(plan={**corrected, "goal": "Keep existing totals"}, project_id=project_id, revision=1)
+        self.assertEqual(updated.json(), {"id": project_id, "revision": 2, "state": "planning"})
+        before = agent().json()
+        self.assertEqual(agent(plan={**corrected, "goal": {}}, project_id=project_id, revision=2).status_code, 422)
+        self.assertEqual(agent().json(), before)
+
+        retry = {"plan": {**corrected, "goal": "Handle missing totals"}, "project_id": project_id}
+        stale = agent(**retry, revision=1)
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.json(), {"detail": "Reload the current draft and retry with its current revision."})
+        self.assertEqual(agent().json(), before)
+        revision = agent(project_id=project_id).json()["drafts"][0]["revision"]
+        self.assertEqual(agent(**retry, revision=revision).json(),
+                         {"id": project_id, "revision": 3, "state": "planning"})
+
+        outside_chat = self.client.post(
+            f"/v1/extensions/factory-chat/{'d' * 32}",
+            headers={"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"},
+            json={"action": "stage", "plan": {**plan, "mode": "pr"}},
+        )
+        self.assertEqual(outside_chat.status_code, 200, outside_chat.text)
+        foreign_id = outside_chat.json()["draft_receipt"]["id"]
+        missing = agent(project_id="0" * 12, revision=1, plan=plan)
+        foreign = agent(project_id=foreign_id, revision=1, plan=plan)
+        self.assertEqual(missing.status_code, 404)
+        self.assertEqual(foreign.status_code, 404)
+        self.assertEqual(foreign.json(), missing.json())
+        self.assertEqual(agent(project_id=foreign_id).json(), agent(project_id="0" * 12).json())
+        with self.factory.state.service.connect() as db:
+            self.assertEqual(self.factory.state.service.row(db, "projects", foreign_id)["revision"], 1)
+
+    def test_orbit_plan_never_forwards_unknown_upstream_errors(self):
+        path = "/v1/extensions/factory-orbit/conv_first/draft"
+        headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        secret = "https://private.example/upstream-secret"
+        for status, expected in (
+            (409, "Factory API rejected this request"),
+            (422, "Factory API rejected this request"),
+            (500, "Factory API could not process this operation"),
+        ):
+            with self.subTest(status=status):
+                client = self.bridge_client(httpx.MockTransport(lambda _: httpx.Response(status, json={"detail": secret})))
+                client.cookies.set("actor", OWNER)
+                rejected = client.post(path, headers=headers, json={"plan": {}})
+                self.assertEqual(rejected.status_code, 502 if status == 500 else status)
+                self.assertEqual(rejected.json(), {"detail": expected})
+
     def test_delete_draft_requires_owned_orbit_and_same_origin(self):
         chat = "/v1/extensions/factory-chat/conv_first"
         agent = self.client.post(

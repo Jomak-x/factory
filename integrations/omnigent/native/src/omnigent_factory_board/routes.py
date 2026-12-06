@@ -18,6 +18,78 @@ ORBIT_LABEL = "factory_chat_mode"
 MAX_REQUEST = 64 * 1024
 MAX_RESPONSE = 2 * 1024 * 1024
 CHAT_ID = re.compile(r"(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})")
+PLAN_FIELDS = {
+    "title": "Use nonempty text of up to 100 characters for plan.title.",
+    "goal": "Use nonempty text of up to 4000 characters for plan.goal.",
+    "tasks": "Use a list of 1–30 task objects for plan.tasks.",
+}
+TASK_FIELDS = {
+    "key": "Use a task key starting with a lowercase letter, with up to 32 lowercase letters, digits or hyphens.",
+    "title": "Use nonempty text of up to 100 characters for each task title.",
+    "description": "Use nonempty text of up to 4000 characters for each task description.",
+    "depends": "Use a list of up to 12 earlier task keys for depends.",
+    "write_paths": "Use a list of up to 16 literal repository-relative file or directory paths for write_paths.",
+}
+ORBIT_PLAN_FIELDS = {
+    "project_id": "Use the draft ID returned by Plan for project_id.",
+    "revision": "Use a positive integer for revision and pair it with the current draft's project_id.",
+    "request_id": "Use 16–48 lowercase hexadecimal characters or hyphens for a new draft's request_id.",
+    "stack": "Use a boolean for stack when creating a draft.",
+    "mayhem": "Use a boolean for mayhem with a non-stacked milestone plan.",
+    "view": "Use the drafts view when saving a plan.",
+}
+ORBIT_PLAN_SHAPE = (
+    "Use plan with title, goal and tasks. For edits, provide project_id and the current revision together. "
+    "Use stack or request_id only when creating a draft."
+)
+# Match exact controller diagnostics and render only fixed messages at the bridge.
+ORBIT_PLAN_REJECTIONS = {
+    (422, "Use literal repository-relative file or directory paths"):
+        "Use literal repository-relative file or directory paths for write_paths. Remove traversal, .git and glob patterns.",
+    (422, "The plan must contain between one task and the project task limit"):
+        "Use at least one task and keep the plan within the project task limit.",
+    (422, "Use unique task keys and list each dependency before its child task"):
+        "Use unique task keys and list each dependency before its child task.",
+    (422, "Use a single task or enable stacked PRs"):
+        "Use one task or create a draft with stack enabled.",
+    (409, "The draft changed. Reload it before saving your revision."):
+        "Reload the current draft and retry with its current revision.",
+    (409, "This plan was sent. Start a follow-up to revise it."):
+        "This plan was sent. Start a follow-up to revise it.",
+    (409, "This request ID already belongs to an existing plan. Reload or start a new draft."):
+        "Reload the draft or use a fresh request_id to create a new draft.",
+    (409, "This request belonged to a deleted plan. Start a new draft."):
+        "Create a new draft with a fresh request_id.",
+}
+
+
+def orbit_plan_error(status, detail):
+    if status == 404:
+        return "Factory planning is unavailable for this draft."
+    if isinstance(detail, str):
+        return ORBIT_PLAN_REJECTIONS.get((status, detail), "Factory API rejected this request")
+    if status == 422 and isinstance(detail, list) and detail and isinstance(detail[0], dict):
+        error = detail[0]
+        loc = error.get("loc")
+        extra = error.get("type") == "extra_forbidden"
+        match loc:
+            case ["body", "plan", "tasks", int(), str() as field, *_]:
+                if extra:
+                    return "Use only key, title, description, depends and write_paths in a task."
+                return TASK_FIELDS.get(field, PLAN_FIELDS["tasks"])
+            case ["body", "plan", "tasks", *_] if not extra:
+                return PLAN_FIELDS["tasks"]
+            case ["body", "plan", str() as field, *_] if not extra:
+                return PLAN_FIELDS.get(field, "Use title, goal and tasks in the plan object.")
+            case ["body", "plan", *_]:
+                return "Use only title, goal and tasks in the plan object."
+            case ["body", str() as field, *_] if not extra:
+                return ORBIT_PLAN_FIELDS.get(field, ORBIT_PLAN_SHAPE)
+            case ["body", *_]:
+                return ORBIT_PLAN_SHAPE
+    return "Factory API rejected this request"
+
+
 Operation = Literal[
     "state", "metrics", "suggest", "createProject", "editPlan", "projectAction", "getPolicies", "savePolicy",
     "getCodexCreditSetting", "saveCodexCreditSetting",
@@ -159,7 +231,7 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
         sources = dict.fromkeys(source for source in candidates if isinstance(source, str) and CHAT_ID.fullmatch(source))
         return [source for source in sources if owns_chat(actor, source)]
 
-    async def forward(method, path, body=None, *, timeout=12, actor=None, policy_scope=None):
+    async def forward(method, path, body=None, *, timeout=12, actor=None, policy_scope=None, orbit_plan=False):
         headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
         if actor is not None:
             headers["X-Factory-Actor"] = actor
@@ -201,6 +273,8 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
             raise HTTPException(502, "Factory API returned malformed JSON") from exc
         if status >= 400:
             detail = data.get("detail") if isinstance(data, dict) else None
+            if orbit_plan:
+                raise HTTPException(status, orbit_plan_error(status, detail))
             if isinstance(detail, str) and status in {404, 409, 422}:
                 raise HTTPException(status, detail[:512])
             raise HTTPException(status, "Factory API rejected this request")
@@ -286,7 +360,8 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
             if not isinstance(body, dict):
                 raise HTTPException(422, "Invalid Orbit draft request")
             return await forward("POST", f"/api/factory-chat/{chat_id}/orbit-draft", body, timeout=45,
-                                 policy_scope=await chat_policy_scope(chat_id))
+                                 policy_scope=await chat_policy_scope(chat_id),
+                                 orbit_plan="plan" in body or ("learning" not in body and body.get("view") != "control"))
 
     if owns_chat is not None:
         @router.post("/extensions/factory-chat/{chat_id}", include_in_schema=False)

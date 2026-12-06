@@ -91,12 +91,22 @@ class OrbitLearningDraft(BaseModel):
     write_paths: LearningPaths
 
 
+class OrbitTask(Task):
+    model_config = ConfigDict(extra="forbid")
+
+
+class OrbitPlan(Edit):
+    model_config = ConfigDict(extra="forbid")
+
+    tasks: list[OrbitTask] = Field(min_length=1, max_length=30)
+
+
 class OrbitDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     view: Literal["drafts", "control"] = "drafts"
     mayhem: StrictBool = False
-    plan: Edit | None = None
+    plan: OrbitPlan | None = None
     project_id: RecordId | None = None
     run_id: RecordId | None = None
     after_event: int = Field(0, ge=0, le=2**53 - 1)

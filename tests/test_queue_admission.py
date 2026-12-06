@@ -1,4 +1,4 @@
-"""Pooled Send offs wait for an executable root before starting their hard time window."""
+"""Pooled PRs with a time limit wait for an available root before their clocks start."""
 import time
 from unittest import TestCase
 from unittest.mock import patch
@@ -21,12 +21,13 @@ class QueueAdmissionTests(TestCase):
         self.holder = self.case.live.gates["names"] = builds.BuilderGate()
         self.case.live.fixture_edits["names"] = "orders.py"
         self.case.approve(1, "backup", paths=["orders.py"])
+        self.case.advance_until(self.holder.started.is_set)
 
-    def submit(self, tasks, *, issue_intake=False, hold=False):
+    def submit(self, tasks, *, mode="pr", issue_intake=False, hold=False, minutes=1):
         project = self.controller.create({
             "title": "One minute", "goal": "Use an available edit claim", "profile": "primary",
-            "mode": "auto" if issue_intake else "pr", "issue_intake": issue_intake,
-            "max_minutes": 1, "stack": len(tasks) > 1, "tasks": tasks,
+            "mode": mode, "issue_intake": issue_intake,
+            "max_minutes": minutes, "stack": len(tasks) > 1, "tasks": tasks,
         }, source_session="second-chat")
         self.controller.project_action(project["id"], "approve", 1, hold=hold)
         return project["id"]
@@ -38,8 +39,6 @@ class QueueAdmissionTests(TestCase):
     def test_competing_claim_preserves_the_new_window_and_active_deadline_stays_hard(self):
         self.hold_orders()
         project = self.submit([{**demo.TASKS[0], "depends": [], "write_paths": ["orders.py"]}])
-        self.case.advance_until(self.holder.started.is_set)
-        self.controller.step()
         self.controller.project_action(project, "approve", 1, repeat=True)
         queued = self.project(project)
         self.assertEqual(queued["status"], "queued")
@@ -79,15 +78,13 @@ class QueueAdmissionTests(TestCase):
         disjoint = {**demo.TASKS[2], "write_paths": ["tags.py"]}
         waiting = self.submit([blocked, {**disjoint, "depends": [blocked["key"]]}])
         ready = self.submit([blocked, {**disjoint, "depends": []}])
-        self.case.advance_until(self.holder.started.is_set)
-        self.case.advance_until(lambda: self.project(ready)["approved_at"] is not None)
         self.assertIsNone(self.project(waiting)["approved_at"])
         self.assertEqual(self.project(ready)["status"], "active")
+        self.assertIsNone(self.project(ready)["queued_at"])
 
     def test_changed_approval_remains_blocked_after_paths_become_available(self):
         self.hold_orders()
         project = self.submit([{**demo.TASKS[0], "depends": [], "write_paths": ["orders.py"]}])
-        self.case.advance_until(self.holder.started.is_set)
         self.controller.step()
         current = self.controller.routing_is_current
         with patch.object(self.controller, "routing_is_current",
@@ -105,14 +102,56 @@ class QueueAdmissionTests(TestCase):
         self.case.live.verify_checks = [*self.case.live.verify_checks,
                                         {"name": "Issue check", "command": ["true"], "task_keys": ["issue-24"]}]
         tasks = [{**demo.TASKS[0], "depends": [], "write_paths": ["orders.py"]}]
-        queued = self.submit(tasks, issue_intake=True, hold=True)
-        sent = self.submit(tasks, issue_intake=True)
+        queued = self.submit(tasks, mode="auto", issue_intake=True, hold=True)
+        sent = self.submit(tasks, mode="auto", issue_intake=True)
         self.assertTrue(self.controller.step())
         self.controller.poll_issues()
         self.assertEqual([task["key"] for task in self.project(sent)["tasks"]], ["totals", "issue-24"])
         self.assertEqual([task["key"] for task in self.project(queued)["tasks"]], ["totals"])
         with self.assertRaisesRegex(Conflict, "already feed"):
             self.controller.project_action(queued, "approve", 1, repeat=True)
+
+    def test_auto_accepts_new_tasks_and_unlimited_pr_starts_while_paths_are_held(self):
+        self.hold_orders()
+        tasks = [{**demo.TASKS[0], "depends": [], "write_paths": ["orders.py"]}]
+        auto = self.submit(tasks, mode="auto")
+        received = self.controller.receive(auto, "operator:next", {**demo.TASKS[2], "depends": []})
+        self.assertEqual(received, {"task_key": "tags", "duplicate": False})
+        unlimited = self.submit(tasks, minutes=0)
+        self.assertEqual(self.project(unlimited)["status"], "active")
+        self.assertIsNone(self.project(unlimited)["queued_at"])
+
+    def test_capacity_queued_pr_gets_a_builder_while_disjoint_auto_work_stays_runnable(self):
+        initial = {**demo.TASKS[2], "depends": [], "write_paths": ["tags.py"]}
+        feed = [f"feed-{index}" for index in range(5)]
+        self.case.live.verify_checks = [*self.case.live.verify_checks, *(
+            {"name": key, "task_keys": [key], "command": ["true"]} for key in feed)]
+        self.case.live.gates["tags"] = builds.BuilderGate()
+        auto = self.submit([initial], mode="auto")
+        self.case.live.fixture_edits["tags"] = "tags.py"
+        self.case.advance_until(lambda: self.project(auto)["status"] == "active")
+        target = {**demo.TASKS[0], "depends": [], "write_paths": ["orders.py"]}
+        with patch.object(self.controller, "model_capacity_ready", return_value=False):
+            waiting = self.submit([target])
+        self.assertIsNone(self.project(waiting)["approved_at"])
+        self.assertIn("capacity", self.project(waiting)["queue_error"])
+        self.assertEqual(self.controller.next_run()[1]["id"], auto)
+        with self.controller.connect() as db:
+            run = db.execute("SELECT id FROM runs WHERE project_id=?", (waiting,)).fetchone()[0]
+        gate = self.case.live.gates["totals"] = builds.BuilderGate()
+        # Keep feeding independent runnable roots while the controller admits and dispatches this PR.
+        for name in feed:
+            path = f"{name}.txt"
+            self.case.live.fixture_edits[name] = path
+            self.controller.receive(auto, name, {**initial, "key": name, "write_paths": [path]})
+            self.assertIsNotNone(self.controller.next_run(running=self.controller.active_side_stages()))
+            self.controller.step()
+            self.assertEqual(self.project(waiting)["status"], "active")
+            if gate.started.is_set():
+                break
+        self.assertTrue(gate.started.wait(2))
+        self.assertEqual(self.case.row(run)["state"], "build")
+        self.assertEqual(self.project(waiting)["status"], "active")
 
     def test_board_claim_after_base_pinning_waits_inside_the_active_window(self):
         board = Collaboration(self.controller)

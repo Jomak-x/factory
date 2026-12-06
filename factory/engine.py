@@ -936,9 +936,15 @@ class Controller:
             return False
         return not capacity or capacity.model_ready()
 
-    def uses_claim_admission(self, project):
-        return (self.parallel_workers and self.repository_write_reservations
-                and project["mode"] in {"pr", "auto"} and not project["issue_intake"])
+    def waits_for_root_claim(self, db, project):
+        if not (self.parallel_workers and self.repository_write_reservations
+                and project["mode"] == "pr" and project["max_minutes"]):
+            return False
+        writers = self.repository_writers(db)
+        return self.worker_fenced(db) or all(
+            repository_writes.conflicting_claims(task.get("write_paths"), writers, run_id="")[0]
+            for task in project["tasks"] if not task["depends"]
+        )
 
     def validate_queued_approval(self, db, project):
         if project["approved_revision"] != project["revision"]:
@@ -1048,22 +1054,22 @@ class Controller:
                 if not hold:
                     self.check_issue_consumer(db, project)
                 capacity_wait = project["mode"] != "plan" and not hold and not self.model_capacity_ready()
+                claim_wait = not hold and not capacity_wait and self.waits_for_root_claim(db, project)
                 if starting_queued:
                     if capacity_wait:
                         if project["status"] == "queued":
                             self.show_queued_capacity(db, project_id)
                         db.execute("UPDATE projects SET queue_wait_chat=0 WHERE id=?", (project_id,))
-                    elif self.uses_claim_admission(project):
+                    elif claim_wait:
                         if project["status"] == "queue_blocked":
                             self.validate_queued_approval(db, project)
                             db.execute("UPDATE projects SET status='queued',queue_error=NULL WHERE id=?", (project_id,))
-                        # Repeated Send releases a manual hold. The scheduler owns initial admission.
                         db.execute("UPDATE projects SET queue_wait_chat=0 WHERE id=?", (project_id,))
                     else:
                         self.start_queued_project(db, project)
                 else:
                     signature, checks, rules = self.validate_project_approval(db, project)
-                    wait = hold or capacity_wait or self.uses_claim_admission(project)
+                    wait = hold or capacity_wait or claim_wait
                     status = "planning" if project["mode"] == "plan" else "queued" if wait else "active"
                     now = time.time()
                     ui = self.profiles.ui_review_skill
@@ -1085,6 +1091,8 @@ class Controller:
                             self.queue(db, project_id, task)
                         if capacity_wait:
                             self.show_queued_capacity(db, project_id)
+                if claim_wait:
+                    self.show_queued_claim(db, project_id)
             elif action == "renew":
                 if type(minutes) is not int or not 1 <= minutes <= 1440:
                     raise Conflict("Choose a 1–1440 minute time window")
@@ -2563,19 +2571,29 @@ class Controller:
         db.execute(f"""UPDATE runs SET capacity_wait=1 WHERE state='queued' AND capacity_wait=0
                    AND project_id IN ({queued})""", ids)
 
-    def promote_queued(self, side):
+    @staticmethod
+    def show_queued_claim(db, project_id):
+        db.execute("UPDATE projects SET queue_error=? WHERE id=? AND queue_error IS NOT ?",
+                   (CLAIM_ADMISSION_WAIT, project_id, CLAIM_ADMISSION_WAIT))
+        db.execute("UPDATE runs SET capacity_wait=0 WHERE project_id=? AND capacity_wait=1", (project_id,))
+
+    def promote_queued(self, side, *, sent_prs_only=False):
         with self.connect(True) as db:
+            # Explicit Queue and Auto intake keep their original admission order.
+            scope = " AND mode='pr' AND max_minutes>0 AND queue_wait_chat=0" if sent_prs_only else ""
+            rows = db.execute(f"""SELECT id,source_session,queue_wait_chat FROM projects
+                WHERE status='queued'{scope} ORDER BY queued_at,rowid""").fetchall()
+            if not rows:
+                return False
             if self.worker_fenced(db):
                 return False
             if not self.model_capacity_ready():
                 self.show_queued_capacity(db)
                 return False
-            writers = self.repository_writers(db)
             side_chat = self.row(db, "projects", side.project_id)["source_session"] if side else None
             checked_chats = set()
             changed = False
-            for row in db.execute("""SELECT id,source_session,queue_wait_chat FROM projects
-                WHERE status='queued' ORDER BY queued_at,rowid""").fetchall():
+            for row in rows:
                 chat_id = row["source_session"]
                 if not self.parallel_workers or row["queue_wait_chat"]:
                     if chat_id in checked_chats or (side and chat_id == side_chat):
@@ -2584,13 +2602,8 @@ class Controller:
                     if self.chat_has_pending_work(db, chat_id):
                         continue
                 project = self.row(db, "projects", row["id"])
-                if self.uses_claim_admission(project) and all(
-                    repository_writes.conflicting_claims(task.get("write_paths"), writers, run_id="")[0]
-                    for task in project["tasks"] if not task["depends"]
-                ):
-                    db.execute("UPDATE projects SET queue_error=? WHERE id=? AND queue_error IS NOT ?",
-                               (CLAIM_ADMISSION_WAIT, project["id"], CLAIM_ADMISSION_WAIT))
-                    db.execute("UPDATE runs SET capacity_wait=0 WHERE project_id=? AND capacity_wait=1", (project["id"],))
+                if self.waits_for_root_claim(db, project):
+                    self.show_queued_claim(db, project["id"])
                     continue
                 if self.issue_consumer_in_use(db, project):
                     continue
@@ -2871,7 +2884,10 @@ class Controller:
         else:
             next_item = self.next_run
         item = next_item()
-        if not item and self.promote_queued(side):
+        free_slot = self.parallel_workers and self.repository_write_reservations and len(running) < self.parallel_workers
+        if (not item or (free_slot and item[0]["state"] != "stopping")) and self.promote_queued(
+            side, sent_prs_only=item is not None,
+        ):
             item = next_item()
             if not item:
                 return True

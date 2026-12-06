@@ -1,10 +1,15 @@
 """Chat-scoped plan editing and structured run updates."""
+from hashlib import sha256
+import json
 import time
 
 from . import repository_writes
 from .accounts import reported_usage
 from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links, sendoff_can_delete, task_paths
-from .policies import effective_policy, policy_settings
+from .gitops import TransientFailure
+from .live import GitHubError
+from .policies import SkillRegistration, effective_policy, policy_settings
+from .review_feedback import StaleReviewFeedback
 
 RUN_FIELDS = (
     "id", "task_key", "title", "state", "round", "base_sha", "candidate_sha", "base_branch",
@@ -85,6 +90,20 @@ def approved_profile_receipt(project):
     return None
 
 
+def learning_note(note):
+    if not isinstance(note, str) or not 1 <= len(note.strip()) <= 1200:
+        raise ValueError("Enter a workflow note of up to 1200 characters")
+    return note.strip()
+
+
+def learning_provenance(source):
+    reference = (
+        f"GitHub PR #{source['pr_number']}, commit {source['commit']}, "
+        f"feedback {source['feedback_id']}, digest {source['feedback_digest']}"
+    )
+    return f"{reference}, earlier review" if source.get("retrospective") else reference
+
+
 class ChatFactory:
     def __init__(self, controller, chat_id, policy_scope=None):
         self.svc = controller
@@ -100,7 +119,7 @@ class ChatFactory:
                 raise KeyError("Run is not in this plan")
         return project
 
-    def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False):
+    def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False, request_intent=None):
         scope = self.policy_scope
         if project_id:
             project = self.project(project_id)
@@ -116,7 +135,109 @@ class ChatFactory:
             return self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot,
                                           policy_scope=scope, staged_policy=policy)
         return self.svc.create(plan, self.chat_id, snapshot=snapshot, parent_id=project_id,
-                               request_id=request_id, policy_scope=scope, staged_policy=policy)
+                               request_id=request_id, policy_scope=scope, staged_policy=policy,
+                               request_intent=request_intent)
+
+    def collect_learning(self, pr_number, *, retrospective=False):
+        return self.read_learning_feedback(pr_number, retrospective=retrospective)
+
+    def read_learning_feedback(self, pr_number, *, expected_commit=None, retrospective=False):
+        if not self.svc.live:
+            raise Conflict("Connect a live GitHub repository to collect review feedback")
+        try:
+            if retrospective:
+                return self.svc.live.review_feedback(pr_number, expected_commit=expected_commit, retrospective=True)
+            return self.svc.live.review_feedback(pr_number, expected_commit=expected_commit)
+        except StaleReviewFeedback as exc:
+            raise Conflict("The pull request changed. Reload its review feedback.") from exc
+        except TransientFailure as exc:
+            raise Conflict("GitHub review feedback is temporarily unavailable. Try again later.") from exc
+        except GitHubError as exc:
+            if exc.status == 404:
+                if expected_commit is None:
+                    raise KeyError("Pull request not found or inaccessible in the configured repository") from exc
+                raise Conflict("The selected pull request is unavailable. Reload its review feedback.") from exc
+            if exc.retryable:
+                raise Conflict("GitHub review feedback is temporarily unavailable. Try again later.") from exc
+            if exc.status in (401, 403):
+                raise Conflict("Check the Factory GitHub connection and its pull request read access.") from exc
+            raise Conflict("GitHub could not return review feedback. Try again.") from exc
+
+    def learning_reference(self, source):
+        if source is None:
+            return None
+        number, commit = source["pr_number"], source["commit"]
+        feedback_id, digest = source["feedback_id"], source["feedback_digest"]
+        retrospective = source.get("retrospective", False)
+        review = self.read_learning_feedback(number, expected_commit=commit, retrospective=retrospective)
+        if review["number"] != number or not any(
+                item["id"] == feedback_id and item["digest"] == digest
+                and (item.get("commit") if retrospective else review["commit"]) == commit for item in review["items"]):
+            raise Conflict("This finding changed or is no longer available. Reload the review feedback.")
+        return learning_provenance(source)
+
+    def stage_learning(self, note, paths, request_id, source=None):
+        if not self.svc.live:
+            raise Conflict("Connect a live repository to draft a workflow improvement")
+        if not request_id:
+            raise ValueError("A request ID is required to draft a workflow improvement")
+        note = learning_note(note)
+        paths = repository_writes.approved_paths(paths)
+        if not paths or paths == repository_writes.ALL_PATHS:
+            raise ValueError("Choose specific files or directories for the workflow improvement")
+        source = {**source, "retrospective": source.get("retrospective", False)} if source else None
+        intent = sha256(json.dumps(["learning", note, paths, source], sort_keys=True).encode()).hexdigest()
+        with self.svc.connect() as db:
+            previous = self.svc.chat_request_receipt(db, self.chat_id, request_id, intent)
+        if previous:
+            return pick(previous, ("id", "revision"))
+        reference = self.learning_reference(source)
+        description = (
+            f"{note}\n\n"
+            "Check the request against the pinned base. Reproduce confirmed behavioral problems and add or "
+            "strengthen a regression check. For a reusable workflow change, record the procedure and verify "
+            "it through its normal entry point. Report any result you cannot confirm and summarize the "
+            "verification evidence in the PR."
+        )
+        if reference and source.get("retrospective"):
+            description += (
+                "\n\nCheck whether the pinned base still exhibits the behavior from this earlier review. "
+                "If it has been fixed, verify the regression coverage before proposing changes. "
+                f"Include the source reference in the PR summary. {reference}."
+            )
+        elif reference:
+            description += (
+                "\n\nCheck whether the pinned base contains the behavior reported in the source review. "
+                "If it only occurs in the unmerged source pull request, report where it occurs and what you "
+                "could verify on the pinned base. "
+                f"Include the source reference in the PR summary. {reference}."
+            )
+        plan = {
+            "title": "Evaluate workflow feedback",
+            "goal": "Verify a workflow improvement and document the evidence in a pull request.",
+            "mode": "pr",
+            "profile": "ponytail-pstack",
+            "tasks": [{
+                "key": "apply-workflow-feedback", "title": "Evaluate workflow feedback",
+                "description": description, "depends": [], "write_paths": paths,
+            }],
+        }
+        if pool := self.svc.accounts.default_account_pool(self.svc.profiles.require(plan["profile"]).get("builder")):
+            plan["send_off_account_pool"] = pool
+        receipt = self.stage(plan, request_id=request_id, request_intent=intent)
+        return pick(receipt, ("id", "revision"))
+
+    def save_learning(self, name, note, source=None):
+        note = learning_note(note)
+        description = "Owner-curated workflow lesson."
+        if source is not None:
+            description = f"{description} {learning_provenance(source)}."
+        skill = SkillRegistration(name=name, description=description, roles=["builder", "reviewer"], instructions=note)
+        if existing := self.svc.learning_skill_receipt(skill.name, skill.description, skill.roles, skill.instructions):
+            return {"id": existing, "name": skill.name}
+        self.learning_reference(source)
+        library = self.svc.register_skill(**skill.model_dump(), learning=True)
+        return {"id": library["skill_id"], "name": skill.name}
 
     def editable_drafts(self, project_id=None):
         with self.svc.connect() as db:

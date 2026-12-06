@@ -66,6 +66,58 @@ def screenshot(page, path):
     page.screenshot(path=path, animations="disabled")
 
 
+def check_factory_sign_in(browser, context, origin, owner, password):
+    """A real magic-link session can open chats and explicitly verify for Factory."""
+    title = "Chat with an unverified Factory sign-in"
+    source = chat(context.request, origin, title)
+    minted = context.request.post("/auth/magic", headers={"Origin": origin})
+    assert minted.ok, minted.status
+    chat_path = f"/c/{source}"
+    factory_chat_path = f"/v1/extensions/factory-chat/{source}"
+    board_path = "/extensions/jomak.factory-board/home?view=claims"
+    board_api = "/v1/extensions/factory-board"
+
+    with browser.new_context(base_url=origin) as handoff:
+        redeemed = handoff.request.get(minted.json()["redeem_url"], max_redirects=0)
+        assert redeemed.status == 302
+        assert handoff.request.get("/auth/me").ok
+        assert handoff.request.get("/v1/me").ok
+        page = handoff.new_page()
+        sign_in_visits = []
+        def record_sign_in(request):
+            if request.is_navigation_request() and request.url.startswith(f"{origin}/login"):
+                sign_in_visits.append(request.url)
+
+        page.on("request", record_sign_in)
+
+        with page.expect_response(f"{origin}{factory_chat_path}") as chat_response:
+            page.goto(chat_path)
+        assert chat_response.value.status == 401
+        expect(page.get_by_test_id("sidebar-conversation-list").get_by_role("link", name=title)).to_be_visible()
+        expect(page).to_have_url(f"{origin}{chat_path}")
+
+        with page.expect_response(f"{origin}{board_api}") as board_response:
+            page.goto(board_path)
+        assert board_response.value.status == 401
+        verify = page.get_by_role("link", name="Verify sign-in for Factory")
+        expect(verify).to_be_visible()
+        assert not sign_in_visits, "Factory 401s navigated to sign-in without user action"
+
+        verify.click()
+        expect(page).to_have_url(re.compile(r"/login\?reauth=1&return_to="))
+        expect(page.locator("#login-username")).to_be_visible()
+        expect(page.locator("#login-password")).to_be_visible()
+        page.locator("#login-username").fill(owner)
+        page.locator("#login-password").fill(password)
+        with page.expect_response(f"{origin}{board_api}") as confirmed:
+            page.get_by_role("button", name="Sign in", exact=True).click()
+        assert confirmed.value.ok
+        expect(page).to_have_url(f"{origin}{board_path}")
+        expect(page.get_by_test_id("factory-board-surface").get_by_role("heading", name="Factory board")).to_be_visible()
+        expect(verify).to_have_count(0)
+        assert len(sign_in_visits) == 1, sign_in_visits
+
+
 def settled_mobile_drawer(page, drawer):
     expect(drawer).to_have_attribute("data-state", "open")
     page.wait_for_function("""() => {
@@ -1429,6 +1481,7 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
                 browser.close()
                 return
             if orbit_only:
+                check_factory_sign_in(browser, context, base, owner, login_password)
                 context.tracing.start(screenshots=True, snapshots=True)
                 try:
                     check_quiet_orbit_handback(context, base, output)

@@ -2996,10 +2996,10 @@ index 0000000..28e4140
 +}
 diff --git a/web/src/components/factory/FactoryCollaborationPanel.tsx b/web/src/components/factory/FactoryCollaborationPanel.tsx
 new file mode 100644
-index 0000000..22115f0
+index 0000000..cbf5366
 --- /dev/null
 +++ b/web/src/components/factory/FactoryCollaborationPanel.tsx
-@@ -0,0 +1,1085 @@
+@@ -0,0 +1,1086 @@
 +import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon, GitBranchIcon, ListTodoIcon, SearchIcon } from "lucide-react";
 +import { useLayoutEffect, useId, useRef, useState, type FocusEvent, type FormEvent, type Ref } from "react";
@@ -3136,6 +3136,7 @@ index 0000000..22115f0
 +    `/v1/extensions/factory-chat/${encodeURIComponent(chatId)}/board`,
 +    {
 +      method: "POST",
++      redirectOnUnauthorized: false,
 +      signal,
 +      headers: {
 +        "Content-Type": "application/json",
@@ -5154,10 +5155,10 @@ index 0000000..6dee0c4
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..8cdc1d5
+index 0000000..07150de
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,940 @@
+@@ -0,0 +1,945 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -5187,6 +5188,7 @@ index 0000000..8cdc1d5
 +import { FactoryStandaloneControls, type RenewalDraft } from "./FactoryStandaloneControls";
 +import { PlanSummary } from "./FactoryPlanEditor";
 +import { FactoryClaims, factoryClaimsPath, type ClaimProject, type PathClaim } from "./FactoryClaims";
++import { FactorySignInLink } from "./FactorySignInLink";
 +import { FactoryRunStatus, factoryRunLabel, isActiveRun, useFactoryDraftIssue } from "./FactoryChatRuns";
 +import {
 +  draftMatchesRun,
@@ -5223,6 +5225,7 @@ index 0000000..8cdc1d5
 +  source_chats?: string[];
 +  source_chat_info?: Record<string, { title: string; project_id: string | null; project_name: string | null; orbit: boolean }>;
 +  denied?: string;
++  denialStatus?: number;
 +  required_ci?: { name: string; app_id: number }[];
 +  profiles?: { id: string; checks?: string[] | null; skills: { name: string; digest: string; roles: string[] }[] }[];
 +  replays: {
@@ -5396,7 +5399,9 @@ index 0000000..8cdc1d5
 +        return data;
 +      } catch (error) {
 +        if (error instanceof FactoryBoardRequestError && [401, 403, 404].includes(error.status)) {
-+          return { backend: "demo", projects: [], replays: [], denied: error.message } satisfies BoardData;
++          return {
++            backend: "demo", projects: [], replays: [], denied: error.message, denialStatus: error.status,
++          } satisfies BoardData;
 +        }
 +        throw error;
 +      }
@@ -5702,6 +5707,7 @@ index 0000000..8cdc1d5
 +  const retryStatus = (
 +    <>
 +      <p role="alert">Factory status unconfirmed. {snapshotError}</p>
++      {snapshot.data?.denialStatus === 401 && <FactorySignInLink />}
 +      <Button ref={retryButton} type="button" size="sm" variant="outline"
 +        onClick={() => void snapshot.refetch({ cancelRefetch: false })}>Retry refresh</Button>
 +    </>
@@ -6100,10 +6106,10 @@ index 0000000..8cdc1d5
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..92c0adf
+index 0000000..96bfc0d
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,493 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -6482,6 +6488,7 @@ index 0000000..92c0adf
 +    `/v1/extensions/factory-chat/${encodeURIComponent(chatId)}`,
 +    {
 +      method: "POST",
++      redirectOnUnauthorized: false,
 +      signal,
 +      headers: { "Content-Type": "application/json", "X-Omnigent-Factory-Chat": "1" },
 +      body: JSON.stringify(action),
@@ -14512,10 +14519,10 @@ index eb446ac..8e67ccc 100644
    );
 diff --git a/web/src/components/factory/FactoryPolicies.tsx b/web/src/components/factory/FactoryPolicies.tsx
 new file mode 100644
-index 0000000..8bbadc1
+index 0000000..5793da6
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPolicies.tsx
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,316 @@
 +import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { ChevronRightIcon } from "lucide-react";
 +import { useId, useState, type FormEvent, type ReactNode } from "react";
@@ -14523,8 +14530,10 @@ index 0000000..8bbadc1
 +import { Input } from "@/components/ui/input";
 +import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 +import { Spinner } from "@/components/ui/spinner";
++import { FactoryBoardRequestError } from "@/extensions/services/factoryBoard";
 +import { Link } from "@/lib/routing";
 +import { PolicySkillDialog, PolicySkillRow, type LoadSkill, type NewPolicySkill, type PolicySkill, type SkillVersion } from "./FactoryPolicySkills";
++import { FactorySignInLink } from "./FactorySignInLink";
 +
 +type BoardRequest = (params: unknown, signal: AbortSignal) => unknown | Promise<unknown>;
 +
@@ -14785,7 +14794,8 @@ index 0000000..8bbadc1
 +
 +  const loadSkill: LoadSkill = async (id, signal) =>
 +    (await request({ operation: "getPolicySkill", body: { id } }, signal)) as Awaited<ReturnType<LoadSkill>>;
-+  const data = catalog.data;
++  const needsSignIn = catalog.error instanceof FactoryBoardRequestError && catalog.error.status === 401;
++  const data = needsSignIn ? undefined : catalog.data;
 +  const projects = data?.native_projects ?? [];
 +  const selectedScope = projects.some(({ id }) => "native:" + id === scope) ? scope : GLOBAL;
 +  const stored = data && (selectedScope === GLOBAL ? data.global : data.overrides[selectedScope] ?? emptyPolicy);
@@ -14807,6 +14817,7 @@ index 0000000..8bbadc1
 +        {catalog.isError && (
 +          <div className="space-y-3">
 +            <p role="alert" className="text-ui text-destructive">{catalog.error.message}</p>
++            {needsSignIn && <FactorySignInLink />}
 +            <Button type="button" variant="outline" onClick={() => void catalog.refetch()}>Retry</Button>
 +          </div>
 +        )}
@@ -15863,16 +15874,25 @@ index 0000000..5626f94
 +  );
 +}
 diff --git a/web/src/extensions/services/factoryBoard.ts b/web/src/extensions/services/factoryBoard.ts
-index 38e0dd5..7933413 100644
+index 38e0dd5..56ed1a2 100644
 --- a/web/src/extensions/services/factoryBoard.ts
 +++ b/web/src/extensions/services/factoryBoard.ts
-@@ -4,5 +4,6 @@ import { ExtensionHostServiceError } from "./errors";
+@@ -3,6 +3,7 @@ import { ExtensionHostServiceError } from "./errors";
+
  const ACTIONS = new Set([
    "state", "metrics", "suggest", "createProject", "editPlan", "projectAction", "getPolicies", "savePolicy",
 +  "getCodexCreditSetting", "saveCodexCreditSetting",
    "getPolicySkill", "registerPolicySkill", "intake", "getRun", "runAction", "getDraft", "replay", "proposal",
  ]);
  const HTTPS_PR = /^https:\/\/github\.com\/[a-z\d_.-]+\/[a-z\d_.-]+\/pull\/[1-9]\d*$/i;
+@@ -46,6 +47,7 @@ export async function factoryBoard(
+   }
+   const response = await authenticatedFetch("/v1/extensions/factory-board", {
+     method: "POST",
++    redirectOnUnauthorized: false,
+     signal,
+     headers: { "Content-Type": "application/json", "X-Omnigent-Factory-Board": "1" },
+     body: JSON.stringify(input),
 diff --git a/web/src/components/factory/FactorySendoffNavigation.tsx b/web/src/components/factory/FactorySendoffNavigation.tsx
 new file mode 100644
 index 0000000..1fe506b
@@ -17615,3 +17635,98 @@ index 7d5fcec..b2dd4b9 100644
 +                verified_login=True,
              ),
              "user_id": pending.user_id,
+diff --git a/web/src/components/factory/FactorySignInLink.tsx b/web/src/components/factory/FactorySignInLink.tsx
+new file mode 100644
+index 0000000..d9f239c
+--- /dev/null
++++ b/web/src/components/factory/FactorySignInLink.tsx
+@@ -0,0 +1,20 @@
++import { withBasePath } from "@/lib/basePath";
++import { useServerInfo } from "@/lib/CapabilitiesContext";
++import { getOmnigentHostConfig } from "@/lib/host";
++
++export function FactorySignInLink() {
++  const info = useServerInfo();
++  if (info === "loading" || !info.accounts_enabled || info.login_url !== "/login" ||
++      getOmnigentHostConfig().fetcher) return null;
++
++  const { pathname, search, hash } = window.location;
++  const query = new URLSearchParams({
++    reauth: "1",
++    return_to: pathname + search + hash,
++  });
++  return (
++    <a className="inline-flex min-h-9 items-center text-sm underline" href={withBasePath(`/login?${query}`)}>
++      Verify sign-in for Factory
++    </a>
++  );
++}
+diff --git a/web/src/lib/identity.test.ts b/web/src/lib/identity.test.ts
+index a32e2d6..5941bf0 100644
+--- a/web/src/lib/identity.test.ts
++++ b/web/src/lib/identity.test.ts
+@@ -1124,6 +1124,30 @@ describe("login redirect", () => {
+     expect(isLoginRedirectPending()).toBe(true);
+   });
+
++  it("keeps a signed-in chat open when the Factory extension rejects its session", async () => {
++    stubLocation("/c/abc", "");
++    fetchMock.mockResolvedValueOnce(mockJsonResponse({ accounts_enabled: true, login_url: "/login" }));
++    fetchMock.mockResolvedValueOnce(mockJsonResponse({ user_id: "alice" }));
++    const { resolveServerInfo } = await import("./capabilities");
++    const { resolveIdentity, authenticatedFetch, isLoginRedirectPending } = await import("./identity");
++    const { factoryChatRequest } = await import("@/components/factory/factoryChatApi");
++    const { factoryBoard } = await import("@/extensions/services/factoryBoard");
++    await resolveServerInfo();
++    await resolveIdentity();
++    const denied = { detail: "Sign-in required" };
++    fetchMock.mockResolvedValue(mockJsonResponse(denied, { ok: false, status: 401 }));
++
++    await expect(factoryChatRequest("abc", { action: "state" })).resolves.toBeNull();
++    await expect(factoryBoard({ operation: "state" }, new AbortController().signal, new Set()))
++      .rejects.toMatchObject({ status: 401, message: denied.detail });
++    expect(hrefWrites).toEqual([]);
++    expect(isLoginRedirectPending()).toBe(false);
++
++    await authenticatedFetch("/v1/sessions");
++    expect(hrefWrites).toEqual(["/login?return_to=%2Fc%2Fabc"]);
++    expect(isLoginRedirectPending()).toBe(true);
++  });
++
+   it("preserves the originating path in return_to", async () => {
+     stubLocation("/c/abc", "?tab=diff");
+     fetchMock.mockResolvedValue(
+diff --git a/web/src/lib/identity.ts b/web/src/lib/identity.ts
+index c8b9818..75b6b87 100644
+--- a/web/src/lib/identity.ts
++++ b/web/src/lib/identity.ts
+@@ -680,17 +680,19 @@ async function _wrongReplicaResendKey(res: Response): Promise<string | null> {
+   return typeof sliceKey === "string" && sliceKey !== "" ? sliceKey : null;
+ }
+
+-/** A request through `authenticatedFetch`, with an optional upload-progress listener. */
++/** Options for a request through `authenticatedFetch`. */
+ export interface AuthenticatedRequestInit extends RequestInit {
+   /** Told how much of the body each request this call sends has uploaded. */
+   onUploadProgress?: UploadProgressListener;
++  /** Set false if this endpoint can reject a session that is still signed in. */
++  redirectOnUnauthorized?: boolean;
+ }
+
+ export async function authenticatedFetch(
+   input: RequestInfo | URL,
+   options?: AuthenticatedRequestInit,
+ ): Promise<Response> {
+-  const { onUploadProgress, ...init } = options ?? {};
++  const { onUploadProgress, redirectOnUnauthorized = true, ...init } = options ?? {};
+   const headers = new Headers(init?.headers);
+   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
+     headers.set("X-Forwarded-Email", currentUserId);
+@@ -891,6 +893,7 @@ export async function authenticatedFetch(
+     // When embedded, the host owns auth (e.g. cookie/session via
+     // workspaceFetch) and a 401 should surface to the caller, not
+     // trigger web's standalone OIDC redirect.
++    redirectOnUnauthorized &&
+     !getOmnigentHostConfig().fetcher &&
+     res.status === 401 &&
+     !input.toString().includes("/v1/me") &&

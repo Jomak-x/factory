@@ -2538,18 +2538,20 @@ class RequiredCILifecycleTests(TestCase):
         from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
         account = self.controller.account_binding({})
         checkout = self.controller.checkout_brief("main", self.base, self.base)
+        task = {"title": "Test", "description": "Test"}
+
         def wrap(brief):
-            return "Approved: " + brief
+            return self.live.builder_instructions(task, brief, "builder", account)
 
         for spare in (0, 1):
             remaining = MAX_PROMPT - len(wrap(checkout + "\n\n").encode()) - spare
             brief = "é" * (remaining // 2) + "x" * (remaining % 2)
-            self.assertEqual(self.controller.worker_checkout_prompt(checkout, brief, account, wrap),
+            self.assertEqual(self.controller.worker_checkout_prompt(checkout, brief, task, "builder", account),
                              checkout + "\n\n" + brief)
         remaining = MAX_PROMPT + 1 - len(wrap("").encode())
         with self.assertRaises(SplitPromptTooLarge):
             self.controller.worker_checkout_prompt(checkout, "é" * (remaining // 2) + "x" * (remaining % 2),
-                                                   account, wrap)
+                                                   task, "builder", account)
 
     def test_ordinary_split_workers_deliver_the_pre_checkout_prompt_and_record_the_checkout(self):
         self.controller.project_action(self.project_id, "approve", 1)

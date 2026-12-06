@@ -746,7 +746,7 @@ class OmnigentRunner:
         reserve_receipt_time = deadline_receipt and (
             continuation_deadline is not None or project_deadline is None or project_deadline > expires_at
         )
-        if reserve_receipt_time and on_deadline_recovery:
+        if deadline_receipt and on_deadline_recovery:
             on_deadline_recovery()
         if deadline_receipt:
             binding = {**binding, "deadline_receipt": True}

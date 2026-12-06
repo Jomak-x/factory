@@ -1128,7 +1128,8 @@ class Controller:
             if project["status"] not in {"queued", "queue_blocked", "active", "paused", "complete"}:
                 raise Conflict("Only queued, active or paused projects may be stopped")
             db.execute("UPDATE projects SET status='complete',queue_error=NULL WHERE id=?", (project_id,))
-            for entry in db.execute("SELECT id,state,stop_action,worker_fence FROM runs WHERE project_id=?", (project_id,)):
+            for entry in db.execute("""SELECT id,state,stop_action,worker_fence,attempt,round,base_branch,base_sha,candidate_sha
+                FROM runs WHERE project_id=?""", (project_id,)):
                 if entry["worker_fence"]:
                     continue
                 if entry["state"] in {"queued", "ready_to_publish"}:
@@ -2648,7 +2649,7 @@ class Controller:
         )
 
     def update(self, run, kind, message, *, fields=None, require_expired=False, require_unexpired=False, stage_project=None,
-               release_takeover=False, **data):
+               release_takeover=False, install_workspace=None, **data):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
             if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
@@ -2666,6 +2667,9 @@ class Controller:
                 if project["mayhem_exited"]:
                     fields = {"state": "needs_you", "error": "Mayhem exited before the requested repair"}
                     message = fields["error"]
+            if install_workspace:
+                staged, destination = install_workspace
+                staged.rename(destination)
             if fields:
                 if fields.get("state", run["state"]) != run["state"]:
                     fields = {"infra_retries": 0, "retry_after": None, "capacity_wait": 0, **fields}
@@ -2788,13 +2792,15 @@ class Controller:
         if source:
             path = self.takeover_path(run["id"], run["attempt"])
             path.parent.mkdir(exist_ok=True)
+            data["workspace"] = str(path)
             with self.git_guard:
                 if not path.exists():
                     with TemporaryDirectory(dir=path.parent) as scratch:
                         work = Path(scratch) / "snapshot"
                         self.worktree(work, source)
-                        work.rename(path)
-            data["workspace"] = str(path)
+                        self.update(run, state, "Worker stopped. No automated writes remain.",
+                                    fields={"state": state}, install_workspace=(work, path), **data)
+                    return
         self.update(run, state, "Worker stopped. No automated writes remain.",
                     fields={"state": state}, **data)
 
@@ -3486,9 +3492,9 @@ class Controller:
             raise RuntimeError("Git did not return the expected checkpoint reference")
         return git(self.repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
 
-    def unrecorded_build_deadline(self, db, run):
+    def unrecorded_deadline_possible(self, db, run):
         if not run["base_sha"]:
-            return None
+            return False
         recovery = db.execute("""SELECT kind FROM events WHERE run_id=:id
             AND kind IN ('build_deadline_eligible','build_deadline_checkpoint')
             AND json_extract(data,'$.attempt')=:attempt AND json_extract(data,'$.round')=:round
@@ -3496,7 +3502,10 @@ class Controller:
             AND json_extract(data,'$.candidate_sha') IS :candidate_sha ORDER BY idx DESC LIMIT 1""",
             {"id": run["id"], **self.continuation_identity(run)},
         ).fetchone()
-        if recovery and recovery["kind"] == "build_deadline_eligible":
+        return recovery is not None and recovery["kind"] == "build_deadline_eligible"
+
+    def unrecorded_build_deadline(self, db, run):
+        if self.unrecorded_deadline_possible(db, run):
             return self.checkpoint_at_ref(self.build_deadline_ref(run))
         return None
 
@@ -3551,8 +3560,12 @@ class Controller:
         configured = self.accounts.routes.get(account.route.id)
         if (configured is None
                 or self.accounts.credit_route(configured, included_only=account.options.get("included_only", False))
-                != account.route
-                or account.check().get("ordinary_usage_allowed") is not True):
+                != account.route):
+            raise Conflict("The approved included Codex account changed before continuation")
+        if not self.update(run, "build_continuation_preflight", "Checking the included Codex account before continuation",
+                           stage_project=project, checkpoint_event_id=receipt):
+            raise Interrupted()
+        if account.check().get("ordinary_usage_allowed") is not True:
             raise Conflict("The approved included Codex account changed before continuation")
         # The durable decision precedes the external dispatch, including any ambiguous launch.
         with self.connect(True) as db:
@@ -3584,6 +3597,9 @@ class Controller:
     @staticmethod
     def pending_build_continuations(db, run_id=None):
         return db.execute("""SELECT checkpoint.idx, checkpoint.run_id, owner.project_id, checkpoint.data,
+            EXISTS (SELECT 1 FROM events AS preflight WHERE preflight.run_id=checkpoint.run_id
+                AND preflight.kind='build_continuation_preflight'
+                AND json_extract(preflight.data,'$.checkpoint_event_id')=checkpoint.idx) AS preflight,
             EXISTS (SELECT 1 FROM events AS decision WHERE decision.run_id=checkpoint.run_id
                 AND decision.kind='build_continuation_dispatch'
                 AND json_extract(decision.data,'$.checkpoint_event_id')=checkpoint.idx) AS dispatched
@@ -3598,7 +3614,7 @@ class Controller:
 
     def pending_continuation_takeover(self, db, run):
         return (run["state"] == "stopping" and run["stop_action"] == "takeover"
-                and bool(self.pending_build_continuations(db, run["id"])))
+                and (bool(self.pending_build_continuations(db, run["id"])) or self.unrecorded_deadline_possible(db, run)))
 
     def reconcile_idle_continuations(self, running, *, restarted=False):
         busy = {stage.run_id for stage in running}
@@ -3636,7 +3652,7 @@ class Controller:
                     saved["workspace_sha"] = checkpoint
             outcome = "candidate" if candidate else "quarantined" if run["worker_fence"] else "operator_review"
             same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
-            unknown_outcome = restarted or (uncertain and receipt["dispatched"])
+            unknown_outcome = (restarted and receipt["preflight"]) or (receipt["dispatched"] and (restarted or uncertain))
             project_paused = False
             if not candidate and same_build and (unknown_outcome or run["worker_fence"]):
                 # An uncertain dispatch or stop cannot rule out an earlier broker account stop.

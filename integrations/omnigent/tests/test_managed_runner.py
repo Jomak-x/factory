@@ -820,6 +820,7 @@ class RunnerTests(unittest.TestCase):
                                   user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
             model="fixture-codex", policy=SimpleNamespace(low_percent=98),
         )
+        eligible = []
 
         async def complete(host_id, prompt, interrupted, on_session, **options):
             state = runner.control.state(runner.control.job(host_id))
@@ -831,7 +832,8 @@ class RunnerTests(unittest.TestCase):
         with patch.object(runner, "cancellable", side_effect=complete), patch.object(runner.control, "call", return_value=absent):
             self.assertEqual(runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
                                           project_deadline=time.time() + 25,
-                                          on_deadline_recovery=lambda: self.fail("No receipt window remains")), {})
+                                          on_deadline_recovery=lambda: eligible.append(True)), {})
+        self.assertEqual(eligible, [True])
 
     def test_split_codex_rejects_oversized_prompt_before_launch(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,

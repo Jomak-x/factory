@@ -132,6 +132,19 @@ class ContinuationTests(TestCase):
         self.assertEqual(self.current()["run"]["state"], "needs_you")
         self.assertEqual(self.receipts("build_continuation_outcome"), [])
 
+    def request_takeover_before_the_first_checkpoint_receipt(self):
+        original = self.controller.record_build_deadline
+
+        def request_takeover(run, account, checkpoint, error):
+            self.controller.run_action(self.run, "takeover")
+            return original(run, account, checkpoint, error)
+
+        with (patch.object(self.controller, "record_build_deadline", side_effect=request_takeover),
+              patch.object(self.controller, "capture_takeover")):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["run"]["state"], "stopping")
+        self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
+
     def test_exact_checkpoint_goes_through_verification_and_explicit_publication(self):
         original = self.current()
         ready = self.advance("ready_to_publish")
@@ -588,6 +601,7 @@ class ContinuationTests(TestCase):
         self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
         self.controller.recover_repository_writer()
         self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertEqual(self.current()["project"]["status"], "active")
         self.assertFalse(self.controller.step())
         self.assertEqual(len(self.starts), 1)
         self.assertEqual(self.receipts("build_continuation_dispatch"), [])
@@ -783,6 +797,27 @@ class ContinuationTests(TestCase):
             self.advance("cancelled")
         self.assertEqual(self.receipts("taken_over"), [])
         self.assertEqual(len(self.starts), 2)
+
+    def test_cancel_can_supersede_takeover_before_the_first_checkpoint_receipt(self):
+        self.request_takeover_before_the_first_checkpoint_receipt()
+        self.controller.run_action(self.run, "cancel")
+        self.advance("cancelled")
+        self.assertEqual(self.receipts("taken_over"), [])
+        self.assertEqual(len(self.starts), 1)
+
+    def test_project_stop_discards_a_staged_but_uninstalled_takeover(self):
+        self.request_takeover_before_the_first_checkpoint_receipt()
+        original = self.controller.worktree
+
+        def stop_after_staging(destination, sha):
+            original(destination, sha)
+            self.controller.stop_project(self.project)
+
+        with patch.object(self.controller, "worktree", side_effect=stop_after_staging):
+            self.assertTrue(self.controller.step())
+        self.advance("cancelled")
+        self.assertFalse(self.controller.takeover_path(self.run).exists())
+        self.assertEqual(self.receipts("taken_over"), [])
 
     def test_unreadable_recorded_continuation_does_not_block_startup_for_other_projects(self):
         self.leave_continuation_pending()

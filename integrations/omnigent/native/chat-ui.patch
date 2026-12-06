@@ -5154,10 +5154,10 @@ index 0000000..6dee0c4
 +}
 diff --git a/web/src/components/factory/FactorySurface.tsx b/web/src/components/factory/FactorySurface.tsx
 new file mode 100644
-index 0000000..64fcf68
+index 0000000..8cdc1d5
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,937 @@
+@@ -0,0 +1,940 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -5765,9 +5765,12 @@ index 0000000..64fcf68
 +                variant={view === name ? "secondary" : "ghost"}
 +                aria-current={view === name ? "page" : undefined}
 +                onClick={() => {
-+                  const next = name === "claims" || viewClaims ? new URLSearchParams() : new URLSearchParams(params);
++                  const next = new URLSearchParams(params);
 +                  next.set("view", name);
-+                  setParams(next);
++                  next.delete("project");
++                  next.delete("run");
++                  next.delete("chat");
++                  navigate({ search: next.toString(), hash });
 +                }}
 +              >
 +                {name}

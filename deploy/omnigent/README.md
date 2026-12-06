@@ -147,6 +147,8 @@ After boot, use `systemctl --user is-active factory-omnigent.target factory.serv
 3. Rehearse with the new packages, isolated state directories, and a disposable forge. Open an existing source chat, review a verified draft at its original commit, and inspect an unapproved plan. For relocated Factory data, use the restored workspace path shown in the run receipt.
 4. Rehearse rollback with the old packages and a copy of the matched pre-upgrade backups. Keep the migrated data separately. Any plans or approvals created after the backup remain in the migrated copy. Reconcile GitHub changes made since the snapshot before resuming intake during a live rollback.
 
+After restart, Factory can recover fenced Codex edits through the latest validated Git checkpoint. A crash before that checkpoint reaches Git can discard newer edits still in the worker spool or a temporary checkout.
+
 An older controller cannot reconcile a fenced Codex continuation interrupted after its dispatch decision. Use the matched pre-upgrade backups for rollback. Recover or export any newer handback on the release that wrote the continuation receipt before switching the old controller back on.
 
 ## Open the planning and review chat

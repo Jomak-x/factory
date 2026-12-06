@@ -3749,14 +3749,14 @@ class Controller:
                     saved["workspace_sha"] = checkpoint
             outcome = "candidate" if candidate else "quarantined" if run["worker_fence"] else "operator_review"
             same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
-            unknown_outcome = (restarted or uncertain) and (receipt["preflight"] or receipt["dispatched"])
+            unknown_outcome = (restarted or uncertain or not same_build) and (receipt["preflight"] or receipt["dispatched"])
             if unknown_outcome and db.execute("""SELECT 1 FROM events
                 WHERE run_id=? AND kind='error' AND json_extract(data,'$.reason')='account_busy'
                     AND json_extract(data,'$.checkpoint_event_id')=?""", (run["id"], receipt["idx"])).fetchone():
                 unknown_outcome = False
             project_paused = False
-            if not candidate and same_build and (unknown_outcome or run["worker_fence"]):
-                # An uncertain dispatch or stop cannot rule out an earlier broker account stop.
+            if not candidate and (unknown_outcome or (same_build and run["worker_fence"])):
+                # Invalidation changes publication authority, but cannot settle an earlier broker outcome.
                 project_paused = self.hold_continuation_project(db, run["project_id"])
             if not candidate and same_build and run["state"] == "build":
                 if restarted and receipt["dispatched"]:

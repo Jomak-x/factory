@@ -814,6 +814,27 @@ class ContinuationTests(TestCase):
         self.assertTrue(outcome["dispatched"])
         self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
 
+    def test_prerequisite_invalidation_does_not_acknowledge_an_unresolved_continuation(self):
+        before = self.current()["run"]
+
+        def invalidate(_):
+            with self.controller.connect(True) as db:
+                project = self.controller.row(db, "projects", self.project)
+                child = {**project["tasks"][0], "depends": ["prerequisite"]}
+                self.controller.invalidate_children(db, {**project, "tasks": [child]}, "prerequisite")
+            raise Interrupted()
+
+        self.continue_result = invalidate
+        self.assertTrue(self.controller.step())
+        current = self.current()
+        self.assertEqual(current["run"]["attempt"], before["attempt"] + 1)
+        self.assertEqual(current["run"]["state"], "queued")
+        self.assertIsNone(current["run"]["candidate_sha"])
+        outcome, = self.receipts("build_continuation_outcome")
+        self.assertEqual(outcome["attempt"], before["attempt"])
+        self.assertTrue(outcome["project_paused"])
+        self.assertEqual(current["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+
     def test_finalization_failure_defers_siblings_until_the_receipt_is_reconciled(self):
         def fail(_):
             raise FencedBuildFailure("Fixture worker returned its fenced workspace")

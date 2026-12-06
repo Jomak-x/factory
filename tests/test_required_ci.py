@@ -2408,6 +2408,36 @@ class RequiredCILifecycleTests(TestCase):
                 self.assertIsNone(self.thread()["task"]["role"])
         self.assertEqual(self.forge.writes, ["POST"])
 
+    def test_manual_policy_observes_ready_pr_through_failed_checks_and_external_merge(self):
+        self.approve()
+        run = self.run_row()
+        self.forge.pull["draft"] = False
+        self.fail_ci()
+        self.sync()
+        current = self.run_row()
+        self.assertEqual((current["state"], current["pr"]["ci"], current["pr"]["is_draft"]), ("awaiting_ci", "failed", False))
+        self.forge.report = lambda commit: [check_run(commit, id=43)]
+        self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("draft", "passed"))
+        self.forge.pull.update(state="closed", merged=True, merge_commit_sha=run["candidate_sha"])
+        self.sync()
+        self.assertEqual(self.run_row()["state"], "merged")
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertFalse(any(event["kind"] == "ci_repair" for event in self.controller.detail(run["id"])["events"]))
+
+    def test_marking_pr_ready_before_repair_prevents_worker_dispatch(self):
+        self.approve()
+        self.fail_ci()
+        self.sync()
+        self.assertEqual(self.run_row()["state"], "build")
+        self.forge.pull["draft"] = False
+        with patch.object(self.live, "build") as worker:
+            self.advance("awaiting_ci")
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("awaiting_ci", "failed"))
+            worker.assert_not_called()
+        self.assertEqual(self.forge.writes, ["POST"])
+
     def test_moved_ref_during_check_read_invalidates_green(self):
         self.approve()
         head = self.run_row()["pr"]["head"]

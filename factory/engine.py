@@ -4300,7 +4300,8 @@ class Controller:
             return None
 
         tracked = reservation["reservation_only"]
-        if may_dispatch and (repeated := repeated_failed_check(run["pr"], receipt)):
+        ready = receipt.get("is_draft") is False
+        if not ready and may_dispatch and (repeated := repeated_failed_check(run["pr"], receipt)):
             if dispatch_id is not None:
                 self.update(run, "ci_repair_refreshed", "Refreshed the failed check for the approved repair",
                             fields={"pr": json_dump(receipt)}, candidate_sha=run["candidate_sha"],
@@ -4313,7 +4314,7 @@ class Controller:
                             candidate_sha=run["candidate_sha"], round=run["round"],
                             attempt=run["attempt"], check_runs=repeated, stage_project=project)
                 return None
-        if receipt != run["pr"] or receipt["ci"] != "failed":
+        if ready or receipt != run["pr"] or receipt["ci"] != "failed":
             fields = {"state": "awaiting_ci"}
             if receipt["ci"] in ("pending", "missing", "blocked", "infra"):
                 fields["pr"] = json_dump(receipt)
@@ -4391,7 +4392,7 @@ class Controller:
                 error = message
             elif receipt["ci"] == "failed" and self.stage_approval_change(project):
                 kind, message, error = "ci_approval_changed", STALE_CI_REPAIR_ERROR, STALE_CI_REPAIR_ERROR
-            elif receipt["ci"] == "failed" and project["status"] == "active":
+            elif receipt["ci"] == "failed" and receipt.get("is_draft") is not False and project["status"] == "active":
                 attempted = db.execute("""SELECT 1 FROM events AS reserved WHERE reserved.run_id=?
                     AND reserved.kind='ci_repair' AND json_extract(reserved.data,'$.candidate_sha')=?
                     AND NOT EXISTS (SELECT 1 FROM events AS retired WHERE retired.run_id=reserved.run_id
@@ -4402,7 +4403,7 @@ class Controller:
                 operator = db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='candidate'
                     AND json_extract(data,'$.candidate_sha')=? AND json_extract(data,'$.resume')='operator'""",
                     (run["id"], run["candidate_sha"])).fetchone()
-                if (receipt.get("is_draft") is False or attempted or operator or run["round"] >= project["max_rounds"]
+                if (attempted or operator or run["round"] >= project["max_rounds"]
                         or (project["routing"] and run["repair_round"] is not None)):
                     state, kind = "needs_you", "ci_blocked"
                     error = message = "Required CI failed. This candidate needs operator review."

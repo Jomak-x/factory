@@ -1255,7 +1255,7 @@ class FactoryLive:
         return {**self.github.pr(draft), "base_sha": verified_base}
 
     def required_status(self, pr, rules, run_id):
-        return self.verified_draft_status(pr, run_id, rules=rules)
+        return self.verified_draft_status(pr, run_id, rules=rules, allow_ready=True)
 
     def review_feedback(self, number, *, expected_commit=None, retrospective=False):
         """Return bounded, untrusted review evidence for the selected pull request."""
@@ -1285,7 +1285,7 @@ class FactoryLive:
                 return {**current, "ci": "stale"}
             if current["state"] == "merged":
                 return current
-            if current["state"] != "open" or (raw.get("draft") is not True and not allow_ready):
+            if current["state"] != "open" or not (raw.get("draft") is True or (allow_ready and raw.get("draft") is False)):
                 return {**current, "ci": "stale"}
             ref_token = token if self.owner_publish_login else self.github.token("checkout")
             try:

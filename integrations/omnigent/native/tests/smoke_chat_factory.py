@@ -764,6 +764,174 @@ def check_owner_publish(context, origin, output):
         page.close()
 
 
+def check_selected_sendoff_workers(browser, context, origin, output, *, baseline=False):
+    source = chat(context.request, origin, "Order validation", labels={"factory_chat_mode": "orbit"})
+    project_id, run_id = "1" * 12, "2" * 12
+    base_sha, candidate_sha = "a" * 40, "b" * 40
+    route_label = "fixture-" + "included-subscription-" * 4 + "builder"
+    model = "example/" + "model-with-a-long-identifier-" * 3 + "v2"
+    digest = "sha256:" + "d" * 64
+    error = "The workspace needs attention. You can take over the saved candidate."
+    builder = chat(context.request, origin, "Builder orders",
+                   labels={"factory_source_chat": source, "factory_worker_role": "builder"})
+    reviewer = chat(context.request, origin, "Reviewer orders",
+                    labels={"factory_source_chat": source, "factory_worker_role": "reviewer"})
+    builder_path = f"/v1/sessions/{builder}?include_items=false&include_liveness=false&include_usage=false"
+    builder_session = context.request.get(builder_path)
+    assert builder_session.ok, builder_session.status
+    builder_status = {**builder_session.json(), "status": "running"}
+    run = {
+        "id": run_id, "title": "Validate order totals", "round": 1, "attempt": 0, "state": "build",
+        "base_sha": base_sha, "candidate_sha": candidate_sha, "error": error, "processing_ms": 91000,
+        "events": [
+            {"kind": "account_route", "message": "Selected the approved review route",
+             "data": {"route_id": "fixture-review", "role": "reviewer", "round": 0,
+                      "attempt": 0, "model": "example/reviewer"}},
+            {"kind": "session", "message": "Opened reviewer session",
+             "data": {"url": f"/c/{reviewer}", "role": "reviewer", "stage": "review", "round": 0,
+                      "attempt": 0, "model": "example/reviewer", "activity": {
+                          "total_tokens": 24000, "context_tokens": 20000, "context_window": 100000}}},
+            {"kind": "account_route", "message": "Selected the approved model route",
+             "data": {"route_id": route_label, "role": "builder", "round": 1, "attempt": 0, "model": model}},
+            {"kind": "session", "message": "Opened builder session",
+             "created_at": "2026-01-01T12:00:00Z",
+             "data": {"url": f"/c/{builder}", "role": "builder", "stage": "build", "round": 1, "attempt": 0,
+                      "model": model, "skills": [{"name": "unslop-ui-review", "digest": digest}],
+                      "activity": {"total_tokens": 54000, "context_tokens": 50000, "context_window": 100000,
+                                   "input_tokens": 50000, "cached_input_tokens": 32000, "output_tokens": 4000,
+                                   "tool_calls": 9, "commands": 7, "patches": 2,
+                                   "active_tool": "commandExecution"}}},
+            {"kind": "verification", "message": "Independent checks passed",
+             "data": {"base_sha": base_sha, "candidate_sha": candidate_sha, "passed": True,
+                      "candidate": [{"name": "Offline unit check", "code": 0}]}},
+            {"kind": "account_budget_grant", "message": "Approved cap increase",
+             "data": {"previous_cap_cents": 300, "approved_cap_cents": 500}},
+        ],
+    }
+    project = {"id": project_id, "title": "Validate order totals", "goal": "Check order totals",
+               "revision": 1, "approved_revision": 1, "status": "active", "mode": "pr",
+               "profile": "default", "stack": False, "max_tasks": 1, "max_rounds": 2, "max_minutes": 15,
+               "tasks": [{"key": "orders", "title": run["title"], "depends": [], "run": run}]}
+
+    for width, height in ((1540, 1000), (390, 844), (320, 844)):
+        mobile = width < 500
+        writes = []
+
+        def factory_state(route):
+            action = route.request.post_data_json
+            if action["action"] != "state":
+                writes.append(action)
+            current = {**project, "tasks": [{**project["tasks"][0],
+                       "run": {**run, "state": "stopping" if writes else "build"}}]}
+            route.fulfill(json={"backend": "live", "projects": [current]})
+
+        with browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                                 viewport={"width": width, "height": height},
+                                 is_mobile=mobile, has_touch=mobile) as device:
+            page = device.new_page()
+            page.clock.set_fixed_time("2026-01-01T12:03:35Z")
+            page.route(f"**/v1/extensions/factory-chat/{source}", factory_state)
+            page.route(f"**{builder_path}", lambda route: route.fulfill(json=builder_status))
+            selected = f"/c/{source}?project={project_id}&run={run_id}"
+            page.goto(selected)
+            panel = page.get_by_test_id("factory-orbit-cockpit")
+            expect(panel.get_by_role("heading", name=project["title"])).to_be_visible(timeout=20_000)
+            expect(panel.get_by_text("Building", exact=True)).to_be_visible()
+            progress = panel.get_by_role("list", name="Run progress")
+            expect(progress.locator('[aria-current="step"]')).to_have_text("Build")
+            expect(panel.get_by_text(error, exact=True)).to_be_visible()
+            expect(panel.get_by_text("Independent checks passed", exact=False)).to_be_visible()
+            expect(panel.get_by_text("Approved Neon cap increase from $3 to $5.")).to_be_visible()
+            expect(panel.get_by_text("Processing time · 1m 31s")).to_be_visible()
+            workers = panel.get_by_role("region", name="Worker sessions")
+            builder_row, reviewer_row = (workers.get_by_role("listitem").nth(i) for i in range(2))
+            builder_link = builder_row.get_by_role("link", name="Builder · round 2")
+            reviewer_link = reviewer_row.get_by_role("link", name="Reviewer", exact=True)
+            expect(builder_row.get_by_text("Running", exact=True)).to_be_visible()
+            expect(builder_link).to_have_attribute("href", f"/c/{builder}")
+            expect(reviewer_link).to_have_attribute("href", f"/c/{reviewer}")
+            builder_meter = builder_row.get_by_role("meter", name="Builder context")
+            reviewer_meter = reviewer_row.get_by_role("meter", name="Reviewer context")
+            expect(builder_meter).to_have_attribute("aria-valuenow", "50")
+            expect(builder_meter).to_have_attribute("aria-valuetext", "50,000 / 100,000 context")
+            expect(reviewer_meter).to_have_attribute("aria-valuenow", "20")
+            expect(builder_row.get_by_text("54,000 tokens", exact=True)).to_be_visible()
+            expect(reviewer_row.get_by_text("24,000 tokens", exact=True)).to_be_visible()
+            takeover = panel.get_by_role("button", name="Take over", exact=True)
+            expect(takeover).to_be_enabled()
+            workers.scroll_into_view_if_needed()
+            screenshot(page, output / f"sendoff-workers-{width}.png")
+            if baseline:
+                continue
+
+            summary = builder_row.locator("summary")
+            expect(summary).to_have_text("Builder details")
+            route = builder_link.get_by_text(route_label, exact=True)
+            expect(route).to_be_visible()
+            model_text = builder_row.get_by_text(f"{model} · configured", exact=True)
+            expect(model_text).to_be_hidden()
+            primary_tokens = builder_row.get_by_text("54,000 tokens", exact=True)
+            assert route.bounding_box()["y"] < primary_tokens.bounding_box()["y"] < summary.bounding_box()["y"]
+            for meter, fraction in ((builder_meter, 0.5), (reviewer_meter, 0.2)):
+                assert abs(meter.locator("> div").bounding_box()["width"] -
+                           meter.bounding_box()["width"] * fraction) <= 1
+            if not mobile:
+                assert abs(primary_tokens.bounding_box()["x"] -
+                           reviewer_row.get_by_text("24,000 tokens", exact=True).bounding_box()["x"]) <= 1
+                assert builder_meter.bounding_box()["x"] > primary_tokens.bounding_box()["x"]
+                assert abs(builder_meter.bounding_box()["x"] - reviewer_meter.bounding_box()["x"]) <= 1
+                builder_link.focus()
+                page.keyboard.press("Tab")
+                expect(summary).to_be_focused()
+                assert summary.evaluate("(el) => getComputedStyle(el).outlineStyle") != "none"
+                page.keyboard.press("Enter")
+            else:
+                summary.tap()
+            expect(model_text).to_be_visible()
+            expect(builder_row.get_by_text(digest, exact=True)).to_be_visible()
+            expect(builder_row.get_by_text("50,000 input · 32,000 cached input · 4,000 output")).to_be_visible()
+            expect(builder_row.get_by_text("Commands 7 · Patches 2 · Subagents started 0")).to_be_visible()
+            expect(builder_row.get_by_text("Running a command", exact=True)).to_be_visible()
+            for wrapped in (route, model_text):
+                assert wrapped.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+            assert workers.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+            assert panel.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+            if mobile:
+                summary.tap()
+            else:
+                expect(summary).to_be_focused()
+                page.keyboard.press("Space")
+                expect(summary).to_be_focused()
+                page.keyboard.press("Tab")
+                expect(reviewer_link).to_be_focused()
+            expect(model_text).to_be_hidden()
+
+            checks = panel.get_by_text("Checks and commit", exact=True)
+            if mobile:
+                checks.tap()
+            else:
+                checks.press("Enter")
+            expect(panel.get_by_text("Offline unit check · Passed", exact=True)).to_be_visible()
+            expect(panel.get_by_text(candidate_sha, exact=True)).to_be_visible()
+
+            if mobile:
+                reviewer_link.tap()
+            else:
+                reviewer_link.press("Enter")
+            expect(page).to_have_url(f"{origin}/c/{reviewer}")
+            page.goto(selected)
+            if mobile:
+                takeover.tap()
+                panel.get_by_role("button", name="Stop worker and take over").tap()
+            else:
+                takeover.press("Enter")
+                panel.get_by_role("button", name="Stop worker and take over").press("Enter")
+            expect(panel.get_by_text("Stopping worker", exact=True)).to_be_visible()
+            assert writes == [{"action": "takeover", "project_id": project_id, "run_id": run_id}]
+        print(f"Verified selected Sendoff workers, disclosure, navigation and takeover at {width} × {height}.")
+
+
 def check_quiet_orbit_handback(context, origin, output):
     source = chat(context.request, origin, "Quiet Orbit handback", labels={"factory_chat_mode": "orbit"})
     path = f"/v1/extensions/factory-chat/{source}"
@@ -1521,6 +1689,7 @@ def smoke(checkout, output, *, mutations_only=False, work_list_only=False, profi
                 check_factory_sign_in(browser, context, base, owner, login_password)
                 context.tracing.start(screenshots=True, snapshots=True)
                 try:
+                    check_selected_sendoff_workers(browser, context, base, output)
                     check_quiet_orbit_handback(context, base, output)
                     check_orbit(browser, context, base, checkout, output)
                 except Exception:

@@ -795,9 +795,12 @@ class OmnigentRunner:
         def split_account_pause():
             if not binding.get("split_route"):
                 return None
-            from omnigent_factory_extension.codex_split_pause import read_account_pause
+            from omnigent_factory_extension.codex_split_pause import UnreadableAccountPauseReceipt, read_account_pause
 
-            reason = read_account_pause(job / "account", host_id)
+            try:
+                reason = read_account_pause(job / "account", host_id, require_readable=continuation_deadline is not None)
+            except UnreadableAccountPauseReceipt:
+                return AccountPause("stop_unconfirmed", account.snapshot)
             if not reason:
                 return None
             changes = {"authorization": {"status": "unexpected_account"}, "account_busy": {"status": "busy"},
@@ -881,8 +884,8 @@ class OmnigentRunner:
             worker_state = self.control.state(job)
             fenced = worker_state.get("state") == "fenced"
             if fenced and continuation_deadline is not None:
-                if not pause and (stopped or failure):
-                    pause = split_account_pause()
+                if (not pause and (stopped or failure)) or (pause and pause.reason == "stop_unconfirmed"):
+                    pause = split_account_pause() or pause
                 continuation_pause = pause
             if fenced and failure is not None and deadline_receipt and worker_state.get("deadline_receipt") is True:
                 from omnigent_factory_extension.codex_split_pause import read_turn_deadline

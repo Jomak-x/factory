@@ -2979,7 +2979,7 @@ class Controller:
             return guard
 
     def check_builder_launch(self, run, project):
-        with self.connect(True) as db:
+        with self.connect(True) as db, self.sync_locks_guard:
             if self.continuation_blocks_stage(db, run, project):
                 raise Interrupted()
 
@@ -3571,14 +3571,20 @@ class Controller:
         return None
 
     def defer_build_deadline_recovery(self, run):
-        with self.builder_launch_lock(run["project_id"]):
+        with self.sync_locks_guard:
             self.deferred_deadline_runs[run["id"]] = (run["project_id"], run["attempt"], run["round"])
         self.wakeup.set()
 
     def recover_unrecorded_build_deadlines(self, runs):
         for run_id, project_id, attempt, round_number in runs:
+            identity = (project_id, attempt, round_number)
+            guard = self.builder_launch_lock(project_id)
+            if not guard.acquire(blocking=False):
+                with self.sync_locks_guard:
+                    self.deferred_deadline_runs.setdefault(run_id, identity)
+                continue
             try:
-                with self.builder_launch_lock(project_id), self.connect(True) as db:
+                with self.connect(True) as db:
                     row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
                     if row and row["attempt"] != attempt and not row["worker_fence"]:
                         repository_writes.release(db, {"id": run_id, "attempt": attempt}, "builder")
@@ -3592,10 +3598,15 @@ class Controller:
                         elif run_id in self.deferred_deadline_runs and not self.pending_build_continuations(db, run_id):
                             self.release_idle_builder_claim(db, run, attempt, round_number)
             except (OSError, RuntimeError, sqlite3.Error):
-                self.deferred_deadline_runs[run_id] = (project_id, attempt, round_number)
+                with self.sync_locks_guard:
+                    self.deferred_deadline_runs.setdefault(run_id, identity)
                 LOGGER.debug("Could not look up the initial fenced checkpoint for %s", run_id, exc_info=True)
             else:
-                self.deferred_deadline_runs.pop(run_id, None)
+                with self.sync_locks_guard:
+                    if self.deferred_deadline_runs.get(run_id) == identity:
+                        self.deferred_deadline_runs.pop(run_id)
+            finally:
+                guard.release()
 
     def fenced_build_checkpoint(self, work, run, paths, name, *, continuation=None, ref=None):
         git(work, "add", "--all")

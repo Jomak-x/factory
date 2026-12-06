@@ -1,5 +1,6 @@
 """Exercise deadline recovery with the normal controller, Git and SQLite."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from json import dumps
 from pathlib import Path
 from sqlite3 import OperationalError
@@ -432,6 +433,18 @@ class ContinuationTests(TestCase):
             self.advance("needs_you")
         self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
         self.assertIn("# retained after two failed ledger writes", (self.takeover() / "orders.py").read_text())
+
+    def test_an_unverified_stop_receipt_holds_siblings_and_preserves_the_fenced_checkpoint(self):
+        def stop(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# retained after an unverified broker stop\n")
+            raise AccountPause("stop_unconfirmed", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("needs_you")
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+        self.assertTrue(any(entry.get("reason") == "stop_unconfirmed" for entry in self.receipts("error")))
+        self.assertIn("# retained after an unverified broker stop", (self.takeover() / "orders.py").read_text())
 
     def test_account_stop_that_cannot_be_written_halts_until_restart(self):
         def stop(work):
@@ -952,6 +965,17 @@ class ContinuationTests(TestCase):
                     self.fail("Managed worker admitted while a receipt is pending")
 
         asyncio.run(check_ordering())
+
+    def test_scheduler_defers_checkpoint_recovery_without_waiting_for_session_creation(self):
+        self.request_takeover_before_the_first_checkpoint_receipt()
+        run = self.current()["run"]
+        lock = self.controller.builder_launch_lock(self.project)
+        with ThreadPoolExecutor(1) as worker:
+            with lock:
+                worker.submit(self.controller.defer_build_deadline_recovery, run).result(timeout=2)
+                self.assertFalse(worker.submit(self.controller.step).result(timeout=2))
+        self.assertEqual(self.current()["run"]["state"], "stopping")
+        self.advance("taken_over")
 
     def test_project_stop_can_supersede_takeover_waiting_for_reconciliation(self):
         self.leave_continuation_pending()

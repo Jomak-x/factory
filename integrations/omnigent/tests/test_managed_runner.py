@@ -722,6 +722,32 @@ class RunnerTests(unittest.TestCase):
                              "retained checkpoint" if reject_snapshot else "partial work")
             self.assertEqual(len(list(self.spool.iterdir())), int(fail_cleanup))
 
+    def test_continuation_preserves_an_unreadable_broker_stop_as_uncertain(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
+                                self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98), snapshot={"id": "codex"},
+        )
+
+        async def stop(host_id, _prompt, _interrupted, _on_session, **_):
+            job = runner.control.job(host_id)
+            (job / "snapshot" / "app.py").write_text("latest fenced work")
+            account_dir = job / "account"
+            account_dir.mkdir(mode=0o700)
+            record_account_pause(account_dir, host_id, "quota")
+            (account_dir / "account-pause.json").write_text("{interrupted fixture write")
+            raise RuntimeError("Fixture broker stopped")
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        with (patch.object(runner, "cancellable", side_effect=stop),
+              patch.object(runner.control, "call", return_value=absent), self.assertRaises(AccountPause) as pause):
+            runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                         continuation_deadline=time.time() + 20)
+        self.assertEqual(pause.exception.reason, "stop_unconfirmed")
+        self.assertEqual((self.workspace / "app.py").read_text(), "latest fenced work")
+
     def test_cleanup_failure_does_not_discard_a_validated_continuation_handback(self):
         runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
                                 self.live, client_factory=object)

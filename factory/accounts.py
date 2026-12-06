@@ -53,6 +53,7 @@ class AccountPause(RuntimeError):
             "quota_unknown": "Wait for the provider to confirm included usage is available, or switch accounts.",
             "authorization": "Connect the approved ChatGPT account before running this workflow.",
             "account_busy": "The approved Codex account is in use. Wait or switch to another connected account.",
+            "stop_unconfirmed": "Factory could not verify the broker's account-stop receipt.",
             "paid_cap": "This billed route requires explicit approval and an enforced spend cap.",
             "neon_gateway": "The managed Neon gateway is unavailable.",
         }

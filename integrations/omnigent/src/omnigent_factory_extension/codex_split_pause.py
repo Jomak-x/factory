@@ -16,6 +16,10 @@ ACTIVITY_FILE = "worker-activity.json"
 PAUSE_REASONS = frozenset({"authorization", "quota", "quota_unknown", "account_busy"})
 
 
+class UnreadableAccountPauseReceipt(ValueError):
+    """An existing broker receipt could not be authenticated or read."""
+
+
 def record_account_pause(account_dir, job_id, reason):
     if not HOST_ID.fullmatch(job_id) or reason not in PAUSE_REASONS:
         raise ValueError("Invalid Codex account pause")
@@ -24,7 +28,7 @@ def record_account_pause(account_dir, job_id, reason):
         json.dump({"job_id": job_id, "reason": reason}, receipt)
 
 
-def read_account_pause(account_dir, job_id):
+def read_account_pause(account_dir, job_id, *, require_readable=False):
     """The broker saves this receipt before reporting its turn failure to Omnigent."""
     try:
         descriptor = os.open(account_dir / PAUSE_FILE, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -32,14 +36,20 @@ def read_account_pause(account_dir, job_id):
             info = os.fstat(receipt.fileno())
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                     or info.st_mode & 0o077 or not 0 < info.st_size <= 256):
-                return None
+                raise ValueError("Invalid account-stop receipt metadata")
             result = json.loads(receipt.read(256))
+        if not isinstance(result, dict) or result.get("job_id") != job_id:
+            raise ValueError("Account-stop receipt belongs to another job")
+        reason = result.get("reason")
+        if not isinstance(reason, str) or reason not in PAUSE_REASONS:
+            raise ValueError("Invalid account-stop receipt reason")
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, RecursionError):
+        if require_readable:
+            raise UnreadableAccountPauseReceipt("Unable to verify the broker's account-stop receipt") from None
         return None
-    if not isinstance(result, dict) or result.get("job_id") != job_id:
-        return None
-    reason = result.get("reason")
-    return reason if isinstance(reason, str) and reason in PAUSE_REASONS else None
+    return reason
 
 
 def record_public_search(account_dir, job_id):

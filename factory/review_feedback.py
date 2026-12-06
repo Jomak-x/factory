@@ -162,6 +162,81 @@ def repair_anchor(item):
     return None
 
 
+WALKTHROUGH = """query($owner:String!, $repo:String!, $number:Int!) {
+  repository(owner:$owner, name:$repo) { nameWithOwner databaseId pullRequest(number:$number) {
+    number headRefOid comments(first:20) { pageInfo { hasNextPage } nodes {
+      databaseId author { __typename login ... on Bot { id } } editor { __typename login ... on Bot { id } } body
+    } }
+    reviewThreads(last:100) { pageInfo { hasPreviousPage } nodes { isResolved isOutdated } }
+  } }
+}"""
+RABBIT_ACTOR = {"__typename": "Bot", "id": "BOT_kgDOCCSy2w", "login": "coderabbitai"}
+WALKTHROUGH_HEADER = ("<!-- coderabbit-ai-generated:v1 -->\n\n"
+                      "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n")
+
+
+def walkthrough_result(live, number, commit, token, deadline):
+    """Read the vendor's current walkthrough when it did not submit a review."""
+    unknown = {"state": "unknown"}
+    owner, repo = live.repository.split("/")
+    result = live.github.request("POST", "/graphql", token, {
+        "query": WALKTHROUGH, "variables": {"owner": owner, "repo": repo, "number": number},
+    }, deadline=deadline)
+    repository = object_field(object_field(result, "data"), "repository")
+    pr = object_field(repository, "pullRequest")
+    repo_id = repository.get("databaseId")
+    page = object_field(pr, "comments")
+    nodes = page.get("nodes")
+    if (result.get("errors") or str(repository.get("nameWithOwner")).casefold() != live.repository.casefold()
+            or not valid_id(repo_id) or live.owner_publish_repository_id not in (None, repo_id)
+            or not valid_id(pr.get("number")) or pr["number"] != number or pr.get("headRefOid") != commit
+            or object_field(page, "pageInfo").get("hasNextPage") is not False
+            or not isinstance(nodes, list) or len(nodes) > 20):
+        return unknown
+    candidates = []
+    for node in nodes:
+        if not isinstance(node, dict) or not isinstance(node.get("body"), str):
+            return unknown
+        if node.get("author") == RABBIT_ACTOR and node["body"].startswith(WALKTHROUGH_HEADER):
+            candidates.append(node)
+    if len(candidates) != 1:
+        return unknown
+    comment = candidates[0]
+    body = comment["body"]
+    if (comment.get("editor") != RABBIT_ACTOR or not valid_id(comment.get("databaseId"))
+            or len(body.encode()) > MAX_TEXT_BYTES):
+        return unknown
+
+    def section(name):
+        start, end = (f"<!-- {name}_{suffix} -->" for suffix in ("start", "end"))
+        if body.count(start) == body.count(end) == 1:
+            before, found, _ = body.partition(start)[2].partition(end)
+            if found:
+                return before.strip()
+        return ""
+
+    assessment = f'<!-- change_assessment_commit:"{commit}" -->'
+    coverage = (f'<!-- final_review_risk_coverage:{{"sourceCommitId":"{commit}",'
+                f'"coveredCommitId":"{commit}","kind":"reviewed"}} -->')
+    if (body.count("<!-- change_assessment_commit:") != 1 or body.count("<!-- final_review_risk_coverage:") != 1
+            or assessment not in section("change_assessment").splitlines()
+            or coverage not in section("final_review_risk").splitlines()):
+        return unknown
+    status = section("recent_review_status")
+    architecture = section("architecture_review")
+    if (status == "Architecture findings still apply to this revision. See Security Architecture Review."
+            and "**Retained concerns**" in architecture.splitlines()):
+        return {"state": "findings", "walkthrough_id": comment["databaseId"]}
+    threads = object_field(pr, "reviewThreads")
+    rows = threads.get("nodes")
+    if (status == "No actionable comments were generated in the recent review." and architecture
+            and "**Retained concerns**" not in body and object_field(threads, "pageInfo").get("hasPreviousPage") is False
+            and isinstance(rows, list) and len(rows) <= 100 and all(isinstance(t, dict) and (
+                t.get("isResolved") is True or t.get("isOutdated") is True) for t in rows)):
+        return {"state": "clear"}
+    return unknown
+
+
 def external_review(live, number, commit, token, deadline, reviews, comments, truncated, repair_findings=False):
     """Report clearance and optionally attach confirmed current inline evidence."""
     unknown = {"state": "unknown"}
@@ -251,9 +326,11 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
                 and object_field(pr["reviewThreads"], "pageInfo").get("hasPreviousPage") is False):
             first_finding["inline_findings"] = sorted(findings, key=lambda item: item["comment_id"])
         return first_finding
-    if repair_findings and not any(author[0] == "coderabbit" and head == commit for _, author, head in reviews.values()):
+    if incomplete or roots:
         return unknown
-    return unknown if incomplete or roots else {"state": "clear"}
+    if repair_findings and not any(author[0] == "coderabbit" and head == commit for _, author, head in reviews.values()):
+        return walkthrough_result(live, number, commit, token, deadline)
+    return {"state": "clear"}
 
 
 def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern, retrospective=False,

@@ -149,6 +149,9 @@ def external_review_message(pr, *, repairable=False):
         return None
     state = review.get("state")
     if state == "findings":
+        if review.get("walkthrough_id"):
+            return (f"CodeRabbit retained architecture findings for {pr['commit'][:12]}. "
+                    f"Inspect {pr['url']}#issuecomment-{review['walkthrough_id']}, then rerun the review and sync.")
         action = "Resolve addressed inline threads on GitHub and sync. A body-only finding holds this head."
         if repairable and pr.get("is_draft") is False:
             action = ("Resolve addressed threads on GitHub and sync. To request a scoped repair, "

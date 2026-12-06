@@ -5,6 +5,7 @@ from unittest.mock import ANY, Mock, call, patch
 
 from factory.gitops import TransientFailure
 from factory.live import FactoryLive, GITHUB_LOGIN, sha
+from factory.required_ci import external_review_message
 from factory.review_feedback import StaleReviewFeedback, read_feedback, repair_anchor
 
 
@@ -105,6 +106,47 @@ class ReviewFeedbackTest(TestCase):
                 result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
                                        login_pattern=GITHUB_LOGIN, gate_token="read")
                 self.assertEqual(result, {"state": expected, **({"review_id": 10} if expected == "findings" else {})})
+
+    def test_walkthrough_only_review_requires_exact_vendor_status_coverage_and_complete_reads(self):
+        actor = {"__typename": "Bot", "login": "coderabbitai", "id": "BOT_kgDOCCSy2w"}
+        clean = "No actionable comments were generated in the recent review."
+        retained = "Architecture findings still apply to this revision. See Security Architecture Review."
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n"
+                f"<!-- recent_review_status_start -->\n{clean}\n<!-- recent_review_status_end -->\n"
+                f'<!-- change_assessment_start -->\n<!-- change_assessment_commit:"{HEAD}" -->\n<!-- change_assessment_end -->\n'
+                f'<!-- final_review_risk_start -->\n<!-- final_review_risk_coverage:{{"sourceCommitId":"{HEAD}",'
+                f'"coveredCommitId":"{HEAD}","kind":"reviewed"}} -->\n<!-- final_review_risk_end -->\n'
+                "<!-- architecture_review_start -->\nAssessment.\n<!-- architecture_review_end -->")
+        comment = {"databaseId": 42, "author": actor, "editor": actor, "body": body}
+        open_thread = {"isResolved": False, "isOutdated": False}
+        for label, changes, head, more, threads, state in (
+            ("47 explicit clean", {}, HEAD, False, [], "clear"),
+            ("56 retained", {"body": body.replace(clean, retained).replace("Assessment.", "**Retained concerns**")},
+             HEAD, False, [], "findings"),
+            ("contradiction", {"body": body.replace("Assessment.", "**Retained concerns**")}, HEAD, False, [], "unknown"),
+            ("still open", {}, HEAD, False, [open_thread], "unknown"),
+            ("changed head", {}, OLD, False, [], "unknown"),
+            ("changed coverage", {"body": body.replace(HEAD, OLD, 1)}, HEAD, False, [], "unknown"),
+            ("ambiguous markers", {"body": body + body}, HEAD, False, [], "unknown"),
+            ("skipped", {"body": body.replace(clean, "Review skipped.")}, HEAD, False, [], "unknown"),
+            ("edited by user", {"editor": {"login": "owner"}}, HEAD, False, [], "unknown"),
+            ("lookalike", {"author": {**actor, "id": "other"}}, HEAD, False, [], "unknown"),
+            ("incomplete comments", {}, HEAD, True, [], "unknown"),
+        ):
+            with self.subTest(label):
+                graph = {"data": {"repository": {"nameWithOwner": self.live.repository, "databaseId": 9,
+                         "pullRequest": {"number": 7, "headRefOid": head, "comments": {
+                             "pageInfo": {"hasNextPage": more}, "nodes": [{**comment, **changes}]},
+                             "reviewThreads": {"pageInfo": {"hasPreviousPage": False}, "nodes": threads}}}}}
+                self.live.github.request.side_effect = [([], ""), [], graph]
+                result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha, login_pattern=GITHUB_LOGIN,
+                                       gate_token="read", repair_findings=True)
+                self.assertEqual(result, {"state": state, **({"walkthrough_id": 42} if state == "findings" else {})})
+                if state == "findings":
+                    message = external_review_message({"ci": "blocked", "commit": HEAD, "url": "https://github.com/o/r/pull/7",
+                                                       "external_review": result}, repairable=True)
+                    self.assertIn("https://github.com/o/r/pull/7#issuecomment-42", message)
+
 
     def test_bounded_thread_page_has_identical_clearance_with_repair_enabled(self):
         body = ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->"

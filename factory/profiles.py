@@ -60,7 +60,6 @@ class Profiles:
     def __init__(self, config=None):
         config = config or {}
         self.items = {"default": {"id": "default", "title": "Default", "skills": [], "checks": None}}
-        self.bundled_policy_skills = [self.load_skill(BUNDLED_SKILLS, entry) for entry in BUNDLED_POLICY_SKILLS]
         custom = config.get("profiles", {})
         if not isinstance(custom, dict) or len(custom) > 20:
             raise ValueError("Configure no more than 20 Factory profiles")
@@ -185,7 +184,13 @@ class Profiles:
 
     def skill_catalog(self, registered=()):
         catalog = {skill_identity(skill): skill for skill in registered}
-        catalog.update((skill_identity(skill), skill) for skill in self.bundled_policy_skills)
+        for entry in BUNDLED_POLICY_SKILLS:
+            try:
+                skill = self.load_skill(BUNDLED_SKILLS, entry)
+            except (OSError, ValueError):
+                # An unavailable optional skill stays out of the catalog, so selecting its ID fails closed.
+                continue
+            catalog[skill_identity(skill)] = skill
         for profile in self.items.values():
             for skill in profile["skills"]:
                 if "paths" not in skill and "researcher" not in skill["roles"]:

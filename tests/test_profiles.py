@@ -3,14 +3,18 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from fastapi.testclient import TestClient
+
 from evidence_fixture import write_fixture_evidence
 
 from factory import demo
+from factory.app import make_app
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, git
@@ -741,6 +745,32 @@ class TrustedProfileTest(TestCase):
         for project, role in ((selected, "builder"), (control, "builder"), (control, "reviewer")):
             with self.subTest(project=project, role=role):
                 self.assertEqual(self.service.worker_instructions(project, role, ui_changed=False), ("", []))
+
+    def test_unavailable_optional_skill_does_not_block_startup_or_unselected_work(self):
+        skill_id, = (key for key, skill in self.service.policy_state()["skills"].items()
+                     if skill["name"] == "docs-sync-audit")
+        for contents in (None, b"unapproved instructions\n"):
+            with self.subTest(contents=contents), TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                skills = root / "skills"
+                copytree(BUNDLED_SKILLS, skills)
+                document = skills / "docs-sync-audit" / "SKILL.md"
+                if contents is None:
+                    document.unlink()
+                else:
+                    document.write_bytes(contents)
+
+                with patch("factory.profiles.BUNDLED_SKILLS", skills), TestClient(
+                    make_app(root / "runtime", config={}, worker=False)
+                ) as client:
+                    catalog = client.get("/api/policies")
+                    self.assertEqual(catalog.status_code, 200)
+                    self.assertNotIn(skill_id, catalog.json()["skills"])
+                    controller = client.app.state.service
+                    self.assertEqual(controller.worker_instructions({"profile": "default"}, "reviewer"), ("", []))
+                    selected = {"profile": "default", "policy_snapshot": {"skills": [skill_id]}}
+                    with self.assertRaisesRegex(ValueError, "selected skill is unavailable"):
+                        controller.worker_instructions(selected, "reviewer")
 
     def test_ui_skill_selection_preserves_a_same_named_approved_custom_skill(self):
         approved = self.service.register_skill("unslop-ui-review", "Orders project review",

@@ -43,6 +43,7 @@ from .profiles import check_applies, check_identity, select_checks
 from .remote_verifier import RemoteVerifier
 from .required_ci import check_receipt, combined_state, required_checks
 from .review_feedback import github_timeout, read_feedback
+from .worker_evidence import public_pr_summary
 
 SHA = re.compile(r"[0-9a-f]{40}")
 IMAGE = re.compile(r"(?:[a-z0-9][a-zA-Z0-9_./:@-]*@)?sha256:[0-9a-f]{64}")
@@ -1014,8 +1015,8 @@ class FactoryLive:
                 or not isinstance(value.get("finding"), str) or not value["finding"].strip()):
             raise RuntimeError("Reviewer did not produce a usable evidence verdict")
         result = {"verdict": value["verdict"], "finding": value["finding"].strip()[:2000]}
-        if value["verdict"] == "accept" and "public_summary" in value:
-            result["public_summary"] = value["public_summary"]
+        if value["verdict"] == "accept" and (summary := public_pr_summary(value.get("public_summary"), [instructions])):
+            result["public_summary"] = summary
         idx = value.get("check")
         if type(idx) is int and 0 <= idx < len(self.verify_checks):
             result["check"] = idx
@@ -1074,6 +1075,8 @@ class FactoryLive:
         token = self.github.token("publish")
         marker = f"<!-- factory-run:{run_id} -->"
         candidate_marker = f"<!-- factory-candidate:{candidate_sha} -->"
+        wire_body = f"{body}\n\n{marker}\n{candidate_marker}"
+        body_digest = hashlib.sha256(wire_body.encode()).hexdigest()
         query = urlencode({"state": "all", "head": f"{self.github.owner}:{branch}", "per_page": 100})
         endpoint = f"{self.github.repo_api}/pulls"
         found = self.github.request("GET", f"{endpoint}?{query}", token)
@@ -1095,6 +1098,13 @@ class FactoryLive:
             if (entry["state"] != "open" or not entry.get("draft") or old_head not in owned_heads
                     or expected_number is not None and entry["number"] != expected_number):
                 raise RuntimeError("Existing draft changed outside Factory. Review it before publishing.")
+            expected_digest = (prior_intent or {}).get("description_sha256")
+            if expected_digest and old_head == prior_intent["candidate_sha"] and previous_sha != candidate_sha:
+                actual_digest = hashlib.sha256((entry.get("body") or "").encode()).hexdigest()
+                if old_head == previous_sha and actual_digest != expected_digest:
+                    raise RuntimeError("The previous draft description was edited on GitHub. Inspect it before replacing it.")
+                if old_head == candidate_sha and actual_digest not in (expected_digest, prior_intent.get("previous_body_sha256")):
+                    raise RuntimeError("The unconfirmed draft description changed on GitHub. Inspect it before retrying.")
             if (old_head == candidate_sha and entry["base"]["ref"] == base_branch
                     and candidate_marker in (entry.get("body") or "").splitlines()):
                 return {**self.github.pr(entry), "base_sha": verified_base}
@@ -1117,7 +1127,8 @@ class FactoryLive:
             on_intent({
                 "repository": self.repository, "branch": branch, "candidate_sha": candidate_sha,
                 "base": base_branch, "base_sha": verified_base, "observed_head": actual_head,
-                "number": entry["number"] if found else None, "description_pinned": True,
+                "number": entry["number"] if found else None, "description_pinned": True, "description_sha256": body_digest,
+                **({"previous_body_sha256": hashlib.sha256((entry.get("body") or "").encode()).hexdigest()} if found else {}),
                 **({"owner_publish": owner_publish} if owner_publish else {}),
             })
         def authorize_write(expected_head):
@@ -1125,7 +1136,7 @@ class FactoryLive:
                 current = self.github.request("GET", f"{endpoint}/{entry['number']}", token)
                 if (current.get("draft") is not True or current["state"] != "open"
                         or (owner_publish and not self.github.matches_pr(current))
-                        or marker not in (current.get("body") or "").splitlines()
+                        or current.get("body") != entry.get("body") or marker not in (current.get("body") or "").splitlines()
                         or current["base"]["ref"] != base_branch or current["head"]["ref"] != branch
                         or current["head"]["sha"] != expected_head
                         or any((current[key].get("repo") or {}).get("full_name", "").lower() != self.repository.lower()
@@ -1144,7 +1155,7 @@ class FactoryLive:
                 self.remote, f"{candidate_sha}:refs/heads/{branch}",
                 env=publish_env,
             )
-        metadata = {"title": title[:250], "base": base_branch, "body": f"{body}\n\n{marker}\n{candidate_marker}"}
+        metadata = {"title": title[:250], "base": base_branch, "body": wire_body}
         authorize_write(candidate_sha)
         try:
             if found:
@@ -1158,7 +1169,7 @@ class FactoryLive:
             for entry in self.github.request("GET", f"{endpoint}?{query}", token):
                 if (entry["state"] == "open" and entry.get("draft")
                         and (not owner_publish or self.github.matches_pr(entry))
-                        and {marker, candidate_marker}.issubset((entry.get("body") or "").splitlines()) and
+                        and entry.get("body") == wire_body and
                         entry["head"]["sha"] == candidate_sha and entry["base"]["ref"] == base_branch):
                     result = entry
                     break
@@ -1166,7 +1177,7 @@ class FactoryLive:
                 raise
         if result["head"]["sha"] != candidate_sha or result["base"]["ref"] != base_branch:
             raise RuntimeError("GitHub did not report the verified head and requested base")
-        if candidate_marker not in (result.get("body") or "").splitlines():
+        if result.get("body") != wire_body:
             raise RuntimeError("GitHub did not report the description for the verified head")
         if owner_publish and (not self.github.matches_pr(result) or result.get("draft") is not True
                 or result.get("state") != "open" or result["head"].get("ref") != branch
@@ -1241,8 +1252,14 @@ class FactoryLive:
             if self.branch_sha(branch, token) != candidate:
                 return None
             marks_candidate = f"<!-- factory-candidate:{candidate} -->" in body_lines
+            if (marks_candidate and intent.get("description_sha256")
+                    and intent.get("recorded_candidate_pr") != actual_number
+                    and hashlib.sha256(body.encode()).hexdigest() != intent["description_sha256"]):
+                return None
             pending = {"pending_branch": branch, "pending_pull_number": actual_number, "candidate_sha": candidate}
             if intent.get("description_pinned") is True and not marks_candidate:
+                if intent.get("previous_body_sha256") and hashlib.sha256(body.encode()).hexdigest() != intent["previous_body_sha256"]:
+                    return None
                 previous_heads = (intent.get("previous_pr_commit"), intent.get("observed_head"))
                 if number is not None and any(
                     isinstance(previous, str) and SHA.fullmatch(previous)

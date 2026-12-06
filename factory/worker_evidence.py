@@ -1,7 +1,7 @@
 """Render stored evidence for worker prompts and published drafts."""
 from collections import Counter, defaultdict
 from copy import deepcopy
-from itertools import groupby
+from itertools import chain, groupby
 import json
 import re
 
@@ -121,12 +121,13 @@ def public_pr_summary(value, private_text=()):
         return None
     lines = [why, *changes]
     if any(not isinstance(line, str) or not 1 <= len(line) <= 240 or not line.strip()
-           or not line.isprintable() or re.search(r"[<>{}\[\]@#`\\]|https?://|(?:^|\s)[~/]|[A-Za-z0-9_-]{32,}", line)
+           or not line.isprintable() or re.search(r'[<>{}\[\]@#`"“”‘’\\]|https?://|(?:^|\s)[~/]|[A-Za-z0-9_-]{32,}', line)
            or re.search(r"(?i)\b(?:system prompt|operator instructions?|scratch directory|api[_ -]?key|"
-                        r"bearer|password|secret token|private key)\b", line) for line in lines):
+                        r"bearer|password|secret token|private key)\b", line)
+           or re.search(r"(?:^|\W)'[^']+'(?:\W|$)", line) for line in lines):
         return None
     # Short verbatim instructions and longer copied passages both stay in the private receipt.
-    for text in private_text:
+    for text in chain.from_iterable(text.splitlines() for text in private_text):
         words = re.findall(r"\w+", text.casefold())
         if not words:
             continue

@@ -1,10 +1,19 @@
 import json
 import unittest
 
-from factory.worker_evidence import render_worker_brief, render_worker_evidence
+from factory.worker_evidence import public_pr_summary, render_worker_brief, render_worker_evidence
 
 
 class WorkerEvidenceTests(unittest.TestCase):
+    def test_public_summary_omits_quoted_or_copied_private_prompt_material(self):
+        inputs = ["Reviewer skill\nMaintain the private experimental scoring procedure across all cohorts.",
+                  "Operator supplied a confidential delivery group name.", "Cobalt Wing"]
+        for line in ("Maintain the private experimental scoring procedure for this release.",
+                     "Routes requests to Cobalt Wing.", "Uses the 'restricted source' setting.",
+                     "Returns “only in the internal record” to users."):
+            with self.subTest(line=line):
+                self.assertIsNone(public_pr_summary({"why": "Improve order totals.", "changes": [line]}, inputs))
+
     def test_brief_renders_the_task_once_as_text_and_keeps_the_structured_evidence(self):
         task = {"title": "Fix the order table", "description": "Preserve rows.\n\nCheck empty state."}
         result = render_worker_brief(task, {"write_paths": ["orders.py"]})

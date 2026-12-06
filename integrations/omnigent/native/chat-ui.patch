@@ -675,10 +675,10 @@ index 0000000..145c605
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..bb0d475
+index 0000000..c50fca6
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1593 @@
+@@ -0,0 +1,1595 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -1467,11 +1467,13 @@ index 0000000..bb0d475
 +        !projectAllowsPublication(currentProject) ||
 +        !displayedReview || !currentReview || currentReview.login !== displayedReview.login ||
 +        currentReview.base_sha !== displayedReview.base_sha ||
-+        currentReview.candidate_sha !== displayedReview.candidate_sha) {
++        currentReview.candidate_sha !== displayedReview.candidate_sha ||
++        currentReview.description_sha256 !== displayedReview.description_sha256) {
 +      toast.error("Factory status changed. Review the current candidate before publishing.");
 +      return;
 +    }
-+    act({ action: "publish_as_user", project_id: projectId, run_id: displayed.id, candidate_sha: displayedReview.candidate_sha });
++    act({ action: "publish_as_user", project_id: projectId, run_id: displayed.id,
++      candidate_sha: displayedReview.candidate_sha, description_sha256: displayedReview.description_sha256 });
 +  }
 +
 +  function savePlan(event: FormEvent<HTMLFormElement>) {
@@ -2274,7 +2276,7 @@ index 0000000..bb0d475
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..d136e75
+index 0000000..dd932d4
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
 @@ -0,0 +1,722 @@
@@ -2940,7 +2942,7 @@ index 0000000..d136e75
 +          <p className="break-all text-muted-foreground">
 +            Commit <code className="font-mono text-xs">{publication.candidate_sha}</code>
 +          </p>
-+          {publication.description && (
++          {publication.description && publication.description_sha256 && (
 +            <details>
 +              <summary className="w-fit cursor-pointer font-medium">Pull request description</summary>
 +              <pre className="mt-1 whitespace-pre-wrap wrap-anywhere">{publication.description}</pre>
@@ -6112,10 +6114,10 @@ index 0000000..07150de
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..bd8b021
+index 0000000..e15e230
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,496 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -6242,6 +6244,7 @@ index 0000000..bd8b021
 +
 +export interface PublishReview {
 +  description?: string;
++  description_sha256?: string;
 +  login: string | null;
 +  base_sha: string;
 +  candidate_sha: string;
@@ -6461,7 +6464,8 @@ index 0000000..bd8b021
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
 +  | { action: "retry_claim" | "retry_publication"; project_id: string; run_id: string; attempt: number; candidate_sha: string }
 +  | { action: "release"; project_id: string; run_id: string; attempt: number }
-+  | { action: "publish_as_user" | "approve_merge"; project_id: string; run_id: string; candidate_sha: string }
++  | { action: "publish_as_user"; project_id: string; run_id: string; candidate_sha: string; description_sha256?: string }
++  | { action: "approve_merge"; project_id: string; run_id: string; candidate_sha: string }
 +  | { action: "renew"; project_id: string; minutes: number; only_if_expired?: boolean }
 +  | {
 +      action: "account_resume";

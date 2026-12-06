@@ -513,7 +513,8 @@ class ChatFactory:
         elif action == "answer":
             self.svc.answer_question(run_id, options["question_id"], options["answer"])
         elif action == "publish_as_user":
-            self.svc.approve_user_publication(self.chat_id, project_id, run_id, options["candidate_sha"])
+            self.svc.approve_user_publication(self.chat_id, project_id, run_id, options["candidate_sha"],
+                                              description_sha256=options.get("description_sha256"))
         elif action == "release":
             self.svc.run_action(run_id, action, attempt=options["attempt"])
         elif action == "retry_claim":

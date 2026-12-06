@@ -1509,7 +1509,8 @@ class Controller:
                 and ("ui" not in evidence["kinds"] or review.get("ui_review_skill") == self.profiles.ui_review_skill["digest"])
             ))
         ):
-            return {**verification, "public_summary": review.get("public_summary") if pinned_delivery else None}
+            return {**verification, "accepted_review_id": rows[0]["idx"],
+                    "public_summary": review.get("public_summary") if pinned_delivery else None}
         return None
 
     def user_publication_proof(self, db, run, project):
@@ -1539,8 +1540,10 @@ class Controller:
             return None
         try:
             comparison = self.candidate_comparison(run)
-            body = self.pr_description(db, run, project, proof, self.verified_delivery(run, proof), comparison)
-            return {"login": (self.user_publisher() or {}).get("login"), **comparison, "description": body}
+            body = self.pr_description(db, run, project, proof, self.verified_delivery(run, proof), comparison,
+                                       include_summary=True)
+            return {"login": (self.user_publisher() or {}).get("login"), **comparison, "description": body,
+                    "description_sha256": hashlib.sha256(body.encode()).hexdigest()}
         except RuntimeError:
             return None
 
@@ -1549,7 +1552,7 @@ class Controller:
             return STALE_PUBLICATION_ERROR
         return None
 
-    def approve_user_publication(self, chat_id, project_id, run_id, candidate_sha):
+    def approve_user_publication(self, chat_id, project_id, run_id, candidate_sha, *, description_sha256=None):
         with self.publish_guard, self.connect(True) as db:
             project = self.row(db, "projects", project_id)
             run = self.row(db, "runs", run_id)
@@ -1559,17 +1562,23 @@ class Controller:
                 raise KeyError("Run is not in this chat and plan")
             if (run["candidate_sha"] != candidate_sha or (
                     project["status"] != "active" and not self.mayhem_work_may_finish(project, run)
-                ) or not self.user_publication_proof(db, run, project)):
+                ) or not (proof := self.user_publication_proof(db, run, project))):
                 raise Conflict(self.ready_publication_error(run, project)
                                or "Review the current verified candidate before publishing")
             if time.time() >= deadline(project):
                 raise Conflict("Renew the project time window before publishing")
             if self.worker_fenced(db) or self.halt.is_set():
                 raise Conflict("Factory cannot publish while worker termination is unconfirmed")
+            body = self.pr_description(db, run, project, proof, self.verified_delivery(run, proof),
+                                       self.candidate_comparison(run), include_summary=description_sha256 is not None)
+            digest = hashlib.sha256(body.encode()).hexdigest()
+            if description_sha256 is not None and digest != description_sha256:
+                raise Conflict("The pull request description changed. Review it before publishing.")
             db.execute("UPDATE runs SET state='publish',error=NULL,infra_retries=0,retry_after=NULL WHERE id=?",
                        (run_id,))
             self.event(db, run_id, "user_publication_approved", "Operator approved this exact GitHub draft",
-                       **self.publication_binding(run, project))
+                       **self.publication_binding(run, project), approved_body=body, description_sha256=digest,
+                       accepted_review_id=proof["accepted_review_id"])
         self.wakeup.set()
         return {"id": run_id}
 
@@ -1589,7 +1598,16 @@ class Controller:
         with self.connect() as db:
             row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='user_publication_approved'
                 ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
-        return row is not None and json.loads(row["data"]) == binding
+            if row is None:
+                return False
+            receipt = json.loads(row["data"])
+            if "approved_body" in receipt:
+                body = receipt.pop("approved_body")
+                latest = db.execute("SELECT MAX(idx) FROM events WHERE run_id=? AND kind='review'", (run["id"],)).fetchone()
+                if (not isinstance(body, str) or receipt.pop("description_sha256", None) != hashlib.sha256(body.encode()).hexdigest()
+                        or receipt.pop("accepted_review_id", None) != latest[0]):
+                    return False
+        return receipt == binding
 
     def run_event(self, run_id, row):
         event = decode(row, "data")
@@ -3835,11 +3853,10 @@ class Controller:
                 summary = finding.pop("public_summary", None)
                 if summary is not None and finding.get("verdict") == "accept" and "delivery_evidence" in receipt:
                     with self.connect() as db:
-                        answers = [row[0] for row in db.execute(
-                            "SELECT json_extract(data,'$.answer') FROM events WHERE run_id=? AND kind='answer'",
-                            (run["id"],),
-                        ) if isinstance(row[0], str)]
-                    private = [task["description"], project["goal"], finding.get("finding", ""), *answers]
+                        exchanges = [row[0] for row in db.execute("""SELECT json_extract(data,'$.' || kind) FROM events
+                            WHERE run_id=? AND kind IN ('question','answer','rebuttal')""", (run["id"],))
+                            if isinstance(row[0], str)]
+                    private = [task["description"], project["goal"], finding.get("finding", ""), prompt, *exchanges]
                     if research:
                         private.append(json_dump(research))
                     private.extend(check.get("output", "") for check in (*receipt["base"], *receipt["candidate"]))
@@ -3984,8 +4001,8 @@ class Controller:
             db.execute("INSERT INTO demo_drafts VALUES(?,?,?)", (number, run["id"], json_dump(receipt)))
             return receipt
 
-    def pr_description(self, db, run, project, proof, delivery, comparison):
-        summary = public_pr_summary(proof.get("public_summary")) if self.approval_needed_to_publish(project) else None
+    def pr_description(self, db, run, project, proof, delivery, comparison, *, include_summary=False):
+        summary = public_pr_summary(proof.get("public_summary")) if include_summary else None
         paths = [path for path in comparison["changed_files"] if re.fullmatch(r"[\w./ +()-]{1,200}", path)
                  and path not in change_evidence.attachment_paths(run["id"]).values()]
         sections = ["## Summary", summary["why"] if summary else run["title"]]
@@ -4027,7 +4044,13 @@ class Controller:
             intent = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='publish_intent'
                 ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
             if self.live and proof is not None:
-                body = self.pr_description(db, run, project, proof, delivery, self.candidate_comparison(run))
+                approved_body = None
+                if self.approval_needed_to_publish(project):
+                    approval = db.execute("""SELECT json_extract(data,'$.approved_body') FROM events
+                        WHERE run_id=? AND kind='user_publication_approved' ORDER BY idx DESC LIMIT 1""",
+                        (run["id"],)).fetchone()
+                    approved_body = approval[0] if approval else None
+                body = approved_body or self.pr_description(db, run, project, proof, delivery, self.candidate_comparison(run))
         if proof is None:
             if delivery:
                 raise Conflict("The approved candidate needs valid PR evidence and an accepted review")
@@ -4104,6 +4127,9 @@ class Controller:
                 and previous.get("base") == expected["base"]):
             # Retries can observe the new head while GitHub still displays the last saved receipt's description.
             intent = {**intent, "previous_pr_commit": previous.get("commit")}
+        if (previous.get("commit") == run["candidate_sha"] and previous.get("head") == expected["branch"]
+                and previous.get("base") == expected["base"]):
+            intent = {**intent, "recorded_candidate_pr": previous.get("number")}
         try:
             if recovery == "retry":
                 with self.github_read_slots:

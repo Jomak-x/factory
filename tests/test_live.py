@@ -409,6 +409,27 @@ class LivePublishTest(TestCase):
         del remote["draft"]
         self.assertNotIn("is_draft", self.live.status(receipt))
 
+    def test_changed_inflight_description_keeps_human_edits_and_requires_new_inspection(self):
+        intents = []
+        recorded = self.publish(on_intent=intents.append)
+        original = self.remote.entries[0]["body"]
+        self.remote.entries[0]["body"] = "Human edit\n" + original
+        intent, = intents
+        self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed draft description changed"):
+            self.publish(prior_intent=intent)
+        receipt = self.publish(previous_sha=self.candidate, prior_intent=intent)
+        self.assertEqual(receipt["number"], recorded["number"])
+        self.assertEqual(self.live.recover_published_draft({**intent, "recorded_candidate_pr": recorded["number"]},
+                                                         "run-1")["number"], recorded["number"])
+        self.assertEqual(self.remote.entries[0]["body"], "Human edit\n" + original)
+        self.source.write_text("print(3)\n")
+        repair = self.commit("repair")
+        with self.assertRaisesRegex(RuntimeError, "previous draft description was edited"):
+            self.publish(repair, previous_sha=self.candidate, prior_intent=intent)
+        self.assertEqual(self.remote.head, self.candidate)
+        self.assertEqual(self.remote.entries[0]["body"], "Human edit\n" + original)
+
     def test_reconcile_when_github_saves_before_losing_response(self):
         self.remote.lose_response = True
         first = self.publish()

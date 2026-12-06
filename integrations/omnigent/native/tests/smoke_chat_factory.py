@@ -1,6 +1,7 @@
 """Prove the chat-first handoff using the compiled host and the Factory fixture."""
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -707,6 +708,7 @@ def check_owner_publish(context, origin, output):
     review = {"login": "Jomak-x", "base_sha": base_sha, "candidate_sha": head_sha,
               "changed_files": ["example.py"], "truncated": False, "diff": diff,
               "description": "Verified change to the owner fixture."}
+    review["description_sha256"] = hashlib.sha256(review["description"].encode()).hexdigest()
     run = {"id": run_id, "title": "Check example output", "round": 1, "state": "ready_to_publish",
            "base_sha": base_sha, "candidate_sha": head_sha, "publish_review": review,
            "events": [{"kind": "verification", "message": "Independent checks passed",
@@ -723,7 +725,7 @@ def check_owner_publish(context, origin, output):
         if action.get("action") != "state":
             writes.append(action)
             assert action == {"action": "publish_as_user", "project_id": project_id,
-                              "run_id": run_id, "candidate_sha": head_sha}, action
+                              "run_id": run_id, "candidate_sha": head_sha, "description_sha256": review["description_sha256"]}, action
             del run["publish_review"]
             run.update(state="draft", pr={"number": 42, "url": "https://github.com/example/repo/pull/42",
                        "state": "open", "is_draft": True, "base_sha": base_sha, "commit": head_sha,

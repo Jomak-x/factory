@@ -550,9 +550,13 @@ class AccountRoutes:
             snapshot = self.snapshot(route)
             if not self.neon_budget or not self.neon_budget.ready():
                 raise AccountPause("neon_gateway", snapshot)
-            if not self.neon_budget.affords(budget_scope, choice["model"], receipt["neon_cap_cents"]):
+            grant = {}
+            if "original_neon_cap_cents" in receipt:
+                grant["original_cap_cents"] = receipt["original_neon_cap_cents"]
+            if not self.neon_budget.affords(budget_scope, choice["model"], receipt["neon_cap_cents"], **grant):
                 raise AccountPause("paid_cap", snapshot)
-            return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, receipt["neon_cap_cents"])
+            return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, receipt["neon_cap_cents"],
+                                receipt.get("original_neon_cap_cents"))
         account = self.bind(route.id, run_id=run_id, require_recovered=True)
         return replace(account, model=choice["model"])
 
@@ -826,6 +830,7 @@ class BoundAccount:
     model: str | None = None
     budget_scope: str | None = None
     neon_cap_cents: int | None = None
+    original_neon_cap_cents: int | None = None
 
     def check(self):
         """Recheck the same route while its worker is active."""

@@ -79,6 +79,8 @@ class NeonBudget:
                 input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
                 cached_reports INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0)""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(leases)")}
+            if "approved_cap" not in columns:
+                db.execute("ALTER TABLE leases ADD COLUMN approved_cap INTEGER")
             for column in ("usage_reports", "input_tokens", "output_tokens", "cached_reports", "cached_tokens"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE leases ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
@@ -129,18 +131,21 @@ class NeonBudget:
             raise ValueError("The selected Neon model is outside the gateway allowlist")
         return self.config_digest
 
-    def affords(self, scope, model, cents):
+    def affords(self, scope, model, cents, *, original_cap_cents=None):
         spec = self.config.models[model[5:]]
         with closing(sqlite3.connect(self.path, timeout=10)) as db:
             budget = db.execute("SELECT cap,reserved FROM budget WHERE scope=?", (scope,)).fetchone()
         cap = cents * 10_000
         minimum = spec.price(spec.context_tokens, spec.output_tokens)
-        return (budget is None and minimum <= cap) or (budget is not None and budget[0] == cap and budget[1] + minimum <= cap)
+        base_cap = (original_cap_cents if original_cap_cents is not None else cents) * 10_000
+        return (budget is None and minimum <= cap) or (
+            budget is not None and budget[0] == base_cap and budget[1] + minimum <= cap
+        )
 
     @contextmanager
-    def lease(self, scope, model, cents, expires):
+    def lease(self, scope, model, cents, expires, *, original_cap_cents=None):
         ready, retries = self.gateway_health()
-        if not ready or not self.affords(scope, model, cents):
+        if not ready or not self.affords(scope, model, cents, original_cap_cents=original_cap_cents):
             raise BudgetDenied("The approved Neon budget cannot cover another model request")
         raw_key = secrets.token_urlsafe(32)
         digest = sha256(raw_key.encode()).hexdigest()
@@ -148,9 +153,12 @@ class NeonBudget:
         spec = self.config.models[model_id]
         with self.write() as db:
             db.execute("DELETE FROM leases WHERE expires<=?", (time.time(),))
-            db.execute("INSERT OR IGNORE INTO budget(scope,cap) VALUES (?,?)", (scope, cents * 10_000))
-            db.execute("INSERT INTO leases(token,scope,model,expires,config_digest) VALUES (?,?,?,?,?)",
-                       (digest, scope, model_id, expires, self.config_digest))
+            base_cap = (original_cap_cents if original_cap_cents is not None else cents) * 10_000
+            db.execute("INSERT OR IGNORE INTO budget(scope,cap) VALUES (?,?)", (scope, base_cap))
+            if db.execute("SELECT cap FROM budget WHERE scope=?", (scope,)).fetchone()[0] != base_cap:
+                raise BudgetDenied("The original Neon budget changed before issuing the lease")
+            db.execute("INSERT INTO leases(token,scope,model,expires,config_digest,approved_cap) VALUES (?,?,?,?,?,?)",
+                       (digest, scope, model_id, expires, self.config_digest, cents * 10_000))
         try:
             yield Lease(model_id, self.config.worker_origin, raw_key, spec.context_tokens, spec.output_tokens, retries)
         finally:
@@ -165,13 +173,13 @@ class NeonBudget:
         maximum = min(spec.output_tokens, requested_output)
         charge = spec.price(spec.context_tokens, maximum)
         with self.write() as db:
-            lease = db.execute("""SELECT scope FROM leases WHERE token=? AND model=? AND expires>?
+            lease = db.execute("""SELECT scope,approved_cap FROM leases WHERE token=? AND model=? AND expires>?
                                   AND config_digest=?""", (digest, model, time.time(), self.config_digest)).fetchone()
             if not lease:
                 raise BudgetDenied("This Neon worker lease is missing, expired or for a different model")
             scope = lease[0]
-            updated = db.execute("UPDATE budget SET reserved=reserved+? WHERE scope=? AND reserved+?<=cap",
-                                 (charge, scope, charge))
+            updated = db.execute("UPDATE budget SET reserved=reserved+? WHERE scope=? AND reserved+?<=COALESCE(?,cap)",
+                                 (charge, scope, charge, lease[1]))
             if not updated.rowcount:
                 raise BudgetDenied("The approved Neon budget cannot cover this request")
             db.execute("UPDATE leases SET requests=requests+1 WHERE token=?", (digest,))
@@ -230,5 +238,5 @@ class NeonBudget:
 
     def remaining(self, scope, cents):
         with closing(sqlite3.connect(self.path, timeout=10)) as db:
-            row = db.execute("SELECT cap-reserved FROM budget WHERE scope=?", (scope,)).fetchone()
+            row = db.execute("SELECT ?-reserved FROM budget WHERE scope=?", (cents * 10_000, scope)).fetchone()
         return row[0] if row else cents * 10_000

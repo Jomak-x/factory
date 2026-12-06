@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 
 from factory import demo
-from factory.accounts import AccountRoutes
+from factory.accounts import AccountPause, AccountRoutes
 from factory.app import ChatPlan, Project, make_app
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
@@ -492,6 +492,89 @@ class RoutingTests(unittest.TestCase):
             ChatFactory(self.engine, "conv_unrelated").control_run(project["id"], run["id"], 0)
         with self.assertRaisesRegex(Conflict, "within its spend cap"):
             self.engine.resume_account(run["id"])
+
+    def test_checkpoint_extension_preserves_revision_and_reservations_across_siblings(self):
+        self.configure_account_pool(maximum=2_001)
+        owner = "conv_budget_owner"
+        chat = ChatFactory(self.engine, owner)
+        choice = {"route": "paid", "model": "neon/fixture"}
+        project = chat.stage({
+            "title": "Fix totals", "goal": "Preserve valid totals", "mode": "auto",
+            "send_off_account_pool": ["codex", "paid"], "neon_cap_cents": 1,
+            "send_off_models": {"builder": choice}, "tasks": demo.TASKS[:2],
+        })
+        chat.action("send", project["id"], 1)
+        project = chat.project(project["id"])
+        original = deepcopy(project["routing"])
+        scope = f"{project['id']}:1"
+        budget = self.engine.accounts.neon_budget
+        with budget.lease(scope, choice["model"], 1, time.time() + 90) as old_lease:
+            while budget.affords(scope, choice["model"], 1):
+                budget.reserve(old_lease.key, "fixture", 128)
+            remaining = budget.remaining(scope, 1)
+            with self.engine.connect(True) as db:
+                db.execute("UPDATE runs SET state='build' WHERE project_id=?", (project["id"],))
+                runs = [self.engine.row(db, "runs", item[0]) for item in db.execute(
+                    "SELECT id FROM runs WHERE project_id=? ORDER BY id", (project["id"],))]
+            self.assertEqual(len(runs), 2)
+            route = self.engine.accounts.routes["paid"]
+            for run in runs:
+                self.engine.pause_account(run, AccountPause("paid_cap", self.engine.accounts.snapshot(route)))
+            with self.engine.connect() as db:
+                checkpoints = {r["id"]: self.engine.account_history(db, r)["account_pause"]["event_id"] for r in runs}
+
+            def approve(run, **overrides):
+                args = {"route_id": "paid", "approved_cap_cents": 2_001, "chat_id": owner,
+                        "revision": 1, "checkpoint_event_id": checkpoints[run["id"]]}
+                return self.engine.resume_account(run["id"], **{**args, **overrides})
+
+            for changes in ({"chat_id": "conv_other"}, {"route_id": "codex"}, {"revision": 2},
+                            {"approved_cap_cents": 1}, {"approved_cap_cents": 2_002},
+                            {"checkpoint_event_id": checkpoints[runs[1]["id"]]}):
+                with self.subTest(changes=changes), self.assertRaises(Conflict):
+                    approve(runs[0], **changes)
+            with self.engine.connect(True) as db:
+                db.execute("UPDATE runs SET worker_fence='unconfirmed' WHERE id=?", (runs[1]["id"],))
+            with self.assertRaises(Conflict):
+                approve(runs[0])
+            with self.engine.connect(True) as db:
+                db.execute("UPDATE runs SET worker_fence=NULL WHERE id=?", (runs[1]["id"],))
+
+            gate = Barrier(2)
+            def race(run):
+                gate.wait(5)
+                try:
+                    approve(run)
+                    return run
+                except Conflict:
+                    return None
+            with ThreadPoolExecutor(2) as pool:
+                winners = [run for run in pool.map(race, runs) if run]
+            winner, = winners
+            with self.assertRaises(Conflict):
+                approve(winner)
+            with self.engine.connect() as db:
+                saved = self.engine.row(db, "projects", project["id"])
+                self.assertEqual(saved["routing"], original)
+                self.assertEqual(saved["status"], "active")
+                self.assertEqual(self.engine.effective_neon_cap(db, saved), 2_001)
+                current = self.engine.row(db, "runs", winner["id"])
+                self.assertEqual(current["state"], "build")
+                for key in ("attempt", "round", "base_sha", "candidate_sha", "repair_round"):
+                    self.assertEqual(current[key], winner[key])
+                receipt = self.engine.account_history(db, current)["account_resume"]
+                self.assertEqual((receipt["previous_cap_cents"], receipt["approved_cap_cents"]), (1, 2_001))
+                self.assertEqual((receipt["routing_sha256"], receipt["model"]), (original["sha256"], choice["model"]))
+            account = self.engine.account_binding(current)
+            self.assertEqual(account.budget_scope, scope)
+            self.assertEqual((account.neon_cap_cents, account.original_neon_cap_cents), (2_001, 1))
+            self.assertEqual(budget.remaining(scope, 2_001), remaining + 2_000 * 10_000)
+            with self.assertRaisesRegex(ValueError, "cannot cover"):
+                budget.reserve(old_lease.key, "fixture", 128)
+            with budget.lease(scope, account.model, account.neon_cap_cents, time.time() + 30,
+                              **OmnigentRunner.neon_grant(account)) as approved:
+                budget.reserve(approved.key, "fixture", 128)
+            self.assertLess(budget.remaining(scope, 2_001), remaining + 2_000 * 10_000)
 
     def test_adding_workload_policy_keeps_the_legacy_approved_account_receipt(self):
         chat = ChatFactory(self.engine, "conv_original_receipt")

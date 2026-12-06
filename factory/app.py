@@ -166,7 +166,8 @@ class ChatAction(BaseModel):
     attempt: int | None = Field(None, ge=0, strict=True)
     request_id: RequestId | None = None
     route_id: Key | None = None
-    approved_cap_cents: int | None = Field(None, gt=0)
+    approved_cap_cents: int | None = Field(None, gt=0, strict=True)
+    checkpoint_event_id: int | None = Field(None, gt=0, strict=True)
     minutes: int | None = Field(None, ge=1, le=1440)
     only_if_expired: bool = False
     question_id: RecordId | None = None
@@ -204,7 +205,7 @@ class ChatAction(BaseModel):
         optional = {
             "stage": {"request_id"} if not self.project_id else set(),
             "follow_up": {"request_id"},
-            "account_resume": {"route_id", "approved_cap_cents"},
+            "account_resume": {"route_id", "approved_cap_cents", "revision", "checkpoint_event_id"},
             "renew": {"only_if_expired"},
         }.get(self.action, set())
         supplied = self.model_fields_set - {"action"}
@@ -470,6 +471,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         elif body.action != "state":
             chat.action(body.action, body.project_id, body.revision, body.run_id,
                         route_id=body.route_id, approved_cap_cents=body.approved_cap_cents,
+                        checkpoint_event_id=body.checkpoint_event_id,
                         minutes=body.minutes, only_if_expired=body.only_if_expired, question_id=body.question_id, answer=body.answer,
                         candidate_sha=body.candidate_sha, attempt=body.attempt)
         return chat.state()

@@ -139,6 +139,8 @@ class ChatFactory:
                 raise Conflict("Send the current plan before starting a follow-up")
             if not follow_up and project["approved_revision"] is not None:
                 raise Conflict("This plan was sent. Start a follow-up to revise it.")
+            if not follow_up and learning_source is None:
+                learning_source = (project.get("chat_snapshot") or {}).get("learning_source")
         plan, policy = self.svc.prepare_policy_plan(plan, scope)
         snapshot = self.svc.plan_receipt(plan)
         if learning_source:

@@ -1099,11 +1099,14 @@ class FactoryLive:
                     or expected_number is not None and entry["number"] != expected_number):
                 raise RuntimeError("Existing draft changed outside Factory. Review it before publishing.")
             expected_digest = (prior_intent or {}).get("description_sha256")
-            if expected_digest and old_head == prior_intent["candidate_sha"] and previous_sha != candidate_sha:
+            if expected_digest and previous_sha != candidate_sha:
                 actual_digest = hashlib.sha256((entry.get("body") or "").encode()).hexdigest()
-                if old_head == previous_sha and actual_digest != expected_digest:
-                    raise RuntimeError("The previous draft description was edited on GitHub. Inspect it before replacing it.")
-                if old_head == candidate_sha and actual_digest not in (expected_digest, prior_intent.get("previous_body_sha256")):
+                intended = prior_intent["candidate_sha"]
+                if old_head == previous_sha and intended in (previous_sha, candidate_sha):
+                    previous_digest = expected_digest if intended == previous_sha else prior_intent.get("previous_body_sha256")
+                    if previous_digest and actual_digest != previous_digest:
+                        raise RuntimeError("The previous draft description was edited on GitHub. Inspect it before replacing it.")
+                if old_head == candidate_sha == intended and actual_digest not in (expected_digest, prior_intent.get("previous_body_sha256")):
                     raise RuntimeError("The unconfirmed draft description changed on GitHub. Inspect it before retrying.")
             if (old_head == candidate_sha and entry["base"]["ref"] == base_branch
                     and candidate_marker in (entry.get("body") or "").splitlines()):
@@ -1252,19 +1255,19 @@ class FactoryLive:
             if self.branch_sha(branch, token) != candidate:
                 return None
             marks_candidate = f"<!-- factory-candidate:{candidate} -->" in body_lines
-            if (marks_candidate and intent.get("description_sha256")
-                    and intent.get("recorded_candidate_pr") != actual_number
-                    and hashlib.sha256(body.encode()).hexdigest() != intent["description_sha256"]):
-                return None
             pending = {"pending_branch": branch, "pending_pull_number": actual_number, "candidate_sha": candidate}
+            actual_digest = hashlib.sha256(body.encode()).hexdigest()
+            if (marks_candidate and intent.get("description_sha256")
+                    and intent.get("recorded_candidate_pr") != actual_number and actual_digest != intent["description_sha256"]):
+                return {**pending, "description_conflict": True} if number is not None else None
             if intent.get("description_pinned") is True and not marks_candidate:
-                if intent.get("previous_body_sha256") and hashlib.sha256(body.encode()).hexdigest() != intent["previous_body_sha256"]:
-                    return None
                 previous_heads = (intent.get("previous_pr_commit"), intent.get("observed_head"))
                 if number is not None and any(
                     isinstance(previous, str) and SHA.fullmatch(previous)
                     and f"<!-- factory-candidate:{previous} -->" in body_lines for previous in previous_heads
                 ):
+                    if intent.get("previous_body_sha256") and actual_digest != intent["previous_body_sha256"]:
+                        return {**pending, "description_conflict": True}
                     return pending
                 return None
             observed_base = self.branch_sha(base_branch, token)

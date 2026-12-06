@@ -1,5 +1,5 @@
 reviews:
-  high_level_summary_in_walkthrough: true
+  high_level_summary: false
   review_status: true
   commit_status: true
   fail_commit_status: true

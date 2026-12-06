@@ -4193,13 +4193,16 @@ class Controller:
         if "pending_branch" in receipt:
             number = receipt.get("pending_pull_number")
             previous_number = (run["pr"] or {}).get("number")
-            if (recovery == "budget" or receipt["pending_branch"] != expected["branch"]
+            description_conflict = number is not None and receipt.get("description_conflict") is True
+            if ((recovery == "budget" and not description_conflict) or receipt["pending_branch"] != expected["branch"]
                     or receipt.get("candidate_sha") != run["candidate_sha"]
                     or (number is not None and previous_number is not None and number != previous_number)):
                 return False
             observed_base = receipt.get("observed_base_sha")
             reason = "draft_metadata" if number is not None else "branch_only"
-            if observed_base is not None:
+            if description_conflict:
+                reason = "draft_description"
+            elif observed_base is not None:
                 reason = "draft_base"
             return self.block_publication_recovery(run, expected["branch"], reason=reason,
                                                    pull_number=number, observed_base_sha=observed_base,
@@ -4216,6 +4219,9 @@ class Controller:
         elif reason == "draft_metadata":
             message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
                        "Its description still records the previous commit.")
+        elif reason == "draft_description":
+            message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
+                       "Its description differs from the saved publication intent.")
         elif reason == "draft_base":
             message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
                        f"Its base moved from {run['base_sha']} to {observed_base_sha}.")

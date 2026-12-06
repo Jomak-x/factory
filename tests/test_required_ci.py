@@ -944,14 +944,76 @@ class RequiredCILifecycleTests(TestCase):
         self.assertIsNone(self.run_row()["pr"])
         self.assertEqual(self.forge.writes, [])
 
-    def test_stale_repair_approval_reports_the_exact_partially_updated_draft(self):
+    def prepare_draft_repair(self):
         profiles, project, _ = self.stage_legacy_publication()
         self.advance("awaiting_ci")
         previous = self.run_row()["pr"]
         self.fail_ci()
         self.sync()
         self.advance("publish")
-        candidate = self.run_row()
+        return profiles, project, previous, self.run_row()
+
+    def test_repair_retry_preserves_a_human_edit_made_before_the_branch_push(self):
+        _, _, previous, candidate = self.prepare_draft_repair()
+
+        def stop_before_push(workspace, command, *args, **kwargs):
+            if command == "push":
+                raise SystemExit()
+            return git(workspace, command, *args, **kwargs)
+
+        with patch("factory.live.git", side_effect=stop_before_push), self.assertRaises(SystemExit):
+            self.controller.step()
+        self.assertEqual(self.forge.ref(previous["head"]), previous["commit"])
+        edited = "Operator edit\n" + self.forge.pull["body"]
+        self.forge.pull["body"] = edited
+        self.assertTrue(self.controller.step())
+        stopped = self.run_row()
+        self.assertEqual((stopped["state"], stopped["candidate_sha"]), ("needs_you", candidate["candidate_sha"]))
+        self.assertIn("description was edited", stopped["error"])
+        self.assertEqual(self.forge.ref(previous["head"]), previous["commit"])
+        self.assertEqual(self.forge.pull["body"], edited)
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def check_repair_description_conflict(self, *, expired):
+        profiles, project, previous, candidate = self.prepare_draft_repair()
+        request = self.forge.request
+
+        def interrupt_patch(method, path, token, data=None):
+            if method == "PATCH":
+                # Either candidate marker can survive a human edit on the confirmed repair head.
+                if expired:
+                    self.forge.pull["body"] = data["body"]
+                self.forge.pull["body"] += "\nOperator edit"
+                raise SystemExit()
+            return request(method, path, token, data)
+
+        with patch.object(self.forge, "request", side_effect=interrupt_patch), self.assertRaises(SystemExit):
+            self.controller.step()
+        if expired:
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+        else:
+            self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        self.assertTrue(self.controller.step())
+        stopped = self.run_row()
+        self.assertEqual((stopped["state"], stopped["pr"]["commit"]), ("needs_you", previous["commit"]))
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"reason": "draft_description", "branch": previous["head"],
+                                        "pull_number": previous["number"], "candidate_sha": candidate["candidate_sha"]})
+        self.assertIn("description differs", stopped["error"])
+        self.assertEqual(self.forge.ref(previous["head"]), candidate["candidate_sha"])
+        self.assertTrue(self.forge.pull["body"].endswith("Operator edit"))
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_stale_approval_reports_edited_description_after_strict_repair_push(self):
+        self.check_repair_description_conflict(expired=False)
+
+    def test_expired_budget_reports_edited_description_marking_the_repair_candidate(self):
+        self.check_repair_description_conflict(expired=True)
+
+    def test_stale_repair_approval_reports_the_exact_partially_updated_draft(self):
+        profiles, project, previous, candidate = self.prepare_draft_repair()
         self.assertNotEqual(candidate["candidate_sha"], previous["commit"])
         request = self.forge.request
 

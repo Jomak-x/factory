@@ -55,6 +55,10 @@ class SendOffWorkflowTests(unittest.TestCase):
                 source = {"pr_number": 7, "commit": base, "feedback_id": "inline:19", "feedback_digest": "9" * 64}
                 plan = chat.stage_learning(note, ["orders.py"], "4a5be19616c54279973a64a5f37bb67c", source)
                 imported.assert_called_once_with(7, expected_commit=base)
+            draft = chat.project(plan["id"])
+            fields = {field: draft[field] for field in ("title", "mode", "profile", "tasks", "stack", "issue_intake",
+                                                        "max_tasks", "max_rounds", "max_minutes")}
+            plan = chat.stage({**fields, "goal": "Verify and publish the order totals fix."}, plan["id"], plan["revision"])
         else:
             plan = chat.stage({
                 "title": "Order totals", "goal": "Accept missing items and preserve existing totals.",

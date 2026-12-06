@@ -21,7 +21,7 @@ from weakref import WeakValueDictionary
 from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .capacity import CapacityWait
-from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
+from .gitops import DraftBaseMoved, Interrupted, PreviousDraftEdited, PublishedDraftEdited, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
@@ -30,7 +30,7 @@ from .required_ci import repeated_failed_check
 from .research import research_receipt
 from .sqlite_snapshot import read_stopped_database
 from .telemetry import Telemetry
-from .worker_evidence import draft_worker_summary, render_worker_brief, review_evidence
+from .worker_evidence import draft_worker_summary, public_pr_summary, render_worker_brief, review_evidence
 
 WORKING = {"queued", "build", "verify", "review", "publish", "stopping"}
 TERMINAL = {"merged", "taken_over", "cancelled"}
@@ -1509,10 +1509,11 @@ class Controller:
                 and ("ui" not in evidence["kinds"] or review.get("ui_review_skill") == self.profiles.ui_review_skill["digest"])
             ))
         ):
-            return verification
+            return {**verification, "accepted_review_id": rows[0]["idx"],
+                    "public_summary": review.get("public_summary") if pinned_delivery else None}
         return None
 
-    def user_publication_eligible(self, db, run, project):
+    def user_publication_proof(self, db, run, project):
         publisher = self.user_publisher()
         eligible = (
             self.approval_needed_to_publish(project) and run["state"] == "ready_to_publish" and run["candidate_sha"] and run["base_sha"]
@@ -1526,18 +1527,23 @@ class Controller:
             and project["profile_signature"] == self.profiles.signature(project["profile"])
         )
         if not eligible:
-            return False
+            return None
         try:
             delivery = self.publication_delivery(db, run)
         except (RuntimeError, OSError):
-            return False
-        return self.accepted_verification(db, run, evidence=delivery) is not None
+            return None
+        return self.accepted_verification(db, run, evidence=delivery)
 
     def user_publication_preview(self, db, run, project):
-        if not self.user_publication_eligible(db, run, project):
+        proof = self.user_publication_proof(db, run, project)
+        if not proof:
             return None
         try:
-            return {"login": (self.user_publisher() or {}).get("login"), **self.candidate_comparison(run)}
+            comparison = self.candidate_comparison(run)
+            body = self.pr_description(db, run, project, proof, self.verified_delivery(run, proof), comparison,
+                                       include_summary=True)
+            return {"login": (self.user_publisher() or {}).get("login"), **comparison, "description": body,
+                    "description_sha256": hashlib.sha256(body.encode()).hexdigest()}
         except RuntimeError:
             return None
 
@@ -1546,7 +1552,7 @@ class Controller:
             return STALE_PUBLICATION_ERROR
         return None
 
-    def approve_user_publication(self, chat_id, project_id, run_id, candidate_sha):
+    def approve_user_publication(self, chat_id, project_id, run_id, candidate_sha, *, description_sha256=None):
         with self.publish_guard, self.connect(True) as db:
             project = self.row(db, "projects", project_id)
             run = self.row(db, "runs", run_id)
@@ -1556,17 +1562,23 @@ class Controller:
                 raise KeyError("Run is not in this chat and plan")
             if (run["candidate_sha"] != candidate_sha or (
                     project["status"] != "active" and not self.mayhem_work_may_finish(project, run)
-                ) or not self.user_publication_eligible(db, run, project)):
+                ) or not (proof := self.user_publication_proof(db, run, project))):
                 raise Conflict(self.ready_publication_error(run, project)
                                or "Review the current verified candidate before publishing")
             if time.time() >= deadline(project):
                 raise Conflict("Renew the project time window before publishing")
             if self.worker_fenced(db) or self.halt.is_set():
                 raise Conflict("Factory cannot publish while worker termination is unconfirmed")
+            body = self.pr_description(db, run, project, proof, self.verified_delivery(run, proof),
+                                       self.candidate_comparison(run), include_summary=description_sha256 is not None)
+            digest = hashlib.sha256(body.encode()).hexdigest()
+            if description_sha256 is not None and digest != description_sha256:
+                raise Conflict("The pull request description changed. Review it before publishing.")
             db.execute("UPDATE runs SET state='publish',error=NULL,infra_retries=0,retry_after=NULL WHERE id=?",
                        (run_id,))
             self.event(db, run_id, "user_publication_approved", "Operator approved this exact GitHub draft",
-                       **self.publication_binding(run, project))
+                       **self.publication_binding(run, project), approved_body=body, description_sha256=digest,
+                       accepted_review_id=proof["accepted_review_id"])
         self.wakeup.set()
         return {"id": run_id}
 
@@ -1586,7 +1598,16 @@ class Controller:
         with self.connect() as db:
             row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='user_publication_approved'
                 ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
-        return row is not None and json.loads(row["data"]) == binding
+            if row is None:
+                return False
+            receipt = json.loads(row["data"])
+            if "approved_body" in receipt:
+                body = receipt.pop("approved_body")
+                latest = db.execute("SELECT MAX(idx) FROM events WHERE run_id=? AND kind='review'", (run["id"],)).fetchone()
+                if (not isinstance(body, str) or receipt.pop("description_sha256", None) != hashlib.sha256(body.encode()).hexdigest()
+                        or receipt.pop("accepted_review_id", None) != latest[0]):
+                    return False
+        return receipt == binding
 
     def run_event(self, run_id, row):
         event = decode(row, "data")
@@ -2290,10 +2311,10 @@ class Controller:
 
     @staticmethod
     def publication_recovery_block(db, run):
-        return db.execute("""SELECT blocked.message, json_extract(blocked.data,'$.reason') AS reason
+        return db.execute("""SELECT blocked.message, blocked.data, json_extract(blocked.data,'$.reason') AS reason
             FROM events AS blocked WHERE blocked.run_id=? AND blocked.kind='publication_recovery_blocked'
             AND json_extract(blocked.data,'$.candidate_sha')=?
-            AND (json_extract(blocked.data,'$.reason') IS NOT 'lookup_unavailable' OR NOT EXISTS (
+            AND (COALESCE(json_extract(blocked.data,'$.reason'),'') NOT IN ('lookup_unavailable','previous_description') OR NOT EXISTS (
                 SELECT 1 FROM events AS recovered WHERE recovered.run_id=blocked.run_id AND recovered.idx>blocked.idx
                 AND recovered.kind IN ('draft','publication_requeued') AND json_extract(recovered.data,'$.commit')=?
                 AND json_extract(recovered.data,'$.base_sha')=?
@@ -2305,7 +2326,7 @@ class Controller:
                 or project["status"] != "active"):
             return None
         recovery = self.publication_recovery_block(db, run)
-        if recovery and recovery["reason"] == "lookup_unavailable" and run["error"] == recovery["message"]:
+        if recovery and recovery["reason"] in {"lookup_unavailable", "previous_description"} and run["error"] == recovery["message"]:
             return {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"]}
         return None
 
@@ -2922,6 +2943,13 @@ class Controller:
                     unconfirmed_cleanup = True
                     outcome = "quarantined"
                     self.quarantine_worker(run, exc)
+                except PreviousDraftEdited as exc:
+                    outcome = "needs_you"
+                    self.block_publication_recovery(run, exc.branch, reason="previous_description", pull_number=exc.number,
+                                                    previous_sha=exc.previous_sha, previous_digest=exc.expected_digest)
+                except PublishedDraftEdited as exc:
+                    outcome = "needs_you"
+                    self.block_publication_recovery(run, exc.branch, reason="draft_description", pull_number=exc.number)
                 except DraftBaseMoved as exc:
                     outcome = "needs_you"
                     fields = {"state": "needs_you", "error": STALE_BASE_ERROR}
@@ -3829,6 +3857,18 @@ class Controller:
                     options.update(self.worker_continuity(run, account, "reviewer"))
                 finding = self.live.critique(work, task, prompt, lambda: self.interrupted(run), **options)
                 self.record_model_usage(run, account, finding.pop("usage", None), role="reviewer", worker_url=worker_url)
+                summary = finding.pop("public_summary", None)
+                if summary is not None and finding.get("verdict") == "accept" and "delivery_evidence" in receipt:
+                    with self.connect() as db:
+                        exchanges = [row[0] for row in db.execute("""SELECT json_extract(data,'$.' || kind) FROM events
+                            WHERE run_id=? AND kind IN ('question','answer','rebuttal')""", (run["id"],))
+                            if isinstance(row[0], str)]
+                    private = [task["description"], project["goal"], finding.get("finding", ""), prompt, *exchanges]
+                    if research:
+                        private.append(json_dump(research))
+                    private.extend(check.get("output", "") for check in (*receipt["base"], *receipt["candidate"]))
+                    if clean := public_pr_summary(summary, private):
+                        finding["public_summary"] = clean
                 if "delivery_evidence" in receipt:
                     finding["reviewed_verification"] = receipt["event_id"]
                 if delivery and not delivery["missing"]:
@@ -3968,46 +4008,82 @@ class Controller:
             db.execute("INSERT INTO demo_drafts VALUES(?,?,?)", (number, run["id"], json_dump(receipt)))
             return receipt
 
+    def pr_description(self, db, run, project, proof, delivery, comparison, *, include_summary=False):
+        summary = public_pr_summary(proof.get("public_summary")) if include_summary else None
+        paths = [path for path in comparison["changed_files"] if re.fullmatch(r"[\w./ +()-]{1,200}", path)
+                 and path not in change_evidence.attachment_paths(run["id"]).values()]
+        sections = ["## Summary", summary["why"] if summary else run["title"]]
+        if summary:
+            sections.append("\n".join(f"- {change}" for change in summary["changes"]))
+        elif paths:
+            shown = ", ".join(f"`{path}`" for path in paths[:8])
+            sections.append(f"Changed files include {shown}.")
+        if source := (project.get("chat_snapshot") or {}).get("learning_source"):
+            sections.append(f"Source review: GitHub PR #{source['pr_number']}, feedback {source['feedback_id']}.")
+        checks = []
+        for check in proof["candidate"]:
+            checks.append(f"- {check['name']}")
+            checks.extend(f"  - {line}" for line in check.get("required_output_lines", []))
+        sections.extend(["## Verification", "Required checks passed:\n" + "\n".join(checks),
+                         f"Verified candidate: `{run['candidate_sha']}`"])
+        if delivery:
+            attachments = change_evidence.pr_evidence(delivery, self.live.repository, run["candidate_sha"])
+            if attachments:
+                sections.append(attachments)
+        workers = db.execute("""SELECT kind,data FROM events WHERE run_id=?
+            AND kind IN ('model_usage','session','helper_session')
+            AND json_extract(data,'$.attempt')=? ORDER BY idx""", (run["id"], run["attempt"]))
+        workflow = draft_worker_summary(workers, ui_review=self.profiles.ui_review_skill
+                                        if delivery and "ui" in delivery["kinds"] else None)
+        details = [f"Factory run: `{run['id']}` · Plan revision {project['approved_revision']}"]
+        if workflow:
+            details.append(workflow)
+        sections.append("<details><summary>Factory provenance</summary>\n\n" + "\n\n".join(details) + "\n\n</details>")
+        return "\n\n".join(sections)
+
+    def approved_publication_body(self, db, run, project):
+        if self.approval_needed_to_publish(project):
+            approval = db.execute("""SELECT json_extract(data,'$.approved_body') FROM events
+                WHERE run_id=? AND kind='user_publication_approved' ORDER BY idx DESC LIMIT 1""",
+                (run["id"],)).fetchone()
+            if approval:
+                return approval[0]
+        return None
+
     def publish(self, run, project, task):
         if self.approval_context_changed(project) or not self.has_publication_approval(run, project):
             raise Conflict("This candidate needs exact publication approval in its originating chat")
+        branch = f"factory/{project['id']}/{task['key']}"
         with self.connect() as db:
             delivery = self.publication_delivery(db, run)
             scoped_review = delivery or self.acceptance_checks([run["task_key"]])
             proof = self.accepted_verification(db, run, evidence=delivery, allow_legacy=not scoped_review)
             intent = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='publish_intent'
                 ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
-            workers = (db.execute("""SELECT kind,data FROM events WHERE run_id=?
-                AND kind IN ('model_usage','session','helper_session')
-                AND json_extract(data,'$.attempt')=? ORDER BY idx""",
-                (run["id"], run["attempt"])).fetchall() if self.live and proof is not None else ())
+            prior_intent = json.loads(intent["data"]) if intent else {}
+            if self.live and proof is not None:
+                scope = {"branch": branch, "base": run["base_branch"],
+                         "base_sha": run["base_sha"], "candidate_sha": run["candidate_sha"]}
+                same_publication = (prior_intent.get("repository") is not None
+                                    and prior_intent["repository"] == getattr(self.live, "repository", None)
+                                    and all(prior_intent.get(key) == value for key, value in scope.items()))
+                approved_body = self.approved_publication_body(db, run, project)
+                body = approved_body or (same_publication and prior_intent.get("fallback_body"))
+                if not body:
+                    body = self.pr_description(db, run, project, proof, delivery, self.candidate_comparison(run))
         if proof is None:
             if delivery:
                 raise Conflict("The approved candidate needs valid PR evidence and an accepted review")
             if scoped_review:
                 raise Conflict("The approved candidate needs complete acceptance checks and an accepted review")
             raise Conflict("The candidate needs a passing verification receipt and an accepted review for this publication")
-        branch = f"factory/{project['id']}/{task['key']}"
         if self.live:
-            body = f"Factory run: {run['id']}\n\nPlan revision {project['approved_revision']}\n\n"
-            body += f"Verified candidate: `{run['candidate_sha']}`\n\n{task['description']}"
-            checks = proof["candidate"]
-            check_summary = []
-            for check in checks:
-                check_summary.append(f"- {check['name']}")
-                check_summary.extend(f"  - {line}" for line in check.get("required_output_lines", []))
-            body += "\n\nRequired checks passed:\n" + "\n".join(check_summary)
-            workflow = draft_worker_summary(workers, ui_review=self.profiles.ui_review_skill
-                                            if delivery and "ui" in delivery["kinds"] else None)
-            if workflow:
-                body += "\n\n" + workflow
-            if delivery:
-                attachments = change_evidence.pr_evidence(delivery, self.live.repository, run["candidate_sha"])
-                if attachments:
-                    body += "\n\n" + attachments
-            prior_intent = json.loads(intent["data"]) if intent else None
-
             def record_intent(intent):
+                if (same_publication and prior_intent.get("description_sha256")
+                        and prior_intent["description_sha256"] != intent.get("description_sha256")):
+                    raise Conflict("The draft description differs from the recorded publication intent. Inspect it before retrying.")
+                if approved_body is None:
+                    intent = {**intent, "fallback_body": body}
                 if not self.update(run, "publish_intent", "Recorded the verified draft publication intent", **intent):
                     raise Interrupted()
 
@@ -4020,7 +4096,11 @@ class Controller:
                                         previous_sha=(run["pr"] or {}).get("commit"),
                                         prior_intent=prior_intent, on_intent=record_intent,
                                         before_write=require_budget,
-                                        **({"strict_previous": True} if run["pr"] and run["pr"].get("ci_required")
+                                        **({"allow_legacy_description": True} if same_publication
+                                           and "description_sha256" not in prior_intent
+                                           and not self.approval_needed_to_publish(project) else {}),
+                                        **({"strict_previous": True, "previous_number": run["pr"]["number"]}
+                                           if run["pr"] and run["pr"].get("ci_required")
                                            and run["pr"].get("ci") == "failed" else {}))
             if not project["required_ci"]:
                 receipt = self.native_review(receipt, run["pr"], project=project)
@@ -4059,6 +4139,9 @@ class Controller:
         if not self.has_publication_approval(run, project):
             return False
         with self.connect() as db:
+            approved_body = self.approved_publication_body(db, run, project)
+            blocked = self.publication_recovery_block(db, run) if recovery == "retry" else None
+            predecessor = json.loads(blocked["data"]) if blocked and blocked["reason"] == "previous_description" else None
             row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='publish_intent'
                 ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
         if row is None or self.halt.is_set():
@@ -4066,21 +4149,29 @@ class Controller:
         intent = json.loads(row["data"])
         expected = {"branch": f"factory/{project['id']}/{task['key']}", "candidate_sha": run["candidate_sha"],
                     "base": run["base_branch"], "base_sha": run["base_sha"]}
+        previous = run["pr"] or {}
+        if predecessor:
+            if (predecessor["previous_sha"] != previous.get("commit") or predecessor["pull_number"] != previous.get("number")
+                    or intent.get("candidate_sha") not in (previous["commit"], run["candidate_sha"])):
+                return False
+            expected["candidate_sha"] = previous["commit"]
+            intent = {**intent, "candidate_sha": previous["commit"], "number": previous["number"],
+                      "description_sha256": predecessor["previous_digest"], "description_pinned": True}
         if any(intent.get(key) != value for key, value in expected.items()):
             return False
-        previous = run["pr"] or {}
         if (previous.get("number") == intent.get("number") and previous.get("head") == expected["branch"]
                 and previous.get("base") == expected["base"]):
             # Retries can observe the new head while GitHub still displays the last saved receipt's description.
             intent = {**intent, "previous_pr_commit": previous.get("commit")}
+        body_check = {"approved_body": approved_body} if approved_body is not None and not predecessor else {}
         try:
             if recovery == "retry":
                 with self.github_read_slots:
                     if self.interrupted(run, stage_project=project):
                         raise Conflict("The Sendoff changed before GitHub was checked. Refresh before retrying.")
-                    receipt = self.live.recover_published_draft(intent, run["id"], confirm_absence=True)
+                    receipt = self.live.recover_published_draft(intent, run["id"], confirm_absence=True, **body_check)
             else:
-                receipt = self.live.recover_published_draft(intent, run["id"])
+                receipt = self.live.recover_published_draft(intent, run["id"], **body_check)
         except (RuntimeError, ValueError) as error:
             if recovery == "budget":
                 return False
@@ -4101,13 +4192,22 @@ class Controller:
             return self.block_publication_recovery(run, expected["branch"], reason="lookup_unavailable")
         if receipt is None:
             return False
-        if recovery != "retry":
-            return self.apply_publication_recovery(run, project, expected, receipt, recovery)
         with self.publish_guard:
             with self.connect() as db:
-                if (self.observed_draft_project(db, run, project, active_only=True) is None
+                if self.approved_publication_body(db, run, project) != approved_body:
+                    return False
+                if recovery == "retry" and (self.observed_draft_project(db, run, project, active_only=True) is None
                         or time.time() >= deadline(project) or self.stage_approval_change(project)):
                     raise Conflict("The Sendoff changed while GitHub was checked. Refresh before retrying.")
+            if predecessor:
+                if receipt.get("state") != "open" or receipt.get("commit") != previous["commit"]:
+                    return False
+                resumed = self.update(run, "publication_requeued", "Confirmed the predecessor draft. Queued the verified repair.",
+                                      fields={"state": "publish", "error": None}, stage_project=project, require_unexpired=True,
+                                      commit=run["candidate_sha"], base_sha=run["base_sha"], attempt=run["attempt"], round=run["round"])
+                if resumed:
+                    self.wakeup.set()
+                return resumed
             return self.apply_publication_recovery(run, project, expected, receipt, recovery)
 
     def apply_publication_recovery(self, run, project, expected, receipt, recovery):
@@ -4125,36 +4225,48 @@ class Controller:
         if "pending_branch" in receipt:
             number = receipt.get("pending_pull_number")
             previous_number = (run["pr"] or {}).get("number")
-            if (recovery == "budget" or receipt["pending_branch"] != expected["branch"]
+            description_conflict = number is not None and receipt.get("description_conflict") is True
+            if ((recovery == "budget" and not description_conflict) or receipt["pending_branch"] != expected["branch"]
                     or receipt.get("candidate_sha") != run["candidate_sha"]
                     or (number is not None and previous_number is not None and number != previous_number)):
                 return False
             observed_base = receipt.get("observed_base_sha")
             reason = "draft_metadata" if number is not None else "branch_only"
-            if observed_base is not None:
+            if description_conflict:
+                reason = "draft_description"
+            elif observed_base is not None:
                 reason = "draft_base"
             return self.block_publication_recovery(run, expected["branch"], reason=reason,
                                                    pull_number=number, observed_base_sha=observed_base,
                                                    stage_project=project if recovery == "retry" else None)
         return self.record_draft(run, project, receipt, recovery=recovery)
 
-    def block_publication_recovery(self, run, branch, *, reason, pull_number=None, observed_base_sha=None, stage_project=None):
+    def block_publication_recovery(self, run, branch, *, reason, pull_number=None, observed_base_sha=None, stage_project=None, previous_sha=None, previous_digest=None):
         details = {"reason": reason, "branch": branch, "candidate_sha": run["candidate_sha"]}
         if pull_number is not None:
             details["pull_number"] = pull_number
         if reason == "branch_only":
             message = (f"GitHub has the verified commit {run['candidate_sha']} on {branch}. "
                        "Factory could not confirm a pull request for that branch.")
+        elif reason == "previous_description":
+            details.update(previous_sha=previous_sha, previous_digest=previous_digest)
+            message = (f"Draft #{pull_number} still has {previous_sha}. Its description was edited on GitHub. "
+                       f"Factory retained verified repair {run['candidate_sha']} before pushing it.")
         elif reason == "draft_metadata":
             message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
                        "Its description still records the previous commit.")
-        elif reason == "draft_base":
-            message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
-                       f"Its base moved from {run['base_sha']} to {observed_base_sha}.")
-            details.update(base_sha=run["base_sha"], observed_base_sha=observed_base_sha)
+        elif reason in ("draft_description", "draft_base"):
+            message = f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}."
+            if reason == "draft_description":
+                message += " Its description differs from the recorded publication intent or approved text."
+            if observed_base_sha is not None:
+                message += f" Its base moved from {run['base_sha']} to {observed_base_sha}."
+                details.update(base_sha=run["base_sha"], observed_base_sha=observed_base_sha)
         else:
             message = f"Factory could not confirm whether the approved draft for {branch} exists."
         guidance = PUBLICATION_LOOKUP_RETRY_GUIDANCE if reason == "lookup_unavailable" else PUBLICATION_RECOVERY_GUIDANCE
+        if reason == "previous_description":
+            guidance = "Keep a copy of edits you need. Restore the previous published description and retry the GitHub lookup."
         message = f"{message} {guidance}"
         return self.update(run, "publication_recovery_blocked", message,
                            fields={"state": "needs_you", "error": message, "budget_stage": None},

@@ -15,7 +15,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from factory.gitops import DraftBaseMoved, Interrupted, TransientFailure, git
+from factory.gitops import DraftBaseMoved, Interrupted, PublishedDraftEdited, TransientFailure, git
 from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited, GitHubUser, copy_tree
 
 
@@ -285,10 +285,10 @@ class LivePublishTest(TestCase):
                 with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "parallel_workers"):
                     FactoryLive({**config, "parallel_workers": limit}, self.root / "parallel-mirror")
 
-    def publish(self, candidate=None, base="main", previous_sha=None, **options):
+    def publish(self, candidate=None, base="main", previous_sha=None, body="Demo body", **options):
         return self.live.publish(
             self.repo, "factory/project/item", base, candidate or self.candidate,
-            "Sample draft", "Demo body", "run-1", base_sha=self.base, previous_sha=previous_sha, **options,
+            "Sample draft", body, "run-1", base_sha=self.base, previous_sha=previous_sha, **options,
         )
 
     def use_owner_publisher(self):
@@ -339,6 +339,37 @@ class LivePublishTest(TestCase):
         self.assertEqual(resumed, draft)
         self.assertEqual(self.remote.created, 1)
         self.assertEqual(self.live.status(draft, run_id="run-1")["ci"], "passed")
+
+    def test_lost_create_response_does_not_claim_an_unverified_draft(self):
+        self.use_owner_publisher()
+        self.remote.lose_response = True
+        request = self.live.github.request
+        for mismatch in ("owner", "run marker", "candidate marker", "head", "multiple"):
+            with self.subTest(mismatch=mismatch):
+                self.remote.entries.clear()
+                self.remote.head = None
+
+                def read_back(method, path, token, data=None):
+                    result = request(method, path, token, data)
+                    if method == "GET" and "/pulls?" in path and result:
+                        entry = deepcopy(result[0])
+                        entry["body"] += "\nOperator edit"
+                        if mismatch == "owner":
+                            entry["user"]["id"] += 1
+                        elif mismatch == "run marker":
+                            entry["body"] = entry["body"].replace("factory-run:run-1", "factory-run:other")
+                        elif mismatch == "candidate marker":
+                            entry["body"] = entry["body"].replace(self.candidate, "a" * 40)
+                        elif mismatch == "head":
+                            entry["head"]["sha"] = "a" * 40
+                        else:
+                            return [entry, {**entry, "number": 8}]
+                        return [entry]
+                    return result
+
+                with patch.object(self.live.github, "request", side_effect=read_back):
+                    with self.assertRaisesRegex(RuntimeError, "Connection dropped after saving"):
+                        self.publish(on_intent=lambda intent: None, before_write=lambda: None)
 
     def test_user_publisher_refuses_or_marks_a_foreign_draft_stale(self):
         self.use_owner_publisher()
@@ -408,6 +439,66 @@ class LivePublishTest(TestCase):
             self.assertNotIn("is_draft", self.live.status(receipt))
         del remote["draft"]
         self.assertNotIn("is_draft", self.live.status(receipt))
+
+    def test_changed_inflight_description_keeps_human_edits_and_requires_new_inspection(self):
+        intents = []
+        recorded = self.publish(on_intent=intents.append)
+        original = self.remote.entries[0]["body"]
+        self.remote.entries[0]["body"] = "Human edit\n" + original
+        intent, = intents
+        self.assertIsNone(intent["number"])
+        pending = {"pending_branch": recorded["head"], "pending_pull_number": recorded["number"],
+                   "candidate_sha": self.candidate, "description_conflict": True}
+        self.assertEqual(self.live.recover_published_draft(intent, "run-1"), pending)
+        for failure in (GitHubError("GET", "/base", 404), GitHubError("GET", "/base", 429)):
+            with self.subTest(failure=failure), patch.object(self.live, "branch_sha", side_effect=failure) as lookup:
+                self.assertEqual(self.live.recover_published_draft(intent, "run-1"), pending)
+                lookup.assert_called_once_with(intent["base"], "test-placeholder")
+        self.remote.base = "a" * 40
+        self.assertEqual(self.live.recover_published_draft(intent, "run-1"), {**pending, "observed_base_sha": self.remote.base})
+        with self.assertRaises(DraftBaseMoved):
+            self.publish(prior_intent=intent)
+        self.remote.base = self.base
+        with self.assertRaises(PublishedDraftEdited):
+            self.publish(prior_intent=intent)
+        with self.assertRaises(PublishedDraftEdited):
+            self.publish(previous_sha=self.candidate, prior_intent=intent)
+        self.assertEqual(self.live.recover_published_draft(intent, "run-1"), pending)
+        self.assertEqual(self.remote.entries[0]["body"], "Human edit\n" + original)
+        self.source.write_text("print(3)\n")
+        repair = self.commit("repair")
+        with self.assertRaisesRegex(RuntimeError, "previous draft description was edited"):
+            self.publish(repair, previous_sha=self.candidate, prior_intent=intent)
+        self.assertEqual(self.remote.head, self.candidate)
+        self.assertEqual(self.remote.entries[0]["body"], "Human edit\n" + original)
+
+    def test_same_head_republication_requires_exact_wire_body_and_matching_intent(self):
+        self.use_owner_publisher()
+        intents = []
+        options = {"on_intent": intents.append, "before_write": lambda: None}
+        exact = self.publish(**options)
+        intent, = intents
+        self.assertEqual(self.publish(previous_sha=self.candidate, prior_intent=intent, **options), exact)
+        for body, digest in (("Newly approved prose", intent["description_sha256"]), ("Demo body", "b" * 64)):
+            with self.subTest(body=body), self.assertRaises(PublishedDraftEdited):
+                self.publish(previous_sha=self.candidate, prior_intent={**intent, "description_sha256": digest},
+                             body=body, **options)
+        original = deepcopy(self.remote.entries[0])
+        for mismatch in ("candidate marker", "run marker", "author", "head"):
+            entry = deepcopy(original)
+            if mismatch == "candidate marker":
+                entry["body"] = entry["body"].replace(self.candidate, "a" * 40)
+            elif mismatch == "run marker":
+                entry["body"] = entry["body"].replace("factory-run:run-1", "factory-run:other")
+            elif mismatch == "author":
+                entry["user"]["id"] += 1
+            else:
+                entry["head"]["sha"] = "a" * 40
+            self.remote.entries[:] = [entry]
+            with self.subTest(mismatch=mismatch), self.assertRaises(RuntimeError) as error:
+                self.publish(previous_sha=self.candidate, prior_intent=intent, **options)
+            self.assertNotIsInstance(error.exception, PublishedDraftEdited)
+        self.assertEqual((self.remote.created, self.remote.patched), (1, 0))
 
     def test_reconcile_when_github_saves_before_losing_response(self):
         self.remote.lose_response = True
@@ -518,6 +609,9 @@ class LivePublishTest(TestCase):
         self.assertEqual(updated["number"], first["number"])
         self.assertEqual(updated["commit"], newer)
         self.assertIn(f"<!-- factory-candidate:{newer} -->", self.remote.entries[0]["body"].splitlines())
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1", approved_body="New owner description"),
+                         {**pending, "description_conflict": True})
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1", approved_body="Demo body"), updated)
         self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), updated)
         self.remote.base = "c" * 40
         self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"),

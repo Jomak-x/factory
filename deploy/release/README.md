@@ -28,3 +28,5 @@ The timer waits for a successful build and rechecks main before switching. It al
 Restore the runtime with its matching stopped snapshot when downgrading. For a manual downgrade that must reuse the current database, first exit Mayhem in every active Orbit chat and let admitted work settle or stop it. Confirm there are no active, paused, or queued Mayhem projects before starting a release that predates Mayhem. Keep execution disabled on the older controller until any remaining work is reconciled.
 
 Restore the matching pre-upgrade snapshot when downgrading to a release that predates Neon checkpoint recovery. The older controller cannot enforce included-only reviewer selections stored in the newer ledger.
+
+When downgrading past PR description pinning with outstanding publication intents or owner approvals, restore the old release with its matching stopped pre-upgrade snapshot. An older controller can regenerate an automatic PR description from the internal task brief or reject a newer owner approval. Reconcile GitHub branches and drafts changed since the snapshot before resuming publication.

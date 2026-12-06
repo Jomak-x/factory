@@ -129,7 +129,7 @@ class ChatFactory:
                 raise KeyError("Run is not in this plan")
         return project
 
-    def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False, request_intent=None):
+    def stage(self, plan, project_id=None, revision=None, request_id=None, *, follow_up=False, request_intent=None, learning_source=None):
         scope = self.policy_scope
         if project_id:
             project = self.project(project_id)
@@ -139,8 +139,12 @@ class ChatFactory:
                 raise Conflict("Send the current plan before starting a follow-up")
             if not follow_up and project["approved_revision"] is not None:
                 raise Conflict("This plan was sent. Start a follow-up to revise it.")
+            if not follow_up and learning_source is None:
+                learning_source = (project.get("chat_snapshot") or {}).get("learning_source")
         plan, policy = self.svc.prepare_policy_plan(plan, scope)
         snapshot = self.svc.plan_receipt(plan)
+        if learning_source:
+            snapshot["learning_source"] = pick(learning_source, ("pr_number", "feedback_id"))
         if project_id and not follow_up:
             return self.svc.edit_chat_plan(self.chat_id, project_id, revision, plan, snapshot,
                                           policy_scope=scope, staged_policy=policy)
@@ -234,7 +238,7 @@ class ChatFactory:
         }
         if pool := self.svc.accounts.default_account_pool(self.svc.profiles.require(plan["profile"]).get("builder")):
             plan["send_off_account_pool"] = pool
-        receipt = self.stage(plan, request_id=request_id, request_intent=intent)
+        receipt = self.stage(plan, request_id=request_id, request_intent=intent, learning_source=source)
         return pick(receipt, ("id", "revision"))
 
     def save_learning(self, name, note, source=None):
@@ -511,7 +515,8 @@ class ChatFactory:
         elif action == "answer":
             self.svc.answer_question(run_id, options["question_id"], options["answer"])
         elif action == "publish_as_user":
-            self.svc.approve_user_publication(self.chat_id, project_id, run_id, options["candidate_sha"])
+            self.svc.approve_user_publication(self.chat_id, project_id, run_id, options["candidate_sha"],
+                                              description_sha256=options.get("description_sha256"))
         elif action == "release":
             self.svc.run_action(run_id, action, attempt=options["attempt"])
         elif action == "retry_claim":

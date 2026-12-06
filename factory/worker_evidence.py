@@ -1,9 +1,10 @@
 """Render stored evidence for worker prompts and published drafts."""
 from collections import Counter, defaultdict
 from copy import deepcopy
-from itertools import groupby
+from itertools import chain, groupby, pairwise
 import json
 import re
+import unicodedata
 
 
 MIN_SHARED_OUTPUT_LENGTH = 256
@@ -111,6 +112,44 @@ def render_worker_evidence(evidence):
 def render_worker_brief(task, evidence):
     brief = "\n\n".join(part for part in (task["title"], task.get("description")) if part)
     return f"## Approved task\n{brief}\n\n## Run evidence\n\n{render_worker_evidence(evidence)}"
+
+
+def public_pr_summary(value, private_text=()):
+    if not isinstance(value, dict) or set(value) != {"why", "changes"}:
+        return None
+    why, changes = value["why"], value["changes"]
+    if not isinstance(changes, list) or not 1 <= len(changes) <= 4:
+        return None
+    lines = [why, *changes]
+    if any(not isinstance(line, str) or not 1 <= len(line) <= 240 or not line.strip()
+           or not line.isprintable() or any(unicodedata.category(ch) in {"Pi", "Pf"} for ch in line)
+           or re.search(r'[<>{}\[\]@#`"“”‘’\\]|https?://|(?:^|\s)[~/]|[A-Za-z0-9_-]{32,}', line)
+           or re.search(r"(?i)\b(?:system prompt|operator instructions?|scratch directory|api[_ -]?key|"
+                        r"bearer|password|secret token|private key)\b|\b(?:gh[pousr]_|github_pat_|sk-(?:proj|live|test)-)", line)
+           or re.search(r"(?:^|\W)'[^']+'(?:\W|$)", line) for line in lines):
+        return None
+    # Screen recognizable copies. The owner reviews and approves the exact external text.
+    for text in chain.from_iterable(text.splitlines() for text in private_text):
+        words = re.findall(r"\w+", text)
+        if not words:
+            continue
+        credentials = re.findall(r"""(?ix)\b(?:(?:[\w-]*(?:password|secret|token)|api[_ -]?key)
+                                 ["']?\s*[:=]\s*["']?|bearer\s+)([^\s"',;}]{4,})""", text)
+        for credential in credentials:
+            credential = credential.rstrip(".")
+            if credential and any(credential in line for line in lines):
+                return None
+        names = {(a.casefold(), b.casefold()) for a, b in pairwise(words) if a.istitle() and b.istitle()}
+        private = " " + " ".join(words).casefold() + " "
+        for line in lines:
+            tokens = re.findall(r"\w+", line.casefold())
+            if names.intersection(pairwise(tokens)):
+                return None
+            size = min(4, len(words), len(tokens))
+            if size and any(" " + " ".join(tokens[i:i + size]) + " " in private
+                            for i in range(len(tokens) - size + 1)):
+                return None
+    return {"why": why.strip(), "changes": [line.strip() for line in changes]}
 
 
 def draft_worker_summary(rows, *, ui_review=None):

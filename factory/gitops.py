@@ -23,6 +23,19 @@ class DraftBaseMoved(RuntimeError):
         super().__init__(self.message)
 
 
+class PreviousDraftEdited(RuntimeError):
+    def __init__(self, branch, number, previous_sha, expected_digest):
+        super().__init__("The previous draft description was edited on GitHub.")
+        self.branch, self.number = branch, number
+        self.previous_sha, self.expected_digest = previous_sha, expected_digest
+
+
+class PublishedDraftEdited(RuntimeError):
+    def __init__(self, branch, number):
+        super().__init__(f"Draft #{number} changed after the verified commit reached {branch}.")
+        self.branch, self.number = branch, number
+
+
 class WorkerFenceError(RuntimeError):
     fence_scope = "docker"
 

@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 from pathlib import Path
 import threading
@@ -540,6 +541,28 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.forge.writes, ["POST"])
         self.assertEqual(len(self.build_prompts), 1)
 
+    def test_interrupted_automatic_post_retries_the_original_description(self):
+        _, project, run = self.stage_legacy_publication()
+        request = self.forge.request
+        attempted_bodies = []
+
+        def stop_before_post(method, url, token, data=None):
+            if method == "POST":
+                attempted_bodies.append(data["body"])
+                raise SystemExit()
+            return request(method, url, token, data)
+
+        with patch.object(self.forge, "request", side_effect=stop_before_post), self.assertRaises(SystemExit):
+            self.controller.step()
+        self.assertEqual(self.forge.ref(f"factory/{project['id']}/{run['task_key']}"), run["candidate_sha"])
+        with self.controller.connect(True) as db:
+            self.controller.event(db, run["id"], "model_usage", "Late worker report", attempt=run["attempt"],
+                                  role="reviewer", provider="codex", model="late-model")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(attempted_bodies, [self.forge.pull["body"]])
+        self.assertNotIn("late-model", self.forge.pull["body"])
+
     def test_budget_only_renewal_reuses_the_branch_pushed_before_expiry(self):
         _, project, run = self.stage_legacy_publication()
         request = self.forge.request
@@ -922,14 +945,323 @@ class RequiredCILifecycleTests(TestCase):
         self.assertIsNone(self.run_row()["pr"])
         self.assertEqual(self.forge.writes, [])
 
-    def test_stale_repair_approval_reports_the_exact_partially_updated_draft(self):
+    def prepare_draft_repair(self):
         profiles, project, _ = self.stage_legacy_publication()
         self.advance("awaiting_ci")
         previous = self.run_row()["pr"]
         self.fail_ci()
         self.sync()
         self.advance("publish")
-        candidate = self.run_row()
+        return profiles, project, previous, self.run_row()
+
+    def check_lost_metadata_response_with_edited_body(self, method):
+        if method == "POST":
+            _, _, candidate = self.stage_legacy_publication()
+        else:
+            _, _, _, candidate = self.prepare_draft_repair()
+        request = self.forge.request
+        response_lost = False
+
+        def lose_saved_response(verb, url, token, data=None):
+            nonlocal response_lost
+            if response_lost and verb == "GET" and "/git/ref/heads/" in url:
+                raise GitHubError(verb, url, 404 if method == "POST" else 503)
+            result = request(verb, url, token, data)
+            if verb == method:
+                response_lost = True
+                self.forge.pull["body"] += "\nOperator edit"
+                raise RuntimeError("Connection lost after saving")
+            return result
+
+        with patch.object(self.forge, "request", side_effect=lose_saved_response):
+            self.assertTrue(self.controller.step())
+        branch = self.forge.pull["head"]
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"reason": "draft_description", "branch": branch,
+                                        "pull_number": self.forge.pull["number"], "candidate_sha": candidate["candidate_sha"]})
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(candidate["id"], "retry")
+        self.assertEqual(self.run_row()["candidate_sha"], self.forge.ref(branch))
+        self.assertTrue(self.forge.pull["body"].endswith("\nOperator edit"))
+        self.assertEqual(self.forge.writes, ["POST"] if method == "POST" else ["POST", "PATCH"])
+
+    def test_lost_create_response_with_edited_body_preserves_candidate(self):
+        self.check_lost_metadata_response_with_edited_body("POST")
+
+    def test_lost_update_response_with_edited_body_preserves_candidate(self):
+        self.check_lost_metadata_response_with_edited_body("PATCH")
+
+    def test_repair_retry_preserves_a_human_edit_made_before_the_branch_push(self):
+        _, _, previous, candidate = self.prepare_draft_repair()
+
+        def stop_before_push(workspace, command, *args, **kwargs):
+            if command == "push":
+                raise SystemExit()
+            return git(workspace, command, *args, **kwargs)
+
+        with patch("factory.live.git", side_effect=stop_before_push), self.assertRaises(SystemExit):
+            self.controller.step()
+        self.assertEqual(self.forge.ref(previous["head"]), previous["commit"])
+        edited = "Operator edit\n" + self.forge.pull["body"]
+        self.forge.pull["body"] = edited
+        self.assertTrue(self.controller.step())
+        stopped = self.run_row()
+        self.assertEqual((stopped["state"], stopped["candidate_sha"]), ("needs_you", candidate["candidate_sha"]))
+        self.assertIn("description was edited", stopped["error"])
+        self.assertEqual(self.forge.ref(previous["head"]), previous["commit"])
+        self.assertEqual(self.forge.pull["body"], edited)
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_edit_between_repair_push_and_metadata_blocks_ordinary_retry(self):
+        _, _, previous, candidate = self.prepare_draft_repair()
+        request = self.forge.request
+        edited = self.forge.pull["body"] + "\nOperator edit"
+
+        def edit_after_push(method, url, token, data=None):
+            if (method == "GET" and url == f"{self.forge.repo_api}/pulls/{previous['number']}"
+                    and self.forge.ref(previous["head"]) == candidate["candidate_sha"]):
+                self.forge.pull["body"] = edited
+            return request(method, url, token, data)
+
+        with patch.object(self.forge, "request", side_effect=edit_after_push):
+            self.assertTrue(self.controller.step())
+        stopped = self.run_row()
+        self.assertEqual((stopped["state"], stopped["pr"]["commit"]), ("needs_you", previous["commit"]))
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"reason": "draft_description", "branch": previous["head"],
+                                        "pull_number": previous["number"], "candidate_sha": candidate["candidate_sha"]})
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(candidate["id"], "retry")
+        self.assertEqual(self.run_row()["candidate_sha"], self.forge.ref(previous["head"]))
+        self.assertEqual(self.forge.pull["body"], edited)
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_markerless_description_after_repair_push_preserves_only_the_confirmed_draft(self):
+        _, _, previous, candidate = self.prepare_draft_repair()
+        request = self.forge.request
+        edited = f"Operator edit\n<!-- factory-run:{candidate['id']} -->"
+
+        def edit_after_push(method, url, token, data=None):
+            if (method == "GET" and url == f"{self.forge.repo_api}/pulls/{previous['number']}"
+                    and self.forge.ref(previous["head"]) == candidate["candidate_sha"]):
+                self.forge.pull["body"] = edited
+            if (method == "GET" and url.endswith(f"/git/ref/heads/{previous['head']}")
+                    and self.forge.pull["body"] == edited):
+                raise GitHubError(method, url, 403)
+            return request(method, url, token, data)
+
+        with patch.object(self.forge, "request", side_effect=edit_after_push):
+            self.assertTrue(self.controller.step())
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"reason": "draft_description", "branch": previous["head"],
+                                        "pull_number": previous["number"], "candidate_sha": candidate["candidate_sha"]})
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(candidate["id"], "retry")
+        self.assertEqual(self.run_row()["candidate_sha"], self.forge.ref(previous["head"]))
+        self.assertEqual(self.forge.pull["body"], edited)
+        self.assertEqual(self.forge.writes, ["POST"])
+
+        intent = next(e["data"] for e in reversed(self.controller.detail(candidate["id"])["events"])
+                      if e["kind"] == "publish_intent")
+        intent = {**intent, "previous_pr_commit": previous["commit"]}
+        with patch.object(self.forge, "request", side_effect=edit_after_push):
+            self.assertTrue(self.live.recover_published_draft(intent, candidate["id"])["description_conflict"])
+        for body in ("Human edit only", edited + "\n<!-- factory-candidate:" + "a" * 40 + " -->"):
+            self.forge.pull["body"] = body
+            self.assertIsNone(self.live.recover_published_draft(intent, candidate["id"]))
+        self.forge.pull["body"] = edited
+        self.assertIsNone(self.live.recover_published_draft({**intent, "number": previous["number"] + 1}, candidate["id"]))
+        advanced = git(self.forge.bare, "commit-tree", f"{candidate['base_sha']}^{{tree}}", "-p",
+                       candidate["base_sha"], "-m", "Advance base independently")
+        git(self.forge.bare, "update-ref", f"refs/heads/{candidate['base_branch']}", advanced)
+        lookup = self.live.recover_published_draft(intent, candidate["id"])
+        self.assertEqual((lookup["description_conflict"], lookup["observed_base_sha"]), (True, advanced))
+        git(self.forge.bare, "update-ref", f"refs/heads/{previous['head']}", previous["commit"])
+        self.assertIsNone(self.live.recover_published_draft(intent, candidate["id"]))
+
+    def check_repair_description_conflict(self, *, expired):
+        profiles, project, previous, candidate = self.prepare_draft_repair()
+        request = self.forge.request
+
+        def interrupt_patch(method, path, token, data=None):
+            if method == "PATCH":
+                # Either candidate marker can survive a human edit on the confirmed repair head.
+                if expired:
+                    self.forge.pull["body"] = data["body"]
+                self.forge.pull["body"] += "\nOperator edit"
+                raise SystemExit()
+            return request(method, path, token, data)
+
+        with patch.object(self.forge, "request", side_effect=interrupt_patch), self.assertRaises(SystemExit):
+            self.controller.step()
+        if expired:
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+        else:
+            self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        self.assertTrue(self.controller.step())
+        stopped = self.run_row()
+        self.assertEqual((stopped["state"], stopped["pr"]["commit"]), ("needs_you", previous["commit"]))
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"reason": "draft_description", "branch": previous["head"],
+                                        "pull_number": previous["number"], "candidate_sha": candidate["candidate_sha"]})
+        self.assertIn("description differs", stopped["error"])
+        self.assertEqual(self.forge.ref(previous["head"]), candidate["candidate_sha"])
+        self.assertTrue(self.forge.pull["body"].endswith("Operator edit"))
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_stale_approval_reports_edited_description_after_strict_repair_push(self):
+        self.check_repair_description_conflict(expired=False)
+
+    def test_expired_budget_reports_edited_description_marking_the_repair_candidate(self):
+        self.check_repair_description_conflict(expired=True)
+
+    def test_automatic_resume_adopts_exact_preupgrade_draft_without_rewriting_prose(self):
+        self.stage_legacy_publication()
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.controller.step()
+        run = self.run_row()
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_remove(data,'$.description_sha256','$.fallback_body','$.description_pinned')
+                WHERE run_id=? AND kind='publish_intent'""", (run["id"],))
+        markers = self.forge.pull["body"].splitlines()[-2:]
+        older = "Earlier release description\n\n" + "\n".join(markers)
+        self.forge.pull["body"] = older
+        self.assertTrue(self.controller.step())
+        observed = self.run_row()
+        self.assertEqual((observed["state"], observed["pr"]["number"], observed["pr"]["commit"]),
+                         ("awaiting_ci", 1, run["candidate_sha"]))
+        self.assertEqual((self.forge.pull["body"], self.forge.writes), (older, ["POST"]))
+
+    def test_predecessor_prose_edit_holds_verified_repair_until_exact_retry(self):
+        self.check_predecessor_edit(during_publish=False)
+
+    def test_predecessor_edit_before_branch_push_preserves_verified_retry(self):
+        self.check_predecessor_edit(during_publish=True)
+
+    def check_predecessor_edit(self, *, during_publish):
+        _, _, previous, repair = self.prepare_draft_repair()
+        original = self.forge.pull["body"]
+        edited = "Owner note\n" + original
+        request = self.forge.request
+
+        def edit(method, url, token, data=None):
+            if during_publish and method == "GET" and url == f"{self.forge.repo_api}/pulls/{previous['number']}":
+                self.forge.pull["body"] = edited
+            return request(method, url, token, data)
+
+        if not during_publish:
+            self.forge.pull["body"] = edited
+        with patch.object(self.forge, "request", side_effect=edit):
+            self.assertTrue(self.controller.step())
+        held = self.run_row()
+        checkpoint = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
+        self.assertEqual((held["state"], held["candidate_sha"], held["pr"]["commit"]),
+                         ("needs_you", repair["candidate_sha"], previous["commit"]))
+        event = self.controller.detail(repair["id"])["events"][-1]
+        self.assertEqual((event["kind"], event["data"]["reason"], event["data"]["previous_sha"], event["data"]["pull_number"]),
+                         ("publication_recovery_blocked", "previous_description", previous["commit"], previous["number"]))
+        with self.assertRaises(Conflict):
+            self.controller.retry_publication_lookup(repair["id"], **checkpoint)
+        self.assertEqual((self.forge.ref(previous["head"]), self.forge.pull["body"], self.forge.writes),
+                         (previous["commit"], edited, ["POST"]))
+        self.forge.pull["body"] = original
+        with self.assertRaises(Conflict):
+            self.controller.retry_publication_lookup(repair["id"], **{**checkpoint, "attempt": repair["attempt"] + 1})
+        self.assertTrue(self.controller.retry_publication_lookup(repair["id"], **checkpoint))
+        self.assertEqual(self.run_row()["state"], "publish")
+        self.assertTrue(self.controller.step())
+        self.assertEqual((self.run_row()["pr"]["commit"], self.forge.writes), (repair["candidate_sha"], ["POST", "PATCH"]))
+
+    def test_recovery_refuses_a_saved_description_after_new_owner_approval(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        chat = ChatFactory(self.controller, "conv_legacy_publication")
+        def approve(body):
+            with patch.object(self.controller, "pr_description", return_value=body):
+                chat.action("publish_as_user", project["id"], run_id=run["id"], candidate_sha=run["candidate_sha"],
+                            description_sha256=sha256(body.encode()).hexdigest())
+
+        approve("First public description")
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        saved = self.forge.pull["body"]
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET state='ready_to_publish' WHERE id=?", (run["id"],))
+        approve("Second public description")
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        with patch.object(self.live, "publish", wraps=self.live.publish) as publish:
+            self.assertTrue(self.controller.step())
+            publish.assert_not_called()
+        result = self.run_row()
+        self.assertEqual(result["state"], "needs_you")
+        self.assertIsNone(result["pr"])
+        event = self.controller.detail(run["id"])["events"][-1]
+        self.assertEqual((event["kind"], event["data"]["reason"], event["data"]["pull_number"]),
+                         ("publication_recovery_blocked", "draft_description", 1))
+        self.assertEqual((self.forge.pull["body"], self.forge.writes), (saved, ["POST"]))
+
+    def test_expiry_identifies_the_edited_first_draft_before_its_number_is_recorded(self):
+        self.check_edited_first_draft(moved_base=False)
+
+    def test_stale_approval_reports_both_edits_and_moved_base_on_an_unrecorded_first_draft(self):
+        self.check_edited_first_draft(moved_base=True)
+
+    def test_current_approval_retries_an_edited_first_draft_without_losing_handoff(self):
+        self.check_edited_first_draft(moved_base=False, expired=False, unavailable_head=True)
+
+    def check_edited_first_draft(self, *, moved_base, expired=True, unavailable_head=False):
+        profiles, project, candidate = self.stage_legacy_publication()
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.controller.step()
+        draft = self.forge.pull
+        edited = "Human edits after the first POST\n" + draft["body"]
+        draft["body"] = edited
+        extra = {}
+        if moved_base:
+            advanced = git(self.forge.bare, "commit-tree", f"{candidate['base_sha']}^{{tree}}", "-p",
+                           candidate["base_sha"], "-m", "Advance verified base")
+            git(self.forge.bare, "update-ref", f"refs/heads/{candidate['base_branch']}", advanced)
+            extra = {"base_sha": candidate["base_sha"], "observed_base_sha": advanced}
+            self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        elif expired:
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+        if unavailable_head:
+            self.controller = Controller(self.root / "runtime", self.live, profiles=self.controller.profiles)
+            request = self.forge.request
+
+            def read(method, url, *args, **kwargs):
+                if method == "GET" and url.endswith(f"/git/ref/heads/{draft['head']}"):
+                    raise GitHubError(method, url, 403)
+                return request(method, url, *args, **kwargs)
+
+            with patch.object(self.forge, "request", side_effect=read):
+                self.assertTrue(self.controller.step())
+        else:
+            self.assertTrue(self.controller.step())
+
+        stopped = self.run_row()
+        self.assertEqual((stopped["state"], stopped["pr"]), ("needs_you", None))
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"reason": "draft_description", "branch": draft["head"],
+                                        "pull_number": draft["number"], "candidate_sha": candidate["candidate_sha"], **extra})
+        self.assertIn("description differs", stopped["error"])
+        if moved_base:
+            self.assertIn(f"base moved from {candidate['base_sha']} to {advanced}", stopped["error"])
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(candidate["id"], "retry")
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(draft["body"], edited)
+
+    def test_stale_repair_approval_reports_the_exact_partially_updated_draft(self):
+        profiles, project, previous, candidate = self.prepare_draft_repair()
         self.assertNotEqual(candidate["candidate_sha"], previous["commit"])
         request = self.forge.request
 

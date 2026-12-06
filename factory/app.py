@@ -206,6 +206,7 @@ class ChatAction(BaseModel):
     question_id: RecordId | None = None
     answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2500)] | None = None
     candidate_sha: str | None = Field(None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+    description_sha256: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
     pr_number: PullNumber | None = None
     retrospective: StrictBool = False
     learning_note: LearningNote | None = None
@@ -247,6 +248,7 @@ class ChatAction(BaseModel):
             "save_learning": {"learning_note", "lesson_name"},
         }[self.action]
         optional = {
+            "publish_as_user": {"description_sha256"},
             "stage": {"request_id"} if not self.project_id else set(),
             "follow_up": {"request_id"},
             "account_resume": {
@@ -533,7 +535,7 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
                         approved_cap_cents=body.approved_cap_cents, model=body.model,
                         checkpoint_event_id=body.checkpoint_event_id,
                         minutes=body.minutes, only_if_expired=body.only_if_expired, question_id=body.question_id, answer=body.answer,
-                        candidate_sha=body.candidate_sha, attempt=body.attempt)
+                        candidate_sha=body.candidate_sha, attempt=body.attempt, description_sha256=body.description_sha256)
         return chat.state()
 
     @app.post("/api/factory-chat/{chat_id}/orbit-draft", dependencies=Auth)

@@ -1,6 +1,7 @@
 """Prove the chat-first handoff using the compiled host and the Factory fixture."""
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -705,7 +706,9 @@ def check_owner_publish(context, origin, output):
     check = {"name": "Test application", "code": 0}
     diff = "diff --git a/example.py b/example.py\n@@ -1 +1 @@\n-old_value\n+new_value\n"
     review = {"login": "Jomak-x", "base_sha": base_sha, "candidate_sha": head_sha,
-              "changed_files": ["example.py"], "truncated": False, "diff": diff}
+              "changed_files": ["example.py"], "truncated": False, "diff": diff,
+              "description": "Verified change to the owner fixture."}
+    review["description_sha256"] = hashlib.sha256(review["description"].encode()).hexdigest()
     run = {"id": run_id, "title": "Check example output", "round": 1, "state": "ready_to_publish",
            "base_sha": base_sha, "candidate_sha": head_sha, "publish_review": review,
            "events": [{"kind": "verification", "message": "Independent checks passed",
@@ -722,7 +725,7 @@ def check_owner_publish(context, origin, output):
         if action.get("action") != "state":
             writes.append(action)
             assert action == {"action": "publish_as_user", "project_id": project_id,
-                              "run_id": run_id, "candidate_sha": head_sha}, action
+                              "run_id": run_id, "candidate_sha": head_sha, "description_sha256": review["description_sha256"]}, action
             del run["publish_review"]
             run.update(state="draft", pr={"number": 42, "url": "https://github.com/example/repo/pull/42",
                        "state": "open", "is_draft": True, "base_sha": base_sha, "commit": head_sha,
@@ -756,6 +759,7 @@ def check_owner_publish(context, origin, output):
         panel.get_by_text("Review diff", exact=True).press("Enter")
         expect(panel.get_by_label("Candidate diff")).to_contain_text("+new_value")
         expect(publish).to_be_enabled()
+        expect(panel.get_by_text(review["description"], exact=True)).to_be_visible()
         screenshot(page, output / "chat-owner-publish.png")
         publish.click()
         expect(panel.get_by_text("Draft PR #42 · By Jomak-x · CI passed", exact=False)).to_be_visible()

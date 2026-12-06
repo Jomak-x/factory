@@ -65,7 +65,9 @@ class OwnerPublicationTest(unittest.TestCase):
         self.assertEqual(comparison["candidate_sha"], evidence["candidate_sha"])
         self.assertIn("orders.py", comparison["changed_files"])
         self.assertIn("+    return sum(items or [])", comparison["diff"])
-        return {"verdict": "accept", "finding": "The exact patch preserves the expected behavior"}
+        return {"verdict": "accept", "finding": "The exact patch preserves the expected behavior",
+                "public_summary": {"why": "Empty orders need a valid total.",
+                                   "changes": ["An absent item list now sums to zero."]}}
 
     def publish(self, repo, branch, base, candidate, title, body, run_id, **options):
         self.assertEqual(git(repo, "rev-parse", candidate + "^"), self.base)
@@ -95,7 +97,8 @@ class OwnerPublicationTest(unittest.TestCase):
 
     def approve(self, project_id, run, **kwargs):
         self.chat.action("publish_as_user", project_id, run_id=run["id"],
-                         candidate_sha=kwargs.get("candidate_sha", run["candidate_sha"]))
+                         candidate_sha=kwargs.get("candidate_sha", run["candidate_sha"]),
+                         description_sha256=kwargs.get("description_sha256", (run.get("publish_review") or {}).get("description_sha256")))
 
     def test_chat_reviews_and_approves_exact_candidate_then_waits_for_required_ci(self):
         project, candidate = self.start()
@@ -104,6 +107,9 @@ class OwnerPublicationTest(unittest.TestCase):
         self.live.publish.assert_not_called()
         preview = candidate["publish_review"]
         self.assertEqual(preview["login"], "ExampleOwner")
+        self.assertIn("Empty orders need a valid total.", preview["description"])
+        self.assertIn("An absent item list now sums to zero.", preview["description"])
+        self.assertNotIn("The exact patch preserves", preview["description"])
         self.assertEqual(preview["candidate_sha"], candidate["candidate_sha"])
         self.assertEqual(preview["base_sha"], self.base)
         self.assertIn("orders.py", preview["changed_files"])
@@ -112,6 +118,9 @@ class OwnerPublicationTest(unittest.TestCase):
 
         self.approve(project, candidate)
         self.assertEqual(self.current()["state"], "publish")
+        with self.controller.connect(True) as db:
+            self.controller.event(db, candidate["id"], "model_usage", "Late provenance",
+                                  attempt=candidate["attempt"], role="reviewer", provider="codex", model="late-model")
         self.assertTrue(self.controller.step())
         waiting = self.current()
         self.assertEqual(waiting["state"], "awaiting_ci")
@@ -121,6 +130,33 @@ class OwnerPublicationTest(unittest.TestCase):
         self.assertEqual(self.current()["state"], "draft")
         self.assertEqual(self.current()["pr"]["ci"], "passed")
         self.assertEqual(self.live.publish.call_count, 1)
+        self.assertEqual(self.live.publish.call_args.args[5], preview["description"])
+
+    def test_changed_preview_fails_and_legacy_approval_uses_only_deterministic_text(self):
+        project, candidate = self.start()
+        with self.assertRaisesRegex(Conflict, "description changed"):
+            self.approve(project, candidate, description_sha256="0" * 64)
+        self.assertEqual(self.current()["state"], "ready_to_publish")
+        self.approve(project, candidate, description_sha256=None)
+        self.assertTrue(self.controller.step())
+        body = self.live.publish.call_args.args[5]
+        self.assertNotIn("Empty orders need a valid total.", body)
+        self.assertIn("`orders.py`", body)
+
+    def test_private_reviewer_summary_uses_changed_paths_instead(self):
+        self.plan["tasks"] = [{**self.plan["tasks"][0], "description": "Handle missing items. Private scratch handoff marker."}]
+        self.live.critique.side_effect = lambda *args, **kwargs: {
+            "verdict": "accept", "finding": "Reviewed",
+            "public_summary": {"why": "The service stores the private scratch handoff marker.",
+                               "changes": ["An absent item list now sums to zero."]},
+        }
+        project, candidate = self.start()
+        body = candidate["publish_review"]["description"]
+        self.assertIn("`orders.py`", body)
+        self.assertNotIn("private scratch handoff marker", body.lower())
+        self.approve(project, candidate)
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.live.publish.call_args.args[5], body)
 
     def test_publication_uses_the_selected_account_receipt_and_rejects_drift(self):
         config = configuration()
@@ -249,6 +285,10 @@ class OwnerPublicationTest(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 ChatAction(**payload, candidate_sha=bad)
         self.assertEqual(ChatAction(**payload, candidate_sha="c" * 40).candidate_sha, "c" * 40)
+        with self.assertRaises(ValueError):
+            ChatAction(**payload, candidate_sha="c" * 40, description_sha256="wrong")
+        self.assertEqual(ChatAction(**payload, candidate_sha="c" * 40, description_sha256="a" * 64).description_sha256,
+                         "a" * 64)
 
     def comparison_for_changes(self):
         git(self.controller.repo, "add", "--all")

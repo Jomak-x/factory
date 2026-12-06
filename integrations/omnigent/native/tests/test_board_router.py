@@ -697,6 +697,26 @@ class RouterTests(unittest.TestCase):
         replay = browser(request)["projects"][0]["tasks"][0]["run"]
         self.assertEqual((replay["state"], replay["attempt"], replay["candidate_sha"]),
                          ("verify", pins["attempt"] + 1, checkpoint))
+        browser({"action": "pause", "project_id": project})
+        self.assertEqual(browser(request)["projects"][0]["status"], "paused")
+        worker_url = "/c/conv_fixture_worker"
+        with c.connect(True) as db:
+            db.execute("UPDATE projects SET status='complete' WHERE id=?", (project,))
+            db.execute("UPDATE runs SET session_url=? WHERE id=?", (worker_url, run_id))
+            c.event(db, run_id, "session", "Started worker", url=worker_url)
+        complete = browser(request)
+        self.assertEqual(complete["projects"][0]["status"], "complete")
+        complete_run = complete["projects"][0]["tasks"][0]["run"]
+        handback, = (event["data"] for event in complete_run["events"] if event["kind"] == "taken_over")
+        self.assertEqual(handback["workspace"], str(c.takeover_path(run_id)))
+        self.assertEqual(complete_run["session_url"], worker_url)
+        with c.connect(True) as db:
+            db.execute("UPDATE projects SET worker_cleanup_started_at='started' WHERE id=?", (project,))
+        cleaned = browser(request)["projects"][0]["tasks"][0]["run"]
+        self.assertEqual((cleaned["state"], cleaned["attempt"]), ("verify", pins["attempt"] + 1))
+        self.assertIsNone(cleaned["session_url"])
+        self.assertFalse(any("workspace" in event["data"] or event["data"].get("url") == worker_url
+                             for event in cleaned["events"]))
         for override in ({"attempt": verified["attempt"]}, {"revision": pins["revision"] + 1},
                          {"checkpoint_event_id": pins["checkpoint_event_id"] + 1}):
             self.assertEqual(owner({**request, **override}).status_code, 409)

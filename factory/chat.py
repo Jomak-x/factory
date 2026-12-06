@@ -327,11 +327,14 @@ class ChatFactory:
                 "account": account_receipt(pause.get("snapshot")), "action": action,
                 "routing_pinned": bool(routing), **additional}
 
-    def handback_project_current(self, project):
+    def handback_approval_current(self, project):
         scope = f"plan:{project['id']}"
-        return (project["status"] in {"active", "paused"} and not project["worker_cleanup_started_at"]
-                and project["revision"] == project["approved_revision"]
+        return (project["revision"] == project["approved_revision"]
                 and (project["policy_scope"] or scope) == (self.policy_scope or scope))
+
+    def handback_project_current(self, project):
+        return (project["status"] in {"active", "paused"} and not project["worker_cleanup_started_at"]
+                and self.handback_approval_current(project))
 
     @staticmethod
     def failed_build_checkpoint(db, run):
@@ -370,17 +373,17 @@ class ChatFactory:
             run = self.svc.row(db, "runs", run_id)
             if project["source_session"] != self.chat_id or run["project_id"] != project_id:
                 raise KeyError("Run is not in this chat")
-            if not self.handback_project_current(project) or revision != project["approved_revision"]:
+            if not self.handback_approval_current(project) or revision != project["approved_revision"]:
                 raise Conflict("The approved Sendoff changed. Read its current recovery status.")
-            if attempt != run["attempt"]:
-                if attempt < run["attempt"] and self.completed_owner_handback(db, run_id, revision, attempt, checkpoint_event_id):
-                    return
+            if attempt <= run["attempt"] and self.completed_owner_handback(db, run_id, revision, attempt, checkpoint_event_id):
+                return
+            if attempt != run["attempt"] or not self.handback_project_current(project):
                 raise Conflict("The approved Sendoff changed. Read its current recovery status.")
             checkpoint = self.failed_build_checkpoint(db, run)
             if (not checkpoint or checkpoint["checkpoint_event_id"] != checkpoint_event_id
                     or self.svc.takeover_checkpoint(db, run) != checkpoint["workspace_sha"]):
                 raise Conflict("The saved builder checkpoint changed. Read this run again.")
-            if run["state"] in {"stopping", "taken_over"} and run["stop_action"] == "takeover":
+            if run["state"] == "stopping" and run["stop_action"] == "takeover":
                 recorded = db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='stop'
                     AND json_extract(data,'$.source')='owner_chat'
                     AND json_extract(data,'$.plan_revision')=? AND json_extract(data,'$.attempt')=?
@@ -739,6 +742,8 @@ class ChatFactory:
         output["events"] = [event_receipt(self.svc.run_event(run["id"], event)) for event in rows]
         if project["worker_cleanup_started_at"]:
             hide_worker_chat_links(output, output["events"])
+            for event in output["events"]:
+                event["data"].pop("workspace", None)
         totals = {}
         for row in db.execute("SELECT data FROM events WHERE run_id=? AND kind='model_usage'", (run["id"],)):
             usage = reported_usage(decode(row, "data")["data"].get("usage"))

@@ -322,6 +322,34 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.run_row()["pr"]["review_session_id"], "review")
         self.assertEqual(self.forge.writes, ["POST"])
 
+    def test_failed_ci_observation_with_stale_approval_does_not_reserve_repair(self):
+        profiles, _, run = self.stage_legacy_publication()
+        approved_profiles = self.controller.profiles
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        self.assertTrue(self.controller.step())
+        self.fail_ci()
+
+        self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        observed = self.run_row()
+        self.assertEqual((observed["state"], observed["round"], observed["pr"]["ci"]),
+                         ("awaiting_ci", run["round"], "failed"))
+        self.assertEqual(observed["pr"]["commit"], run["candidate_sha"])
+        events = self.controller.detail(run["id"])["events"]
+        self.assertFalse(any(event["kind"] == "ci_repair" for event in events))
+
+        self.controller.profiles = approved_profiles
+        self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        repair = self.run_row()
+        self.assertEqual((repair["state"], repair["round"]), ("build", run["round"] + 1))
+        reservations = [event for event in self.controller.detail(run["id"])["events"] if event["kind"] == "ci_repair"]
+        self.assertEqual(len(reservations), 1)
+        self.assertTrue(reservations[0]["data"]["reservation_only"])
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
+
     def test_unavailable_github_retries_when_expiry_and_approval_drift_coincide(self):
         profiles, project, run = self.stage_legacy_publication()
         with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
@@ -385,6 +413,12 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.forge.writes, ["POST"])
 
     def test_expired_publish_with_drift_resumes_only_after_exact_settings_and_renewal(self):
+        self.check_expired_publish_with_drift(expire_at_write_lock=False)
+
+    def test_stale_publish_preserves_checkpoint_when_expiry_crosses_the_write_lock(self):
+        self.check_expired_publish_with_drift(expire_at_write_lock=True)
+
+    def check_expired_publish_with_drift(self, *, expire_at_write_lock):
         self.controller.project_action(self.project_id, "approve", 1)
         self.advance("publish")
         candidate = self.run_row()
@@ -408,19 +442,32 @@ class RequiredCILifecycleTests(TestCase):
         self.controller = Controller(self.root / "runtime", self.live)
 
         now = started
+        lookup_seen = False
         request = self.forge.request
+        connect = self.controller.connect
 
         def expire_during_lookup(method, path, *args):
-            nonlocal now
+            nonlocal now, lookup_seen
             if method == "GET" and "/pulls?" in path:
-                now = started + 61
+                lookup_seen = True
+                if not expire_at_write_lock:
+                    now = started + 61
             return request(method, path, *args)
+
+        @contextmanager
+        def cross_deadline_at_write_lock(write=False, **kwargs):
+            nonlocal now
+            with connect(write, **kwargs) as db:
+                if write and lookup_seen and expire_at_write_lock:
+                    now = started + 61
+                yield db
 
         self.enterContext(patch("factory.engine.time.time", side_effect=lambda: now))
         with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
             self.controller.project_action(self.project_id, "renew", minutes=5)
         with (patch.object(self.live, "publish", wraps=self.live.publish) as publish,
-              patch.object(self.forge, "request", side_effect=expire_during_lookup)):
+              patch.object(self.forge, "request", side_effect=expire_during_lookup),
+              patch.object(self.controller, "connect", side_effect=cross_deadline_at_write_lock)):
             self.assertTrue(self.controller.step())
         publish.assert_not_called()
         paused = self.run_row()

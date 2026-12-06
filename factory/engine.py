@@ -2518,14 +2518,17 @@ class Controller:
             if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="approval"):
                 return
             kind, message, error = change
-            if stage == "publish" and time.time() >= deadline(project):
-                self.update(run, kind, message, require_expired=True, fields={
-                    "state": "needs_you", "error": STALE_PUBLICATION_RENEW_ERROR, "budget_stage": stage,
-                }, stage=stage, candidate_sha=run["candidate_sha"], base_sha=run["base_sha"], attempt=run["attempt"])
+            if stage != "publish":
+                self.update(run, kind, message, fields={"state": "needs_you", "error": error}, stage=stage)
                 return
-            self.update(run, kind, message,
-                        fields={"state": "needs_you", "error": STALE_PUBLICATION_ERROR if stage == "publish" else error},
-                        stage=stage)
+            if time.time() < deadline(project) and self.update(
+                run, kind, message, require_unexpired=True,
+                fields={"state": "needs_you", "error": STALE_PUBLICATION_ERROR}, stage=stage,
+            ):
+                return
+            self.update(run, kind, message, require_expired=True, fields={
+                "state": "needs_you", "error": STALE_PUBLICATION_RENEW_ERROR, "budget_stage": stage,
+            }, stage=stage, candidate_sha=run["candidate_sha"], base_sha=run["base_sha"], attempt=run["attempt"])
         elif expired:
             if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="budget"):
                 return
@@ -3823,7 +3826,7 @@ class Controller:
             elif receipt["ci"] == "failed" and project["mayhem_exited"]:
                 state, kind, message = "draft", "ci_blocked", "Required CI failed after Mayhem exited"
                 error = message
-            elif receipt["ci"] == "failed" and project["status"] == "active":
+            elif receipt["ci"] == "failed" and project["status"] == "active" and not self.stage_approval_change(project):
                 attempted = db.execute("""SELECT 1 FROM events AS reserved WHERE reserved.run_id=?
                     AND reserved.kind='ci_repair' AND json_extract(reserved.data,'$.candidate_sha')=?
                     AND NOT EXISTS (SELECT 1 FROM events AS retired WHERE retired.run_id=reserved.run_id

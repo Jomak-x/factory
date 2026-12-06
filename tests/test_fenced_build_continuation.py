@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from evidence_fixture import write_fixture_evidence
 from factory import demo
-from factory.accounts import Route
+from factory.accounts import AccountPause, Route
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller, deadline
 from factory.gitops import WorkerFenceError, git
@@ -74,9 +74,10 @@ class ContinuationTests(TestCase):
                 (work / self.first_edit).write_text("def total(items):\n    return sum(items or [])\n")
             self.after_first()
             raise self.first_error
-        with self.controller.connect() as db:
-            writer, = self.controller.repository_writers(db)
-            self.assertEqual((writer["run_id"], writer["paths"]), (self.run, ["orders.py"]))
+        if self.controller.repository_write_reservations:
+            with self.controller.connect() as db:
+                writer, = self.controller.repository_writers(db)
+                self.assertEqual((writer["run_id"], writer["paths"]), (self.run, ["orders.py"]))
         self.assertEqual((work / "orders.py").read_text(), "def total(items):\n    return sum(items or [])\n")
         write_fixture_evidence(work, prompt)
         return self.continue_result(work)
@@ -137,6 +138,53 @@ class ContinuationTests(TestCase):
         self.assertIn("# second partial edit", (workspace / "orders.py").read_text())
         self.assertEqual(self.live.checked, [])
         self.assertEqual(self.live.published, [])
+
+    def test_resumed_account_pause_leaves_only_operator_recovery(self):
+        def pause(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# latest checkpoint before quota pause\n")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = pause
+        self.controller.repository_write_reservations = False
+        self.advance("needs_you")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.assertIn("Take over", self.current()["run"]["error"])
+        self.assertFalse(self.controller.step())
+        self.assertEqual(len(self.starts), 2)
+        self.assertIn("# latest checkpoint before quota pause", (self.takeover() / "orders.py").read_text())
+
+    def test_account_pause_during_preflight_preserves_the_first_checkpoint(self):
+        def pause():
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.account.check = pause
+        self.advance("needs_you")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+        self.assertEqual(len(self.starts), 1)
+        checkpoint, = self.receipts("build_deadline_checkpoint")
+        self.assertEqual(git(self.takeover(), "rev-parse", "HEAD"), checkpoint["workspace_sha"])
+
+    def test_late_takeover_keeps_a_new_checkpoint_when_the_worker_asks_a_question(self):
+        def question(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# latest checkpoint during takeover\n")
+            return {"reply": {"question": "Fixture question"}}
+
+        original_save = self.controller.fenced_build_checkpoint
+
+        def stop_before_recording(work, run, paths, name):
+            saved = original_save(work, run, paths, name)
+            if name == "continuation-result":
+                self.controller.run_action(self.run, "takeover")
+            return saved
+
+        self.continue_result = question
+        with patch.object(self.controller, "fenced_build_checkpoint", side_effect=stop_before_recording):
+            self.advance("taken_over")
+        receipt, = self.receipts("taken_over")
+        self.assertIn("# latest checkpoint during takeover", (Path(receipt["workspace"]) / "orders.py").read_text())
 
     def test_invalid_continuation_preserves_first_checkpoint(self):
         def outside_scope(work):

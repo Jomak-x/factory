@@ -192,6 +192,25 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "Invalid Codex job binding"):
                 Binding.load(directory)
 
+    async def test_broker_requires_an_included_model_and_ordered_job_deadlines(self):
+        job_id = "d" * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "job-id").write_text(f"{job_id}\n")
+            binding_file = directory / "factory-job.json"
+            binding = {"job_id": job_id, "prompt_sha256": self.digest, "egress_proxy": "http://codex-egress:3128",
+                       "subscription": {"workspace_id": "workspace", "user_id": "user", "pause_at_used_percent": 90,
+                                        "model": "fixture-model"},
+                       "expires_at": 120.0, "turn_deadline_at": 112.0}
+            binding_file.write_text(json.dumps(binding))
+            loaded = Binding.load(directory)
+            self.assertEqual((loaded.expires_at, loaded.turn_deadline_at), (120.0, 112.0))
+            for changes in ({"expires_at": None}, {"turn_deadline_at": 120.0},
+                            {"subscription": {**binding["subscription"], "allow_prepaid_credits": True}}):
+                binding_file.write_text(json.dumps({**binding, **changes}))
+                with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "Invalid split Codex job deadline"):
+                    Binding.load(directory)
+
     async def test_broker_subscription_binding_checks_identity_before_dispatch(self):
         job_id = "d" * 32
         binding = {"job_id": job_id, "prompt_sha256": self.digest,

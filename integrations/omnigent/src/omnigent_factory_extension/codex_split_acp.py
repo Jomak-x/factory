@@ -62,6 +62,7 @@ class Binding:
     continuity: bool = False
     context: dict | None = None
     expires_at: float | None = None
+    turn_deadline_at: float | None = None
 
     @classmethod
     def load(cls, directory=CONTROL):
@@ -71,7 +72,7 @@ class Binding:
         data = json.loads(path.read_text())
         if not isinstance(data, dict) or set(data) - {
             "job_id", "prompt_sha256", "timeout_seconds", "egress_proxy", "subscription", "no_delegation",
-            "continuity", "context", "expires_at",
+            "continuity", "context", "expires_at", "turn_deadline_at",
         }:
             raise ValueError("Invalid Codex job binding")
         job_id, digest = data.get("job_id"), data.get("prompt_sha256")
@@ -96,13 +97,15 @@ class Binding:
             if not proxy:
                 raise ValueError("A Codex subscription job requires approved account routing")
             account = CodexAccountExpectation(**subscription)
-        expires_at = data.get("expires_at")
-        if expires_at is not None and (
-            type(expires_at) not in {int, float} or not math.isfinite(expires_at)
-            or account is None or account.allow_prepaid_credits
-        ):
-            raise ValueError("Invalid split Codex continuation deadline")
-        return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context, expires_at)
+        expires_at, turn_deadline_at = data.get("expires_at"), data.get("turn_deadline_at")
+        if expires_at is not None or turn_deadline_at is not None:
+            if (any(type(value) not in {int, float} or not math.isfinite(value)
+                    for value in (expires_at, turn_deadline_at))
+                    or not turn_deadline_at < expires_at
+                    or account is None or not account.model or account.allow_prepaid_credits):
+                raise ValueError("Invalid split Codex job deadline")
+        return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context,
+                   expires_at, turn_deadline_at)
 
     def start_app_server(self, *, credential_lease=None):
         # Codex reads a per-job config from its supported application-home setting.
@@ -270,7 +273,8 @@ class FactoryCodexAgent:
                             on_event(event)
 
                         try:
-                            result = client.turn(text, on_event=tool_update, on_usage=usage_update)
+                            timing = {"deadline_at": self.binding.turn_deadline_at} if self.binding.turn_deadline_at is not None else {}
+                            result = client.turn(text, on_event=tool_update, on_usage=usage_update, **timing)
                         except CodexTurnFailed as error:
                             if lease is not None and lease.snapshot is not None and error.refresh_refused:
                                 raise CodexAccountPreflightFailed("authorization") from None

@@ -634,17 +634,20 @@ class RunnerTests(unittest.TestCase):
 
         async def fail(host_id, prompt, interrupted, on_session, **_):
             job = runner.control.job(host_id)
-            (job / "snapshot" / "app.py").write_text("partial work")
+            (job / "snapshot" / "app.py").write_text("rejected work" if unsafe else "partial work")
             (job / "account").mkdir(mode=0o700)
             record_turn_deadline(job / "account", host_id if exact else "e" * 32)
+            if unsafe:
+                (job / "snapshot" / "unsafe").symlink_to("app.py")
             raise RuntimeError("Generic transport failure")
 
         absent = SimpleNamespace(returncode=1, stderr="No such object")
         with patch.object(runner, "cancellable", side_effect=fail), patch.object(runner.control, "call", return_value=absent):
-            for exact, role, expected in ((False, "builder", FencedBuildFailure),
-                                          (True, "repair", FencedBuildFailure),
-                                          (True, "builder", FencedTurnDeadline)):
-                with self.subTest(exact=exact, role=role), self.assertRaises(expected) as error:
+            for exact, unsafe, role, expected in ((False, False, "builder", FencedBuildFailure),
+                                                  (True, False, "repair", FencedBuildFailure),
+                                                  (True, False, "builder", FencedTurnDeadline),
+                                                  (True, True, "builder", RuntimeError)):
+                with self.subTest(exact=exact, unsafe=unsafe, role=role), self.assertRaises(expected) as error:
                     runner.build(self.workspace, "Approved prompt", lambda: False, account=account, role=role)
                 self.assertIs(type(error.exception), expected)
         self.assertEqual((self.workspace / "app.py").read_text(), "partial work")
@@ -663,7 +666,7 @@ class RunnerTests(unittest.TestCase):
             state = runner.control.state(runner.control.job(host_id))
             self.assertEqual(expires_at, remaining)
             self.assertEqual(state["expires"], remaining)
-            self.assertTrue(state["continuation"])
+            self.assertLess(state["turn_deadline_at"], state["expires"])
             return {}
 
         absent = SimpleNamespace(returncode=1, stderr="No such object")

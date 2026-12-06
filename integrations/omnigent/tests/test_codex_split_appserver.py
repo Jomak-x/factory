@@ -565,9 +565,8 @@ class CodexSplitAppServerTests(unittest.TestCase):
         process = self.start_process("cancel_turn")
         app_server = CodexSplitAppServer(process, "fixture-worker", timeout=3)
         app_server.start()
-        app_server.timeout = 0.3
         with self.assertRaises(CodexTurnDeadlineExceeded):
-            app_server.turn("prompt 1")
+            app_server.turn("prompt 1", deadline_at=time.time() + 0.3)
         self.assert_attachment_closed(process)
 
     def test_closes_when_cancelled_during_a_turn(self):

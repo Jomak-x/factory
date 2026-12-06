@@ -3472,11 +3472,15 @@ class Controller:
                        **({"expires_at": expires} if expires != float("inf") else {}))
         return expires
 
-    def build_continuation_checkpoint(self, run, continuation, workspace):
-        if workspace != continuation[0]:
-            self.update(run, "build_continuation_checkpoint", "Saved the continuation's fenced workspace",
-                        **self.continuation_identity(run), stage="build", workspace_sha=workspace,
-                        checkpoint_event_id=continuation[1])
+    def build_continuation_checkpoint(self, work, run, continuation, workspace):
+        if workspace == continuation[0] or self.update(
+            run, "build_continuation_checkpoint", "Saved the continuation's fenced workspace",
+            **self.continuation_identity(run), stage="build", workspace_sha=workspace,
+            checkpoint_event_id=continuation[1],
+        ):
+            return True
+        self.capture_takeover(work, run, checkpoint=workspace)
+        return False
 
     @staticmethod
     def pending_build_continuations(db, run_id=None):
@@ -3554,7 +3558,8 @@ class Controller:
                 except ValueError:
                     checkpoint = None
                 checkpoint = checkpoint or continuation[0]
-                self.build_continuation_checkpoint(run, continuation, checkpoint)
+                if not self.build_continuation_checkpoint(work, run, continuation, checkpoint):
+                    return
             if self.takeover_requested(run):
                 self.capture_takeover(work, run, checkpoint=checkpoint)
             elif time_expired:
@@ -3729,16 +3734,20 @@ class Controller:
                     if cancel():
                         retain_interrupted_work(work)
                         raise Interrupted() from None
-                    error.ci_repair_dispatch = ci_repair_dispatch
                     if continuation:
                         try:
-                            error.workspace_sha = self.fenced_build_checkpoint(work, run, paths, "continuation-pause")
+                            saved = self.fenced_build_checkpoint(work, run, paths, "continuation-pause")
                         except ValueError:
-                            pass
-                        error.workspace_sha = error.workspace_sha or continuation[0]
-                        self.build_continuation_checkpoint(run, continuation, error.workspace_sha)
-                    else:
-                        error.workspace_sha = self.save_checkpoint(work, run, "checkpoint")
+                            saved = None
+                        saved = saved or continuation[0]
+                        if not self.build_continuation_checkpoint(work, run, continuation, saved):
+                            return
+                        message = f"The fenced Codex continuation stopped. {error} Choose Take over to recover the saved work."
+                        if not self.record_edit_claim_rejection(run, message, saved, stage_project):
+                            self.capture_takeover(work, run, checkpoint=saved)
+                        return
+                    error.ci_repair_dispatch = ci_repair_dispatch
+                    error.workspace_sha = self.save_checkpoint(work, run, "checkpoint")
                     if managed:
                         self.capture_takeover(work, run, checkpoint=error.workspace_sha)
                     raise
@@ -3757,7 +3766,8 @@ class Controller:
                         except ValueError:
                             checkpoint = None
                         checkpoint = checkpoint or continuation[0]
-                        self.build_continuation_checkpoint(run, continuation, checkpoint)
+                        if not self.build_continuation_checkpoint(work, run, continuation, checkpoint):
+                            return
                     elif (isinstance(error, FencedTurnDeadline) and ci_repair_reservation is None
                           and role == "builder" and account and account.model and original_repo and original_repo[1]):
                         try:
@@ -3796,10 +3806,11 @@ class Controller:
                 try:
                     saved = self.fenced_build_checkpoint(work, run, paths, "continuation-result")
                 except ValueError as error:
-                    self.record_edit_claim_rejection(run, error, continuation[0], stage_project)
+                    message = f"The fenced Codex continuation was rejected. {error} Choose Take over to recover the saved work."
+                    self.record_edit_claim_rejection(run, message, continuation[0], stage_project)
                     return
-                if saved:
-                    self.build_continuation_checkpoint(run, continuation, saved)
+                if saved and not self.build_continuation_checkpoint(work, run, continuation, saved):
+                    return
                 if not saved or (isinstance(reply, dict) and reply.keys() & {
                     "request_write_paths", "keep_write_paths", "helper", "question",
                 }):

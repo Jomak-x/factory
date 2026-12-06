@@ -851,8 +851,16 @@ class RoutingTests(unittest.TestCase):
             self.engine.resume_account(run_id, "paid", model=offer["model"], chat_id=chat.chat_id, revision=project["revision"],
                                        checkpoint_event_id=pause["event_id"])
             self.assert_state(run_id, "review")
-            with patch.object(self.engine, "review_finding", return_value={"verdict": "accept"}):
+            with patch.object(self.engine, "review_finding", return_value={"verdict": "accept"}) as review:
                 self.assertTrue(self.engine.step())
+            review.assert_called_once()
+            continued_run, _, _, account = review.call_args.args[:4]
+            self.assertEqual((account.route.id, account.route.provider, account.model), ("paid", "neon", "neon/fixture"))
+            self.assertEqual(account.budget_scope, f"{project['id']}:{project['revision']}")
+            expected_caps = (2_005, 5) if draining else (5, None)
+            self.assertEqual((account.neon_cap_cents, account.original_neon_cap_cents), expected_caps)
+            for key in ("attempt", "round", "base_sha", "candidate_sha"):
+                self.assertEqual(continued_run[key], run[key])
             events = self.engine.detail(run_id)["events"]
             self.assertTrue(any(event["kind"] == "check_reproduction_started" for event in events))
             self.assertFalse(any(event["kind"] == "draft" for event in events))
@@ -979,10 +987,15 @@ class RoutingTests(unittest.TestCase):
                 pause = self.engine.account_history(db, run)["account_pause"]
                 self.assertEqual(pause["reason"], "neon_gateway")
                 self.assertTrue(self.engine.can_retry_undispatched_builder(db, project, run, pause))
+                self.assertIsNone(run["session_url"])
+                self.assertIsNone(run["candidate_sha"])
                 db.execute("SAVEPOINT pinned")
-                self.engine.event(db, run_id, "account_route", "Existing worker", attempt=run["attempt"], role="builder")
+                self.engine.event(db, run_id, "account_route", "Builder route pinned before admission",
+                                  attempt=run["attempt"], round=run["round"], role="builder", stage="build",
+                                  route_id="paid", model="neon/fixture", base_sha=run["base_sha"], candidate_sha=None)
                 self.assertFalse(self.engine.can_retry_undispatched_builder(db, project, run, pause))
                 db.execute("ROLLBACK TO pinned")
+                db.execute("RELEASE pinned")
             self.engine.resume_account(run_id, chat_id=chat.chat_id)
             self.assert_state(run_id, "build")
             self.engine.step()
@@ -1278,8 +1291,12 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual(current["state"], "build")
                 for key in ("attempt", "round", "base_sha", "candidate_sha", "repair_round"):
                     self.assertEqual(current[key], winner[key])
-                receipt = json.loads(db.execute("SELECT data FROM events WHERE run_id=? AND kind='account_budget_grant'",
-                                                (current["id"],)).fetchone()[0])
+                grant, = db.execute("""SELECT events.run_id,events.data FROM events JOIN runs ON runs.id=events.run_id
+                    WHERE runs.project_id=? AND events.kind='account_budget_grant'""", (project["id"],)).fetchall()
+                self.assertEqual(grant["run_id"], winner["id"])
+                receipt = json.loads(grant["data"])
+                self.assertEqual((receipt["budget_revision"], receipt["checkpoint_event_id"]),
+                                 (saved["approved_revision"], checkpoints[winner["id"]]))
                 self.assertEqual((receipt["previous_cap_cents"], receipt["approved_cap_cents"]), (1, 2_001))
                 self.assertEqual((receipt["routing_sha256"], receipt["model"]), (original["sha256"], choice["model"]))
             sibling, = [r for r in runs if r != winner]

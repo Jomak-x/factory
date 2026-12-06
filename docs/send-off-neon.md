@@ -58,6 +58,8 @@ When the cap cannot cover the next Neon request, open the paused run in its Orbi
 
 A paused review can offer an included reviewer from the plan’s approved choices. Choose the listed route and model to review the same verified commit in a separate reviewer session. The offer requires a passing verification receipt and an included model distinct from the one that built the candidate. Previous Neon spend stays on the same Send off.
 
+**Retry approved accounts** is available to an untouched builder until Factory records its route and model. After that pin, the saved checkpoint retains the same route and model even if worker admission fails before a session starts.
+
 A builder can request one bounded helper per task. Factory routes a repository inspection and a verification question by their purpose when the configured helper's account is in the approved pool. It saves partial edits before sending the helper a read-only snapshot. The build resumes from the checkpoint and can use the findings as evidence. Helpers use included Codex routes. Existing retry, deadline, and independent check requirements apply.
 
 ## Deploy the managed Pi route

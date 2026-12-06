@@ -82,9 +82,9 @@ class ParallelSendoffTest(TestCase):
         self.check_operator_reverification("fresh")
 
     def test_completed_review_with_unavailable_context_keeps_its_current_verification(self):
-        self.check_operator_reverification("unavailable")
+        self.check_operator_reverification("resumed", retention_unavailable=True)
 
-    def check_operator_reverification(self, context_status):
+    def check_operator_reverification(self, context_status, *, retention_unavailable=False):
         retained = context_status == "resumed"
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -117,10 +117,11 @@ class ParallelSendoffTest(TestCase):
                 seen.append((work, git(work, "rev-parse", "HEAD"), prompt, options["account"]))
                 if len(seen) == 2 and not retained:
                     live.open_worker(task, options["account"], options["on_session"], options)
-                    if context_status == "unavailable":
-                        options["on_context_unavailable"]()
                     return {"verdict": "accept", "finding": "The corrected candidate passes."}
-                return original(work, task, prompt, interrupted, **options)
+                result = original(work, task, prompt, interrupted, **options)
+                if len(seen) == 2 and retention_unavailable:
+                    options["on_context_unavailable"]()
+                return result
 
             live.critique = critique
 
@@ -157,6 +158,7 @@ class ParallelSendoffTest(TestCase):
             owner_receipt = chat.control_run(project["id"], first["id"], review["event_id"] - 1)["events"][0]["data"]
             for key in ("reviewer_context", "prior_finding_event", "reviewed_verification"):
                 self.assertEqual(owner_receipt[key], review["data"][key])
+            self.assertEqual(owner_receipt.get("reviewer_retention"), "unavailable" if retention_unavailable else None)
             self.assertNotIn("reviewer_scope", owner_receipt)
             self.assertIn(challenge["data"]["finding"], seen[1][2])
             self.assertEqual([e["data"]["reviewed_verification"] for e in (challenge, review)],

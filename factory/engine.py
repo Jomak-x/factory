@@ -3245,7 +3245,7 @@ class Controller:
         generation = review_context["reviewer_scope"] if review_context else run["attempt"]
         return {"worker_context": (run["id"], generation, run["base_sha"], context_role),
                 "on_context_resume": on_resume,
-                **({"on_context_unavailable": lambda: review_context.update(reviewer_context="unavailable")}
+                **({"on_context_unavailable": lambda: review_context.update(reviewer_retention="unavailable")}
                    if review_context else {})}
 
     def run_helper(self, work, run, project, task, request, cancel, stage_project, checkout):
@@ -4051,7 +4051,7 @@ class Controller:
         if checks_failed and finding["verdict"] == "accept":
             missing = [f"{check['name']} ({', '.join(check['missing_output_lines'])})" for check in receipt["candidate"]
                        if check.get("missing_output_lines")]
-            finding = {**{key: finding[key] for key in ("reviewer_scope", "reviewer_context", "prior_finding_event",
+            finding = {**{key: finding[key] for key in ("reviewer_scope", "reviewer_context", "reviewer_retention", "prior_finding_event",
                                                         "reviewed_verification") if key in finding},
                        "verdict": "challenge", "finding": "One or more mandatory checks failed"}
             if missing:

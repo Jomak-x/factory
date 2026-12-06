@@ -69,6 +69,12 @@ class CodexContinuityTest(TestCase):
         self.assertNotEqual(self.runner.worker_context_path(self.scope, account), self.context)
 
     def test_completed_read_only_review_survives_an_oversized_rollout(self):
+        self.check_oversized_review(cleanup_denied=False)
+
+    def test_completed_review_survives_denied_retirement_of_its_seed(self):
+        self.check_oversized_review(cleanup_denied=True)
+
+    def check_oversized_review(self, *, cleanup_denied):
         workspace = self.root / "workspace"
         workspace.mkdir()
         first, home = self.job("a" * 32)
@@ -92,9 +98,16 @@ class CodexContinuityTest(TestCase):
         self.runner.fence = Mock()
         verdict = {"verdict": "challenge", "finding": "Current candidate misses the required case."}
         self.runner.cancellable = AsyncMock(return_value={"reply": verdict})
-        with patch("omnigent_factory_extension.codex_continuity.MAX_ROLLOUT", 100):
+        unlink = Path.unlink
+
+        def retire(path, *args, **kwargs):
+            if cleanup_denied and path == self.context:
+                raise PermissionError("Retirement unavailable")
+            return unlink(path, *args, **kwargs)
+
+        with patch("omnigent_factory_extension.codex_continuity.MAX_ROLLOUT", 100), patch.object(Path, "unlink", retire):
             result = self.runner._build(job.name, workspace, "Current verification", lambda: False, None, None,
                                         "reviewer", True, None, {}, None, None, context=self.context)
-        self.assertEqual(result, {"reply": verdict, "context_unavailable": True})
-        self.assertFalse(self.context.exists())
+        self.assertEqual(result, {"reply": verdict, "context_resumed": True, "context_unavailable": True})
+        self.assertEqual(self.context.exists(), cleanup_denied)
         self.runner.fence.assert_called_once_with(job.name)

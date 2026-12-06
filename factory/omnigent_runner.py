@@ -782,9 +782,10 @@ class OmnigentRunner:
                 except RolloutTooLarge:
                     if not (read_only and role == "reviewer"):
                         raise
-                    # The completed turn is valid. Retire only the exact rollout seeded for this job.
+                    # The receipt matched the seeded thread before its new rollout exceeded the limit.
                     if resuming:
-                        with suppress(FileNotFoundError):
+                        result["context_resumed"] = True
+                        with suppress(OSError):
                             if os.path.samestat(context.lstat(), (job / JOB_HISTORY).lstat()):
                                 context.unlink()
                     result["context_unavailable"] = True

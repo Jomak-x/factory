@@ -452,8 +452,9 @@ class ChatFactory:
                 snapshot = project["chat_snapshot"] or {}
                 project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})
                 budget = self.svc.accounts.neon_budget
-                if budget and cap and project["approved_revision"] is not None:
-                    scope = f"{project['id']}:{project['approved_revision']}"
+                if budget and cap:
+                    revision = project["approved_revision"] or project["revision"]
+                    scope = f"{project['id']}:{revision}"
                     project["neon_effective_cap_cents"] = cap
                     project["neon_remaining_cents"] = budget.remaining(scope, cap) // 10_000
                 for task in project["tasks"]:

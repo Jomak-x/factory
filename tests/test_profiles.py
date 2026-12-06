@@ -392,12 +392,18 @@ class TrustedProfileTest(TestCase):
         self.live.build.side_effect = Interrupted()
         self.assertTrue(self.service.step())
         self.live.research.assert_called_once()
+        self.assertIn(f'"workspace_sha": "{self.base}"', self.live.research.call_args.args[2])
         self.assertIn("Reuse the existing Orders check.", self.live.build.call_args.args[2])
         self.connect(self.config)
         self.live.research = Mock(side_effect=AssertionError("research should survive restart"))
 
         def build(work, task, prompt, cancelled, **options):
             options["on_session"]("https://omni.invalid/c/scoped-ui-builder")
+            self.assertIn('"repository": "example/orders"', prompt)
+            self.assertIn('"base_branch": "main"', prompt)
+            self.assertIn(f'"base_sha": "{self.base}"', prompt)
+            self.assertIn(f'"workspace_sha": "{self.base}"', prompt)
+            self.assertIn("without .git", prompt)
             self.assertIn(self.service.profiles.ui_review_skill["content"], prompt)
             self.assertIn("name: ponytail-build", prompt)
             self.assertIn("Reuse the existing Orders check.", prompt)
@@ -421,6 +427,9 @@ class TrustedProfileTest(TestCase):
         self.assertEqual(self.run_for(staged["id"])["state"], "publish")
         self.live.research.assert_not_called()
         reviewer_prompt = self.live.critique.call_args.args[2]
+        candidate = self.run_for(staged["id"])["candidate_sha"]
+        self.assertNotEqual(candidate, self.base)
+        self.assertIn(f'"workspace_sha": "{candidate}"', reviewer_prompt)
         self.assertIn("name: unslop-ui-review", reviewer_prompt)
         self.assertIn("Reuse the existing Orders check.", reviewer_prompt)
         self.assertNotIn("unslop-ui-review", self.service.profiles.instructions(

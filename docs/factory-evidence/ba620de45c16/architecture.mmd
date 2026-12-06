@@ -1,0 +1,30 @@
+flowchart TD
+    Create["Authenticated fresh session create"] --> Eligible{"Opt-in, approved owner and<br/>no explicit or restricted mode?"}
+    Eligible -->|No| Baseline["Existing launch and role policy"]
+    Eligible -->|Yes| Placement{"Placement"}
+    Placement -->|Ordinary chat| Host{"Live host owned by caller<br/>and listed as isolated?"}
+    Placement -->|Sendoff| Worker{"Configured Factory Docker launcher<br/>and exact prepared writable job?"}
+    Host -->|No| Baseline
+    Worker -->|No| Baseline
+    Host -->|Yes| Grant["Server records session, owner, host, agent and harness"]
+    Worker -->|Yes| Grant
+    Grant --> Scope{"Enabled, current owner and host eligible, launch binding matches and no newer explicit choice?"}
+    Scope -->|No| Baseline
+    Scope -->|Yes| CLI["Per-session Codex, Claude or Goose launch"]
+    CLI --> Fence["Deployment process and workspace fences"]
+    Fence --> Publish["Separate Factory human publication approval"]
+
+%% The paired writable Sendoff editor test passed on Factory 176c05cb889fb9e126bb7acb4b63cfa37c8c5741.
+%% Normal Factory dispatch created a writable job in each arm. The fixture copied that job's seed and resolved launch arguments into the pinned rootless Linux worker.
+%% The fixture supplied provisioning and runner transport, and drove Codex 0.172.0 through its native app-server. A guest-loopback model requested one apply_patch update of control.txt.
+%% Each arm started with ASCII "seed\n". Here \n is one LF byte. Counts cover the entire native turn.
+%% The stock decline control recorded one declined request and a declined fileChange. The requested bytes were absent.
+%% The stock positive control accepted one exact request. The fileChange completed with final bytes "fixture-f7135b43da794b74\n".
+%% Opt-in OFF | workspaceWrite / on-request, 1 request / 1 acceptance, fileChange and turn completed, tool exit 0, final bytes "fixture-22cd6c257be65316\n".
+%% Opt-in ON | dangerFullAccess / never, 0 requests / 0 acceptances, fileChange and turn completed, tool exit 0, final bytes "fixture-ee9889fd54dd7ca8\n".
+%% Both arms verified the final bytes independently and recorded zero shell operations.
+%% SHA-256 of final file, OFF 45781ff97f911667e66bc8a62af99cfde111530a8f88e5e075dde6f677e19354, ON 5f6066e104e95c7f5e1854dbb916d35e20245b8f1438004a1fded4dcdd2ee975.
+%% SHA-256 of raw CLI receipt, OFF 66f29ffa10780496178908675a208ab986d663c835824e5d06d81e8b539f6a32, ON 4d5ea92105e16944ab213820d65788e62140b68d79ced4c136d0fbc6e3fe109b.
+%% SHA-256 of originating dispatch receipt, OFF ef7c8251a1c6bae0631a9002267746956debce03ef0d0e923924984e18f8a06d, ON de8ca4d724963dc1fd74677cd56e1f7f8e6abe17368348f026929904c6f87d2d.
+%% Private rerun in the prepared acceptance checkout with its pinned CLI and isolated supervisor
+%% PERMISSIONS_GRADE_EVIDENCE="$RECEIPTS" PERMISSIONS_GRADE_CODEX_BINARY="$PINNED_CODEX" python -m pytest -q tests/server/integration/test_local_editor_dispatch.py

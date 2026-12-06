@@ -36,7 +36,7 @@ flowchart LR
 
 Omnigent and Factory use the Docker socket and manage the private spool. Each worker receives only its disposable workspace. The relay container mounts its own config and one mode-`0600` Unix socket. It publishes zero ports and has a fixed upstream. Caddy forwards HTTP streams and WebSocket upgrades on the isolated bridge. Systemd's socket proxy connects only to Omnigent's loopback port. Browser clients continue to use the private HTTPS origin. Omnigent accounts authentication controls session access. [systemd socket proxy](https://www.freedesktop.org/software/systemd/man/latest/systemd-socket-proxyd.html) · [Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 
-Factory chat and board controls require a verified password or OIDC sign-in or a first-party CLI login grant. The same credential protects account invites, password resets, and account deletions. Use the sign-in form again after an upgrade or an Accounts magic-link handoff. Each worker relay checks the signed credential. Orbit's staging route remains available to authenticated Orbit sessions.
+Factory chat and board controls require a verified password or OIDC sign-in or a first-party CLI login grant. The same credential protects account invites, password resets, and account deletions. Use the sign-in form again after an upgrade or an Accounts magic-link handoff. The worker relay forwards requests to Omnigent, which checks the signed credential. Orbit's staging route remains available to authenticated Orbit sessions.
 
 ## Prepare the VPS
 

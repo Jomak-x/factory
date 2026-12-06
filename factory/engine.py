@@ -2988,7 +2988,7 @@ class Controller:
                     account_stop_unrecorded = True
                     outcome = "needs_you"
                 except Exception as exc:
-                    uncertain_continuation = True
+                    uncertain_continuation = not isinstance(exc, Conflict)
                     if getattr(exc, "retryable", False) and run["infra_retries"] < 2:
                         count = run["infra_retries"] + 1
                         delay = (8, 25)[count - 1]
@@ -3652,7 +3652,11 @@ class Controller:
                     saved["workspace_sha"] = checkpoint
             outcome = "candidate" if candidate else "quarantined" if run["worker_fence"] else "operator_review"
             same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
-            unknown_outcome = (restarted and receipt["preflight"]) or (receipt["dispatched"] and (restarted or uncertain))
+            unknown_outcome = (restarted or uncertain) and (receipt["preflight"] or receipt["dispatched"])
+            if unknown_outcome and not receipt["dispatched"] and db.execute("""SELECT 1 FROM events
+                WHERE run_id=? AND kind='error' AND json_extract(data,'$.reason')='account_busy'
+                    AND json_extract(data,'$.checkpoint_event_id')=?""", (run["id"], receipt["idx"])).fetchone():
+                unknown_outcome = False
             project_paused = False
             if not candidate and same_build and (unknown_outcome or run["worker_fence"]):
                 # An uncertain dispatch or stop cannot rule out an earlier broker account stop.
@@ -3908,6 +3912,15 @@ class Controller:
                     result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
                     if continuation:
+                        if error.reason == "account_busy" and "continuation_deadline" not in options:
+                            message = "The approved Codex account was busy. Choose Take over to recover the saved work."
+                            if not self.update(run, "error", message, stage_project=stage_project,
+                                               fields={"state": "needs_you", "error": message},
+                                               **self.continuation_identity(run), stage="build",
+                                               workspace_sha=continuation[0], reason=error.reason,
+                                               checkpoint_event_id=continuation[1]):
+                                self.capture_takeover(work, run, checkpoint=continuation[0])
+                            return
                         # Persist the account stop before saving new edits so restart also holds queued siblings.
                         error.workspace_sha = continuation[0]
                         needs_review = False

@@ -466,6 +466,46 @@ class ContinuationTests(TestCase):
         self.controller.recover_repository_writer()
         self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
 
+    def test_live_reconciliation_of_an_interrupted_preflight_keeps_the_project_hold(self):
+        def stop():
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.account.check = stop
+        with patch.object(self.controller, "pause_continuation_account", side_effect=OperationalError("Fixture ledger busy")):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        with patch.object(self.controller, "finish_build_continuations", side_effect=OperationalError("Fixture ledger busy")):
+            self.controller.recover_repository_writer()
+        self.assertEqual(self.receipts("build_continuation_outcome"), [])
+        self.assertFalse(self.controller.step())
+        self.assertTrue(self.receipts("build_continuation_outcome"))
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+
+    def test_busy_account_before_dispatch_does_not_pause_siblings(self):
+        def busy():
+            raise AccountPause("account_busy", {"id": "codex"})
+
+        self.account.check = busy
+        self.advance("needs_you")
+        self.assertEqual(self.current()["project"]["status"], "active")
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+        self.assertIn("sum(items or [])", (self.takeover() / "orders.py").read_text())
+
+    def test_recorded_contention_stays_nonblocking_after_finalization_fails(self):
+        def busy():
+            raise AccountPause("account_busy", {"id": "codex"})
+
+        self.account.check = busy
+        with (patch.object(self.controller, "finish_build_continuations", side_effect=OperationalError("Fixture ledger busy")),
+              self.assertRaisesRegex(OperationalError, "Fixture ledger busy")):
+            self.controller.step()
+        self.assertEqual(self.receipts("build_continuation_outcome"), [])
+        self.assertFalse(self.controller.step())
+        self.assertTrue(self.receipts("build_continuation_outcome"))
+        self.assertEqual(self.current()["project"]["status"], "active")
+
     def test_account_stop_survives_restart_before_the_new_checkpoint_receipt(self):
         class LostController(BaseException):
             pass

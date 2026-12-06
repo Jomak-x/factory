@@ -1121,6 +1121,63 @@ class RequiredCILifecycleTests(TestCase):
     def test_expired_budget_reports_edited_description_marking_the_repair_candidate(self):
         self.check_repair_description_conflict(expired=True)
 
+    def test_automatic_resume_adopts_exact_preupgrade_draft_without_rewriting_prose(self):
+        self.stage_legacy_publication()
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.controller.step()
+        run = self.run_row()
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_remove(data,'$.description_sha256','$.fallback_body','$.description_pinned')
+                WHERE run_id=? AND kind='publish_intent'""", (run["id"],))
+        markers = self.forge.pull["body"].splitlines()[-2:]
+        older = "Earlier release description\n\n" + "\n".join(markers)
+        self.forge.pull["body"] = older
+        self.assertTrue(self.controller.step())
+        observed = self.run_row()
+        self.assertEqual((observed["state"], observed["pr"]["number"], observed["pr"]["commit"]),
+                         ("awaiting_ci", 1, run["candidate_sha"]))
+        self.assertEqual((self.forge.pull["body"], self.forge.writes), (older, ["POST"]))
+
+    def test_predecessor_prose_edit_holds_verified_repair_until_exact_retry(self):
+        self.check_predecessor_edit(during_publish=False)
+
+    def test_predecessor_edit_before_branch_push_preserves_verified_retry(self):
+        self.check_predecessor_edit(during_publish=True)
+
+    def check_predecessor_edit(self, *, during_publish):
+        _, _, previous, repair = self.prepare_draft_repair()
+        original = self.forge.pull["body"]
+        edited = "Owner note\n" + original
+        request = self.forge.request
+
+        def edit(method, url, token, data=None):
+            if during_publish and method == "GET" and url == f"{self.forge.repo_api}/pulls/{previous['number']}":
+                self.forge.pull["body"] = edited
+            return request(method, url, token, data)
+
+        if not during_publish:
+            self.forge.pull["body"] = edited
+        with patch.object(self.forge, "request", side_effect=edit):
+            self.assertTrue(self.controller.step())
+        held = self.run_row()
+        checkpoint = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
+        self.assertEqual((held["state"], held["candidate_sha"], held["pr"]["commit"]),
+                         ("needs_you", repair["candidate_sha"], previous["commit"]))
+        event = self.controller.detail(repair["id"])["events"][-1]
+        self.assertEqual((event["kind"], event["data"]["reason"], event["data"]["previous_sha"], event["data"]["pull_number"]),
+                         ("publication_recovery_blocked", "previous_description", previous["commit"], previous["number"]))
+        with self.assertRaises(Conflict):
+            self.controller.retry_publication_lookup(repair["id"], **checkpoint)
+        self.assertEqual((self.forge.ref(previous["head"]), self.forge.pull["body"], self.forge.writes),
+                         (previous["commit"], edited, ["POST"]))
+        self.forge.pull["body"] = original
+        with self.assertRaises(Conflict):
+            self.controller.retry_publication_lookup(repair["id"], **{**checkpoint, "attempt": repair["attempt"] + 1})
+        self.assertTrue(self.controller.retry_publication_lookup(repair["id"], **checkpoint))
+        self.assertEqual(self.run_row()["state"], "publish")
+        self.assertTrue(self.controller.step())
+        self.assertEqual((self.run_row()["pr"]["commit"], self.forge.writes), (repair["candidate_sha"], ["POST", "PATCH"]))
+
     def test_recovery_refuses_a_saved_description_after_new_owner_approval(self):
         profiles, project, run = self.stage_legacy_publication(ask=True)
         chat = ChatFactory(self.controller, "conv_legacy_publication")

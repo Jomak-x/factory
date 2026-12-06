@@ -21,7 +21,7 @@ from weakref import WeakValueDictionary
 from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .capacity import CapacityWait
-from .gitops import DraftBaseMoved, Interrupted, PublishedDraftEdited, WorkerFenceError, execute, git, git_prefix
+from .gitops import DraftBaseMoved, Interrupted, PreviousDraftEdited, PublishedDraftEdited, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
@@ -2311,10 +2311,10 @@ class Controller:
 
     @staticmethod
     def publication_recovery_block(db, run):
-        return db.execute("""SELECT blocked.message, json_extract(blocked.data,'$.reason') AS reason
+        return db.execute("""SELECT blocked.message, blocked.data, json_extract(blocked.data,'$.reason') AS reason
             FROM events AS blocked WHERE blocked.run_id=? AND blocked.kind='publication_recovery_blocked'
             AND json_extract(blocked.data,'$.candidate_sha')=?
-            AND (json_extract(blocked.data,'$.reason') IS NOT 'lookup_unavailable' OR NOT EXISTS (
+            AND (COALESCE(json_extract(blocked.data,'$.reason'),'') NOT IN ('lookup_unavailable','previous_description') OR NOT EXISTS (
                 SELECT 1 FROM events AS recovered WHERE recovered.run_id=blocked.run_id AND recovered.idx>blocked.idx
                 AND recovered.kind IN ('draft','publication_requeued') AND json_extract(recovered.data,'$.commit')=?
                 AND json_extract(recovered.data,'$.base_sha')=?
@@ -2326,7 +2326,7 @@ class Controller:
                 or project["status"] != "active"):
             return None
         recovery = self.publication_recovery_block(db, run)
-        if recovery and recovery["reason"] == "lookup_unavailable" and run["error"] == recovery["message"]:
+        if recovery and recovery["reason"] in {"lookup_unavailable", "previous_description"} and run["error"] == recovery["message"]:
             return {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"]}
         return None
 
@@ -2943,6 +2943,10 @@ class Controller:
                     unconfirmed_cleanup = True
                     outcome = "quarantined"
                     self.quarantine_worker(run, exc)
+                except PreviousDraftEdited as exc:
+                    outcome = "needs_you"
+                    self.block_publication_recovery(run, exc.branch, reason="previous_description", pull_number=exc.number,
+                                                    previous_sha=exc.previous_sha, previous_digest=exc.expected_digest)
                 except PublishedDraftEdited as exc:
                     outcome = "needs_you"
                     self.block_publication_recovery(run, exc.branch, reason="draft_description", pull_number=exc.number)
@@ -4092,6 +4096,9 @@ class Controller:
                                         previous_sha=(run["pr"] or {}).get("commit"),
                                         prior_intent=prior_intent, on_intent=record_intent,
                                         before_write=require_budget,
+                                        **({"allow_legacy_description": True} if same_publication
+                                           and "description_sha256" not in prior_intent
+                                           and not self.approval_needed_to_publish(project) else {}),
                                         **({"strict_previous": True, "previous_number": run["pr"]["number"]}
                                            if run["pr"] and run["pr"].get("ci_required")
                                            and run["pr"].get("ci") == "failed" else {}))
@@ -4133,6 +4140,8 @@ class Controller:
             return False
         with self.connect() as db:
             approved_body = self.approved_publication_body(db, run, project)
+            blocked = self.publication_recovery_block(db, run) if recovery == "retry" else None
+            predecessor = json.loads(blocked["data"]) if blocked and blocked["reason"] == "previous_description" else None
             row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='publish_intent'
                 ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
         if row is None or self.halt.is_set():
@@ -4140,21 +4149,29 @@ class Controller:
         intent = json.loads(row["data"])
         expected = {"branch": f"factory/{project['id']}/{task['key']}", "candidate_sha": run["candidate_sha"],
                     "base": run["base_branch"], "base_sha": run["base_sha"]}
+        previous = run["pr"] or {}
+        if predecessor:
+            if (predecessor["previous_sha"] != previous.get("commit") or predecessor["pull_number"] != previous.get("number")
+                    or intent.get("candidate_sha") not in (previous["commit"], run["candidate_sha"])):
+                return False
+            expected["candidate_sha"] = previous["commit"]
+            intent = {**intent, "candidate_sha": previous["commit"], "number": previous["number"],
+                      "description_sha256": predecessor["previous_digest"], "description_pinned": True}
         if any(intent.get(key) != value for key, value in expected.items()):
             return False
-        previous = run["pr"] or {}
         if (previous.get("number") == intent.get("number") and previous.get("head") == expected["branch"]
                 and previous.get("base") == expected["base"]):
             # Retries can observe the new head while GitHub still displays the last saved receipt's description.
             intent = {**intent, "previous_pr_commit": previous.get("commit")}
+        body_check = {"approved_body": approved_body} if approved_body is not None and not predecessor else {}
         try:
             if recovery == "retry":
                 with self.github_read_slots:
                     if self.interrupted(run, stage_project=project):
                         raise Conflict("The Sendoff changed before GitHub was checked. Refresh before retrying.")
-                    receipt = self.live.recover_published_draft(intent, run["id"], confirm_absence=True, approved_body=approved_body)
+                    receipt = self.live.recover_published_draft(intent, run["id"], confirm_absence=True, **body_check)
             else:
-                receipt = self.live.recover_published_draft(intent, run["id"], approved_body=approved_body)
+                receipt = self.live.recover_published_draft(intent, run["id"], **body_check)
         except (RuntimeError, ValueError) as error:
             if recovery == "budget":
                 return False
@@ -4182,6 +4199,15 @@ class Controller:
                 if recovery == "retry" and (self.observed_draft_project(db, run, project, active_only=True) is None
                         or time.time() >= deadline(project) or self.stage_approval_change(project)):
                     raise Conflict("The Sendoff changed while GitHub was checked. Refresh before retrying.")
+            if predecessor:
+                if receipt.get("state") != "open" or receipt.get("commit") != previous["commit"]:
+                    return False
+                resumed = self.update(run, "publication_requeued", "Confirmed the predecessor draft. Queued the verified repair.",
+                                      fields={"state": "publish", "error": None}, stage_project=project, require_unexpired=True,
+                                      commit=run["candidate_sha"], base_sha=run["base_sha"], attempt=run["attempt"], round=run["round"])
+                if resumed:
+                    self.wakeup.set()
+                return resumed
             return self.apply_publication_recovery(run, project, expected, receipt, recovery)
 
     def apply_publication_recovery(self, run, project, expected, receipt, recovery):
@@ -4215,13 +4241,17 @@ class Controller:
                                                    stage_project=project if recovery == "retry" else None)
         return self.record_draft(run, project, receipt, recovery=recovery)
 
-    def block_publication_recovery(self, run, branch, *, reason, pull_number=None, observed_base_sha=None, stage_project=None):
+    def block_publication_recovery(self, run, branch, *, reason, pull_number=None, observed_base_sha=None, stage_project=None, previous_sha=None, previous_digest=None):
         details = {"reason": reason, "branch": branch, "candidate_sha": run["candidate_sha"]}
         if pull_number is not None:
             details["pull_number"] = pull_number
         if reason == "branch_only":
             message = (f"GitHub has the verified commit {run['candidate_sha']} on {branch}. "
                        "Factory could not confirm a pull request for that branch.")
+        elif reason == "previous_description":
+            details.update(previous_sha=previous_sha, previous_digest=previous_digest)
+            message = (f"Draft #{pull_number} still has {previous_sha} and an edited description. "
+                       f"Factory retained verified repair {run['candidate_sha']} before pushing it.")
         elif reason == "draft_metadata":
             message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
                        "Its description still records the previous commit.")
@@ -4235,6 +4265,8 @@ class Controller:
         else:
             message = f"Factory could not confirm whether the approved draft for {branch} exists."
         guidance = PUBLICATION_LOOKUP_RETRY_GUIDANCE if reason == "lookup_unavailable" else PUBLICATION_RECOVERY_GUIDANCE
+        if reason == "previous_description":
+            guidance = "Keep a copy of edits you need. Restore the previous published description and retry the GitHub lookup."
         message = f"{message} {guidance}"
         return self.update(run, "publication_recovery_blocked", message,
                            fields={"state": "needs_you", "error": message, "budget_stage": None},

@@ -37,7 +37,7 @@ import uuid
 
 from .capacity import Capacity, CapacityWait
 from .change_evidence import UI_DIRS, classify
-from .gitops import (DraftBaseMoved, Interrupted, PublishedDraftEdited, RequiredOutputLines, TransientFailure, WorkerFenceError,
+from .gitops import (DraftBaseMoved, Interrupted, PreviousDraftEdited, PublishedDraftEdited, RequiredOutputLines, TransientFailure, WorkerFenceError,
                      execute, git, git_prefix, safe_ref)
 from .profiles import check_applies, check_identity, select_checks
 from .remote_verifier import RemoteVerifier
@@ -1050,7 +1050,8 @@ class FactoryLive:
 
     def publish(self, workspace: Path, branch: str, base_branch: str, candidate_sha: str,
                 title: str, body: str, run_id: str, *, base_sha=None, previous_sha=None,
-                prior_intent=None, on_intent=None, before_write=None, strict_previous=False, previous_number=None):
+                prior_intent=None, on_intent=None, before_write=None, strict_previous=False, previous_number=None,
+                allow_legacy_description=False):
         candidate_sha = sha(candidate_sha)
         base_branch = safe_ref(base_branch)
         branch = safe_ref(branch)
@@ -1103,9 +1104,13 @@ class FactoryLive:
             return (strict_previous and previous_number == draft.get("number") and previous_sha not in (None, candidate_sha)
                     and not any(line.startswith("<!-- factory-candidate:") for line in (draft.get("body") or "").splitlines()))
 
-        def refuse_body_change(draft, message):
+        def refuse_body_change(draft, message, previous_digest=None):
             lines = (draft.get("body") or "").splitlines()
             repair = strict_previous and f"<!-- factory-candidate:{previous_sha} -->" in lines
+            if (previous_digest and repair and previous_sha != candidate_sha and previous_number == draft.get("number")
+                    and matches_draft(draft, previous_sha) and draft["base"].get("sha") == verified_base
+                    and self.branch_sha(branch, token) == previous_sha):
+                raise PreviousDraftEdited(branch, previous_number, previous_sha, previous_digest)
             if matches_draft(draft, candidate_sha) and (candidate_marker in lines or repair or known_markerless_repair(draft)):
                 raise PublishedDraftEdited(branch, draft["number"])
             raise RuntimeError(message)
@@ -1127,13 +1132,24 @@ class FactoryLive:
                     or expected_number is not None and entry["number"] != expected_number):
                 raise RuntimeError("Existing draft changed outside Factory. Review it before publishing.")
             expected_digest = (prior_intent or {}).get("description_sha256")
+            intent_scope = (prior_intent and prior_intent.get("repository") == self.repository
+                            and prior_intent.get("branch") == branch and prior_intent.get("base") == base_branch
+                            and prior_intent.get("base_sha") == verified_base)
             if old_head == candidate_sha and entry["base"]["ref"] == base_branch:
-                if candidate_marker in (entry.get("body") or "").splitlines():
+                same_intent = intent_scope and prior_intent.get("candidate_sha") == candidate_sha
+                lines = (entry.get("body") or "").splitlines()
+                legacy = (same_intent and allow_legacy_description and not any(
+                    key in prior_intent for key in ("description_sha256", "description_pinned", "fallback_body")))
+                if legacy and ([line for line in lines if line.startswith("<!-- factory-run:")] != [marker]
+                               or [line for line in lines if line.startswith("<!-- factory-candidate:")] != [candidate_marker]):
+                    raise RuntimeError("GitHub did not confirm the exact legacy draft markers")
+                if candidate_marker in lines:
                     if not matches_draft(entry, candidate_sha):
                         raise RuntimeError("Existing draft differs from the approved publication")
-                    same_intent = (prior_intent and prior_intent.get("repository") == self.repository
-                                   and prior_intent.get("branch") == branch and prior_intent.get("base") == base_branch
-                                   and prior_intent.get("base_sha") == verified_base and prior_intent.get("candidate_sha") == candidate_sha)
+                    if legacy:
+                        if self.branch_sha(branch, token) != candidate_sha or entry["base"].get("sha") != verified_base:
+                            raise RuntimeError("GitHub did not confirm the exact legacy draft head and base")
+                        return {**self.github.pr(entry), "base_sha": verified_base}
                     if entry.get("body") != wire_body or (same_intent and expected_digest and expected_digest != body_digest):
                         raise PublishedDraftEdited(branch, entry["number"])
                     return {**self.github.pr(entry), "base_sha": verified_base}
@@ -1145,7 +1161,8 @@ class FactoryLive:
                 if old_head == previous_sha and intended in (previous_sha, candidate_sha):
                     previous_digest = expected_digest if intended == previous_sha else prior_intent.get("previous_body_sha256")
                     if previous_digest and actual_digest != previous_digest:
-                        raise RuntimeError("The previous draft description was edited on GitHub. Inspect it before replacing it.")
+                        refuse_body_change(entry, "The previous draft description was edited on GitHub. Inspect it before replacing it.",
+                                           previous_digest=previous_digest if intent_scope else None)
                 if old_head == candidate_sha == intended and actual_digest not in (expected_digest, prior_intent.get("previous_body_sha256")):
                     refuse_body_change(entry, "The unconfirmed draft description changed on GitHub. Inspect it before retrying.")
         elif previous_sha is not None or expected_number is not None:
@@ -1177,7 +1194,8 @@ class FactoryLive:
                 if not matches_draft(current, expected_head):
                     raise RuntimeError("CI repair draft changed before publication")
                 if current.get("body") != entry.get("body"):
-                    refuse_body_change(current, "CI repair draft changed before publication")
+                    refuse_body_change(current, "CI repair draft changed before publication",
+                                       previous_digest=hashlib.sha256(entry["body"].encode()).hexdigest() if on_intent else None)
             if strict_previous or owner_publish:
                 self.require_publish_base(base_branch, verified_base, token)
             if before_write:

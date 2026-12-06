@@ -209,6 +209,42 @@ class ContinuationTests(TestCase):
         receipt, = self.receipts("taken_over")
         self.assertIn("# latest checkpoint during takeover", (Path(receipt["workspace"]) / "orders.py").read_text())
 
+    def test_account_stop_survives_restart_before_the_new_checkpoint_receipt(self):
+        class LostController(BaseException):
+            pass
+
+        def pause(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# retained through account-stop restart\n")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = pause
+        with (patch.object(self.controller, "build_continuation_checkpoint", side_effect=LostController),
+              patch.object(self.controller, "finish_build_continuations"), self.assertRaises(LostController)):
+            self.controller.step()
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        self.controller.recover_repository_writer()
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.assertIn("# retained through account-stop restart", (self.takeover() / "orders.py").read_text())
+
+    def test_validated_reversion_is_retained_for_takeover_without_verification(self):
+        base = self.current()["run"]["base_sha"]
+
+        def revert(work):
+            git(work, "add", "--all")
+            git(work, "restore", "--source", base, "--staged", "--worktree", ".")
+            return {}
+
+        self.continue_result = revert
+        self.advance("needs_you")
+        self.assertEqual(self.live.checked, [])
+        self.assertEqual(self.live.published, [])
+        workspace = self.takeover()
+        self.assertEqual(git(workspace, "rev-parse", "HEAD^{tree}"), git(workspace, "rev-parse", f"{base}^{{tree}}"))
+
     def test_invalid_continuation_preserves_first_checkpoint(self):
         def outside_scope(work):
             (work / "outside.py").write_text("Outside the approved edit claim\n")

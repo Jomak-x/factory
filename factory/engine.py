@@ -3464,7 +3464,7 @@ class Controller:
         git(work, "add", "--all")
         self.build_scope_check(work, run, paths)
         original = run["candidate_sha"] or run["base_sha"]
-        if git(work, "write-tree") == git(work, "rev-parse", original + "^{tree}"):
+        if not continuation and git(work, "write-tree") == git(work, "rev-parse", original + "^{tree}"):
             return None
         if continuation:
             ref = self.continuation_ref(run, continuation[1])
@@ -3796,18 +3796,20 @@ class Controller:
                     result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
                     if continuation:
+                        # Persist the account stop before saving new edits so restart also holds queued siblings.
+                        error.workspace_sha = continuation[0]
+                        paused = self.pause_account(run, error, stage_project=stage_project, recovery_only=True)
                         try:
                             saved = self.fenced_build_checkpoint(
                                 work, run, paths, "continuation-pause", continuation=continuation,
                             )
                         except ValueError:
                             saved = None
-                        saved = saved or continuation[0]
-                        if not self.build_continuation_checkpoint(work, run, continuation, saved):
-                            return
-                        error.workspace_sha = saved
-                        if not self.pause_account(run, error, stage_project=stage_project, recovery_only=True):
-                            self.capture_takeover(work, run, checkpoint=saved)
+                        if saved and saved != continuation[0]:
+                            checkpoint_run = {**run, "state": "needs_you"} if paused else run
+                            self.build_continuation_checkpoint(work, checkpoint_run, continuation, saved)
+                        elif not paused:
+                            self.capture_takeover(work, run, checkpoint=continuation[0])
                         return
                     if cancel():
                         retain_interrupted_work(work)
@@ -3883,7 +3885,9 @@ class Controller:
                     return
                 if saved and not self.build_continuation_checkpoint(work, run, continuation, saved):
                     return
-                if not saved or (isinstance(reply, dict) and reply.keys() & {
+                original = previous or run["base_sha"]
+                no_changes = git(work, "rev-parse", f"{saved}^{{tree}}") == git(work, "rev-parse", f"{original}^{{tree}}")
+                if no_changes or (isinstance(reply, dict) and reply.keys() & {
                     "request_write_paths", "keep_write_paths", "helper", "question",
                 }):
                     self.record_edit_claim_rejection(

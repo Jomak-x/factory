@@ -52,6 +52,12 @@ Append `{"id":"neon-pi","label":"Neon via Pi","kind":"paid","provider":"neon","a
 
 Set `send_off_neon_default_cap_cents` to choose the default for new plans that allow Neon. Use a whole number of cents from 1 through `send_off_neon_cap_cents`. The example defaults to $20 within a $100 maximum. When omitted, the default is $10 or the configured maximum if it is lower. Each saved revision keeps its cap, and the operator can choose a different amount within the maximum before approval.
 
+### Resume at the spend limit
+
+When the cap cannot cover the next Neon request, open the paused run in its Orbit Send off. **Approve $20 more** shows the new total before you approve it and is available when the increase fits the operator ceiling. Factory keeps the original approval and charges on the same revision, records the added allowance, and resumes the saved stage. A saved candidate keeps its exact verification receipt. If the time window also expired, renew it before resuming.
+
+A paused review can offer an included reviewer from the plan’s approved choices. Choose the listed route and model to review the same verified commit in a separate reviewer session. The offer requires a passing verification receipt and an included model distinct from the one that built the candidate. Previous Neon spend stays on the same Send off.
+
 A builder can request one bounded helper per task. Factory routes a repository inspection and a verification question by their purpose when the configured helper's account is in the approved pool. It saves partial edits before sending the helper a read-only snapshot. The build resumes from the checkpoint and can use the findings as evidence. Helpers use included Codex routes. Existing retry, deadline, and independent check requirements apply.
 
 ## Deploy the managed Pi route

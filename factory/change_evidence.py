@@ -112,7 +112,7 @@ def native_overlay_sections(repo, commit):
         for line in section.split(b"\n"):
             if line.startswith(b"@@ ") or line == b"GIT binary patch":
                 break
-            if line.startswith((b"rename from ", b"rename to ", b"copy from ", b"copy to ")):
+            if line.startswith((b"rename ", b"copy ")):
                 return None
             if line.startswith(b"--- ") and line[4:] not in (b"a/" + target, b"/dev/null"):
                 return None

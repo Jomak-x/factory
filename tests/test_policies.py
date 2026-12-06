@@ -313,7 +313,7 @@ class PolicyTest(unittest.TestCase):
                 self.assertIsNone(change_evidence.native_overlay_sections(None, "fixture"))
 
     def test_overlay_extended_path_headers_use_conservative_evidence(self):
-        for heading in (b"rename from", b"rename to", b"copy from", b"copy to"):
+        for heading in (b"rename from", b"rename to", b"rename old", b"rename new", b"copy from", b"copy to"):
             raw = b"diff --git a/notes.txt b/notes.txt\n" + heading + b" other.txt\n"
             with (self.subTest(heading=heading), patch.object(change_evidence, "evidence_blob", return_value=raw),
                   patch.object(change_evidence, "git_prefix", return_value=(b"0\t0\tnotes.txt\0", False))):

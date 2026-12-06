@@ -705,6 +705,32 @@ class ContinuationTests(TestCase):
         self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
         self.assertEqual(self.current()["run"]["state"], "cancelled")
 
+    def test_takeover_waits_for_the_exact_continuation_checkpoint(self):
+        original_ref = self.controller.checkpoint_at_ref
+
+        def read_ref(ref):
+            if "/continuation-" in ref:
+                raise RuntimeError("Fixture continuation ref unreadable")
+            return original_ref(ref)
+
+        def add_more(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# newest fenced checkpoint\n")
+            return {}
+
+        self.continue_result = add_more
+        with patch.object(self.controller, "checkpoint_at_ref", side_effect=read_ref):
+            with (patch.object(self.controller, "build_continuation_checkpoint", side_effect=OperationalError("Fixture ledger busy")),
+                  self.assertRaisesRegex(RuntimeError, "Fixture continuation ref unreadable")):
+                self.controller.step()
+            self.controller.run_action(self.run, "takeover")
+            self.assertFalse(self.controller.step())
+            self.assertEqual(self.current()["run"]["state"], "stopping")
+            self.assertEqual(self.receipts("taken_over"), [])
+        self.advance("taken_over")
+        receipt, = self.receipts("taken_over")
+        self.assertIn("# newest fenced checkpoint", (Path(receipt["workspace"]) / "orders.py").read_text())
+
     def test_retry_keeps_the_original_attempt_until_its_receipt_is_reconciled(self):
         def fail(_):
             raise RuntimeError("Fixture transport stopped without a terminal receipt")

@@ -2504,7 +2504,9 @@ class Controller:
         with self.connect(True) as db:
             fenced = self.worker_fenced(db)
             writers = self.repository_writers(db)
-            pending_continuations = {receipt["project_id"] for receipt in self.pending_build_continuations(db)}
+            pending_continuations = self.pending_build_continuations(db)
+            pending_runs = {receipt["run_id"] for receipt in pending_continuations}
+            pending_projects = {receipt["project_id"] for receipt in pending_continuations}
             for row in db.execute("""SELECT runs.* FROM runs JOIN projects ON runs.project_id=projects.id
                 WHERE runs.state IN ('queued','build','verify','review','publish','stopping')
                 ORDER BY (runs.state='stopping') DESC, (runs.state!='queued') DESC, runs.rowid"""):
@@ -2516,13 +2518,14 @@ class Controller:
                 project = self.row(db, "projects", run["project_id"])
                 if run["state"] == "stopping":
                     if run["worker_fence"] or (run["stop_action"] == "takeover" and (
-                        fenced or repository_writes.run_status(run, task_paths(project, run), writers).get("repository_wait")
+                        fenced or run["id"] in pending_runs
+                        or repository_writes.run_status(run, task_paths(project, run), writers).get("repository_wait")
                     )):
                         continue
                     return run, project, None, None
                 held = project["account_pause_owner"] == CONTINUATION_PROJECT_HOLD
                 draining = project["mayhem_exited"] and run["state"] in MAYHEM_DRAIN_STAGES
-                if fenced or ((held or project["id"] in pending_continuations) and not draining):
+                if fenced or ((held or project["id"] in pending_projects) and not draining):
                     continue
                 if project["status"] != "active" and not self.mayhem_work_may_finish(project, run) and (
                     project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]

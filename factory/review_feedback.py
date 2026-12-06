@@ -138,13 +138,22 @@ def submitted_time(review):
         return None
 
 
+# Current inline comments put a vendor icon and human-readable labels before the title.
+# Consume that display row only. Its HTML and labels are never sent to a worker.
+INLINE_BADGE = re.compile(
+    r'^\*\*<picture><img src="https://storage\.googleapis\.com/coderabbit_public_assets/'
+    r'review-comment-icons-v1/[a-z0-9-]{1,40}\.svg" width="16" height="16" align="absmiddle" alt="">'
+    r'</picture> [A-Za-z ]{1,24}\*\*(?: · \*\*[^*<>\r\n]{1,60}\*\*){1,3}[ \t]*\n\s*'
+)
+
+
 def repair_anchor(item):
     """Only a bounded visible title and GitHub coordinates reach the independent repair worker."""
     body, line, path = item.get("body"), item.get("line"), item.get("path")
     if (not isinstance(body, str) or len(body.encode("utf-8")) > MAX_TEXT_BYTES or not inline_path(path)
             or len(path) > 400 or ".git" in path.casefold().split("/") or item.get("side") != "RIGHT" or not valid_id(line)):
         return None
-    visible = review_text(body, "coderabbit")
+    visible = INLINE_BADGE.sub("", review_text(body, "coderabbit"), count=1)
     title = re.match(r"(?:_[^_<>\r\n]{1,60}_ \| _[^_<>\r\n]{1,60}_[ \t]*\n\s*)?"
                      r"\*\*([^*<>\x00-\x1f\x7f]{1,240})\*\*[ \t]*(?:\n|$)", visible)
     if title and title[1].strip() and title[1].isprintable():

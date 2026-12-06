@@ -4544,8 +4544,10 @@ class Controller:
             # A read hold preserves pinned work even if the budget separately pauses the parent.
             was_ready = run["state"] == "draft" or (run["state"] == "awaiting_ci" and awaiting_review_read(previous))
             read_hold = awaiting_review_read(receipt)
-            if kind == "stale" or (was_ready and state != "draft" and not read_hold):
-                failed = receipt["ci"] == "failed" or (receipt.get("external_review") or {}).get("state") == "findings"
+            failed = receipt["ci"] == "failed" or (
+                receipt["ci"] == "blocked" and (receipt.get("external_review") or {}).get("state") == "findings"
+            )
+            if failed or kind == "stale" or (was_ready and state != "draft" and not read_hold):
                 self.invalidate_children(db, project, run["task_key"], failed=failed)
             changes.update(state=state, error=error, pr=json_dump(receipt))
             db.execute("UPDATE runs SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=?",

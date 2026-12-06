@@ -364,7 +364,11 @@ class RequiredCILifecycleTests(TestCase):
                 return [] if stage != "finding" else [{
                     "id": 11, "pull_request_review_id": 10, "node_id": "PRRC_11", "user": actor,
                     "original_commit_id": head, "commit_id": head, "path": path, "line": 3, "side": "RIGHT",
-                    "body": "**Nonempty orders lose their total.**\n<!-- ai-agent-prompt:start -->"
+                    "body": '<!-- coderabbit-ai-generated:v1 -->\n\n**<picture><img '
+                            'src="https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1/major-16.svg" '
+                            'width="16" height="16" align="absmiddle" alt=""></picture> Major** · '
+                            '**Functional Correctness** · **Quick win**\n\n**Nonempty orders lose their total.**\n'
+                            '<!-- ai-agent-prompt:start -->'
                             "SENTINEL_PRIVATE_EMBEDDED_PROMPT<!-- ai-agent-prompt:end -->",
                 }]
             if url == "/graphql":
@@ -381,6 +385,10 @@ class RequiredCILifecycleTests(TestCase):
             self.sync()
             self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("awaiting_ci", 0))
             path = "orders.py"
+            actor["id"] = 999
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("awaiting_ci", 0))
+            actor["id"] = 136622811
             self.live.required_ci_checks = [RULE]
             self.sync()
             self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("awaiting_ci", 0))
@@ -417,6 +425,15 @@ class RequiredCILifecycleTests(TestCase):
             self.assertEqual(self.forge.writes, ["POST", "PATCH"])
 
     def test_unreadable_review_preserves_pinned_stack_until_confirmed_finding(self):
+        self.check_review_hold_then_failure("unknown", renew=False)
+
+    def test_pending_check_then_finding_invalidates_renewed_pinned_child(self):
+        self.check_review_hold_then_failure("pending", renew=True)
+
+    def test_skipped_review_then_finding_invalidates_renewed_pinned_child(self):
+        self.check_review_hold_then_failure("skipped", renew=True)
+
+    def check_review_hold_then_failure(self, intermediate, *, renew):
         chat, project_id = self.send_chat_stack("conv_stack_review")
         parent, child = [task["run"]["id"] for task in chat.state()["projects"][0]["tasks"]]
 
@@ -439,11 +456,14 @@ class RequiredCILifecycleTests(TestCase):
         def observe_with_review(*args, **kwargs):
             receipt = observe(*args, **kwargs)
             self.assertEqual(receipt["ci"], "passed")
+            if review["state"] == "pending":
+                return {**receipt, "ci": "pending", "ci_checks": [{"name": "CodeRabbit", "app_id": 347564,
+                                                                  "state": "pending", "run_id": 78}]}
             return {**receipt, "ci": "passed" if review["state"] == "clear" else "blocked",
                     "external_review": dict(review)}
 
         with patch.object(self.live, "verified_draft_status", side_effect=observe_with_review):
-            for state in ("unknown", "clear", "unknown"):
+            for state in ("unknown", "clear", "skipped", "pending", "unknown"):
                 review["state"] = state
                 chat.action("sync", project_id, run_id=parent)
                 self.assertEqual(run(parent)["state"], "draft" if state == "clear" else "awaiting_ci")
@@ -470,6 +490,12 @@ class RequiredCILifecycleTests(TestCase):
             paused = run(child)
             self.assertEqual((paused["state"], paused["budget_stage"], paused["base_sha"]),
                              ("needs_you", "build", pinned["base_sha"]))
+            if renew:
+                review["state"] = intermediate
+                chat.action("sync", project_id, run_id=parent)
+                self.assertEqual(run(child), paused)
+                chat.action("renew", project_id, minutes=5, only_if_expired=True)
+                self.assertEqual((run(child)["state"], run(child)["base_sha"]), ("build", pinned["base_sha"]))
             review.update(state="findings", review_id=10)
             chat.action("sync", project_id, run_id=parent)
             stale = run(child)
@@ -477,7 +503,8 @@ class RequiredCILifecycleTests(TestCase):
                 self.assertEqual((stale["state"], stale["attempt"], stale["base_sha"], stale["budget_stage"]),
                                  ("queued", pinned["attempt"] + 1, None, None))
                 self.assertIn("prerequisite failed", self.controller.detail(child)["events"][-1]["message"])
-            chat.action("renew", project_id, minutes=5, only_if_expired=True)
+            if not renew:
+                chat.action("renew", project_id, minutes=5, only_if_expired=True)
             chat.action("sync", project_id, run_id=parent)
             self.assertEqual(run(parent)["pr"]["external_review"], review)
             with self.subTest("renewal"):

@@ -78,10 +78,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..ef72953
+index 0000000..70d0f70
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,615 @@
+@@ -0,0 +1,626 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -89,6 +89,7 @@ index 0000000..ef72953
 +import { afterEach, expect, it, vi } from "vitest";
 +
 +import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { OrbitPlanPreview } from "./OrbitCockpit";
 +import { FactoryChatActivity, FactoryChatFrame } from "./FactoryChatFrame";
 +import { factoryChatRequest, type ChatProject, type FactoryNeonCheckpoint, type FactoryRun } from "./factoryChatApi";
 +
@@ -131,6 +132,16 @@ index 0000000..ef72953
 +    tasks: [{ key: "checkout", title: "Checkout", description: "Check totals", depends: [], run }],
 +  };
 +}
++
++it("shows the saved check identities and scoped repair permission in Orbit approval", () => {
++  const project: ChatProject = { ...pausedReviewProject(), status: "planning", chat_snapshot: {
++    label: "Repository", required_ci: [
++      { name: "Build", app_id: 23 }, { name: "CodeRabbit", app_id: 347564, repair_findings: true },
++    ],
++  } };
++  render(<MemoryRouter><OrbitPlanPreview project={project} drafts={[project]} back={vi.fn()} onOpen={vi.fn()} /></MemoryRouter>);
++  expect(screen.getByText(/Build \(App 23\), CodeRabbit \(App 347564\).*within approved write paths may use repair rounds/)).toBeTruthy();
++});
 +
 +function renderPausedReview(project: ChatProject, mobile = false, runId?: string) {
 +  vi.mocked(useIsMobileViewport).mockReturnValue(mobile);
@@ -11444,10 +11455,10 @@ index 396b3a9..ea6a18f 100644
        if (conv?.inferenceConfigured) return "configured";
 diff --git a/web/src/components/factory/OrbitCockpit.tsx b/web/src/components/factory/OrbitCockpit.tsx
 new file mode 100644
-index 0000000..ea8a30b
+index 0000000..93f6e3e
 --- /dev/null
 +++ b/web/src/components/factory/OrbitCockpit.tsx
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,523 @@
 +import {
 +  ArrowLeftIcon,
 +  ArrowRightIcon,
@@ -11922,6 +11933,13 @@ index 0000000..ea8a30b
 +      <header className="space-y-2">
 +        <h3 className="break-words text-xl font-medium leading-tight">{project.title}</h3>
 +        {output && <p className="text-xs text-muted-foreground">{output}</p>}
++        {!!project.chat_snapshot?.required_ci?.length && (
++          <p className="break-words text-sm text-muted-foreground">
++            Required GitHub checks · {project.chat_snapshot.required_ci.map(rule =>
++              `${rule.name} (App ${rule.app_id})${rule.repair_findings ? " · confirmed inline findings within approved write paths may use repair rounds" : ""}`
++            ).join(", ")}
++          </p>
++        )}
 +        {project.mode === "mayhem" && project.chat_snapshot && (
 +          <div className="space-y-1 break-words text-sm text-muted-foreground">
 +            <p>{project.chat_snapshot.label} · Base {project.chat_snapshot.base_branch}</p>

@@ -132,8 +132,15 @@ def repair_source(pr):
 
 
 def awaiting_review_read(pr):
-    return (pr.get("ci") == "blocked" and pr.get("external_review") == {"state": "unknown"}
-            and bool(pr.get("ci_checks")) and all(check["state"] == "passed" for check in pr["ci_checks"]))
+    checks = pr.get("ci_checks") or []
+    review = (pr.get("external_review") or {}).get("state")
+    if pr.get("ci") == "blocked" and review in {"skipped", "unknown"}:
+        return bool(checks) and all(check["state"] == "passed" or (
+            check["name"] == CODERABBIT_RULE["name"] and check["app_id"] == CODERABBIT_RULE["app_id"]
+            and check.get("conclusion") == "skipped") for check in checks)
+    pending = [check for check in checks if check["state"] != "passed"]
+    return (pr.get("ci") == "pending" and len(pending) == 1 and pending[0]["state"] == "pending"
+            and all(pending[0].get(key) == value for key, value in CODERABBIT_RULE.items()))
 
 
 def external_review_message(pr):
@@ -143,7 +150,8 @@ def external_review_message(pr):
     state = review.get("state")
     if state == "findings":
         return (f"CodeRabbit has unresolved findings for {pr['commit'][:12]}. "
-                f"Review and resolve them, then sync {pr['url']}#pullrequestreview-{review['review_id']}.")
+                f"Inspect {pr['url']}#pullrequestreview-{review['review_id']}. "
+                "Resolve addressed inline threads on GitHub and sync. A body-only finding holds this head.")
     if state in {"skipped", "unknown"}:
         status = "skipped its review" if state == "skipped" else "has no confirmed review result"
         return f"CodeRabbit {status} for {pr['commit'][:12]}. Check or rerun its review, then sync {pr['url']}."

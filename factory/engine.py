@@ -400,6 +400,9 @@ class Controller:
         profile = project["profile"]
         snapshot = project.get("chat_snapshot") or project
         if any(snapshot.get(key) is not None for key in SEND_OFF_OPTIONS):
+            saved_cap = (project.get("routing") or {}).get("neon_cap_cents")
+            if snapshot.get("neon_cap_cents") is None and saved_cap is not None:
+                snapshot = {**snapshot, "neon_cap_cents": saved_cap}
             return self.plan_routing(profile, snapshot)
         if project.get("model_accounts"):
             return self.routing_receipt(profile, model_accounts=project["model_accounts"])
@@ -733,7 +736,13 @@ class Controller:
     def plan_receipt(self, plan):
         receipt = self.repository_receipt(refresh=True, profile=plan["profile"],
                                           task_keys=[task["key"] for task in plan["tasks"]])
-        receipt.update({key: plan[key] for key in SEND_OFF_OPTIONS if plan.get(key) is not None})
+        options = {key: plan[key] for key in SEND_OFF_OPTIONS if plan.get(key) is not None}
+        if options and "neon_cap_cents" not in options:
+            # Older controllers reconstruct approval from this snapshot alone.
+            routing = self.plan_routing(plan["profile"], options)
+            if routing and "neon_cap_cents" in routing:
+                options["neon_cap_cents"] = routing["neon_cap_cents"]
+        receipt.update(options)
         return receipt
 
     def public_profiles(self):

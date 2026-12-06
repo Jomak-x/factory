@@ -31,6 +31,7 @@ For review, Factory prefers a different model when both have a matching workload
     "verify": {"route": "codex", "model": "approved-verification-helper"}
   },
   "send_off_neon_cap_cents": 10000,
+  "send_off_neon_default_cap_cents": 2000,
   "send_off_neon_gateway": {
     "worker_origin": "http://10.89.0.3:8783",
     "upstream_origin": "https://br-example-api.ai.us-east-2.neon.tech",
@@ -47,7 +48,9 @@ For review, Factory prefers a different model when both have a matching workload
 }
 ```
 
-Append `{"id":"neon-pi","label":"Neon via Pi","kind":"paid","provider":"neon","agent_id":"ag_pi_worker"}` to `accounts.routes`. The `agent_id` belongs to a managed Pi profile on the same Omnigent server as the other workers. Replace the example IDs, subnet, paths, context ceiling, and rates with the deployment's actual choices and the provider's model metadata. Rates are integer microdollars per million tokens. The gateway checks advertised prices and context size before starting. Use enabled, text-output chat completions models. Plans that allow Neon default to a $10 cap or the configured maximum if it is lower. Change the cap before approval to set another amount within the operator maximum. For a Codex-only plan, leave Neon unchecked. A plan's chosen accounts must collectively cover build, review, and repair.
+Append `{"id":"neon-pi","label":"Neon via Pi","kind":"paid","provider":"neon","agent_id":"ag_pi_worker"}` to `accounts.routes`. The `agent_id` belongs to a managed Pi profile on the same Omnigent server as the other workers. Replace the example IDs, subnet, paths, context ceiling, and rates with the deployment's actual choices and the provider's model metadata. Rates are integer microdollars per million tokens. The gateway checks advertised prices and context size before starting. Use enabled, text-output chat completions models. For a Codex-only plan, leave Neon unchecked. A plan's chosen accounts must collectively cover build, review, and repair.
+
+Set `send_off_neon_default_cap_cents` to choose the default for new plans that allow Neon. Use a whole number of cents from 1 through `send_off_neon_cap_cents`. The example defaults to $20 within a $100 maximum. When omitted, the default is $10 or the configured maximum if it is lower. Each saved revision keeps its cap, and the operator can choose a different amount within the maximum before approval.
 
 A builder can request one bounded helper per task. Factory routes a repository inspection and a verification question by their purpose when the configured helper's account is in the approved pool. It saves partial edits before sending the helper a read-only snapshot. The build resumes from the checkpoint and can use the findings as evidence. Helpers use included Codex routes. Existing retry, deadline, and independent check requirements apply.
 

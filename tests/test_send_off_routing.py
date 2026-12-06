@@ -397,6 +397,93 @@ class RoutingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "spend cap"):
             self.engine.plan_routing("default", {**plan, "neon_cap_cents": 10_001})
 
+    def test_configured_neon_default_preserves_saved_caps(self):
+        self.configure_account_pool(maximum=10_000)
+        plan = {"title": "Fix totals", "goal": "Preserve valid totals", "mode": "pr",
+                "send_off_account_pool": ["codex", "paid"]}
+        old = ChatFactory(self.engine, "conv_old_neon")
+        explicit = ChatFactory(self.engine, "conv_explicit_neon")
+        approved = old.stage(plan)
+        # Drafts staged before cap materialization omitted this field.
+        with self.engine.connect(True) as db:
+            db.execute("UPDATE projects SET chat_snapshot=json_remove(chat_snapshot, '$.neon_cap_cents') WHERE id=?",
+                       (approved["id"],))
+        old.action("queue", approved["id"], approved["revision"])
+        saved = old.project(approved["id"])["routing"]
+        draft = explicit.stage({**plan, "neon_cap_cents": 1_500})
+        self.assertEqual(saved["neon_cap_cents"], 1_000)
+
+        self.config["send_off_neon_default_cap_cents"] = 2_000
+        budget = self.engine.accounts.neon_budget
+        self.configure()
+        self.engine.accounts.neon_budget = budget
+
+        old.action("send", approved["id"], approved["revision"])
+        old_project = old.project(approved["id"])
+        self.assertEqual(old_project["status"], "active")
+        self.assertEqual(self.engine.project_routing(old_project), saved)
+        explicit.action("send", draft["id"], draft["revision"])
+        self.assertEqual(explicit.project(draft["id"])["routing"]["neon_cap_cents"], 1_500)
+
+        new = ChatFactory(self.engine, "conv_new_neon")
+        implicit = new.stage(plan)
+        new.action("send", implicit["id"], implicit["revision"])
+        state = new.state()
+        self.assertEqual(state["send_off_neon_default_cap_cents"], 2_000)
+        self.assertEqual(state["send_off_neon_cap_cents"], 10_000)
+        self.assertEqual(state["projects"][0]["approved_revision"], implicit["revision"])
+        self.assertEqual(state["projects"][0]["routing"]["neon_cap_cents"], 2_000)
+        self.assertEqual(state["projects"][0]["neon_remaining_cents"], 2_000)
+        fixed = self.engine.plan_routing("default", {
+            "send_off_models": {"builder": {"route": "paid", "model": "neon/fixture"}},
+        })
+        self.assertEqual(fixed["neon_cap_cents"], 2_000)
+
+    def test_implicit_paid_cap_survives_rollback_and_orbit_draft_edits(self):
+        self.configure_account_pool(maximum=10_000)
+        self.engine.accounts.neon_default_cap_cents = 2_000
+        with patch.dict("os.environ", {"FACTORY_PASSWORD": ""}):
+            app = make_app(self.root / "rollback-draft", config={}, worker=False)
+        with TestClient(app) as client:
+            service = app.state.service
+            service.accounts = self.engine.accounts
+            chat = ChatFactory(service, "conv_rollback")
+            route = "/api/factory-chat/conv_rollback"
+            brief = {"title": "Fix totals", "goal": "Preserve valid totals", "tasks": [demo.TASKS[0]]}
+            plan = {**brief, "mode": "pr", "send_off_account_pool": ["codex", "paid"]}
+            staged = chat.stage(plan, request_id="rollback-fixture")
+            project = chat.project(staged["id"])
+            signed = project["routing"]
+            self.assertEqual(signed["neon_cap_cents"], 2_000)
+
+            # The previous decoder read only chat_snapshot and defaulted omitted caps to $10.
+            service.accounts.neon_default_cap_cents = 1_000
+            self.assertEqual(service.plan_routing(project["profile"], project["chat_snapshot"]), signed)
+            self.assertEqual(chat.stage(plan, request_id="rollback-fixture"), staged)
+            revised = client.post(f"{route}/orbit-draft", json={
+                "project_id": project["id"], "revision": 1, "plan": {**brief, "title": "Protect valid totals"},
+            })
+            self.assertEqual(revised.status_code, 200, revised.text)
+            chat.action("queue", project["id"], 2)
+            project = chat.project(project["id"])
+            self.assertEqual(project["approved_revision"], 2)
+            self.assertEqual(project["chat_snapshot"]["neon_cap_cents"], 2_000)
+            self.assertEqual(service.plan_routing(project["profile"], project["chat_snapshot"]), signed)
+            self.assertEqual(project["routing"], signed)
+
+    def test_configured_neon_default_must_be_a_whole_cent_within_the_ceiling(self):
+        broker_probe = Mock()
+        capped = {**self.config, "send_off_neon_cap_cents": 1_000}
+        for cap in (None, True, 0, -1, 1001, 1000.0, "1000"):
+            with self.subTest(cap=cap), self.assertRaisesRegex(ValueError, "default Neon cap"):
+                AccountRoutes({**capped, "send_off_neon_default_cap_cents": cap}, broker_probe=broker_probe)
+        with self.assertRaisesRegex(ValueError, "default Neon cap"):
+            AccountRoutes({**self.config, "send_off_neon_default_cap_cents": 1}, broker_probe=broker_probe)
+        for cap in (1, 1_000):
+            with self.subTest(cap=cap):
+                accounts = AccountRoutes({**capped, "send_off_neon_default_cap_cents": cap}, broker_probe=broker_probe)
+                self.assertEqual(accounts.neon_default_cap_cents, cap)
+
     def test_explicit_neon_override_stops_before_dispatch_when_the_cap_is_spent(self):
         self.configure_account_pool()
         chat = ChatFactory(self.engine, "conv_capped_neon")

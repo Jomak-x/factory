@@ -4,7 +4,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from pydantic import ValidationError
 
@@ -12,7 +12,7 @@ from factory import demo
 from factory.accounts import AccountRoutes
 from factory.app import ChatAction
 from factory.chat import ChatFactory
-from factory.engine import Conflict, Controller
+from factory.engine import Conflict, Controller, STALE_PUBLICATION_ERROR
 from factory.gitops import DraftBaseMoved, git
 from factory.live import FactoryLive
 from evidence_fixture import write_fixture_evidence
@@ -171,6 +171,19 @@ class OwnerPublicationTest(unittest.TestCase):
             self.assertEqual(sorted(actors.map(lambda _: click(), range(2))), [False, True])
         self.assertTrue(self.controller.step())
         self.assertEqual(self.live.publish.call_count, 1)
+
+    def test_approved_publication_shows_replan_guidance_after_pre_intent_routing_change(self):
+        project, candidate = self.start()
+        self.approve(project, candidate)
+        with patch.object(self.controller, "routing_is_current", return_value=False):
+            self.assertTrue(self.controller.step())
+
+        blocked = self.current()
+        self.assertEqual(blocked["state"], "needs_you")
+        self.assertEqual(blocked.get("error"), STALE_PUBLICATION_ERROR)
+        self.assertTrue(any(event["kind"] == "routing_changed" for event in blocked["events"]))
+        self.assertIsNone(blocked["pr"])
+        self.live.publish.assert_not_called()
 
     def test_review_and_current_publisher_and_active_window_are_required(self):
         project, candidate = self.start()

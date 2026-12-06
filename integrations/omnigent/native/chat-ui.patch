@@ -78,10 +78,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..5a5f543
+index 0000000..233c697
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,234 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -89,7 +89,7 @@ index 0000000..5a5f543
 +import { afterEach, expect, it, vi } from "vitest";
 +
 +import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-+import { FactoryChatFrame } from "./FactoryChatFrame";
++import { FactoryChatActivity, FactoryChatFrame } from "./FactoryChatFrame";
 +import { factoryChatRequest, type ChatProject } from "./factoryChatApi";
 +
 +vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn() }));
@@ -102,6 +102,37 @@ index 0000000..5a5f543
 +  cleanup();
 +  vi.resetAllMocks();
 +});
++
++it.each([undefined, "The approved Sendoff configuration changed. Stop this Sendoff and approve a new plan."])(
++  "shows routing drift and any stop-and-replan guidance above the composer",
++  async (error) => {
++    vi.mocked(useIsMobileViewport).mockReturnValue(false);
++    const projectId = "000000000001";
++    const message = "Approved model routing or skill profile changed";
++    const project: ChatProject = {
++      id: projectId, title: "Checkout", goal: "Handle empty orders",
++      mode: "pr", stack: false, max_tasks: 1, max_rounds: 2, max_minutes: 30,
++      profile: "default", revision: 1, approved_revision: 1, status: "active",
++      tasks: [{
++        key: "totals", title: "Fix totals", description: "Preserve totals", depends: [],
++        run: { id: "totals", title: "Fix totals", state: "needs_you", round: 0, error,
++          events: [{ kind: "routing_changed", message, data: { stage: "publish" } }] },
++      }],
++    };
++    vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
++    render(
++      <QueryClientProvider client={new QueryClient()}>
++        <MemoryRouter initialEntries={[`/c/ordinary?project=${projectId}`]}>
++          <FactoryChatFrame chatId="ordinary">
++            <FactoryChatActivity onDiscuss={() => false} />
++          </FactoryChatFrame>
++        </MemoryRouter>
++      </QueryClientProvider>,
++    );
++    const activity = await screen.findByLabelText("Factory activity");
++    expect(within(activity).getByText(error ?? message)).toBeVisible();
++  },
++);
 +
 +it.each([false, true])("opens a staged Learning draft from Orbit (mobile=%s)", async (mobile) => {
 +  vi.mocked(useIsMobileViewport).mockReturnValue(mobile);
@@ -287,10 +318,10 @@ index 0000000..5a5f543
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..08b5d8c
+index 0000000..6b12a30
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1562 @@
+@@ -0,0 +1,1563 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -536,7 +567,8 @@ index 0000000..08b5d8c
 +  if (activity.orbit) return <OrbitChatControls activity={activity} />;
 +  const { project, show, chatId, demo, open, refreshFailed, orbit } = activity;
 +  const evidence = !refreshFailed && run ? verificationForCandidate(run) : undefined;
-+  const attention = !refreshFailed && run && runAttention(run);
++  const attention = !refreshFailed && run ? runAttention(run) : undefined;
++  const attentionMessage = !refreshFailed && (attention?.data?.question ?? run?.error ?? attention?.message);
 +  const discussion =
 +    !refreshFailed && !draftIssue && project && run && factoryDiscussionReceipt(project, run, demo);
 +  const worker = run && nativeSessionPath(run.session_url);
@@ -630,12 +662,12 @@ index 0000000..08b5d8c
 +                (!run?.pr?.ci_required || hasVerifiedDraft(run)) &&
 +                ` · Verified ${run?.candidate_sha?.slice(0, 12)}`}
 +            </p>
-+            {attention && (
++            {attentionMessage && (
 +              <p
-+                className="truncate text-sm text-muted-foreground"
-+                title={attention.data?.question ?? attention.message}
++                className={`${run?.error ? "break-words" : "truncate"} text-sm text-muted-foreground`}
++                title={attentionMessage}
 +              >
-+                {attention.data?.question ?? attention.message}
++                {attentionMessage}
 +              </p>
 +            )}
 +          </div>
@@ -4400,10 +4432,10 @@ index 0000000..ad73027
 +}
 diff --git a/web/src/components/factory/FactoryRunAttention.tsx b/web/src/components/factory/FactoryRunAttention.tsx
 new file mode 100644
-index 0000000..fa81aa8
+index 0000000..fb91b32
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,229 @@
 +import { useId, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
@@ -4434,6 +4466,8 @@ index 0000000..fa81aa8
 +      "worker_fence",
 +      "checks_changed",
 +      "profile_changed",
++      "routing_changed",
++      "approval_changed",
 +    ].includes(kind),
 +  );
 +  return latest && !["answer", "account_resume"].includes(latest.kind) ? latest : undefined;

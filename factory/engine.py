@@ -3898,6 +3898,8 @@ class Controller:
             return "Factory-managed merges require configured, passing GitHub checks"
         if self.live and (project["stack"] or run["base_branch"] != self.live.base_branch):
             return "Merge stacked drafts in GitHub"
+        if not self.live and run["base_branch"] != f"demo/{project['id']}":
+            return "Merge the parent draft and reverify this child first"
         return None
 
     def merge_with_policy(self, run_id, *, candidate=None, chat_id=None, automatic=False):

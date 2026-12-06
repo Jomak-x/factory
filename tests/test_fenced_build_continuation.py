@@ -673,6 +673,53 @@ class ContinuationTests(TestCase):
         self.controller.project_action(self.project, "resume")
         self.assertEqual(self.controller.next_run()[0]["id"], sibling)
 
+    def test_unreadable_idle_checkpoint_leaves_unrelated_work_and_cancellation_available(self):
+        original_ref = self.controller.checkpoint_at_ref
+
+        def read_ref(ref):
+            if "/continuation-" in ref:
+                raise RuntimeError("Fixture continuation ref unreadable")
+            return original_ref(ref)
+
+        def fail(_):
+            raise RuntimeError("Fixture transport stopped without a terminal receipt")
+
+        other = self.controller.create({"title": "Other fixture", "goal": "Allow unrelated scheduling", "mode": "pr",
+                                        "tasks": [{**demo.TASKS[0], "write_paths": ["unrelated.py"]}]})
+        self.controller.project_action(other["id"], "approve", other["revision"])
+        self.continue_result = fail
+        with patch.object(self.controller, "checkpoint_at_ref", side_effect=read_ref):
+            with self.assertRaisesRegex(RuntimeError, "Fixture continuation ref unreadable"):
+                self.controller.step()
+            self.assertTrue(self.controller.step())
+            with self.controller.connect() as db:
+                self.assertEqual(db.execute("SELECT state FROM runs WHERE project_id=?", (other["id"],)).fetchone()[0], "build")
+            self.controller.run_action(self.run, "cancel")
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["run"]["state"], "cancelled")
+        with self.controller.connect() as db:
+            pending, = self.controller.pending_build_continuations(db, self.run)
+        self.assertTrue(pending["dispatched"])
+        self.controller.project_action(other["id"], "pause")
+        self.controller.step()
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+        self.assertEqual(self.current()["run"]["state"], "cancelled")
+
+    def test_retry_keeps_the_original_attempt_until_its_receipt_is_reconciled(self):
+        def fail(_):
+            raise RuntimeError("Fixture transport stopped without a terminal receipt")
+
+        self.continue_result = fail
+        with patch.object(self.controller, "finish_build_continuations"):
+            self.assertTrue(self.controller.step())
+        saved = self.current()["run"]
+        with self.assertRaisesRegex(Conflict, "before retrying"):
+            self.controller.run_action(self.run, "retry")
+        self.assertEqual(self.current()["run"]["attempt"], saved["attempt"])
+        self.assertEqual(self.current()["run"]["base_sha"], saved["base_sha"])
+        self.controller.step()
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+
     def test_restart_does_not_replay_a_dispatch_with_unknown_outcome(self):
         class LostController(BaseException):
             pass

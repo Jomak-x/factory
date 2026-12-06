@@ -2282,6 +2282,8 @@ class Controller:
                     attempt != run["attempt"] or candidate_sha != run["candidate_sha"]
                 ):
                     raise Conflict("The run changed. Review the current attempt before retrying.")
+                if self.pending_build_continuations(db, run_id):
+                    raise Conflict("Wait for Factory to reconcile the fenced continuation before retrying this run")
                 recovery = self.publication_recovery_block(db, run)
                 if recovery is not None:
                     raise Conflict(recovery["message"])
@@ -3587,9 +3589,9 @@ class Controller:
         busy = {stage.run_id for stage in running}
         with self.connect() as db:
             idle = [receipt for receipt in self.pending_build_continuations(db) if receipt["run_id"] not in busy]
-        if idle:
-            with self.connect(True) as db:
-                for receipt in idle:
+        for receipt in idle:
+            try:
+                with self.connect(True) as db:
                     self.finish_build_continuations(db, receipt["run_id"], uncertain=True)
                     run = self.row(db, "runs", receipt["run_id"])
                     saved = json.loads(receipt["data"])
@@ -3597,6 +3599,9 @@ class Controller:
                             and (run["attempt"], run["round"]) == (saved["attempt"], saved["round"])
                             and not (run["state"] == "stopping" and run["stop_action"] == "takeover")):
                         repository_writes.release(db, run, "builder")
+            except (OSError, RuntimeError, sqlite3.Error):
+                # The pending receipt still gates its project. Other projects and cancellation may proceed.
+                LOGGER.debug("Could not reconcile fenced continuation %s", receipt["idx"], exc_info=True)
 
     def finish_build_continuations(self, db, run_id=None, *, restarted=False, uncertain=False):
         for receipt in self.pending_build_continuations(db, run_id):
@@ -3616,8 +3621,7 @@ class Controller:
                     saved["workspace_sha"] = checkpoint
             outcome = "candidate" if candidate else "quarantined" if run["worker_fence"] else "operator_review"
             same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
-            unknown_outcome = ((restarted or (uncertain and receipt["dispatched"]))
-                               and run["state"] in {"build", "stopping", "needs_you"})
+            unknown_outcome = restarted or (uncertain and receipt["dispatched"])
             project_paused = False
             if not candidate and same_build and (unknown_outcome or run["worker_fence"]):
                 # An uncertain dispatch or stop cannot rule out an earlier broker account stop.

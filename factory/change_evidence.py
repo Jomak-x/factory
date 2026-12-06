@@ -107,6 +107,13 @@ def native_overlay_sections(repo, commit):
     for target, section in zip(targets, sections):
         if section.partition(b"\n")[0] != b"a/" + target + b" b/" + target:
             return None
+        for line in section.split(b"\n"):
+            if line.startswith(b"@@ ") or line == b"GIT binary patch":
+                break
+            if line.startswith(b"--- ") and line[4:] not in (b"a/" + target, b"/dev/null"):
+                return None
+            if line.startswith(b"+++ ") and line[4:] not in (b"b/" + target, b"/dev/null"):
+                return None
         result[target.decode(errors="surrogateescape")] = section
     return result
 

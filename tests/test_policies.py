@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -301,6 +301,16 @@ class PolicyTest(unittest.TestCase):
                     run["candidate_sha"] = git(repo, "rev-parse", "HEAD")
                     evidence = change_evidence.inspect_evidence(repo, run)
                     self.assertEqual(evidence["missing"] if evidence else [], [attachments[name] for name in missing])
+
+    def test_overlay_section_requires_consistent_file_headers(self):
+        target = b"notes.txt"
+        start = b"diff --git a/notes.txt b/notes.txt\n"
+        for old, new in ((b"a/other.txt", b"b/notes.txt"), (b"a/notes.txt", b"b/other.txt")):
+            raw = start + b"--- " + old + b"\n+++ " + new + b"\n@@ -1 +1 @@\n-old\n+new\n"
+            with (self.subTest(old=old, new=new),
+                  patch.object(change_evidence, "evidence_blob", return_value=raw),
+                  patch.object(change_evidence, "git_prefix", return_value=(b"1\t1\t" + target + b"\0", False))):
+                self.assertIsNone(change_evidence.native_overlay_sections(None, "fixture"))
 
     def test_mixed_changes_include_both_attachments_and_use_the_ui_reviewer_skill(self):
         reviewer, = [key for key, skill in self.client.get("/api/policies").json()["skills"].items()

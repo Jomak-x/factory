@@ -148,6 +148,10 @@ class ParallelSendoffTest(TestCase):
             self.assertEqual((challenge["data"]["reviewer_context"], review["data"]["reviewer_context"]), ("fresh", "resumed" if retained else "fresh"))
             self.assertEqual(sum(e["kind"] == "worker_context_resumed" and e["data"]["role"] == "reviewer" for e in events), int(retained))
             self.assertEqual(review["data"]["prior_finding_event"], challenge["event_id"])
+            owner_receipt = chat.control_run(project["id"], first["id"], review["event_id"] - 1)["events"][0]["data"]
+            for key in ("reviewer_context", "prior_finding_event", "reviewed_verification"):
+                self.assertEqual(owner_receipt[key], review["data"][key])
+            self.assertNotIn("reviewer_scope", owner_receipt)
             self.assertIn(challenge["data"]["finding"], seen[1][2])
             self.assertEqual([e["data"]["reviewed_verification"] for e in (challenge, review)],
                              [e["event_id"] for e in events if e["kind"] == "verification"])

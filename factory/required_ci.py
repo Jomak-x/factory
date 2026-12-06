@@ -2,6 +2,10 @@
 import re
 
 
+class PendingReviewEvidence(RuntimeError):
+    """The fresh pre-write review check did not authorize a merge."""
+
+
 def required_checks(config):
     checks = config.get("required_ci_checks", [])
     if not isinstance(checks, list) or len(checks) > 12:
@@ -111,7 +115,7 @@ def external_review_message(pr):
         return None
     state = review.get("state")
     if state == "findings":
-        return (f"CodeRabbit reported actionable findings on {pr['commit'][:12]}. "
+        return (f"CodeRabbit has unresolved findings for {pr['commit'][:12]}. "
                 f"Review and resolve them, then sync {pr['url']}#pullrequestreview-{review['review_id']}.")
     if state in {"skipped", "unknown"}:
         status = "skipped its review" if state == "skipped" else "has no confirmed review result"

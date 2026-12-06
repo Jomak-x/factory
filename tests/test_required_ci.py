@@ -327,6 +327,55 @@ class RequiredCILifecycleTests(TestCase):
             self.assertEqual(self.run_row()["state"], "draft")
             self.assertEqual(len(self.build_prompts), 1)
 
+    def test_auto_merge_rechecks_prewrite_review_failure_but_never_repeats_uncertain_write(self):
+        rabbit = {"name": "CodeRabbit", "app_id": 347564}
+        self.live.required_ci_checks = [rabbit]
+        _, _, run = self.stage_legacy_publication(merge="auto")
+        self.advance("awaiting_ci")
+        commit = run["candidate_sha"]
+        reads, writes = [], []
+        original = self.forge.request
+
+        def request(method, url, token, data=None):
+            if "/check-runs?" in url:
+                return {"total_count": 1, "check_runs": [{**check_run(commit), "name": rabbit["name"],
+                    "app": {"id": rabbit["app_id"]}, "pull_requests": [{"number": 1, "head": {"sha": commit},
+                    "base": {"sha": self.base}}], "output": {"title": "Finished",
+                    "summary": "Result: Success - Review completed"}}]}
+            if url.endswith("/protection"):
+                return {"enforce_admins": {"enabled": True}, "required_status_checks": {
+                    "strict": True, "checks": [{"context": rabbit["name"], "app_id": rabbit["app_id"]}]}}
+            if url == self.forge.repo_api:
+                return {"allow_squash_merge": True}
+            if method == "PUT":
+                writes.append((method, data["sha"]))
+                raise RuntimeError("Remote merge outcome unknown")
+            return original(method, url, token, data)
+
+        def feedback(*args, expected_commit, **kwargs):
+            self.assertEqual(expected_commit, commit)
+            reads.append(expected_commit)
+            if len(reads) == 2:
+                raise OSError("review evidence temporarily unavailable")
+            if len(reads) == 3:
+                return {"state": "findings", "review_id": 9}
+            return {"state": "clear"}
+
+        self.forge.pull["draft"] = False
+        with patch.object(self.forge, "request", side_effect=request), patch("factory.live.read_feedback", feedback):
+            def sync():
+                self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+
+            sync()  # First observation clear, prewrite observation unavailable.
+            self.assertEqual(writes, [])
+            sync()  # A confirmed finding still blocks.
+            self.assertEqual(writes, [])
+            sync()  # Fresh exact clear evidence now reaches the merge.
+            self.assertEqual(writes, [("PUT", commit)])
+            sync()  # The PUT response was lost. Leave the same head fenced.
+            self.assertEqual(writes, [("PUT", commit)])
+            self.assertEqual(len(reads), 6)
+
     def test_restored_research_recovers_the_already_written_draft_without_new_writes(self):
         profiles, _, run = self.stage_legacy_publication(merge="auto")
         approved_profiles = self.controller.profiles

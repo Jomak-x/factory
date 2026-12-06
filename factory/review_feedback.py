@@ -87,9 +87,9 @@ def inline_path(value):
 # REST review comments have no resolution flag. Match GitHub's thread roots to the
 # exact review/comment IDs already checked by the REST reader.
 THREADS = """query($owner:String!, $repo:String!, $number:Int!) {
-  repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
-    headRefOid reviewThreads(last:100) { nodes {
-      isResolved comments(first:1) { nodes { id } }
+  repository(owner:$owner, name:$repo) { nameWithOwner databaseId pullRequest(number:$number) {
+    number headRefOid reviewThreads(last:100) { nodes {
+      isResolved isOutdated comments(first:1) { nodes { id } }
     } }
   } }
 }"""
@@ -135,8 +135,18 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
     unknown = {"state": "unknown"}
     roots = {}
     incomplete = truncated
-    for rid, (raw, author, _) in reviews.items():
+    for rid, (raw, author, reviewed_head) in reviews.items():
         if author[0] != "coderabbit":
+            continue
+        thread_ids = [item.get("node_id") for item, actor, _ in comments.values()
+                      if actor[0] == "coderabbit" and item.get("pull_request_review_id") == rid
+                      and item.get("in_reply_to_id") is None]
+        matched = {t for t in thread_ids if isinstance(t, str) and t}
+        if reviewed_head != commit:
+            # GitHub can keep older inline discussions anchored to the current diff.
+            # Only the current thread status carries forward.
+            incomplete |= len(matched) != len(thread_ids)
+            roots.update((t, rid) for t in matched)
             continue
         body = raw.get("body")
         if not isinstance(body, str) or len(body) > MAX_TEXT_BYTES:
@@ -148,12 +158,8 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
         marked = body.startswith(LAYOUT)
         if raw["state"] == "CHANGES_REQUESTED" or (marked and ARCHITECTURE_ROW in body):
             return {"state": "findings", "review_id": rid}
-        thread_ids = [item.get("node_id") for item, actor, _ in comments.values()
-                      if actor[0] == "coderabbit" and item.get("pull_request_review_id") == rid
-                      and item.get("in_reply_to_id") is None]
         count = len(INLINE_ROW.findall(body)) if marked else 0
         if count:
-            matched = {t for t in thread_ids if isinstance(t, str) and t}
             incomplete |= len(matched) != count or len(matched) != len(thread_ids) or not only_inline_items(body)
             roots.update((t, rid) for t in matched)
         elif thread_ids or body:
@@ -163,8 +169,13 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
         data = live.github.request("POST", "/graphql", token, {
             "query": THREADS, "variables": {"owner": owner, "repo": repo, "number": number},
         }, deadline=deadline)
-        pr = object_field(object_field(object_field(data, "data"), "repository"), "pullRequest")
-        if data.get("errors") or pr.get("headRefOid") != commit:
+        repository = object_field(object_field(data, "data"), "repository")
+        pr = object_field(repository, "pullRequest")
+        name, repo_id = repository.get("nameWithOwner"), repository.get("databaseId")
+        if (data.get("errors") or not isinstance(name, str) or name.casefold() != live.repository.casefold()
+                or not valid_id(repo_id) or not valid_id(pr.get("number")) or pr["number"] != number
+                or (live.owner_publish_repository_id is not None and repo_id != live.owner_publish_repository_id)
+                or pr.get("headRefOid") != commit):
             return unknown
         for thread in pr["reviewThreads"]["nodes"]:
             nodes = thread["comments"]["nodes"]
@@ -172,6 +183,12 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
             if root in roots and type(thread.get("isResolved")) is bool:
                 rid = roots.pop(root)
                 if not thread["isResolved"]:
+                    if reviews[rid][2] != commit:
+                        if type(thread.get("isOutdated")) is not bool:
+                            incomplete = True
+                            continue
+                        if thread["isOutdated"]:
+                            continue
                     return {"state": "findings", "review_id": rid}
     return unknown if incomplete or roots else {"state": "clear"}
 
@@ -263,6 +280,7 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
                 validate_sha(review_commit)
             except ValueError:
                 truncated = True
+                continue
             if (review_commit == commit and raw.get("state") != "DISMISSED"
                     and (raw.get("state") not in REVIEW_STATES or not isinstance(raw.get("submitted_at"), str)
                          or not raw["submitted_at"])):
@@ -274,7 +292,7 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
                 continue
             if expected_commit is not None and review_commit != expected_commit:
                 continue
-        elif review_commit != commit:
+        elif review_commit != commit and not (gate and author and author[0] == "coderabbit"):
             continue
         if (author and raw.get("state") in REVIEW_STATES
                 and isinstance(raw.get("submitted_at"), str) and raw["submitted_at"]):
@@ -285,18 +303,20 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
         author = identity(object_field(raw, "user"), login_pattern)
         review_id = raw.get("pull_request_review_id")
         parent = reviews.get(review_id) if valid_id(review_id) else None
-        if (gate and author and author[0] == "coderabbit" and raw.get("in_reply_to_id") is None
-                and raw.get("original_commit_id") == commit):
+        if gate and author and author[0] == "coderabbit" and raw.get("in_reply_to_id") is None:
             if not valid_id(review_id) or review_id not in listed_review_ids:
                 truncated = True
             elif parent and parent[1][0] == "coderabbit" and (
-                not inline_path(raw.get("path")) or raw.get("commit_id") != commit
+                not inline_path(raw.get("path")) or
+                (parent[2] == commit and (raw.get("commit_id") != commit or raw.get("original_commit_id") != commit))
             ):
                 truncated = True
         if not (author and parent and inline_path(raw.get("path"))):
             continue
         review_commit = parent[2]
-        if raw.get("original_commit_id") != review_commit or (review_commit == commit and raw.get("commit_id") != commit):
+        if (not gate or review_commit == commit) and (
+            raw.get("original_commit_id") != review_commit or (review_commit == commit and raw.get("commit_id") != commit)
+        ):
             continue
         comments[raw["id"]] = (raw, author, review_commit)
 

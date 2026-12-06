@@ -26,7 +26,7 @@ from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
                        select_checks, skill_identity, skill_instructions)
-from .required_ci import external_review_message, repeated_failed_check
+from .required_ci import PendingReviewEvidence, external_review_message, repeated_failed_check
 from .research import research_receipt
 from .sqlite_snapshot import read_stopped_database
 from .telemetry import Telemetry
@@ -4606,6 +4606,9 @@ class Controller:
             try:
                 merged = self.live.merge_policy_draft(run["pr"], run_id, project["required_ci"],
                                                       still_authorized, **options)
+            except PendingReviewEvidence as error:
+                self.update(run, "merge_pending_review", str(error), candidate_sha=run["candidate_sha"])
+                raise Conflict(str(error)) from None
             except (RuntimeError, ValueError) as error:
                 self.update(run, "merge_blocked", str(error), candidate_sha=run["candidate_sha"])
                 raise Conflict(str(error)) from None

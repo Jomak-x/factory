@@ -55,7 +55,8 @@ class ReviewFeedbackTest(TestCase):
 
         def threads(resolved, head=HEAD):
             thread = {"comments": {"nodes": [{"id": "PRRC_11"}]}, "isResolved": resolved}
-            return {"data": {"repository": {"pullRequest": {"headRefOid": head,
+            return {"data": {"repository": {"nameWithOwner": "test-org/sample", "databaseId": 9,
+                    "pullRequest": {"number": 7, "headRefOid": head,
                     "reviewThreads": {"nodes": [thread]}}}}}
 
         for label, reviews, comments, graph, expected in (
@@ -79,7 +80,8 @@ class ReviewFeedbackTest(TestCase):
             ("47 no review comments", [], [], None, "clear"),
             ("49 exact inline without its submitted review", [], [anchor], None, "unknown"),
             ("dismissed", [{**current, "state": "DISMISSED"}], [anchor], None, "clear"),
-            ("previous commit", [{**current, "commit_id": OLD}], [anchor], None, "clear"),
+            ("previous body", [{**current, "commit_id": OLD}], [], None, "clear"),
+            ("older root with no parent review", [], [{**anchor, "original_commit_id": OLD}], None, "unknown"),
             ("wrong author", [{**current, "user": {**RABBIT, "id": 12}}], [anchor], None, "clear"),
         ):
             with self.subTest(label):
@@ -87,6 +89,36 @@ class ReviewFeedbackTest(TestCase):
                 result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
                                        login_pattern=GITHUB_LOGIN, gate_token="read")
                 self.assertEqual(result, {"state": expected, **({"review_id": 10} if expected == "findings" else {})})
+
+    def test_prior_inline_root_is_checked_on_the_current_pr(self):
+        previous = review(9, user=RABBIT, commit=OLD, body="Historical body-only finding")
+        current = review(10, user=RABBIT, body="")
+        root = {**inline(11, user=RABBIT, review_id=9, original=OLD), "node_id": "PRRC_11"}
+        for resolved, outdated, repository, head, expected in (
+            (False, False, "Test-Org/Sample", HEAD, "findings"),
+            (True, False, "test-org/sample", HEAD, "clear"),
+            (False, True, "test-org/sample", HEAD, "clear"),
+            (False, None, "test-org/sample", HEAD, "unknown"),
+            (False, False, "another/sample", HEAD, "unknown"),
+            (False, False, "test-org/sample", OLD, "unknown"),
+        ):
+            with self.subTest(resolved=resolved, outdated=outdated, repository=repository, head=head):
+                thread = {"comments": {"nodes": [{"id": "PRRC_11"}]}, "isResolved": resolved,
+                          "isOutdated": outdated}
+                graph = {"data": {"repository": {"nameWithOwner": repository, "databaseId": 9,
+                         "pullRequest": {"number": 7, "headRefOid": head, "reviewThreads": {"nodes": [thread]}}}}}
+                self.live.github.request.side_effect = [([previous, current], ""), [root], graph]
+                result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
+                                       login_pattern=GITHUB_LOGIN, gate_token="read")
+                self.assertEqual(result, {"state": expected, **({"review_id": 9} if expected == "findings" else {})})
+        for older, comments in (
+            (previous, []), (previous, [{**root, "user": HUMAN}]),
+            ({**previous, "user": HUMAN}, [root]), ({**previous, "state": "DISMISSED"}, [root]),
+        ):
+            with self.subTest(older=older, comments=comments):
+                self.live.github.request.side_effect = [([older, current], ""), comments]
+                self.assertEqual(read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
+                                  login_pattern=GITHUB_LOGIN, gate_token="read"), {"state": "clear"})
 
     def test_exact_head_filters_and_canonical_links(self):
         rabbit_body = """<!-- coderabbit-ai-generated:v1 -->

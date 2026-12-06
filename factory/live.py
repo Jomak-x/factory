@@ -41,7 +41,8 @@ from .gitops import (DraftBaseMoved, Interrupted, RequiredOutputLines, Transient
                      execute, git, git_prefix, safe_ref)
 from .profiles import check_applies, check_identity, select_checks
 from .remote_verifier import RemoteVerifier
-from .required_ci import check_receipt, coderabbit_result, combined_state, required_checks
+from .required_ci import (PendingReviewEvidence, check_receipt, coderabbit_result, combined_state,
+                          external_review_message, required_checks)
 from .review_feedback import github_timeout, read_feedback
 
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -1366,6 +1367,8 @@ class FactoryLive:
         current = self.verified_draft_status(pr, run_id, rules=required, allow_ready=True)
         if current["state"] == "merged":
             return sha(current["merge_commit_sha"])
+        if current["state"] == "open" and (message := external_review_message(current)):
+            raise PendingReviewEvidence(message)
         if current["state"] != "open" or current.get("ci") != "passed":
             raise RuntimeError("Required GitHub checks or the verified head and base are no longer current")
         raw = self.github.request("GET", endpoint, publish)

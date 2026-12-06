@@ -2117,7 +2117,7 @@ class Controller:
                 and project["status"] != "active" and not self.mayhem_work_may_finish(project, run))
         )
 
-    def update(self, run, kind, message, *, fields=None, require_expired=False, stage_project=None,
+    def update(self, run, kind, message, *, fields=None, require_expired=False, require_unexpired=False, stage_project=None,
                release_takeover=False, **data):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
@@ -2127,8 +2127,10 @@ class Controller:
                 return False
             if stage_project is not None and self.stage_obsolete(db, run, current, stage_project):
                 return False
-            if require_expired and time.time() < deadline(self.row(db, "projects", run["project_id"])):
-                return False
+            if require_expired or require_unexpired:
+                expired = time.time() >= deadline(self.row(db, "projects", run["project_id"]))
+                if (require_expired and not expired) or (require_unexpired and expired):
+                    return False
             if fields and kind == "challenge" and fields.get("state") == "build":
                 project = self.row(db, "projects", run["project_id"])
                 if project["mayhem_exited"]:
@@ -3623,7 +3625,7 @@ class Controller:
         message = f"{message} {PUBLICATION_RECOVERY_GUIDANCE}"
         return self.update(run, "publication_recovery_blocked", message,
                            fields={"state": "needs_you", "error": message, "budget_stage": None},
-                           **details)
+                           require_unexpired=reason == "lookup_unavailable", **details)
 
     def native_review(self, receipt, previous):
         runner = getattr(self.live, "omnigent", None)

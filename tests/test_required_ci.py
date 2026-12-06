@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import threading
@@ -487,18 +488,40 @@ class RequiredCILifecycleTests(TestCase):
         with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
             with self.assertRaises(SystemExit):
                 self.controller.step()
+        started = time.time()
         with self.controller.connect(True) as db:
-            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (started, project["id"]))
             db.execute("UPDATE runs SET infra_retries=2 WHERE id=?", (run["id"],))
         self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
 
-        with patch.object(self.forge, "request", side_effect=GitHubError("GET", "/pulls", 503)) as read:
+        now = started
+        lookup_finished = False
+        connect = self.controller.connect
+
+        def failed_lookup(method, path, token):
+            nonlocal lookup_finished
+            lookup_finished = True
+            raise GitHubError(method, path, 503)
+
+        @contextmanager
+        def cross_deadline_at_write_lock(write=False, **kwargs):
+            nonlocal now
+            with connect(write, **kwargs) as db:
+                if write and lookup_finished:
+                    now = started + 61
+                yield db
+
+        self.enterContext(patch("factory.engine.time.time", side_effect=lambda: now))
+        with (patch.object(self.forge, "request", side_effect=failed_lookup) as read,
+              patch.object(self.controller, "connect", side_effect=cross_deadline_at_write_lock)):
             self.assertTrue(self.controller.step())
             self.assertFalse(self.controller.step())
         self.assertEqual(read.call_count, 1)
         self.assertEqual(read.call_args.args[0], "GET")
         paused = self.run_row()
         self.assertEqual((paused["state"], paused["budget_stage"], paused["pr"]), ("needs_you", "publish", None))
+        self.assertFalse(any(event["kind"] == "publication_recovery_blocked"
+                             for event in self.controller.detail(run["id"])["events"]))
         self.assertEqual(self.forge.writes, ["POST"])
         with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
             self.controller.project_action(project["id"], "renew", minutes=5)

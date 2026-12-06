@@ -400,6 +400,9 @@ class Controller:
         profile = project["profile"]
         snapshot = project.get("chat_snapshot") or project
         if any(snapshot.get(key) is not None for key in SEND_OFF_OPTIONS):
+            saved_cap = (project.get("routing") or {}).get("neon_cap_cents")
+            if snapshot.get("neon_cap_cents") is None and saved_cap is not None:
+                snapshot = {**snapshot, "neon_cap_cents": saved_cap}
             return self.plan_routing(profile, snapshot)
         if project.get("model_accounts"):
             return self.routing_receipt(profile, model_accounts=project["model_accounts"])

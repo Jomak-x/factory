@@ -20,7 +20,7 @@ from factory.app import make_app
 from factory.board_workflow import BoardWorkflow
 from factory.chat import ChatFactory
 from factory.collaboration import Collaboration
-from factory import demo
+from factory import change_evidence, demo
 from factory.engine import Conflict, Controller, STALE_BASE_ERROR
 from factory.gitops import DraftBaseMoved, Interrupted, execute, git
 from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited
@@ -247,6 +247,42 @@ class RequiredCILifecycleTests(TestCase):
             self.controller.project_action(project["id"], "approve", project["revision"])
         self.advance("ready_to_publish" if ask else "publish")
         return profiles, project, self.run_row()
+
+    def test_verification_pins_reviewed_evidence_across_publication_and_recovery(self):
+        _, project, run = self.stage_legacy_publication(ask=True)
+        chat = ChatFactory(self.controller, "conv_legacy_publication")
+        events = self.controller.detail(run["id"])["events"]
+        verified = next(event for event in events if event["kind"] == "verification")
+        reviewed = next(event for event in events if event["kind"] == "review")
+        self.assertEqual(verified["data"]["delivery_evidence"]["kinds"], ["backend"])
+        self.assertEqual(reviewed["data"]["reviewed_verification"], verified["event_id"])
+        self.assertNotIn("delivery_evidence_checked", reviewed["data"])
+        with patch("factory.engine.change_evidence.inspect_evidence", side_effect=OSError("unavailable")) as inspect:
+            self.assertIsNotNone(chat.state()["projects"][0]["tasks"][0]["run"]["publish_review"])
+            chat.action("publish_as_user", project["id"], run_id=run["id"], candidate_sha=run["candidate_sha"])
+            with patch.object(self.controller, "record_draft", side_effect=SystemExit()), self.assertRaises(SystemExit):
+                self.controller.step()
+            self.assertTrue(self.controller.step())
+            self.assertEqual(self.run_row()["pr"]["commit"], run["candidate_sha"])
+            inspect.assert_not_called()
+        self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_legacy_review_cannot_approve_a_new_verification_without_reading_its_evidence(self):
+        _, _, run = self.stage_legacy_publication(ask=True)
+        chat = ChatFactory(self.controller, "conv_legacy_publication")
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_set(json_remove(data,'$.reviewed_verification'),
+                '$.delivery_evidence_checked',json('true')) WHERE run_id=? AND kind='review'""", (run["id"],))
+        self.assertIsNone(chat.state()["projects"][0]["tasks"][0]["run"]["publish_review"])
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE events SET data=json_remove(data,'$.delivery_evidence')
+                WHERE run_id=? AND kind='verification'""", (run["id"],))
+        with patch("factory.engine.change_evidence.inspect_evidence", wraps=change_evidence.inspect_evidence) as inspect:
+            self.assertIsNotNone(chat.state()["projects"][0]["tasks"][0]["run"]["publish_review"])
+            self.assertTrue(all(call.kwargs == {"legacy": True} for call in inspect.call_args_list))
+            inspect.assert_called()
+        with patch("factory.engine.change_evidence.inspect_evidence", side_effect=OSError("unavailable")):
+            self.assertIsNone(chat.state()["projects"][0]["tasks"][0]["run"]["publish_review"])
 
     def test_restored_research_recovers_the_already_written_draft_without_new_writes(self):
         profiles, _, run = self.stage_legacy_publication(merge="auto")

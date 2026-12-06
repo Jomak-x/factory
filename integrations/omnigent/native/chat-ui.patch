@@ -1,3 +1,15 @@
+diff --git a/web/src/App.tsx b/web/src/App.tsx
+--- a/web/src/App.tsx
++++ b/web/src/App.tsx
+@@ -412,6 +412,8 @@
+           />
+           <Route path={`${prefix}/settings/:section/:subSection?`} element={<SettingsPage />} />
+           <Route path={`${prefix}/extensions/:extensionId/*`} element={<ExtensionPageRoute />} />
++          <Route path={`${prefix}/factory`}
++            element={<AppRedirect to={`${prefix}/extensions/jomak.factory-board/home`} />} />
+           {/* Members / Policies are now settings sub-categories
+               (/settings/members, /settings/policies) so entering them
+               keeps the settings sidebar nav instead of dropping back to
 diff --git a/web/src/components/factory/FactoryAccountInfo.tsx b/web/src/components/factory/FactoryAccountInfo.tsx
 new file mode 100644
 index 0000000..7b9bf4f
@@ -4516,7 +4528,7 @@ new file mode 100644
 index 0000000..64fcf68
 --- /dev/null
 +++ b/web/src/components/factory/FactorySurface.tsx
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,937 @@
 +import { useProjects } from "@/hooks/useConversations";
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { useCallback, useLayoutEffect, useRef, useState } from "react";
@@ -4532,7 +4544,7 @@ index 0000000..64fcf68
 +} from "@/components/ui/select";
 +import { Button } from "@/components/ui/button";
 +import { Input } from "@/components/ui/input";
-+import { Link, useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
++import { Link, useLocation, useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 +import type { ExtensionSessionPage } from "@/extensions/types";
 +import {
 +  EMPTY_BOARD_FORMS,
@@ -4719,11 +4731,13 @@ index 0000000..64fcf68
 +  const [filterText, setFilterText] = useState(() => params.get("runFilter") ?? "");
 +  const navigate = useNavigate();
 +  const queryClient = useQueryClient();
-+  const projectId = factoryTargetId(params, "project");
-+  const runId = factoryTargetId(params, "run");
++  const { hash } = useLocation();
++  const requestedView = params.get("view");
++  const viewClaims = board && requestedView === "claims";
++  const projectId = viewClaims ? undefined : factoryTargetId(params, "project");
++  const runId = viewClaims ? undefined : factoryTargetId(params, "run");
 +  const explicit = projectId !== undefined || runId !== undefined;
-+  const view = params.get("view") ?? (explicit ? "projects" : "overview");
-+  const viewClaims = board && view === "claims";
++  const view = requestedView ?? (explicit ? "projects" : "overview");
 +  const claimsProjectId = viewClaims ? params.get("claimsProject") : null;
 +  const canFilterRuns = !board && !explicit && (view === "overview" || view === "runs");
 +  const runFilter = canFilterRuns ? filterText : "";
@@ -4827,7 +4841,8 @@ index 0000000..64fcf68
 +    selected && params.has("chat") && params.get("chat") !== selected.source_session
 +      ? "Selected chat unavailable" : undefined;
 +  const [initialSource, setInitialSource] = useState<string>();
-+  const chat = params.get("chat") ?? selected?.source_session ?? (explicit ? undefined : initialSource);
++  const chat = viewClaims ? undefined :
++    params.get("chat") ?? selected?.source_session ?? (explicit ? undefined : initialSource);
 +  const [confirmedChat, setConfirmedChat] = useState<string>();
 +  const retryButton = useRef<HTMLButtonElement>(null);
 +  const confirmChat = useCallback((confirmed: boolean) => {
@@ -5136,7 +5151,12 @@ index 0000000..64fcf68
 +            claims={claims}
 +            releases={claimReleases}
 +            project={claimScope}
-+            onProjectChange={(id) => setParams(id ? { view: "claims", claimsProject: id } : { view: "claims" })}
++            onProjectChange={(id) => {
++              const next = new URLSearchParams(params);
++              if (id) next.set("claimsProject", id);
++              else next.delete("claimsProject");
++              navigate({ search: next.toString(), hash });
++            }}
 +          />
 +        )}
 +        {snapshot.isPending && <p role="status">Loading Factory…</p>}
@@ -11156,8 +11176,10 @@ new file mode 100644
 index 0000000..e698154
 --- /dev/null
 +++ b/web/src/components/factory/FactoryClaims.tsx
-@@ -0,0 +1,208 @@
-+import { ArrowUpRightIcon, FolderIcon } from "lucide-react";
+@@ -0,0 +1,222 @@
++import { ArrowUpRightIcon, FolderIcon, XIcon } from "lucide-react";
++import { useRef } from "react";
++import { Button } from "@/components/ui/button";
 +import {
 +  Select,
 +  SelectContent,
@@ -11232,6 +11254,7 @@ index 0000000..e698154
 +  project?: ClaimProject;
 +  onProjectChange: (id?: string) => void;
 +}) {
++  const picker = useRef<HTMLButtonElement>(null);
 +  const groups = new Map<string, { project: ClaimProject; claims: PathClaim[] }>();
 +  for (const claim of claims) {
 +    const group = groups.get(claim.project.id);
@@ -11258,17 +11281,28 @@ index 0000000..e698154
 +      </header>
 +
 +      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-+        <Select value={project?.id ?? "all"} onValueChange={(value) => onProjectChange(value === "all" ? undefined : value)}>
-+          <SelectTrigger aria-label="Filter claims by project" className="h-9 w-[min(100%,14rem)]">
-+            <SelectValue />
-+          </SelectTrigger>
-+          <SelectContent>
-+            <SelectItem value="all">All projects</SelectItem>
-+            {[...options.values()].sort((a, b) => a.title.localeCompare(b.title)).map((option) => (
-+              <SelectItem key={option.id} value={option.id}>{option.title}</SelectItem>
-+            ))}
-+          </SelectContent>
-+        </Select>
++        <div className="grid w-full max-w-[17rem] grid-cols-[minmax(0,1fr)_2.5rem] items-center gap-2">
++          <Select value={project?.id ?? "all"} onValueChange={(value) => onProjectChange(value === "all" ? undefined : value)}>
++            <SelectTrigger ref={picker} aria-label="Filter claims by project" className="w-full min-w-0 data-[size=default]:h-10">
++              <SelectValue />
++            </SelectTrigger>
++            <SelectContent>
++              <SelectItem value="all">All projects</SelectItem>
++              {[...options.values()].sort((a, b) => a.title.localeCompare(b.title)).map((option) => (
++                <SelectItem key={option.id} value={option.id}>{option.title}</SelectItem>
++              ))}
++            </SelectContent>
++          </Select>
++          {project && (
++            <Button type="button" size="icon" variant="outline" className="md:size-10" aria-label="Clear project filter"
++              onClick={() => {
++                onProjectChange();
++                picker.current?.focus();
++              }}>
++              <XIcon aria-hidden="true" />
++            </Button>
++          )}
++        </div>
 +        <p className="flex gap-2 text-sm tabular-nums text-muted-foreground" role="status">
 +          <span><strong className="font-semibold text-foreground">{held}</strong> held</span>
 +          <span aria-hidden="true">{" · "}</span>

@@ -2460,6 +2460,7 @@ class RequiredCILifecycleTests(TestCase):
         current = self.run_row()
         self.assertEqual((current["state"], current["pr"]["commit"]), ("merged", run["candidate_sha"]))
         self.assertNotEqual(current["pr"]["ci"], "passed")
+        self.assertIsNone(current["error"])
         self.assertEqual(self.forge.writes, ["POST"])
 
     def test_marking_pr_ready_before_repair_prevents_worker_dispatch(self):

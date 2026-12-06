@@ -4675,8 +4675,8 @@ class Controller:
                     current = self.row(db, "runs", run_id)
                     if current["state"] != run["state"] or current["attempt"] != run["attempt"]:
                         raise Conflict("Draft state changed. Refresh and try again.")
-                db.execute("UPDATE runs SET state=?,pr=? WHERE id=?",
-                           ("merged" if merged else "draft", json_dump(receipt), run_id))
+                db.execute("UPDATE runs SET state=?,pr=?,error=? WHERE id=?",
+                           ("merged" if merged else "draft", json_dump(receipt), None if merged else run["error"], run_id))
                 self.event(db, run_id, "merged" if merged else "ci", "Draft merged" if merged else "GitHub status refreshed",
                            **receipt)
                 if merged:

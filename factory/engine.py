@@ -4037,31 +4037,42 @@ class Controller:
     def publish(self, run, project, task):
         if self.approval_context_changed(project) or not self.has_publication_approval(run, project):
             raise Conflict("This candidate needs exact publication approval in its originating chat")
+        branch = f"factory/{project['id']}/{task['key']}"
         with self.connect() as db:
             delivery = self.publication_delivery(db, run)
             scoped_review = delivery or self.acceptance_checks([run["task_key"]])
             proof = self.accepted_verification(db, run, evidence=delivery, allow_legacy=not scoped_review)
             intent = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='publish_intent'
                 ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+            prior_intent = json.loads(intent["data"]) if intent else {}
             if self.live and proof is not None:
+                scope = {"branch": branch, "base": run["base_branch"],
+                         "base_sha": run["base_sha"], "candidate_sha": run["candidate_sha"]}
+                same_publication = (prior_intent.get("repository") is not None
+                                    and prior_intent["repository"] == getattr(self.live, "repository", None)
+                                    and all(prior_intent.get(key) == value for key, value in scope.items()))
                 approved_body = None
                 if self.approval_needed_to_publish(project):
                     approval = db.execute("""SELECT json_extract(data,'$.approved_body') FROM events
                         WHERE run_id=? AND kind='user_publication_approved' ORDER BY idx DESC LIMIT 1""",
                         (run["id"],)).fetchone()
                     approved_body = approval[0] if approval else None
-                body = approved_body or self.pr_description(db, run, project, proof, delivery, self.candidate_comparison(run))
+                body = approved_body or (same_publication and prior_intent.get("fallback_body"))
+                if not body:
+                    body = self.pr_description(db, run, project, proof, delivery, self.candidate_comparison(run))
         if proof is None:
             if delivery:
                 raise Conflict("The approved candidate needs valid PR evidence and an accepted review")
             if scoped_review:
                 raise Conflict("The approved candidate needs complete acceptance checks and an accepted review")
             raise Conflict("The candidate needs a passing verification receipt and an accepted review for this publication")
-        branch = f"factory/{project['id']}/{task['key']}"
         if self.live:
-            prior_intent = json.loads(intent["data"]) if intent else None
-
             def record_intent(intent):
+                if (same_publication and prior_intent.get("description_sha256")
+                        and prior_intent["description_sha256"] != intent.get("description_sha256")):
+                    raise Conflict("The draft description differs from the recorded publication intent. Inspect it before retrying.")
+                if approved_body is None:
+                    intent = {**intent, "fallback_body": body}
                 if not self.update(run, "publish_intent", "Recorded the verified draft publication intent", **intent):
                     raise Interrupted()
 

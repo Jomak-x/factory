@@ -540,6 +540,28 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.forge.writes, ["POST"])
         self.assertEqual(len(self.build_prompts), 1)
 
+    def test_interrupted_automatic_post_retries_the_original_description(self):
+        _, project, run = self.stage_legacy_publication()
+        request = self.forge.request
+        attempted_bodies = []
+
+        def stop_before_post(method, url, token, data=None):
+            if method == "POST":
+                attempted_bodies.append(data["body"])
+                raise SystemExit()
+            return request(method, url, token, data)
+
+        with patch.object(self.forge, "request", side_effect=stop_before_post), self.assertRaises(SystemExit):
+            self.controller.step()
+        self.assertEqual(self.forge.ref(f"factory/{project['id']}/{run['task_key']}"), run["candidate_sha"])
+        with self.controller.connect(True) as db:
+            self.controller.event(db, run["id"], "model_usage", "Late worker report", attempt=run["attempt"],
+                                  role="reviewer", provider="codex", model="late-model")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(attempted_bodies, [self.forge.pull["body"]])
+        self.assertNotIn("late-model", self.forge.pull["body"])
+
     def test_budget_only_renewal_reuses_the_branch_pushed_before_expiry(self):
         _, project, run = self.stage_legacy_publication()
         request = self.forge.request

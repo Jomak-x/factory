@@ -1,9 +1,10 @@
 """Render stored evidence for worker prompts and published drafts."""
 from collections import Counter, defaultdict
 from copy import deepcopy
-from itertools import chain, groupby
+from itertools import chain, groupby, pairwise
 import json
 import re
+import unicodedata
 
 
 MIN_SHARED_OUTPUT_LENGTH = 256
@@ -121,19 +122,23 @@ def public_pr_summary(value, private_text=()):
         return None
     lines = [why, *changes]
     if any(not isinstance(line, str) or not 1 <= len(line) <= 240 or not line.strip()
-           or not line.isprintable() or re.search(r'[<>{}\[\]@#`"“”‘’\\]|https?://|(?:^|\s)[~/]|[A-Za-z0-9_-]{32,}', line)
+           or not line.isprintable() or any(unicodedata.category(ch) in {"Pi", "Pf"} for ch in line)
+           or re.search(r'[<>{}\[\]@#`"“”‘’\\]|https?://|(?:^|\s)[~/]|[A-Za-z0-9_-]{32,}', line)
            or re.search(r"(?i)\b(?:system prompt|operator instructions?|scratch directory|api[_ -]?key|"
                         r"bearer|password|secret token|private key)\b", line)
            or re.search(r"(?:^|\W)'[^']+'(?:\W|$)", line) for line in lines):
         return None
     # Short verbatim instructions and longer copied passages both stay in the private receipt.
     for text in chain.from_iterable(text.splitlines() for text in private_text):
-        words = re.findall(r"\w+", text.casefold())
+        words = re.findall(r"\w+", text)
         if not words:
             continue
-        private = " " + " ".join(words) + " "
+        names = {(a.casefold(), b.casefold()) for a, b in pairwise(words) if a.istitle() and b.istitle()}
+        private = " " + " ".join(words).casefold() + " "
         for line in lines:
             tokens = re.findall(r"\w+", line.casefold())
+            if names.intersection(pairwise(tokens)):
+                return None
             size = min(6, len(words), len(tokens))
             if size and any(" " + " ".join(tokens[i:i + size]) + " " in private
                             for i in range(len(tokens) - size + 1)):

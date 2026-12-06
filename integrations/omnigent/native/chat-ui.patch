@@ -2276,7 +2276,7 @@ index 0000000..c50fca6
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..dd932d4
+index 0000000..7873a7b
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
 @@ -0,0 +1,722 @@
@@ -2943,10 +2943,10 @@ index 0000000..dd932d4
 +            Commit <code className="font-mono text-xs">{publication.candidate_sha}</code>
 +          </p>
 +          {publication.description && publication.description_sha256 && (
-+            <details>
-+              <summary className="w-fit cursor-pointer font-medium">Pull request description</summary>
-+              <pre className="mt-1 whitespace-pre-wrap wrap-anywhere">{publication.description}</pre>
-+            </details>
++            <section aria-label="Pull request description">
++              <h5 className="font-medium">Pull request description</h5>
++              <pre className="mt-1 max-h-80 overflow-auto whitespace-pre-wrap wrap-anywhere">{publication.description}</pre>
++            </section>
 +          )}
 +          <ul className="space-y-0.5 wrap-anywhere text-muted-foreground" aria-label="Changed files">
 +            {publication.changed_files.map((file) => <li key={file}><code>{file}</code></li>)}

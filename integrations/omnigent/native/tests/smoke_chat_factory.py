@@ -759,7 +759,6 @@ def check_owner_publish(context, origin, output):
         panel.get_by_text("Review diff", exact=True).press("Enter")
         expect(panel.get_by_label("Candidate diff")).to_contain_text("+new_value")
         expect(publish).to_be_enabled()
-        panel.get_by_text("Pull request description", exact=True).press("Enter")
         expect(panel.get_by_text(review["description"], exact=True)).to_be_visible()
         screenshot(page, output / "chat-owner-publish.png")
         publish.click()

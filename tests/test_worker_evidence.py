@@ -7,10 +7,12 @@ from factory.worker_evidence import public_pr_summary, render_worker_brief, rend
 class WorkerEvidenceTests(unittest.TestCase):
     def test_public_summary_omits_quoted_or_copied_private_prompt_material(self):
         inputs = ["Reviewer skill\nMaintain the private experimental scoring procedure across all cohorts.",
-                  "Operator supplied a confidential delivery group name.", "Cobalt Wing"]
+                  "Operator supplied a confidential delivery group name.", "Cobalt Wing",
+                  "Keep the internal alias Silver Heron within the private rollout group."]
         for line in ("Maintain the private experimental scoring procedure for this release.",
                      "Routes requests to Cobalt Wing.", "Uses the 'restricted source' setting.",
-                     "Returns “only in the internal record” to users."):
+                     "Returns “only in the internal record” to users.", "Returns «undisclosed» as a label.",
+                     "Routes eligible orders through Silver Heron."):
             with self.subTest(line=line):
                 self.assertIsNone(public_pr_summary({"why": "Improve order totals.", "changes": [line]}, inputs))
 

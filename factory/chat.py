@@ -279,17 +279,23 @@ class ChatFactory:
             action = "renew_time_window"
         elif budget and (offer := self.svc.neon_checkpoint_offer(db, project, run, pause)) is not None:
             if offer.get("waiting_for_funds"):
-                action = ("retry_approved_pool" if self.svc.can_retry_undispatched_builder(db, project, run, pause)
-                          else "wait_for_neon_funds")
+                action = "wait_for_neon_funds"
+                additional.update(pick(offer, ("wait_requires_increase",)))
+                if self.svc.can_retry_undispatched_builder(db, project, run, pause):
+                    additional["retry_approved_pool"] = True
             elif offer["increase_cents"]:
                 action = "approve_neon_extension"
                 additional["neon_extension"] = offer
             else:
                 action = "resume_funded_neon"
                 additional["neon_resume"] = offer
-        elif routing and (reason == "paid_cap" or (reason == "neon_gateway" and budget and budget.ready())):
-            action = ("retry_approved_pool" if self.svc.can_retry_undispatched_builder(db, project, run, pause)
-                      else "approve_new_plan")
+        elif routing and reason in {"paid_cap", "neon_gateway"}:
+            if self.svc.can_retry_undispatched_builder(db, project, run, pause):
+                action = "retry_approved_pool"
+            elif reason == "paid_cap" or (budget and budget.ready()):
+                action = "approve_new_plan"
+            else:
+                action = "resume_checkpoint"
         else:
             action = "resume_checkpoint"
         if budget and (reason == "paid_cap" or offer):

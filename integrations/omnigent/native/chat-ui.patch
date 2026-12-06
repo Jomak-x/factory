@@ -78,10 +78,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..88497f3
+index 0000000..2224ea9
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,477 @@
+@@ -0,0 +1,487 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -286,16 +286,26 @@ index 0000000..88497f3
 +  }));
 +});
 +
-+it("retries an eligible fresh builder without adding any model, route or cap authority", async () => {
-+  const run: FactoryRun = { ...reviewRun, events: [{ ...reviewRun.events![0],
-+    data: { ...reviewRun.events![0].data, stage: "build" } }], account_pause: {
-+    ...reviewRun.account_pause!, action: "retry_approved_pool", neon_extension: undefined, reviewer_fallbacks: [],
++it.each([
++  { reason: "paid_cap", action: "wait_for_neon_funds", retry_approved_pool: true, wait_requires_increase: true },
++  { reason: "neon_gateway", action: "retry_approved_pool" },
++])("retries approved accounts for an eligible fresh builder during $reason", async (recovery) => {
++  const run: FactoryRun = { ...reviewRun, attempt: 1, round: 0, events: [{ ...reviewRun.events![0],
++    data: { ...reviewRun.events![0].data, stage: "build", reason: recovery.reason } }], account_pause: {
++    ...reviewRun.account_pause!, ...recovery, neon_extension: undefined, reviewer_fallbacks: [],
 +  } };
 +  const project = pausedReviewProject(run);
 +  vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
 +  renderPausedReview(project);
 +
 +  const retry = await screen.findByRole("button", { name: "Retry approved accounts" });
++  if (recovery.reason === "paid_cap") {
++    expect(screen.getByText("Waiting for shared Neon funds")).toBeVisible();
++    expect(screen.getByText(/see if a higher cap is available for approval/)).toBeVisible();
++  } else {
++    expect(screen.getByText("Managed Neon gateway unavailable")).toBeVisible();
++  }
++  expect(screen.queryByRole("button", { name: "Resume saved stage" })).toBeNull();
 +  expect(screen.queryByRole("button", { name: /Approve .* more/ })).toBeNull();
 +  await userEvent.setup().click(retry);
 +  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", {
@@ -4714,10 +4724,10 @@ index 0000000..ad73027
 +}
 diff --git a/web/src/components/factory/FactoryRunAttention.tsx b/web/src/components/factory/FactoryRunAttention.tsx
 new file mode 100644
-index 0000000..3cccd26
+index 0000000..f578c8d
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,288 @@
 +import { useId, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
@@ -4834,7 +4844,6 @@ index 0000000..3cccd26
 +const CHECKPOINT_ACTIONS: Record<string, string> = {
 +  approve_neon_extension: "Refresh the checkpoint to see the budget approval.",
 +  resume_funded_neon: "Refresh the checkpoint to resume the saved stage.",
-+  wait_for_neon_funds: "Outstanding requests are holding shared funds. If enough funds become available, refresh and choose Resume saved stage.",
 +  approve_new_plan: "Approve a new Send off plan to run with the current account policy.",
 +  renew_time_window: "Renew the time window, then resume this checkpoint.",
 +  confirm_worker_stopped: "Confirm the prior worker has stopped before resuming.",
@@ -4875,19 +4884,24 @@ index 0000000..3cccd26
 +  const reset = accounts.find(({ id: routeId }) => routeId === previous)?.resets_at ?? pauseAccount?.resets_at;
 +  const action = accountPause?.action;
 +  const waiting = action === "wait_for_neon_funds";
++  const retryPool = action === "retry_approved_pool" || (waiting && accountPause?.retry_approved_pool);
 +  const approveCap = route?.kind === "paid" && !pinned;
 +  const funded = action === "resume_funded_neon";
 +  const candidate = funded ? accountPause?.neon_resume
 +    : action === "approve_neon_extension" ? accountPause?.neon_extension : undefined;
 +  const neonCheckpoint = candidate?.route_id === previous ? candidate : undefined;
 +  const checkpointEventId = accountPause?.checkpoint_event_id;
-+  const checkpointAdvice = action ? CHECKPOINT_ACTIONS[action] : undefined;
++  const checkpointAdvice = waiting
++    ? (accountPause?.wait_requires_increase
++      ? "Outstanding requests are holding shared funds. Refresh after they settle to see if a higher cap is available for approval."
++      : "Outstanding requests are holding shared funds. Refresh after they settle to see if you can resume this stage or approve a higher cap.")
++    : action ? CHECKPOINT_ACTIONS[action] : undefined;
 +
 +  function resume(submit: FormEvent<HTMLFormElement>) {
 +    submit.preventDefault();
 +    if (busy) return;
 +    if (neonCheckpoint) onResume(neonCheckpoint.route_id, funded ? undefined : neonCheckpoint.approved_cap_cents, neonCheckpoint);
-+    else if (action === "retry_approved_pool") onResume();
++    else if (retryPool) onResume();
 +    else if (!checkpointAdvice) {
 +      onResume(pinned ? undefined : selected, approveCap && cap ? Number(cap) : undefined);
 +    }
@@ -4958,6 +4972,7 @@ index 0000000..3cccd26
 +          />
 +        </label>
 +      )}
++      {!neonCheckpoint && checkpointAdvice && <p role="status" className="text-sm text-muted-foreground">{checkpointAdvice}</p>}
 +      {neonCheckpoint ? (
 +        <div className="space-y-2">
 +          <p className="text-sm text-muted-foreground">
@@ -4972,11 +4987,9 @@ index 0000000..3cccd26
 +            {funded ? "Resume saved stage" : `Approve ${formatCents(neonCheckpoint.increase_cents, true)} more`}
 +          </Button>
 +        </div>
-+      ) : checkpointAdvice ? (
-+        <p role="status" className="text-sm text-muted-foreground">{checkpointAdvice}</p>
-+      ) : (
++      ) : (retryPool || !checkpointAdvice) && (
 +        <Button size="sm" type="submit" variant="outline" loading={busy}>
-+          {action === "retry_approved_pool" ? "Retry approved accounts" : approveCap ? "Approve cap and resume" : "Resume checkpoint"}
++          {retryPool ? "Retry approved accounts" : approveCap ? "Approve cap and resume" : "Resume checkpoint"}
 +        </Button>
 +      )}
 +      {onReviewFallback && checkpointEventId !== undefined && !!accountPause?.reviewer_fallbacks?.length && (
@@ -4995,7 +5008,7 @@ index 0000000..3cccd26
 +          </ul>
 +        </section>
 +      )}
-+      {queuePaused && (neonCheckpoint || !checkpointAdvice || !!accountPause?.reviewer_fallbacks?.length) && (
++      {queuePaused && (neonCheckpoint || retryPool || !checkpointAdvice || !!accountPause?.reviewer_fallbacks?.length) && (
 +        <p className="text-sm text-muted-foreground">
 +          Account recovery queues this stage. Choose Resume queue to start it.
 +        </p>
@@ -5948,10 +5961,10 @@ index 0000000..64fcf68
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..98acb8e
+index 0000000..c0ba7c2
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,491 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -6135,6 +6148,8 @@ index 0000000..98acb8e
 +    neon_remaining_cents?: number;
 +    neon_extension?: FactoryNeonCheckpoint;
 +    neon_resume?: FactoryNeonCheckpoint;
++    retry_approved_pool?: boolean;
++    wait_requires_increase?: boolean;
 +    checkpoint_event_id?: number;
 +    reviewer_fallbacks?: FactoryReviewerFallback[];
 +  };

@@ -72,6 +72,9 @@ def event_receipt(event):
         public["reproduction"] = check_receipt(data["reproduction"])
     if event["kind"] in {"account_pause", "account_resume", "account_route"}:
         public["account"] = account_receipt(data.get("snapshot"))
+    if event["kind"] == "account_budget_grant":
+        public.update({key: data[key] for key in ("previous_cap_cents", "approved_cap_cents")
+                       if type(data.get(key)) is int})
     event["data"] = {key: value[:500] if isinstance(value, str) else value for key, value in public.items()}
     return event
 
@@ -262,11 +265,9 @@ class ChatFactory:
             return None
         routing = project["routing"] or {}
         cap = self.svc.effective_neon_cap(db, project) if pause["reason"] == "paid_cap" else None
+        active_cap = cap
         budget = self.svc.accounts.neon_budget if cap and pause["reason"] == "paid_cap" else None
         additional = {}
-        if budget:
-            scope = f"{project['id']}:{project['approved_revision']}"
-            additional = {"neon_cap_cents": cap, "neon_remaining_cents": budget.remaining(scope, cap) // 10_000}
         if run["worker_fence"]:
             action = "confirm_worker_stopped"
         elif project["status"] == "complete" and not self.svc.mayhem_account_may_resume(project, run, history):
@@ -276,6 +277,7 @@ class ChatFactory:
         elif (expires := deadline(project)) is not None and expires <= time.time():
             action = "renew_time_window"
         elif budget and (offer := self.svc.neon_checkpoint_offer(db, project, run, pause)) is not None:
+            active_cap = offer["active_cap_cents"]
             if offer["increase_cents"]:
                 action = "approve_neon_extension"
                 additional["neon_extension"] = offer
@@ -283,9 +285,13 @@ class ChatFactory:
                 action = "resume_funded_neon"
                 additional["neon_resume"] = offer
         elif pause["reason"] == "paid_cap" and routing:
-            action = "approve_new_plan"
+            action = ("retry_approved_pool" if self.svc.can_retry_undispatched_builder(db, project, run, pause)
+                      else "approve_new_plan")
         else:
             action = "resume_checkpoint"
+        if budget:
+            scope = f"{project['id']}:{project['approved_revision']}"
+            additional.update(neon_cap_cents=cap, neon_remaining_cents=budget.remaining(scope, active_cap) // 10_000)
         fallbacks = self.svc.reviewer_checkpoint_fallbacks(db, run, project, history)
         if fallbacks:
             additional.update(reviewer_fallbacks=fallbacks, checkpoint_event_id=pause["event_id"])
@@ -508,7 +514,7 @@ class ChatFactory:
             SELECT idx FROM events WHERE run_id=? AND kind!='queued' ORDER BY idx DESC LIMIT 8
         ) OR idx IN (
             SELECT MAX(idx) FROM events WHERE run_id=? AND kind IN (
-                'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume',
+                'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume', 'account_budget_grant',
                 'repository_narrowed', 'repository_expanded', 'repository_retained',
                 'verification_started', 'check_reproduction_started',
                 'budget_checkpoint', 'delivery_evidence'

@@ -2,10 +2,13 @@ from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+
+from factory.omnigent_runner import FencedBuildFailure, FencedCodexTurnDeadline, OmnigentFenceError, OmnigentRunner
 
 try:
     from acp.exceptions import RequestError
@@ -14,6 +17,7 @@ except ImportError:
     RequestError = TextContentBlock = None
 
 if RequestError:
+    from omnigent_factory_extension import codex_split_appserver, codex_split_pause
     from omnigent_factory_extension.codex_credentials import (
         CODEX_BINARY, DISABLED_OAUTH_ENDPOINT, FILE_STORE_CONFIG, CodexCredentialsBusy, credential_store_lease,
     )
@@ -52,8 +56,9 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             await self.agent.prompt(self.session, self.text("Different instructions"))
         self.process.assert_not_called()
 
-        def complete(text, *, on_event, on_usage):
+        def complete(text, *, on_event, on_usage, timeout):
             self.assertEqual(text, self.prompt)
+            self.assertIsNone(timeout)
             on_usage({"reasoning_output_tokens": 1, "subagent_cached_input_tokens": 4})
             on_usage({"input_tokens": 7, "cached_input_tokens": 5, "output_tokens": 4,
                       "total_tokens": 11, "context_window": 20, "last_request_tokens": 8,
@@ -131,6 +136,130 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             await self.agent.prompt(self.session, self.text(self.prompt))
         self.process.assert_not_called()
 
+    async def test_only_an_appserver_deadline_during_the_turn_gets_a_receipt(self):
+        for method, error, expected in (
+            ("turn", codex_split_appserver.CodexAppServerDeadline("private wait"), True),
+            ("start", codex_split_appserver.CodexAppServerDeadline("private setup"), False),
+            ("turn", TimeoutError("private tool callback"), False),
+        ):
+            with self.subTest(method=method, error=error), tempfile.TemporaryDirectory() as temporary, patch(
+                "omnigent_factory_extension.codex_split_acp.CONTROL", Path(temporary),
+            ):
+                self.agent.consumed = False
+                self.client.reset_mock(side_effect=True)
+                self.client.__enter__.return_value = self.client
+                self.client.__exit__.return_value = False
+                getattr(self.client, method).side_effect = error
+                message = ("The Factory Codex turn reached its time limit." if expected
+                           else "The approved Factory Codex turn did not finish")
+                with self.assertRaises(RequestError) as raised:
+                    await self.agent.prompt(self.session, self.text(self.prompt))
+                self.assertEqual(str(raised.exception), message)
+                self.assertEqual(raised.exception.data, {"reason": "turn_deadline"} if expected else None)
+                self.assertIs(codex_split_pause.read_turn_deadline(Path(temporary), self.agent.binding.job_id), expected)
+                self.connection.session_update.assert_not_awaited()
+
+    async def test_late_setup_leaves_time_for_deadline_cleanup_inside_the_job_budget(self):
+        self.agent.binding = Binding("d" * 32, self.digest, 90, None, expires=110)
+        now = [95]
+        self.client.start.side_effect = lambda: now.__setitem__(0, 100)
+        self.client.turn.side_effect = codex_split_appserver.CodexAppServerDeadline("fixture deadline")
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "omnigent_factory_extension.codex_split_acp.CONTROL", Path(temporary),
+        ), patch("omnigent_factory_extension.codex_split_acp.time.time", side_effect=lambda: now[0]):
+            with self.assertRaisesRegex(RequestError, "reached its time limit"):
+                await self.agent.prompt(self.session, self.text(self.prompt))
+            self.assertTrue(codex_split_pause.read_turn_deadline(Path(temporary), self.agent.binding.job_id))
+        self.assertGreater(self.client.turn.call_args.kwargs["timeout"], 0)
+        self.assertLess(self.client.turn.call_args.kwargs["timeout"], 10)
+
+    async def test_setup_using_the_job_budget_cannot_dispatch_a_turn(self):
+        self.agent.binding = Binding("d" * 32, self.digest, 90, None, expires=100)
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "omnigent_factory_extension.codex_split_acp.CONTROL", Path(temporary),
+        ), patch("omnigent_factory_extension.codex_split_acp.time.time", return_value=100):
+            with self.assertRaisesRegex(RequestError, "did not finish"):
+                await self.agent.prompt(self.session, self.text(self.prompt))
+            self.assertFalse(codex_split_pause.read_turn_deadline(Path(temporary), self.agent.binding.job_id))
+        self.client.turn.assert_not_called()
+
+    async def test_unconfirmed_attachment_cleanup_leaves_no_deadline_receipt(self):
+        self.client.turn.side_effect = codex_split_appserver.CodexAppServerDeadline("fixture deadline")
+        process = self.process.return_value
+        process.poll.return_value = None
+        process.wait.side_effect = subprocess.TimeoutExpired("fixture attachment", 2)
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "omnigent_factory_extension.codex_split_acp.CONTROL", Path(temporary),
+        ):
+            with self.assertRaisesRegex(RequestError, "did not finish"):
+                await self.agent.prompt(self.session, self.text(self.prompt))
+            self.assertFalse(codex_split_pause.read_turn_deadline(Path(temporary), self.agent.binding.job_id))
+        process.kill.assert_called_once_with()
+
+    def test_only_the_exact_split_job_deadline_is_classified_after_fenced_handoff(self):
+        host_id = "d" * 32
+        deadline_message = "The Factory Codex turn reached its time limit."
+        for receipt_id, split_route, expected in (
+            (host_id, True, deadline_message),
+            ("e" * 32, True, "The Omnigent builder failed. Inspect its session."),
+            (host_id, False, "The Omnigent builder failed. Inspect its session."),
+        ):
+            with self.subTest(receipt_id=receipt_id, split_route=split_route), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                workspace, job = root / "workspace", root / "job"
+                workspace.mkdir()
+                (job / "account").mkdir(parents=True)
+                runner = object.__new__(OmnigentRunner)
+                runner.timeout = 2
+                runner.control = Mock()
+                runner.control.create.return_value = job
+                runner.control.state.return_value = {"state": "fenced"}
+                runner.cancellable = AsyncMock(side_effect=RuntimeError(f"{deadline_message} private evidence"))
+
+                def fence(_):
+                    snapshot = job / "snapshot"
+                    (snapshot / "retained.txt").write_text("useful work")
+                    snapshot.rename(job / "sealed")
+                    codex_split_pause.record_turn_deadline(job / "account", receipt_id)
+
+                runner.fence = Mock(side_effect=fence)
+                with self.assertRaises(FencedBuildFailure) as raised:
+                    runner._build(
+                        host_id, workspace, "Approved task", lambda: False, None, None,
+                        "builder", False, None, {"split_route": split_route}, None, None,
+                    )
+
+                self.assertIs(type(raised.exception),
+                              FencedCodexTurnDeadline if expected == deadline_message else FencedBuildFailure)
+                self.assertEqual(str(raised.exception), expected)
+                self.assertEqual((workspace / "retained.txt").read_text(), "useful work")
+                runner.fence.assert_called_once_with(host_id)
+                self.assertFalse(job.exists())
+
+    def test_unconfirmed_worker_fence_quarantines_the_workspace_even_with_a_deadline_receipt(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            workspace, job = root / "workspace", root / "job"
+            workspace.mkdir()
+            (job / "account").mkdir(parents=True)
+            (job / "sealed").mkdir()
+            (job / "sealed" / "retained.txt").write_text("unconfirmed work")
+            codex_split_pause.record_turn_deadline(job / "account", self.agent.binding.job_id)
+            runner = object.__new__(OmnigentRunner)
+            runner.timeout = 2
+            runner.control = Mock()
+            runner.control.create.return_value = job
+            runner.control.state.return_value = {"state": "revoked"}
+            runner.cancellable = AsyncMock(side_effect=RuntimeError("turn failed"))
+            runner.fence = Mock(side_effect=OmnigentFenceError("fence unconfirmed"))
+
+            with self.assertRaisesRegex(OmnigentFenceError, "fence unconfirmed"):
+                runner._build(self.agent.binding.job_id, workspace, "Approved task", lambda: False, None, None,
+                              "builder", False, None, {"split_route": True}, None, None)
+
+            self.assertFalse((workspace / "retained.txt").exists())
+            self.assertTrue(job.exists())
+
     async def test_turn_event_volume_limit_identifies_the_refusal(self):
         self.client.turn.side_effect = CodexToolEventLimit()
         with self.assertRaisesRegex(RequestError, "exceeded 4096 tool activity events"):
@@ -170,10 +299,12 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             (directory / "job-id").write_text(f"{job_id}\n")
-            binding = {"job_id": job_id, "prompt_sha256": self.digest, "no_delegation": True}
+            binding = {"job_id": job_id, "prompt_sha256": self.digest, "no_delegation": True, "expires": 123.0}
             (directory / "factory-job.json").write_text(json.dumps(binding))
             with patch("omnigent_factory_extension.codex_split_acp.subprocess.Popen") as spawn:
-                Binding.load(directory).start_app_server()
+                loaded = Binding.load(directory)
+                self.assertEqual(loaded.expires, 123.0)
+                loaded.start_app_server()
             self.assertEqual(spawn.call_args.args[0],
                              [CODEX_BINARY, "-c", "agents.enabled=false", "app-server", "--listen", "stdio://"])
             self.assertEqual(spawn.call_args.kwargs["umask"], 0o077)
@@ -216,6 +347,30 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client_factory.call_args.kwargs["account_expectation"].user_id, "approved_user")
         self.client.turn.assert_not_called()
         self.connection.session_update.assert_not_called()
+
+    async def test_job_deadline_is_optional_but_must_match_the_exact_binding(self):
+        job_id = "d" * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "job-id").write_text(f"{job_id}\n")
+            binding = {"job_id": job_id, "prompt_sha256": self.digest}
+            binding_file = directory / "factory-job.json"
+            binding_file.write_text(json.dumps(binding))
+            sidecar = directory / "job-deadline.json"
+            self.assertIsNone(Binding.load(directory).expires)
+
+            sidecar.write_text(json.dumps({"job_id": job_id, "expires": 123.0}))
+            sidecar.chmod(0o600)
+            self.assertEqual(Binding.load(directory).expires, 123.0)
+
+            binding_file.write_text(json.dumps({**binding, "expires": 124.0}))
+            with self.assertRaisesRegex(ValueError, "Invalid Codex job deadline"):
+                Binding.load(directory)
+            binding_file.write_text(json.dumps(binding))
+
+            sidecar.write_text(json.dumps({"job_id": "e" * 32, "expires": 123.0}))
+            with self.assertRaisesRegex(ValueError, "Invalid Codex job deadline"):
+                Binding.load(directory)
 
     async def test_missing_credentials_pause_exact_job_without_spawning_app_server(self):
         self.agent.binding = Binding(

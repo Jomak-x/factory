@@ -32,6 +32,14 @@ class SplitPromptTooLarge(ValueError):
     """The complete split Codex prompt exceeds its transport limit."""
 
 
+class CodexTurnDeadline(RuntimeError):
+    """The trusted split Codex broker attested the approved turn's deadline."""
+
+
+class FencedCodexTurnDeadline(CodexTurnDeadline, FencedBuildFailure):
+    """The expired Codex builder returned its fenced workspace."""
+
+
 class MissingNeonUsage(RuntimeError):
     """The completed Pi turn has no request recorded on its approved lease."""
 
@@ -825,6 +833,11 @@ class OmnigentRunner:
                     failure = RuntimeError(f"The {worker} failed. Inspect its session.")
             finally:
                 self.fence(host_id)
+            if failure is not None and binding.get("split_route"):
+                from omnigent_factory_extension.codex_split_pause import TURN_DEADLINE_MESSAGE, read_turn_deadline
+
+                if read_turn_deadline(job / "account", host_id):
+                    failure = CodexTurnDeadline(TURN_DEADLINE_MESSAGE)
             if monitor:
                 final_activity = poll_activity(stopped=True)
                 if final_activity and failure is None and pause is None and not stopped:
@@ -867,6 +880,8 @@ class OmnigentRunner:
                 raise Interrupted()
             if pause:
                 raise pause
+            if isinstance(failure, CodexTurnDeadline):
+                raise FencedCodexTurnDeadline(str(failure)) from None
             if failure:
                 raise FencedBuildFailure(str(failure)) from None
             return completed(result)

@@ -15,6 +15,7 @@ from factory.app import make_app
 from factory.engine import Controller, deadline
 from factory.gitops import Interrupted, git
 from factory.live import FactoryLive
+from factory.omnigent_runner import FencedCodexTurnDeadline
 
 
 CHAT = "a" * 32
@@ -165,6 +166,35 @@ class PolicyTest(unittest.TestCase):
         self.assertNotIn("Tie each claim", self.service.review_instructions(updated, "reviewer"))
         self.assertEqual(self.service.review_instructions(updated, "builder"), "")
         self.assertIn("Tie each claim", self.service.review_instructions(pinned, "builder"))
+
+    def test_fenced_builder_failure_hands_back_its_checkpoint_on_takeover(self):
+        project = self.staged()
+        self.assertEqual(self.send(project).status_code, 200)
+        self.assertTrue(self.service.step())
+        run_id = self.current_run()["id"]
+        with self.service.connect() as db:
+            approved = self.service.row(db, "projects", project["id"])
+            run = self.service.row(db, "runs", run_id)
+
+        def failed_build(work, *_args, **_options):
+            (work / "notes.txt").write_text("Fenced partial work\n")
+            raise FencedCodexTurnDeadline("The Factory Codex turn reached its time limit.")
+
+        self.service.live = SimpleNamespace(omnigent=True, build=failed_build)
+        self.service.build(run, approved, project["tasks"][0])
+        self.service.live = None
+        paused = self.current_run()
+        self.assertEqual((paused["state"], paused["attempt"]), ("needs_you", run["attempt"]))
+        failure, = (event for event in paused["events"] if event["kind"] == "error")
+        self.assertEqual(failure["message"], "The Factory Codex turn reached its time limit. "
+                         "Partial changes were saved. Choose Take over to recover them.")
+        self.assertEqual(failure["data"]["reason"], "turn_deadline")
+
+        self.service.run_action(run_id, "takeover")
+        self.assertTrue(self.service.step())
+        self.assertEqual(self.current_run()["state"], "taken_over")
+        workspace = self.service.takeover_path(run_id, run["attempt"])
+        self.assertEqual((workspace / "notes.txt").read_text(), "Fenced partial work\n")
 
     def test_expired_build_resumes_its_saved_edits_after_an_explicit_extension(self):
         self.save(SCOPE, {"max_minutes": 10})

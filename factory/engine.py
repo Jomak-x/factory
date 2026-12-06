@@ -1102,7 +1102,7 @@ class Controller:
                     AND state='needs_you' AND budget_stage IS NOT NULL""", (project_id,)):
                     if draining and not self.mayhem_waiting_for_time(project, run):
                         continue
-                    hold = (self.held_ci_repair(db, self.row(db, "runs", run["id"]))
+                    hold = (self.ci_repair_receipt(db, self.row(db, "runs", run["id"]))
                             if run["budget_stage"] == "awaiting_ci" else None)
                     db.execute("UPDATE runs SET state=?,error=?,budget_stage=NULL WHERE id=?",
                                (run["budget_stage"], hold["error"] if hold else None, run["id"]))
@@ -4375,7 +4375,9 @@ class Controller:
             else:
                 self.event(db, run["id"], "error", message)
 
-    def held_ci_repair(self, db, run):
+    @staticmethod
+    def ci_repair_receipt(db, run):
+        """Match the repair record to the exact published draft, independently of edit access."""
         pr = run["pr"]
         if not pr:
             return None
@@ -4386,10 +4388,14 @@ class Controller:
             if (all(hold[key] == run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
                     and all(hold[key] == pr.get(key) for key in ("number", "head", "base"))
                     and pr.get("commit") == run["candidate_sha"]):
-                if hold.get("workspace") and not self.owns_takeover(db, run):
-                    return None
                 return hold
         return None
+
+    def held_ci_repair(self, db, run):
+        hold = self.ci_repair_receipt(db, run)
+        if hold and hold.get("workspace") and not self.owns_takeover(db, run):
+            return None
+        return hold
 
     def ci_repair_workspace(self, db, run):
         if run["state"] == "taken_over":
@@ -4508,7 +4514,7 @@ class Controller:
             elif project["status"] == "active" and time.time() >= deadline(project):
                 state, kind, message, error = "needs_you", "budget", BUDGET_ERROR, BUDGET_ERROR
                 changes["budget_stage"] = "awaiting_ci"
-            elif hold := self.held_ci_repair(db, run):
+            elif hold := self.ci_repair_receipt(db, run):
                 error = hold["error"]
             elif run["state"] == "awaiting_ci" and (run["error"] or "").endswith(SPLIT_ANSWER_GUIDANCE):
                 error = run["error"]
@@ -4618,9 +4624,10 @@ class Controller:
         if (self.halt.is_set() or project["status"] != "active" or self.worker_fenced(db)
                 or time.time() >= deadline(project) or not self.policy_current(db, project)):
             return "The run must be active under its approved policy and time limit"
-        hold = self.held_ci_repair(db, run)
+        hold = self.ci_repair_receipt(db, run)
         published = {**run, "round": hold["published_round"]} if hold else run
         if (run["state"] != "draft" or not run["pr"] or run["pr"].get("commit") != run["candidate_sha"]
+                or (hold and run["pr"].get("base_sha") != run["base_sha"])
                 or (not automatic and candidate != run["candidate_sha"])
                 or self.accepted_verification(db, published) is None):
             return "Review the current verified draft before merging"

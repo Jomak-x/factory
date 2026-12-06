@@ -2985,6 +2985,65 @@ class RequiredCILifecycleTests(TestCase):
         self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])
         self.assertFalse(self.controller.run_record(repair["id"])["run"].get("repository_reserved"))
 
+    def test_released_private_checkout_still_merges_only_the_verified_published_head(self):
+        self.controller.save_policy("global", 0, {"publish": "auto", "merge": "ask"})
+        repair, _ = self.refuse_dispatched_split_repair()
+        identity = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
+        self.controller.run_action(repair["id"], "takeover", **identity)
+        self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])
+        ensure_private_workspaces_released(self.controller.root)
+        self.sync()
+        self.assertEqual(self.run_row()["state"], "awaiting_ci")
+        self.forge.report = lambda commit: [check_run(commit, id=45)]
+        self.forge.pull["draft"] = False
+        self.sync()
+        chat = ChatFactory(self.controller, "conv_split_codex_repair")
+        current = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertNotIn("ci_repair_workspace", current)
+        self.assertEqual(current["candidate_sha"], repair["candidate_sha"])
+        self.assertEqual(current.get("merge_approval"), {"candidate_sha": repair["candidate_sha"]})
+        with self.controller.connect() as db:
+            run = self.controller.row(db, "runs", repair["id"])
+            project = self.controller.row(db, "projects", repair["project_id"])
+            for changed in ({"number": 2}, {"head": "other-branch"}, {"base_sha": "e" * 40}):
+                with self.subTest(changed=changed):
+                    other = {**run, "pr": {**run["pr"], **changed}}
+                    self.assertIsNotNone(self.controller.policy_merge_error(db, other, project,
+                                                                          candidate=repair["candidate_sha"]))
+        for action in ("takeover", "reverify"):
+            with self.assertRaises(Conflict):
+                self.controller.run_action(repair["id"], action, **identity)
+
+        original = self.forge.request
+        merges = []
+
+        def request(method, url, token, data=None):
+            if url.endswith("/branches/main/protection"):
+                return {"required_status_checks": {"strict": True, "checks": [
+                    {"context": RULE["name"], "app_id": RULE["app_id"]}]}, "enforce_admins": {"enabled": True}}
+            if url == self.forge.repo_api:
+                return {"allow_squash_merge": True}
+            if method == "PUT" and url == self.forge.repo_api + "/pulls/1/merge":
+                merges.append(data)
+                return {"merged": True, "sha": "d" * 40}
+            return original(method, url, token, data)
+
+        def approve(commit):
+            chat.action("approve_merge", repair["project_id"], run_id=repair["id"], candidate_sha=commit)
+
+        with patch.object(self.forge, "request", side_effect=request):
+            with self.assertRaises(Conflict):
+                approve("f" * 40)
+            self.fail_ci()
+            with self.assertRaisesRegex(Conflict, "no longer current"):
+                approve(repair["candidate_sha"])
+            self.assertEqual(merges, [])
+            self.forge.report = lambda commit: [check_run(commit, id=46)]
+            approve(repair["candidate_sha"])
+        self.assertEqual(merges, [{"sha": repair["candidate_sha"], "merge_method": "squash"}])
+        self.assertEqual(self.run_row()["state"], "merged")
+        ensure_private_workspaces_released(self.controller.root)
+
     def test_private_repair_can_be_recovered_after_external_merge(self):
         repair, partial = self.refuse_dispatched_split_repair()
         self.controller.repository_write_reservations = True

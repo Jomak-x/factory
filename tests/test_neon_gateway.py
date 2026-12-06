@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from fastapi.testclient import TestClient
 import httpx
@@ -129,6 +129,46 @@ class NeonGatewayTests(unittest.TestCase):
                 with budget.write() as db:
                     self.assertEqual(db.execute("SELECT cap, reserved FROM budget").fetchall(), [(10_000, 6_272)])
                     self.assertEqual(db.execute("SELECT approved_cap FROM leases").fetchall(), [(10_000,)])
+
+    def test_raised_lease_worker_failure_checks_current_gateway_capability(self):
+        budget = self.budget
+        account = SimpleNamespace(route=SimpleNamespace(provider="neon"), policy=SimpleNamespace(neon_budget=budget),
+                                  budget_scope="plan:1", model="neon/fixture", neon_cap_cents=2,
+                                  original_neon_cap_cents=1, snapshot={"route_id": "paid"})
+        runner = object.__new__(OmnigentRunner)
+        runner.split_codex = runner.subscription_split = False
+        runner.timeout = 10
+        runner.control = Mock()
+        runner.control.state.return_value = {"state": "fenced"}
+        runner.fence = Mock()
+        runner.cancellable = AsyncMock(side_effect=RuntimeError("worker request failed"))
+        root = budget.path.parent
+        workspace = root / "candidate"
+        workspace.mkdir()
+        (workspace / "verified").write_text("same candidate")
+        with budget.lease("plan:1", account.model, 1, time.time() + 30) as original:
+            budget.reserve(original.key, "fixture", 128)
+        for supports_raise in (False, True):
+            with self.subTest(supports_raise=supports_raise):
+                job = root / "job"
+                job.mkdir()
+                runner.control.create.return_value = job
+                with patch.object(budget, "gateway_health", side_effect=[
+                    (True, True, True), (True, True, supports_raise),
+                ]):
+                    if supports_raise:
+                        error = self.assertRaisesRegex(RuntimeError, "reviewer failed")
+                    else:
+                        error = self.assertRaises(AccountPause)
+                    with error as caught:
+                        runner.build(workspace, "Review", lambda: False, account=account,
+                                     role="reviewer", read_only=True)
+                if not supports_raise:
+                    self.assertEqual(caught.exception.reason, "neon_gateway")
+                    self.assertEqual(caught.exception.snapshot, account.snapshot)
+                self.assertEqual((workspace / "verified").read_text(), "same candidate")
+                self.assertFalse(job.exists())
+        self.assertEqual(runner.fence.call_count, 2)
 
     def test_legacy_gateway_binds_original_affordable_sibling_and_recovers_the_raised_receipt(self):
         models = CONFIG["models"]

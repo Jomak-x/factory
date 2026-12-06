@@ -798,7 +798,11 @@ class OmnigentRunner:
                     from omnigent_factory_extension.codex_split_pause import read_account_pause
 
                     reason = read_account_pause(job / "account", host_id)
-                if lease and not account.policy.neon_budget.ready():
+                gateway_ready = True
+                if lease:
+                    budget = account.policy.neon_budget
+                    gateway_ready = budget.supports_cap_extension() if self.neon_grant(account) else budget.ready()
+                if not gateway_ready:
                     pause = AccountPause("neon_gateway", account.snapshot)
                 elif lease and not account.policy.neon_budget.affords(account.budget_scope, account.model,
                                                                      account.neon_cap_cents, **self.neon_grant(account)):

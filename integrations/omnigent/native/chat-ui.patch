@@ -66,10 +66,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..bd60a7a
+index 0000000..4571ebf
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,223 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -78,7 +78,7 @@ index 0000000..bd60a7a
 +
 +import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 +import { FactoryChatFrame } from "./FactoryChatFrame";
-+import { factoryChatRequest, type ChatProject } from "./factoryChatApi";
++import { factoryChatRequest, type ChatProject, type FactoryRun } from "./factoryChatApi";
 +
 +vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn() }));
 +vi.mock("./factoryChatApi", async (importOriginal) => ({
@@ -90,6 +90,102 @@ index 0000000..bd60a7a
 +  cleanup();
 +  vi.resetAllMocks();
 +});
++
++const reviewRun: FactoryRun = {
++  id: "000000000002", title: "Review checkout", state: "needs_you", round: 1, attempt: 2,
++  events: [{ kind: "account_pause", message: "Neon cap reached",
++    data: { reason: "paid_cap", route_pinned: true, route_id: "neon", stage: "review" } }],
++  account_pause: {
++    reason: "paid_cap", action: "approve_neon_extension", routing_pinned: true, project_paused: true,
++    neon_cap_cents: 1000, neon_remaining_cents: 0,
++    neon_extension: { route_id: "neon", checkpoint_event_id: 46, revision: 3, approved_cap_cents: 3000, increase_cents: 2000 },
++    checkpoint_event_id: 46,
++    reviewer_fallbacks: [{ route_id: "codex", label: "Codex subscription", model: "fixture-reviewer" }],
++  },
++};
++
++function pausedReviewProject(run = reviewRun): ChatProject {
++  return {
++    id: "000000000001", title: "Checkout", goal: "Review checkout changes",
++    mode: "pr", stack: false, max_tasks: 1, max_rounds: 2, max_minutes: 30,
++    profile: "default", revision: 3, approved_revision: 3, status: "paused",
++    routing: { roles: { reviewer: { route: "neon", model: "neon/fixture" } }, neon_cap_cents: 1000 },
++    tasks: [{ key: "checkout", title: "Checkout", description: "Check totals", depends: [], run }],
++  };
++}
++
++function renderPausedReview(project: ChatProject, mobile = false) {
++  vi.mocked(useIsMobileViewport).mockReturnValue(mobile);
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <MemoryRouter initialEntries={[`/c/source?project=${project.id}`]}>
++        <FactoryChatFrame chatId="source" orbit>{null}</FactoryChatFrame>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++}
++
++it.each([false, true])("approves exactly $20 more for the paused route (mobile=%s)", async (mobile) => {
++  const project = pausedReviewProject();
++  let current = project;
++  vi.mocked(factoryChatRequest).mockImplementation(async (_chat, action) => {
++    if (action.action === "account_resume") {
++      current = { ...project, status: "active", neon_effective_cap_cents: 3000, neon_remaining_cents: 2000,
++        tasks: [{ ...project.tasks[0], run: { ...reviewRun, state: "review" } }] };
++    }
++    return { backend: "live", projects: [current] };
++  });
++  renderPausedReview(project, mobile);
++  const approve = await screen.findByRole("button", { name: "Approve $20 more" });
++  expect(screen.getByText("The Neon cap will be", { exact: false })).toHaveTextContent("The Neon cap will be $30.");
++  expect(screen.getByRole("button", { name: "Review with Codex subscription" })).toBeVisible();
++  expect(screen.queryByRole("button", { name: "Resume", exact: true })).toBeNull();
++  await userEvent.setup().click(approve);
++  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", {
++    action: "account_resume", project_id: project.id, run_id: reviewRun.id, route_id: "neon",
++    approved_cap_cents: 3000, checkpoint_event_id: 46, revision: 3,
++  }));
++  await waitFor(() => expect(screen.queryByRole("button", { name: "Approve $20 more" })).toBeNull());
++  const receipt = screen.getByRole("region", { name: "Accounts and models" });
++  expect(within(receipt).getByText("$30.00")).toBeVisible();
++  expect(within(receipt).getByText("Original cap")).toBeVisible();
++  expect(within(receipt).getByText("$10.00")).toBeVisible();
++});
++
++it("submits the reviewed alternate route independently of a Neon cap increase", async () => {
++  const project = pausedReviewProject();
++  vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
++  renderPausedReview(project);
++  await userEvent.setup().click(await screen.findByRole("button", { name: "Review with Codex subscription" }));
++  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", {
++    action: "account_resume_review", project_id: project.id, run_id: reviewRun.id, route_id: "codex",
++    model: "fixture-reviewer", checkpoint_event_id: 46, revision: 3,
++  }));
++  expect(factoryChatRequest).not.toHaveBeenCalledWith("source", expect.objectContaining({ action: "account_resume" }));
++});
++
++it("keeps the manual queue resume separate from account actions", async () => {
++  const project = pausedReviewProject({
++    ...reviewRun, account_pause: { ...reviewRun.account_pause!, project_paused: false },
++  });
++  vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
++  renderPausedReview(project);
++  await userEvent.setup().click(await screen.findByRole("button", { name: "Resume", exact: true }));
++  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", { action: "resume", project_id: project.id }));
++});
++
++it.each(["approve_new_plan", "renew_time_window", "confirm_worker_stopped"])(
++  "does not offer approval when the checkpoint calls for %s",
++  async (action) => {
++    const run: FactoryRun = { ...reviewRun, account_pause: { ...reviewRun.account_pause!, action, reviewer_fallbacks: [] } };
++    const project = pausedReviewProject(run);
++    vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
++    renderPausedReview(project);
++    expect(await screen.findByText("Neon spend cap reached")).toBeVisible();
++    expect(screen.queryByRole("button", { name: "Approve $20 more" })).toBeNull();
++    expect(screen.queryByRole("button", { name: /Review with/ })).toBeNull();
++  },
++);
 +
 +it.each([false, true])("shows stop and time renewal for an expired Mayhem drain (Orbit=%s)", async (orbit) => {
 +  vi.mocked(useIsMobileViewport).mockReturnValue(false);
@@ -199,10 +295,10 @@ index 0000000..bd60a7a
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..a6b32e5
+index 0000000..7b9269c
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1530 @@
+@@ -0,0 +1,1544 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -426,6 +522,7 @@ index 0000000..a6b32e5
 +
 +function latestRun(project: ChatProject | undefined) {
 +  const runs = project?.tasks.flatMap((task) => (task.run ? [task.run] : [])) ?? [];
++  const accountHeldQueue = project?.status === "paused" && runs.some((run) => run.account_pause?.project_paused === true);
 +  return (
 +    runs.find(needsRunDecision) ??
 +    runs.find((run) => run.state !== "queued" && isActiveRun(run)) ??
@@ -1150,7 +1247,7 @@ index 0000000..a6b32e5
 +        onCheckpointDraftChange={(draft) =>
 +          setCheckpointDrafts((current) => ({ ...current, [run.id]: draft }))
 +        }
-+        onAccountResume={(routeId, cap) => {
++        onAccountResume={(routeId, cap, extension) => {
 +          const submitted = checkpointDrafts[run.id];
 +          command.mutate({
 +            action: "account_resume",
@@ -1158,6 +1255,7 @@ index 0000000..a6b32e5
 +            run_id: run.id,
 +            ...(routeId ? { route_id: routeId } : {}),
 +            ...(cap ? { approved_cap_cents: cap } : {}),
++            ...(extension ? { revision: extension.revision, checkpoint_event_id: extension.checkpoint_event_id } : {}),
 +          }, {
 +            onSuccess: () => setCheckpointDrafts((current) => {
 +              if (!submitted || current[run.id] !== submitted) return current;
@@ -1165,6 +1263,18 @@ index 0000000..a6b32e5
 +              delete remaining[run.id];
 +              return remaining;
 +            }),
++          });
++        }}
++        onReviewFallback={(fallback, checkpointEventId) => {
++          if (current.approved_revision === null) return;
++          act({
++            action: "account_resume_review",
++            project_id: current.id,
++            run_id: run.id,
++            revision: current.approved_revision,
++            route_id: fallback.route_id,
++            model: fallback.model,
++            checkpoint_event_id: checkpointEventId,
 +          });
 +        }}
 +        onSync={() =>
@@ -1506,7 +1616,7 @@ index 0000000..a6b32e5
 +                project && (
 +                  <>
 +                    {((project.status === "active" && runs.some(isActiveRun)) ||
-+                      project.status === "paused") && (
++                      (project.status === "paused" && !accountHeldQueue)) && (
 +                      <Button
 +                        type="button"
 +                        size="lg"
@@ -1617,7 +1727,7 @@ index 0000000..a6b32e5
 +                        act({ action: "cancel_queue", project_id: orbitDetail.id });
 +                      }}>Cancel queued Send off</Button>
 +                  </>
-+                ) : (["active", "paused"].includes(orbitDetail.status) && (
++                ) : (["active", "paused"].includes(orbitDetail.status) && !accountHeldQueue && (
 +                  <Button type="button" size="sm" variant="outline" loading={command.isPending}
 +                    onClick={() => act({ action: orbitDetail.status === "paused" ? "resume" : "pause", project_id: orbitDetail.id })}>
 +                    {orbitDetail.status === "paused" ? "Resume" : "Pause"}
@@ -1735,10 +1845,10 @@ index 0000000..a6b32e5
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..a4cbcd1
+index 0000000..6a2cecb
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,679 @@
+@@ -0,0 +1,684 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -1765,6 +1875,8 @@ index 0000000..a4cbcd1
 +import {
 +  type FactoryAccounts,
 +  type FactoryChatState,
++  type FactoryNeonExtension,
++  type FactoryReviewerFallback,
 +  type FactoryRun,
 +  draftMatchesRun,
 +  githubDraftUrl,
@@ -2061,6 +2173,7 @@ index 0000000..a4cbcd1
 +  checkpointDraft,
 +  onCheckpointDraftChange,
 +  onAccountResume,
++  onReviewFallback,
 +  onSync,
 +  onReverify,
 +  onRetryClaim,
@@ -2082,7 +2195,8 @@ index 0000000..a4cbcd1
 +  onAnswer: (questionId: string, answer: string) => void;
 +  checkpointDraft: CheckpointDraft | undefined;
 +  onCheckpointDraftChange: (draft: CheckpointDraft) => void;
-+  onAccountResume: (routeId?: string, cap?: number) => void;
++  onAccountResume: (routeId?: string, cap?: number, extension?: FactoryNeonExtension) => void;
++  onReviewFallback?: (fallback: FactoryReviewerFallback, checkpointEventId: number) => void;
 +  onSync: () => void;
 +  onReverify: () => void;
 +  onRetryClaim?: () => void;
@@ -2205,6 +2319,7 @@ index 0000000..a4cbcd1
 +          draft={checkpointDraft?.checkpoint === checkpoint ? checkpointDraft.draft : undefined}
 +          onDraftChange={(draft) => onCheckpointDraftChange({ checkpoint, draft })}
 +          onResume={onAccountResume}
++          onReviewFallback={onReviewFallback}
 +        />
 +      )}
 +      {attention && !["account_pause", "question"].includes(attention.kind) && (
@@ -4280,10 +4395,10 @@ index 0000000..ad73027
 +}
 diff --git a/web/src/components/factory/FactoryRunAttention.tsx b/web/src/components/factory/FactoryRunAttention.tsx
 new file mode 100644
-index 0000000..fa81aa8
+index 0000000..c876578
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,263 @@
 +import { useId, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
@@ -4298,7 +4413,8 @@ index 0000000..fa81aa8
 +import { Textarea } from "@/components/ui/textarea";
 +
 +import { accountResetTime } from "./FactoryAccountInfo";
-+import type { FactoryAccounts, FactoryRun, RunEvent } from "./factoryChatApi";
++import { formatCents } from "./FactoryAccountPool";
++import type { FactoryAccounts, FactoryNeonExtension, FactoryReviewerFallback, FactoryRun, RunEvent } from "./factoryChatApi";
 +
 +export function runAttention(run: FactoryRun) {
 +  if (run.state !== "needs_you") return undefined;
@@ -4397,6 +4513,7 @@ index 0000000..fa81aa8
 +};
 +
 +const CHECKPOINT_ACTIONS: Record<string, string> = {
++  approve_neon_extension: "Refresh the checkpoint to see the budget approval.",
 +  approve_new_plan: "Approve a new Send off plan to run with the current account policy.",
 +  renew_time_window: "Renew the time window, then resume this checkpoint.",
 +  confirm_worker_stopped: "Confirm the prior worker has stopped before resuming.",
@@ -4411,6 +4528,7 @@ index 0000000..fa81aa8
 +  draft,
 +  onDraftChange,
 +  onResume,
++  onReviewFallback,
 +}: {
 +  runId: string;
 +  event: RunEvent;
@@ -4419,7 +4537,8 @@ index 0000000..fa81aa8
 +  busy: boolean;
 +  draft: AccountDraft | undefined;
 +  onDraftChange: (draft: AccountDraft) => void;
-+  onResume: (routeId?: string, cap?: number) => void;
++  onResume: (routeId?: string, cap?: number, extension?: FactoryNeonExtension) => void;
++  onReviewFallback?: (fallback: FactoryReviewerFallback, checkpointEventId: number) => void;
 +}) {
 +  const id = useId();
 +  const previous = event.data?.route_id;
@@ -4433,10 +4552,17 @@ index 0000000..fa81aa8
 +  const reset = accounts.find(({ id: routeId }) => routeId === previous)?.resets_at ?? pauseAccount?.resets_at;
 +  const action = accountPause?.action;
 +  const approveCap = route?.kind === "paid" && !pinned;
++  const extension = action === "approve_neon_extension" && accountPause?.neon_extension?.route_id === previous
++    ? accountPause?.neon_extension : undefined;
++  const checkpointEventId = accountPause?.checkpoint_event_id;
 +
 +  function resume(submit: FormEvent<HTMLFormElement>) {
 +    submit.preventDefault();
-+    onResume(pinned ? undefined : selected, approveCap && cap ? Number(cap) : undefined);
++    if (busy) return;
++    if (extension) onResume(extension.route_id, extension.approved_cap_cents, extension);
++    else if (!action || !CHECKPOINT_ACTIONS[action]) {
++      onResume(pinned ? undefined : selected, approveCap && cap ? Number(cap) : undefined);
++    }
 +  }
 +
 +  return (
@@ -4445,8 +4571,7 @@ index 0000000..fa81aa8
 +      {pauseAccount && <p className="text-sm text-muted-foreground">{pauseAccount.label}</p>}
 +      {accountPause?.neon_remaining_cents !== undefined && (
 +        <p className="text-sm text-muted-foreground">
-+          {new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" })
-+            .format(accountPause.neon_remaining_cents / 100)} remaining in this Send off's Neon cap
++          {formatCents(accountPause.neon_remaining_cents)} remaining in this Send off's Neon cap
 +        </p>
 +      )}
 +      <Checkpoint event={event} />
@@ -4501,12 +4626,38 @@ index 0000000..fa81aa8
 +          />
 +        </label>
 +      )}
-+      {action && CHECKPOINT_ACTIONS[action] ? (
++      {extension ? (
++        <div className="space-y-2">
++          <p className="text-sm text-muted-foreground">
++            The Neon cap will be <strong className="font-medium text-foreground">{formatCents(extension.approved_cap_cents, true)}</strong>.
++            {" "}This resumes the same stage on the approved account.
++          </p>
++          <Button size="sm" type="submit" variant="outline" loading={busy}>
++            Approve {formatCents(extension.increase_cents, true)} more
++          </Button>
++        </div>
++      ) : action && CHECKPOINT_ACTIONS[action] ? (
 +        <p role="status" className="text-sm text-muted-foreground">{CHECKPOINT_ACTIONS[action]}</p>
 +      ) : (
 +        <Button size="sm" type="submit" variant="outline" loading={busy}>
 +          {approveCap ? "Approve cap and resume" : "Resume checkpoint"}
 +        </Button>
++      )}
++      {onReviewFallback && checkpointEventId !== undefined && !!accountPause?.reviewer_fallbacks?.length && (
++        <section aria-label="Approved reviewer options" className="space-y-2 border-t border-border pt-2">
++          <p className="text-sm text-muted-foreground">Resume review of the same candidate with an approved reviewer.</p>
++          <ul className="space-y-2">
++            {accountPause.reviewer_fallbacks.map((fallback) => (
++              <li key={JSON.stringify([fallback.route_id, fallback.model])} className="flex flex-wrap items-center gap-x-3 gap-y-1">
++                <Button size="sm" type="button" variant="outline" disabled={busy}
++                  onClick={() => onReviewFallback(fallback, checkpointEventId)}>
++                  Review with {fallback.label}
++                </Button>
++                <span className="min-w-0 wrap-anywhere text-xs text-muted-foreground">{fallback.model}</span>
++              </li>
++            ))}
++          </ul>
++        </section>
 +      )}
 +    </form>
 +  );
@@ -5448,10 +5599,10 @@ index 0000000..64fcf68
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..78a322c
+index 0000000..8d6e62a
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,437 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5627,10 +5778,28 @@ index 0000000..78a322c
 +    reason: string;
 +    action: string;
 +    routing_pinned: boolean;
++    project_paused?: boolean;
 +    account?: FactoryAccount | null;
 +    neon_cap_cents?: number;
 +    neon_remaining_cents?: number;
++    neon_extension?: FactoryNeonExtension;
++    checkpoint_event_id?: number;
++    reviewer_fallbacks?: FactoryReviewerFallback[];
 +  };
++}
++
++export interface FactoryNeonExtension {
++  route_id: string;
++  checkpoint_event_id: number;
++  revision: number;
++  approved_cap_cents: number;
++  increase_cents: number;
++}
++
++export interface FactoryReviewerFallback {
++  route_id: string;
++  label: string;
++  model: string;
 +}
 +
 +export interface ProfilePreview {
@@ -5659,6 +5828,7 @@ index 0000000..78a322c
 +  time_window_expired?: boolean;
 +  mayhem_draining?: boolean;
 +  queue_error?: string | null;
++  neon_effective_cap_cents?: number;
 +  neon_remaining_cents?: number;
 +  tasks: (PlanTask & { run?: FactoryRun | null })[];
 +  routing?: {
@@ -5741,7 +5911,10 @@ index 0000000..78a322c
 +      run_id: string;
 +      route_id?: string;
 +      approved_cap_cents?: number;
++      checkpoint_event_id?: number;
++      revision?: number;
 +    }
++  | { action: "account_resume_review"; project_id: string; run_id: string; revision: number; route_id: string; model: string; checkpoint_event_id: number }
 +  | { action: "answer"; project_id: string; run_id: string; question_id: string; answer: string };
 +
 +export async function factoryChatRequest(
@@ -13003,10 +13176,10 @@ index 0000000..6c73c10
 +}
 diff --git a/web/src/components/factory/FactoryAccountPool.tsx b/web/src/components/factory/FactoryAccountPool.tsx
 new file mode 100644
-index 0000000..ebb7049
+index 0000000..92be8c4
 --- /dev/null
 +++ b/web/src/components/factory/FactoryAccountPool.tsx
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,219 @@
 +import { useId } from "react";
 +
 +import { QuotaWindows } from "@/components/QuotaWindows";
@@ -13029,8 +13202,10 @@ index 0000000..ebb7049
 +type RoutingSelection = Pick<PlanDraft,
 +  "model_account" | "model_accounts" | "send_off_account_pool" | "send_off_models" | "neon_cap_cents">;
 +
-+function formatCents(cents: number) {
-+  return new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" }).format(cents / 100);
++export function formatCents(cents: number, short = false) {
++  return new Intl.NumberFormat(undefined, {
++    style: "currency", currency: "USD", minimumFractionDigits: short ? 0 : 2,
++  }).format(cents / 100);
 +}
 +
 +function choiceValue({ route, model }: SendOffModel) {
@@ -13193,7 +13368,8 @@ index 0000000..ebb7049
 +  const accountIds = project.routing?.account_pool ?? project.send_off_account_pool ??
 +    project.model_accounts ?? (project.model_account ? [project.model_account] : []);
 +  const models = project.routing?.model_overrides ?? project.send_off_models;
-+  const cap = project.routing?.neon_cap_cents ?? project.neon_cap_cents;
++  const signedCap = project.routing?.neon_cap_cents ?? project.neon_cap_cents;
++  const cap = project.neon_effective_cap_cents ?? signedCap;
 +  if (project.mode === "plan" || (!accountIds.length && !models && cap == null)) return null;
 +
 +  const accountName = (id: string) => catalog?.accounts.find(({ id: route }) => route === id)?.label ?? id;
@@ -13204,6 +13380,7 @@ index 0000000..ebb7049
 +      return model ? [{ label, value: `${model.model} · ${accountName(model.route)}` }] : [];
 +    }),
 +    ...(cap == null ? [] : [{ label: "Neon cap", value: formatCents(cap) }]),
++    ...(signedCap == null || signedCap === cap ? [] : [{ label: "Original cap", value: formatCents(signedCap) }]),
 +    ...(project.approved_revision === null || project.neon_remaining_cents == null ? [] : [
 +      { label: "Neon remaining", value: formatCents(project.neon_remaining_cents) },
 +    ]),

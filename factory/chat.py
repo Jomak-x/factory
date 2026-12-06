@@ -3,7 +3,10 @@ import time
 
 from . import repository_writes
 from .accounts import reported_usage
-from .engine import SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links, sendoff_can_delete, task_paths
+from .engine import (
+    NEON_CHECKPOINT_INCREASE_CENTS, SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links,
+    sendoff_can_delete, task_paths,
+)
 from .policies import effective_policy, policy_settings
 
 RUN_FIELDS = (
@@ -141,7 +144,7 @@ class ChatFactory:
         role = "reviewer" if stage == "review" else "builder"
         if stage == "build" and run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"]:
             role = "repair"
-        cap = routing.get("neon_cap_cents")
+        cap = self.svc.effective_neon_cap(db, project) if pause["reason"] == "paid_cap" else None
         budget = self.svc.accounts.neon_budget if cap and pause["reason"] == "paid_cap" else None
         additional = {}
         if budget:
@@ -156,13 +159,27 @@ class ChatFactory:
             action = "approve_new_plan"
         elif not self.svc.routing_is_current(project):
             action = "approve_new_plan"
-        elif budget and (same_stage or len(alternatives) <= 1):
-            action = "approve_new_plan"
         elif (expires := deadline(project)) is not None and expires <= time.time():
             action = "renew_time_window"
+        elif (budget and self.svc.accounts.neon_cap_cents is not None
+              and cap + NEON_CHECKPOINT_INCREASE_CENTS <= self.svc.accounts.neon_cap_cents
+              and self.svc.can_extend_neon_cap(db, project, run, pause)):
+            action = "approve_neon_extension"
+            additional["neon_extension"] = {
+                "route_id": pause["route_id"],
+                "checkpoint_event_id": pause["event_id"],
+                "revision": project["approved_revision"],
+                "approved_cap_cents": cap + NEON_CHECKPOINT_INCREASE_CENTS,
+                "increase_cents": NEON_CHECKPOINT_INCREASE_CENTS,
+            }
+        elif budget and (same_stage or len(alternatives) <= 1):
+            action = "approve_new_plan"
         else:
             action = "resume_checkpoint"
-        return {**pick(pause, ("reason", "message", "route_id", "stage", "round", "attempt",
+        fallbacks = self.svc.reviewer_checkpoint_fallbacks(db, run, project, history)
+        if fallbacks:
+            additional.update(reviewer_fallbacks=fallbacks, checkpoint_event_id=pause["event_id"])
+        return {**pick(pause, ("reason", "message", "route_id", "stage", "round", "attempt", "project_paused",
                               "workspace_sha", "checks_passed")),
                 **(pick(pause, ("worker_session_url",)) if not project["worker_cleanup_started_at"] else {}),
                 "account": account_receipt(pause.get("snapshot")), "action": action,
@@ -242,7 +259,9 @@ class ChatFactory:
                     elif run["candidate_sha"] and run["base_sha"]:
                         run.update(self.control_evidence(db, run))
                     if run["state"] == "needs_you":
-                        checkpoint = self.account_checkpoint(db, run, self.svc.row(db, "projects", project["id"]))
+                        checkpoint = self.account_checkpoint(
+                            db, self.svc.row(db, "runs", run["id"]), self.svc.row(db, "projects", project["id"]),
+                        )
                         if checkpoint:
                             run["account_pause"] = checkpoint
                         question = db.execute("""SELECT kind,data FROM events
@@ -309,7 +328,10 @@ class ChatFactory:
             action in {"queue", "send"} and project["mode"] == "mayhem"
         ):
             raise Conflict("Use the approval action for this plan's mode")
-        if action in {"queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim"}:
+        extends_route_budget = (action == "account_resume" and project["routing"]
+                                and options.get("approved_cap_cents") is not None)
+        if (extends_route_budget
+                or action in {"queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim"}):
             bound_scope = project.get("policy_scope") or ""
             if self.policy_scope != bound_scope:
                 if bound_scope.startswith("native:"):
@@ -331,7 +353,10 @@ class ChatFactory:
             self.svc.project_action(project_id, action, minutes=options["minutes"],
                                     only_if_expired=options.get("only_if_expired", False))
         elif action == "account_resume":
-            self.svc.resume_account(run_id, options["route_id"], options["approved_cap_cents"])
+            self.svc.resume_account(
+                run_id, options["route_id"], options["approved_cap_cents"],
+                chat_id=self.chat_id, revision=revision, checkpoint_event_id=options.get("checkpoint_event_id"),
+            )
         elif action == "answer":
             self.svc.answer_question(run_id, options["question_id"], options["answer"])
         elif action == "publish_as_user":
@@ -410,6 +435,7 @@ class ChatFactory:
                 run_rows = db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],)).fetchall()
                 runs = {run["task_key"]: self.run_receipt(db, run, project, writers) for run in run_rows}
                 mayhem_draining = self.svc.mayhem_has_drain(db, project, run_rows)
+                cap = self.svc.effective_neon_cap(db, project)
                 project = {
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],
                     "approved_profile": approved_profile_receipt(project),
@@ -420,9 +446,9 @@ class ChatFactory:
                 snapshot = project["chat_snapshot"] or {}
                 project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})
                 budget = self.svc.accounts.neon_budget
-                cap = (project["routing"] or {}).get("neon_cap_cents")
-                if budget and cap:
-                    scope = f"{project['id']}:{project['revision']}"
+                if budget and cap and project["approved_revision"] is not None:
+                    scope = f"{project['id']}:{project['approved_revision']}"
+                    project["neon_effective_cap_cents"] = cap
                     project["neon_remaining_cents"] = budget.remaining(scope, cap) // 10_000
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])

@@ -619,13 +619,16 @@ class OperationsTest(unittest.TestCase):
             omnigent=SimpleNamespace(review_session_id="review", attach_pr=attach)
         )
         draft = {"url": "https://github.com/example/demo/pull/1", "state": "open", "number": 1, "commit": "a" * 40}
-        failed = self.controller.native_review(draft, None)
+        with patch.object(self.controller, "stage_approval_change", return_value=None):
+            failed = self.controller.native_review(draft, None, project={})
+            recovered = self.controller.native_review(draft, failed, project={})
         self.assertEqual(failed["commit"], draft["commit"])
         self.assertIn("review_error", failed)
         self.assertNotIn("internal fixture failure", failed["review_error"])
-        recovered = self.controller.native_review(draft, failed)
         self.assertEqual(recovered, {**draft, **linked})
-        self.assertEqual(self.controller.native_review(draft, recovered), recovered)
+        with patch.object(self.controller, "stage_approval_change") as check_approval:
+            self.assertEqual(self.controller.native_review(draft, recovered, project={}), recovered)
+        check_approval.assert_not_called()
         self.assertEqual(attach.call_count, 2)
 
 

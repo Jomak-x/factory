@@ -40,6 +40,15 @@ QUESTION_ERROR = "The worker is waiting for your answer"
 CAPACITY_ERROR = "Out of compute capacity. Queued until a worker is available."
 CAPACITY_RETRY_SECONDS = 15
 STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
+STALE_PUBLICATION_ERROR = "The approved Sendoff configuration changed. Stop this Sendoff and approve a new plan."
+STALE_PUBLICATION_RENEW_ERROR = (
+    "Restore the approved Sendoff configuration and renew the time window to publish this candidate. "
+    "Stop this Sendoff and approve a new plan to use the current configuration."
+)
+PUBLICATION_RECOVERY_GUIDANCE = "Review the branch and any pull request on GitHub, then stop this Sendoff and approve a new plan."
+PUBLICATION_LOOKUP_RETRY_GUIDANCE = "Restore the approved Sendoff configuration, then retry the GitHub lookup from the run."
+PUBLICATION_RECOVERY_MAX_DELAY = 60
+STALE_CI_REPAIR_ERROR = "Required GitHub checks failed. Restore the approved Sendoff configuration to allow repair."
 SEND_OFF_OPTIONS = ("send_off_account", "send_off_account_pool", "send_off_models", "neon_cap_cents")
 GITHUB_SYNC_INTERVAL = 60
 DIFF_PREVIEW_LIMIT = 12000
@@ -1081,6 +1090,10 @@ class Controller:
                 cap = self.policy_choice(project, "max_minutes", minutes)
                 if not project["max_minutes"] or (not expired and (cap is None or minutes > cap)):
                     raise Conflict("The saved time limit does not allow this renewal")
+                publication = db.execute("""SELECT 1 FROM runs WHERE project_id=?
+                    AND (state='publish' OR (state='needs_you' AND budget_stage='publish')) LIMIT 1""", (project_id,)).fetchone()
+                if publication is not None and self.stage_approval_change(project):
+                    raise Conflict(STALE_PUBLICATION_RENEW_ERROR)
                 db.execute("UPDATE projects SET budget_renewed_at=?,max_minutes=? WHERE id=?", (now, minutes, project_id))
                 for run in db.execute("""SELECT id,state,budget_stage,worker_fence FROM runs WHERE project_id=?
                     AND state='needs_you' AND budget_stage IS NOT NULL""", (project_id,)):
@@ -1254,8 +1267,14 @@ class Controller:
                     for row in db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],))
                 }
                 project["mayhem_draining"] = self.mayhem_has_drain(db, project, runs.values())
-                if project["worker_cleanup_started_at"]:
-                    for run in runs.values():
+                for run in runs.values():
+                    if checkpoint := self.publication_lookup_checkpoint(db, run, project):
+                        run["retry_publication"] = checkpoint
+                    if run["state"] == "ready_to_publish":
+                        approval = self.row(db, "projects", project["id"])
+                        if error := self.ready_publication_error(run, approval):
+                            run["error"] = error
+                    if project["worker_cleanup_started_at"]:
                         hide_worker_chat_links(run)
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
@@ -1384,6 +1403,8 @@ class Controller:
             project = self.row(db, "projects", run["project_id"])
             run.update(repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db),
                                                     include_blockers=True))
+            if checkpoint := self.publication_lookup_checkpoint(db, run, project):
+                run["retry_publication"] = checkpoint
             run.pop("edit_paths", None)
             events = [self.run_event(run_id, row) for row in db.execute(
                 "SELECT kind,created_at,message,data FROM events WHERE run_id=? ORDER BY idx", (run_id,)
@@ -1393,6 +1414,9 @@ class Controller:
     def detail(self, run_id):
         record = self.run_record(run_id)
         run = record["run"]
+        publish_review = self.publication_preview_for(run, record["project"])
+        if publish_review is None and (error := self.ready_publication_error(run, record["project"])):
+            run["error"] = error
         if record["project"]["worker_cleanup_started_at"]:
             hide_worker_chat_links(run, record["events"])
         diff = ""
@@ -1406,7 +1430,7 @@ class Controller:
                 pass
         return {
             "run": run, "events": record["events"],
-            "publish_review": self.publication_preview_for(run, record["project"]),
+            "publish_review": publish_review,
             "preview_diff": diff, "preview_diff_truncated": truncated,
         }
 
@@ -1502,6 +1526,11 @@ class Controller:
         except RuntimeError:
             return None
 
+    def ready_publication_error(self, run, project):
+        if run["state"] == "ready_to_publish" and self.stage_approval_change(project):
+            return STALE_PUBLICATION_ERROR
+        return None
+
     def approve_user_publication(self, chat_id, project_id, run_id, candidate_sha):
         with self.publish_guard, self.connect(True) as db:
             project = self.row(db, "projects", project_id)
@@ -1513,7 +1542,8 @@ class Controller:
             if (run["candidate_sha"] != candidate_sha or (
                     project["status"] != "active" and not self.mayhem_work_may_finish(project, run)
                 ) or not self.user_publication_eligible(db, run, project)):
-                raise Conflict("Review the current verified candidate before publishing")
+                raise Conflict(self.ready_publication_error(run, project)
+                               or "Review the current verified candidate before publishing")
             if time.time() >= deadline(project):
                 raise Conflict("Renew the project time window before publishing")
             if self.worker_fenced(db) or self.halt.is_set():
@@ -2174,6 +2204,10 @@ class Controller:
             return self.reverify_takeover(run_id)
         if action == "release":
             return self.release_takeover(run_id, attempt)
+        if action == "retry" and self.retry_publication_lookup(
+            run_id, attempt=attempt, candidate_sha=candidate_sha, ordinary_retry=True,
+        ):
+            return {"id": run_id}
         guard = self.publish_guard if action in {"retry", "retry_claim"} else nullcontext()
         with guard, self.connect(True) as db:
             run = self.row(db, "runs", run_id)
@@ -2191,8 +2225,17 @@ class Controller:
             elif action == "retry":
                 if state not in {"needs_you", "taken_over", "cancelled"}:
                     raise Conflict("Only a stopped run can be retried")
+                if (attempt is not None or candidate_sha is not None) and (
+                    attempt != run["attempt"] or candidate_sha != run["candidate_sha"]
+                ):
+                    raise Conflict("The run changed. Review the current attempt before retrying.")
+                recovery = self.publication_recovery_block(db, run)
+                if recovery is not None:
+                    raise Conflict(recovery["message"])
                 if repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db)).get("repository_reserved"):
                     raise Conflict("Release or submit the handed-back workspace before retrying the run")
+                if run["budget_stage"] == "publish" and state != "needs_you":
+                    raise Conflict("The saved publication was stopped. Approve a new plan to continue.")
                 if state == "needs_you" and run["budget_stage"]:
                     raise Conflict("Approve more time to continue this run from its saved stage")
                 history = self.account_history(db, run)
@@ -2227,6 +2270,54 @@ class Controller:
                 self.event(db, run_id, "stop", "Waiting for the worker to stop", action=action)
         self.wakeup.set()
         return {"id": run_id}
+
+    @staticmethod
+    def publication_recovery_block(db, run):
+        return db.execute("""SELECT blocked.message, json_extract(blocked.data,'$.reason') AS reason
+            FROM events AS blocked WHERE blocked.run_id=? AND blocked.kind='publication_recovery_blocked'
+            AND json_extract(blocked.data,'$.candidate_sha')=?
+            AND (json_extract(blocked.data,'$.reason') IS NOT 'lookup_unavailable' OR NOT EXISTS (
+                SELECT 1 FROM events AS recovered WHERE recovered.run_id=blocked.run_id AND recovered.idx>blocked.idx
+                AND recovered.kind IN ('draft','publication_requeued') AND json_extract(recovered.data,'$.commit')=?
+                AND json_extract(recovered.data,'$.base_sha')=?
+            )) ORDER BY blocked.idx DESC LIMIT 1""",
+            (run["id"], run["candidate_sha"], run["candidate_sha"], run["base_sha"])).fetchone()
+
+    def publication_lookup_checkpoint(self, db, run, project):
+        if (not self.live or run["state"] != "needs_you" or run["budget_stage"] or run["worker_fence"]
+                or project["status"] != "active"):
+            return None
+        recovery = self.publication_recovery_block(db, run)
+        if recovery and recovery["reason"] == "lookup_unavailable" and run["error"] == recovery["message"]:
+            return {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"]}
+        return None
+
+    def retry_publication_lookup(self, run_id, *, attempt=None, candidate_sha=None, ordinary_retry=False):
+        if ordinary_retry:
+            with self.connect() as db:
+                run = self.row(db, "runs", run_id)
+                project = self.row(db, "projects", run["project_id"])
+                if not self.publication_lookup_checkpoint(db, run, project):
+                    return False
+        with self.draft_sync_lock(run_id):
+            with self.connect() as db:
+                run = self.row(db, "runs", run_id)
+                project = self.row(db, "projects", run["project_id"])
+                checkpoint = self.publication_lookup_checkpoint(db, run, project)
+                if not checkpoint and ordinary_retry:
+                    return False
+                if checkpoint != {"attempt": attempt, "candidate_sha": candidate_sha}:
+                    raise Conflict("This draft lookup changed. Refresh the Sendoff before retrying.")
+                if self.halt.is_set():
+                    raise Conflict("Factory is stopping")
+                if project["approved_revision"] != project["revision"] or self.stage_approval_change(project):
+                    raise Conflict(PUBLICATION_LOOKUP_RETRY_GUIDANCE)
+                if time.time() >= deadline(project):
+                    raise Conflict("Renew the project time window before retrying the GitHub lookup.")
+                task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
+            if not self.recover_publication(run, project, task, recovery="retry"):
+                raise Conflict("Factory could not confirm an exact draft on GitHub. Review the branch before approving a new plan.")
+            return True
 
     @staticmethod
     def rejected_claim(db, run):
@@ -2388,7 +2479,14 @@ class Controller:
                             or not self.different_brokers(side.route, route)):
                         continue
                 task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
-                if time.time() >= deadline(project):
+                now = time.time()
+                retry_pending = run["retry_after"] is not None and now < run["retry_after"]
+                if now >= deadline(project):
+                    # A renewable budget pause takes precedence over ordinary publication backoff.
+                    if (run["state"] == "publish" and retry_pending
+                            and run["retry_after"] - now <= PUBLICATION_RECOVERY_MAX_DELAY
+                            and self.stage_approval_change(project)):
+                        continue
                     return run, project, task, None
                 if (pool_full and run["state"] in {"queued", "build", "verify", "review"}
                         or (running and run["state"] == "verify" and not self.parallel_verification)
@@ -2396,7 +2494,7 @@ class Controller:
                     continue
                 if repository_writes.run_status(run, task_paths(project, run), writers).get("repository_wait"):
                     continue
-                if run["retry_after"] is not None and time.time() < run["retry_after"]:
+                if retry_pending:
                     continue
                 dep = self.dependencies(db, project, task) if run["state"] == "queued" else None
                 if run["state"] != "queued" or dep:
@@ -2485,7 +2583,7 @@ class Controller:
                 and project["status"] != "active" and not self.mayhem_work_may_finish(project, run))
         )
 
-    def update(self, run, kind, message, *, fields=None, require_expired=False, stage_project=None,
+    def update(self, run, kind, message, *, fields=None, require_expired=False, require_unexpired=False, stage_project=None,
                release_takeover=False, **data):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
@@ -2495,8 +2593,10 @@ class Controller:
                 return False
             if stage_project is not None and self.stage_obsolete(db, run, current, stage_project):
                 return False
-            if require_expired and time.time() < deadline(self.row(db, "projects", run["project_id"])):
-                return False
+            if require_expired or require_unexpired:
+                expired = time.time() >= deadline(self.row(db, "projects", run["project_id"]))
+                if (require_expired and not expired) or (require_unexpired and expired):
+                    return False
             if fields and kind == "challenge" and fields.get("state") == "build":
                 project = self.row(db, "projects", run["project_id"])
                 if project["mayhem_exited"]:
@@ -2879,27 +2979,30 @@ class Controller:
         stage = run["state"]
         if stage == "stopping":
             self.stop_run(run)
-        elif self.side_executor is not None and self.model_work_interrupted():
+            return
+        if self.side_executor is not None and self.model_work_interrupted():
             raise Interrupted()
-        elif time.time() >= deadline(project):
-            if stage == "publish" and self.live and self.recover_expired_publication(run, project, task):
+        expired = time.time() >= deadline(project)
+        if (stage == "publish" or not expired) and (change := self.stage_approval_change(project)):
+            if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="approval"):
+                return
+            kind, message, error = change
+            if stage != "publish":
+                self.update(run, kind, message, fields={"state": "needs_you", "error": error}, stage=stage)
+                return
+            if time.time() < deadline(project) and self.update(
+                run, kind, message, require_unexpired=True,
+                fields={"state": "needs_you", "error": STALE_PUBLICATION_ERROR}, stage=stage,
+            ):
+                return
+            self.update(run, kind, message, require_expired=True, fields={
+                "state": "needs_you", "error": STALE_PUBLICATION_RENEW_ERROR, "budget_stage": stage,
+            }, stage=stage, candidate_sha=run["candidate_sha"], base_sha=run["base_sha"], attempt=run["attempt"])
+        elif expired:
+            if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="budget"):
                 return
             self.update(run, "budget", BUDGET_ERROR, require_expired=True, fields={
                 "state": "needs_you", "error": BUDGET_ERROR, "budget_stage": stage})
-        elif project["profile"] not in self.profiles.items:
-            self.update(run, "profile_changed", "The approved Factory profile is unavailable", fields={
-                "state": "needs_you", "error": "Start a new plan to approve an available Factory profile"})
-        elif not self.routing_is_current(project):
-            self.update(run, "routing_changed", "Approved model routing or skill profile changed", fields={
-                "state": "needs_you", "error": "Start a new plan to approve the current routing and skill profile"})
-        elif self.profiles.signature(project["profile"]) != (
-            project["profile_signature"] or LEGACY_DEFAULT_SIGNATURE
-        ):
-            self.update(run, "profile_changed", "Approved skill configuration has changed", fields={
-                "state": "needs_you", "error": "Start a new plan to approve the current skill profile"})
-        elif self.approval_context_changed(project):
-            self.update(run, "approval_changed", "The approved repository, base branch, or checks changed", fields={
-                "state": "needs_you", "error": "Start a new plan to approve the current repository and checks"})
         elif stage == "queued":
             branch, pinned, merged_commits = dep
             with self.git_guard:
@@ -2951,6 +3054,22 @@ class Controller:
                 if self.interrupted(run):
                     raise Interrupted()
                 self.publish(run, project, task)
+
+    def stage_approval_change(self, project):
+        profile = project["profile"]
+        if profile not in self.profiles.items:
+            return ("profile_changed", "The approved Factory profile is unavailable",
+                    "Start a new plan to approve an available Factory profile")
+        if not self.routing_is_current(project):
+            return ("routing_changed", "Approved model routing or skill profile changed",
+                    "Start a new plan to approve the current routing and skill profile")
+        if self.profiles.signature(profile) != (project["profile_signature"] or LEGACY_DEFAULT_SIGNATURE):
+            return ("profile_changed", "Approved skill configuration has changed",
+                    "Start a new plan to approve the current skill profile")
+        if self.approval_context_changed(project):
+            return ("approval_changed", "The approved repository, base branch, or checks changed",
+                    "Start a new plan to approve the current repository and checks")
+        return None
 
     @staticmethod
     def repository_context_changed(snapshot, current):
@@ -3878,21 +3997,29 @@ class Controller:
                                         **({"strict_previous": True} if run["pr"] and run["pr"].get("ci_required")
                                            and run["pr"].get("ci") == "failed" else {}))
             if not project["required_ci"]:
-                receipt = self.native_review(receipt, run["pr"])
+                receipt = self.native_review(receipt, run["pr"], project=project)
         else:
             receipt = self.demo_publish(run, branch)
         self.record_draft(run, project, receipt)
 
-    def record_draft(self, run, project, receipt, *, recovered=False):
+    def record_draft(self, run, project, receipt, *, recovery=None):
         if project["required_ci"]:
             receipt = {**receipt, "ci_required": True, "ci": "pending"}
             state, message = "awaiting_ci", "Draft published and waiting for required GitHub checks"
         else:
             state, message = "draft", "Draft is ready for human review"
-        if recovered:
+        recovered = {}
+        if recovery == "budget":
             message = "Recovered the existing draft after the work window expired"
-        recorded = self.update(run, "draft", message, fields={"state": state, "pr": json_dump(receipt)},
-                               **receipt, **({"recovered_after_budget": True} if recovered else {}))
+            recovered = {"recovered_after_budget": True}
+        elif recovery == "approval":
+            message = "Recovered the existing draft after the approved configuration changed"
+            recovered = {"recovered_after_approval_change": True}
+        elif recovery == "retry":
+            message = "Recovered the existing draft after the operator retried its GitHub lookup"
+        recorded = self.update(run, "draft", message, fields={"state": state, "pr": json_dump(receipt), "error": None},
+                               stage_project=project if recovery == "retry" else None,
+                               **receipt, **recovered)
         if recorded and self.live:
             if self.policy_choice(project, "merge") == "auto" and not project["required_ci"]:
                 self.update({**run, "state": state}, "merge_blocked",
@@ -3902,7 +4029,7 @@ class Controller:
             self.try_policy_merge(run["id"])
         return recorded
 
-    def recover_expired_publication(self, run, project, task):
+    def recover_publication(self, run, project, task, *, recovery):
         if not self.has_publication_approval(run, project):
             return False
         with self.connect() as db:
@@ -3915,15 +4042,99 @@ class Controller:
                     "base": run["base_branch"], "base_sha": run["base_sha"]}
         if any(intent.get(key) != value for key, value in expected.items()):
             return False
+        previous = run["pr"] or {}
+        if (previous.get("number") == intent.get("number") and previous.get("head") == expected["branch"]
+                and previous.get("base") == expected["base"]):
+            # Retries can observe the new head while GitHub still displays the last saved receipt's description.
+            intent = {**intent, "previous_pr_commit": previous.get("commit")}
         try:
-            receipt = self.live.recover_published_draft(intent, run["id"])
-        except (RuntimeError, ValueError):
-            return False
+            if recovery == "retry":
+                with self.github_read_slots:
+                    if self.interrupted(run, stage_project=project):
+                        raise Conflict("The Sendoff changed before GitHub was checked. Refresh before retrying.")
+                    receipt = self.live.recover_published_draft(intent, run["id"], confirm_absence=True)
+            else:
+                receipt = self.live.recover_published_draft(intent, run["id"])
+        except (RuntimeError, ValueError) as error:
+            if recovery == "budget":
+                return False
+            if recovery == "retry":
+                raise Conflict("The GitHub lookup is unavailable. Retry when GitHub is available.") from None
+            retries = run["infra_retries"]
+            hint = getattr(error, "retry_after", 0)
+            if not isinstance(hint, (int, float)):
+                hint = 0
+            if getattr(error, "retryable", False) and retries < 2 and hint <= PUBLICATION_RECOVERY_MAX_DELAY:
+                delay = max((8, 25)[retries], hint)
+                self.update(run, "infra_retry", "GitHub was unavailable. Retrying the read-only draft lookup.",
+                            fields={"infra_retries": retries + 1, "retry_after": time.time() + delay},
+                            retry=retries + 1, stage=run["state"])
+                return True
+            if time.time() >= deadline(project):
+                return False
+            return self.block_publication_recovery(run, expected["branch"], reason="lookup_unavailable")
         if receipt is None:
             return False
-        return self.record_draft(run, project, receipt, recovered=True)
+        if recovery != "retry":
+            return self.apply_publication_recovery(run, project, expected, receipt, recovery)
+        with self.publish_guard:
+            with self.connect() as db:
+                if (self.observed_draft_project(db, run, project, active_only=True) is None
+                        or time.time() >= deadline(project) or self.stage_approval_change(project)):
+                    raise Conflict("The Sendoff changed while GitHub was checked. Refresh before retrying.")
+            return self.apply_publication_recovery(run, project, expected, receipt, recovery)
 
-    def native_review(self, receipt, previous):
+    def apply_publication_recovery(self, run, project, expected, receipt, recovery):
+        if "absent_branch" in receipt:
+            if (recovery != "retry" or run["pr"] or receipt["absent_branch"] != expected["branch"]
+                    or receipt.get("base_sha") != expected["base_sha"] or receipt.get("candidate_sha") != run["candidate_sha"]):
+                return False
+            resumed = self.update(run, "publication_requeued", "GitHub reported no branch or draft. Queued the saved publication again.",
+                                  fields={"state": "publish", "error": None}, stage_project=project, require_unexpired=True,
+                                  branch=expected["branch"], commit=run["candidate_sha"], base_sha=run["base_sha"],
+                                  attempt=run["attempt"], round=run["round"])
+            if resumed:
+                self.wakeup.set()
+            return resumed
+        if "pending_branch" in receipt:
+            number = receipt.get("pending_pull_number")
+            previous_number = (run["pr"] or {}).get("number")
+            if (recovery == "budget" or receipt["pending_branch"] != expected["branch"]
+                    or receipt.get("candidate_sha") != run["candidate_sha"]
+                    or (number is not None and previous_number is not None and number != previous_number)):
+                return False
+            observed_base = receipt.get("observed_base_sha")
+            reason = "draft_metadata" if number is not None else "branch_only"
+            if observed_base is not None:
+                reason = "draft_base"
+            return self.block_publication_recovery(run, expected["branch"], reason=reason,
+                                                   pull_number=number, observed_base_sha=observed_base,
+                                                   stage_project=project if recovery == "retry" else None)
+        return self.record_draft(run, project, receipt, recovery=recovery)
+
+    def block_publication_recovery(self, run, branch, *, reason, pull_number=None, observed_base_sha=None, stage_project=None):
+        details = {"reason": reason, "branch": branch, "candidate_sha": run["candidate_sha"]}
+        if pull_number is not None:
+            details["pull_number"] = pull_number
+        if reason == "branch_only":
+            message = (f"GitHub has the verified commit {run['candidate_sha']} on {branch}. "
+                       "Factory could not confirm a pull request for that branch.")
+        elif reason == "draft_metadata":
+            message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
+                       "Its description still records the previous commit.")
+        elif reason == "draft_base":
+            message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
+                       f"Its base moved from {run['base_sha']} to {observed_base_sha}.")
+            details.update(base_sha=run["base_sha"], observed_base_sha=observed_base_sha)
+        else:
+            message = f"Factory could not confirm whether the approved draft for {branch} exists."
+        guidance = PUBLICATION_LOOKUP_RETRY_GUIDANCE if reason == "lookup_unavailable" else PUBLICATION_RECOVERY_GUIDANCE
+        message = f"{message} {guidance}"
+        return self.update(run, "publication_recovery_blocked", message,
+                           fields={"state": "needs_you", "error": message, "budget_stage": None},
+                           require_unexpired=reason == "lookup_unavailable", stage_project=stage_project, **details)
+
+    def native_review(self, receipt, previous, *, project):
         runner = getattr(self.live, "omnigent", None)
         if runner is None or not getattr(runner, "review_session_id", None):
             return receipt
@@ -3931,7 +4142,7 @@ class Controller:
         if previous.get("url") == receipt["url"] and previous.get("review_session_url"):
             return {**receipt, "review_session_url": previous["review_session_url"],
                     "review_session_id": previous["review_session_id"]}
-        if receipt["state"] != "open":
+        if receipt["state"] != "open" or self.stage_approval_change(project):
             return receipt
         try:
             return {**receipt, **runner.attach_pr(receipt["url"])}
@@ -4092,7 +4303,7 @@ class Controller:
 
     def sync_required_ci(self, run, project, receipt, *, active_only=False):
         if receipt["ci"] == "passed":
-            receipt = self.native_review(receipt, run["pr"])
+            receipt = self.native_review(receipt, run["pr"], project=project)
         with self.connect(True) as db:
             project = self.observed_draft_project(db, run, project, active_only=active_only)
             if project is None:
@@ -4119,6 +4330,8 @@ class Controller:
             elif receipt["ci"] == "failed" and project["mayhem_exited"]:
                 state, kind, message = "draft", "ci_blocked", "Required CI failed after Mayhem exited"
                 error = message
+            elif receipt["ci"] == "failed" and self.stage_approval_change(project):
+                kind, message, error = "ci_approval_changed", STALE_CI_REPAIR_ERROR, STALE_CI_REPAIR_ERROR
             elif receipt["ci"] == "failed" and project["status"] == "active":
                 attempted = db.execute("""SELECT 1 FROM events AS reserved WHERE reserved.run_id=?
                     AND reserved.kind='ci_repair' AND json_extract(reserved.data,'$.candidate_sha')=?
@@ -4198,6 +4411,26 @@ class Controller:
                 guard = self.sync_locks[run_id] = threading.Lock()
             return guard
 
+    def policy_merge_error(self, db, run, project, *, candidate=None, automatic=False):
+        if self.policy_choice(project, "merge") != ("auto" if automatic else "ask"):
+            return "The saved policy does not authorize this merge"
+        if (self.halt.is_set() or project["status"] != "active" or self.worker_fenced(db)
+                or time.time() >= deadline(project) or not self.policy_current(db, project)):
+            return "The run must be active under its approved policy and time limit"
+        if (run["state"] != "draft" or not run["pr"] or run["pr"].get("commit") != run["candidate_sha"]
+                or (not automatic and candidate != run["candidate_sha"])
+                or self.accepted_verification(db, run) is None):
+            return "Review the current verified draft before merging"
+        if self.stage_approval_change(project):
+            return "The approved repository, checks or policy changed"
+        if self.live and (not project["required_ci"] or run["pr"].get("ci") != "passed"):
+            return "Factory-managed merges require configured, passing GitHub checks"
+        if self.live and (project["stack"] or run["base_branch"] != self.live.base_branch):
+            return "Merge stacked drafts in GitHub"
+        if not self.live and run["base_branch"] != f"demo/{project['id']}":
+            return "Merge the parent draft and reverify this child first"
+        return None
+
     def merge_with_policy(self, run_id, *, candidate=None, chat_id=None, automatic=False):
         with self.publish_guard:
             with self.connect() as db:
@@ -4206,25 +4439,12 @@ class Controller:
                 if (not automatic and ((chat_id and project["source_session"] != chat_id)
                         or (not chat_id and (project.get("policy_scope") or "").startswith("native:")))):
                     raise KeyError("Open the run in its originating chat")
-                if self.policy_choice(project, "merge") != ("auto" if automatic else "ask"):
-                    raise Conflict("The saved policy does not authorize this merge")
-                if (self.halt.is_set() or project["status"] != "active" or self.worker_fenced(db)
-                        or time.time() >= deadline(project) or not self.policy_current(db, project)):
-                    raise Conflict("The run must be active under its approved policy and time limit")
-                if (run["state"] != "draft" or not run["pr"] or run["pr"].get("commit") != run["candidate_sha"]
-                        or (not automatic and candidate != run["candidate_sha"])
-                        or self.accepted_verification(db, run) is None):
-                    raise Conflict("Review the current verified draft before merging")
+                if error := self.policy_merge_error(db, run, project, candidate=candidate, automatic=automatic):
+                    raise Conflict(error)
                 if automatic and db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='merge_blocked'
                     AND json_extract(data,'$.candidate_sha')=? LIMIT 1""",
                     (run_id, run["candidate_sha"])).fetchone():
                     return {"id": run_id}
-            if self.approval_context_changed(project):
-                raise Conflict("The approved repository, checks or policy changed")
-            if self.live and (not project["required_ci"] or run["pr"].get("ci") != "passed"):
-                raise Conflict("Factory-managed merges require configured, passing GitHub checks")
-            if self.live and (project["stack"] or run["base_branch"] != self.live.base_branch):
-                raise Conflict("Merge stacked drafts in GitHub")
             def still_authorized(*, record_intent=False):
                 with self.connect(record_intent) as db:
                     current = self.row(db, "projects", project["id"])
@@ -4342,7 +4562,7 @@ class Controller:
                     )
                     return {"id": run_id}
                 if not project["required_ci"]:
-                    receipt = self.native_review(receipt, run["pr"])
+                    receipt = self.native_review(receipt, run["pr"], project=project)
                 if receipt == run["pr"]:
                     return {"id": run_id}
             else:

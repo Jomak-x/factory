@@ -66,7 +66,8 @@ class Profiles:
         for name, profile, skills_root in definitions:
             if not PROFILE_ID.fullmatch(name) or not isinstance(profile, dict):
                 raise ValueError("Invalid Factory profile")
-            title = profile.get("title", name)
+            bundled_override = self.items.get(name) if name == "ponytail-pstack" else None
+            title = profile.get("title", bundled_override["title"] if bundled_override else name)
             if not isinstance(title, str) or not 1 <= len(title) <= 80:
                 raise ValueError("Invalid profile title")
             entries = profile.get("skills", [])
@@ -74,11 +75,19 @@ class Profiles:
                 raise ValueError("Configure no more than six skills per profile")
             if entries and skills_root is None:
                 raise ValueError("Configure skills_dir to load profile skills")
-            skills = [self.load_skill(skills_root, entry) for entry in entries]
-            if name == "ponytail-pstack" and skills_root == BUNDLED_SKILLS:
-                self.ui_review_skill = next(skill for skill in skills if skill["name"] == "unslop-ui-review")
+            if bundled_override and "skills" not in profile:
+                skills = bundled_override["skills"]
+            else:
+                skills = [self.load_skill(skills_root, entry) for entry in entries]
             if len({skill["name"] for skill in skills}) != len(skills):
                 raise ValueError("Profile skill names must be unique")
+            if name == "ponytail-pstack":
+                if not bundled_override:
+                    self.ui_review_skill = next(skill for skill in skills if skill["name"] == "unslop-ui-review")
+                elif not any("researcher" in skill["roles"] for skill in skills):
+                    researcher = next(skill for skill in bundled_override["skills"] if "researcher" in skill["roles"])
+                    # A legacy namesake still belongs to its approved non-research roles.
+                    skills.append(researcher)
             checks = profile.get("checks")
             if "checks" in profile and (
                 not isinstance(checks, list) or not 1 <= len(checks) <= 12

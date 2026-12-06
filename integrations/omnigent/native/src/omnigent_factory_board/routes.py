@@ -262,7 +262,7 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
         timeout = 45 if action in ("stage", "follow_up", "stage_task", "collect_learning", "stage_learning", "save_learning") else 12
         if action in ("account_resume", "account_resume_review"):
             timeout = 150
-        if body.get("action") == "approve_merge":
+        if action in ("approve_merge", "retry_publication"):
             timeout = 120
         if body.get("action") == "delete_sendoff":
             timeout = 95

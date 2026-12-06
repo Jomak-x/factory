@@ -2,6 +2,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import errno
+from http.client import IncompleteRead
 from io import BytesIO
 import json
 import os
@@ -14,7 +15,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from factory.gitops import Interrupted, git
+from factory.gitops import DraftBaseMoved, Interrupted, TransientFailure, git
 from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited, GitHubUser, copy_tree
 
 
@@ -502,12 +503,29 @@ class LivePublishTest(TestCase):
         with patch.object(self.remote, "request", side_effect=interrupt_patch):
             with self.assertRaisesRegex(RuntimeError, "before updating the description"):
                 self.publish(newer, previous_sha=first["commit"], on_intent=intents.append)
-        self.assertIsNone(self.live.recover_published_draft(intents[-1], "run-1"))
+        pending = {
+            "pending_branch": first["head"], "pending_pull_number": first["number"], "candidate_sha": newer,
+        }
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), pending)
+        self.assertIsNone(self.live.recover_published_draft({**intents[-1], "observed_head": "b" * 40}, "run-1"))
+        self.remote.base = "c" * 40
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), pending)
+        with self.assertRaises(DraftBaseMoved):
+            self.publish(newer, previous_sha=first["commit"], prior_intent=intents[-1])
+        self.assertEqual((self.remote.created, self.remote.patched), (1, 0))
+        self.remote.base = self.base
         updated = self.publish(newer, previous_sha=first["commit"], prior_intent=intents[-1])
         self.assertEqual(updated["number"], first["number"])
         self.assertEqual(updated["commit"], newer)
         self.assertIn(f"<!-- factory-candidate:{newer} -->", self.remote.entries[0]["body"].splitlines())
         self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), updated)
+        self.remote.base = "c" * 40
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"),
+                         {**pending, "observed_base_sha": self.remote.base})
+        with self.assertRaises(DraftBaseMoved):
+            self.publish(newer, previous_sha=first["commit"], prior_intent=intents[-1])
+        self.remote.entries[0]["body"] = f"<!-- factory-run:run-1 -->\n<!-- factory-candidate:{'d' * 40} -->"
+        self.assertIsNone(self.live.recover_published_draft({**intents[-1], "description_pinned": False}, "run-1"))
         self.assertEqual(self.remote.created, 1)
         self.assertEqual(self.remote.patched, 1)
 
@@ -574,7 +592,11 @@ class LivePublishTest(TestCase):
             self.publish(on_intent=intents.append, before_write=expire_after_push)
         self.assertEqual(heads, [None, self.candidate])
         self.assertEqual(self.remote.created, 0)
-        self.assertIsNone(self.live.recover_published_draft(intents[-1], "run-1"))
+        intent = intents[-1]
+        self.assertEqual(self.live.recover_published_draft(intent, "run-1"),
+                         {"pending_branch": intent["branch"], "candidate_sha": self.candidate})
+        self.remote.head = "b" * 40
+        self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
 
     def test_existing_draft_update_checks_budget_before_patch_even_without_push(self):
         first = self.publish(base="factory/project/parent")
@@ -684,6 +706,16 @@ class LivePublishTest(TestCase):
                     now += 1
                     self.assertEqual(client.request("GET", path, "read-token"), {"resumed": True})
 
+    def test_incomplete_github_read_is_retryable_without_exposing_its_body(self):
+        client = GitHubApp(self.live.repository, self.live.config)
+        path = "/repos/test-org/sample/pulls/1"
+        response = BytesIO()
+        with (patch.object(client.http, "open", return_value=response),
+              patch.object(response, "read", side_effect=IncompleteRead(b"fixture private content", expected=15))):
+            with self.assertRaisesRegex(TransientFailure, "^GitHub API connection failed$") as failure:
+                client.request("GET", path, "read-token")
+        self.assertTrue(failure.exception.retryable)
+
     def test_github_permission_failure_preserves_other_requests(self):
         client = GitHubApp(self.live.repository, self.live.config)
         path = "/repos/test-org/sample/pulls/1"
@@ -724,7 +756,10 @@ class LivePublishTest(TestCase):
         self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
         self.remote.head = self.candidate
         self.remote.base = "c" * 40
-        self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
+        self.assertEqual(self.live.recover_published_draft(intent, "run-1"), {
+            "pending_branch": intent["branch"], "pending_pull_number": intent["number"],
+            "candidate_sha": self.candidate, "observed_base_sha": self.remote.base,
+        })
         self.remote.base = None
         self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
 

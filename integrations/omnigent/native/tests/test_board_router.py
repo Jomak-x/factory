@@ -347,6 +347,62 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(self.call("getDraft", id=run["id"]).json()["commit"], run["candidate_sha"])
         self.assertTrue(self.call("metrics").json()["checks"]["receipts"])
 
+    def test_publication_retry_passes_exact_identity_through_the_owned_chat(self):
+        native_project = "owned-project"
+        self.client = self.bridge_client(httpx.ASGITransport(app=self.factory),
+                                         chat_project=lambda _: native_project)
+        self.client.cookies.set("actor", OWNER)
+        headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
+        path = "/v1/extensions/factory-chat/conv_first"
+
+        def post(body, *, target=path, extra_headers=None):
+            return self.client.post(target, headers={**headers, **(extra_headers or {})}, json=body)
+
+        staged = post({"action": "stage", "plan": {
+            "title": "Fix order totals", "goal": "Preserve non-empty totals", "mode": "pr",
+        }})
+        self.assertEqual(staged.status_code, 200, staged.text)
+        project, = staged.json()["projects"]
+        sent = post({"action": "send", "project_id": project["id"], "revision": project["revision"]})
+        self.assertEqual(sent.status_code, 200, sent.text)
+        run = sent.json()["projects"][0]["tasks"][0]["run"]
+        self.assertNotIn("retry_publication", run)
+        service = self.factory.state.service
+        service.live = SimpleNamespace(repository="example/orders", base_branch="main", verifier_image="fixture",
+                                       verify_checks=[])
+        candidate = "a" * 40
+        with service.connect(True) as db:
+            db.execute("UPDATE runs SET state='publish',candidate_sha=? WHERE id=?", (candidate, run["id"]))
+            pending = service.row(db, "runs", run["id"])
+        branch = f"factory/{project['id']}/{pending['task_key']}"
+        self.assertTrue(service.block_publication_recovery(pending, branch, reason="lookup_unavailable"))
+        checkpoint = {"attempt": run["attempt"], "candidate_sha": candidate}
+        state = post({"action": "state"})
+        self.assertEqual(state.status_code, 200, state.text)
+        self.assertEqual(state.json()["projects"][0]["tasks"][0]["run"]["retry_publication"], checkpoint)
+        body = {"action": "retry_publication", "project_id": project["id"], "run_id": run["id"],
+                **checkpoint}
+        with (patch.object(service, "stage_approval_change", return_value=None),
+              patch.object(service, "recover_publication", return_value=True) as lookup):
+            self.assertEqual(post(body, extra_headers={"Origin": RUNNER_ORIGIN}).status_code, 403)
+            other_chat = "/v1/extensions/factory-chat/" + "d" * 32
+            self.assertEqual(post(body, target=other_chat).status_code, 404)
+            self.assertEqual(post({**body, "candidate_sha": None}).status_code, 422)
+            self.assertEqual(post({**body, "attempt": None}).status_code, 422)
+            self.assertEqual(post({**body, "candidate_sha": "b" * 40}).status_code, 409)
+            self.assertEqual(post({**body, "attempt": run["attempt"] + 1}).status_code, 409)
+            native_project = "moved-project"
+            self.assertEqual(post(body, extra_headers={"X-Factory-Policy-Scope": "native:owned-project"}).status_code, 409)
+            lookup.assert_not_called()
+            native_project = "owned-project"
+            result = post(body)
+            self.assertEqual(result.status_code, 200, result.text)
+            lookup.assert_called_once()
+            selected = lookup.call_args.args[0]
+            self.assertEqual((selected["id"], selected["attempt"], selected["candidate_sha"]),
+                             (run["id"], run["attempt"], candidate))
+            self.assertEqual(lookup.call_args.kwargs, {"recovery": "retry"})
+
     def test_native_chat_pins_revision_and_returns_exact_commit(self):
         headers = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}
         first = "/v1/extensions/factory-chat/conv_first"

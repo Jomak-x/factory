@@ -7,7 +7,8 @@ import time
 from . import repository_writes
 from .accounts import reported_usage
 from .engine import (
-    SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links,
+    PUBLICATION_LOOKUP_RETRY_GUIDANCE, PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS, STALE_CI_REPAIR_ERROR,
+    STALE_PUBLICATION_ERROR, STALE_PUBLICATION_RENEW_ERROR, Conflict, deadline, decode, hide_worker_chat_links,
     sendoff_can_delete, task_paths,
 )
 from .gitops import TransientFailure
@@ -66,6 +67,8 @@ def event_receipt(event):
     public = pick(data, EVENT_FIELDS)
     if event["kind"] == "infra_retry":
         public.pop("reason", None)
+    if event["kind"] == "publication_recovery_blocked":
+        public.update(pick(data, ("branch", "pull_number", "observed_base_sha")))
     if event["kind"] == "verification":
         public["candidate"] = [check_receipt(item) for item in data.get("candidate", [])]
         public["base"] = [check_receipt(item) for item in data.get("base", [])]
@@ -467,7 +470,8 @@ class ChatFactory:
             and (options.get("approved_cap_cents") is not None or options.get("checkpoint_event_id") is not None)
         )
         if resumes_pinned_checkpoint or action in {
-            "queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim", "account_resume_review",
+            "queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim", "retry_publication",
+            "account_resume_review",
         }:
             bound_scope = project.get("policy_scope") or ""
             if self.policy_scope != bound_scope:
@@ -510,6 +514,8 @@ class ChatFactory:
             self.svc.run_action(run_id, action, attempt=options["attempt"])
         elif action == "retry_claim":
             self.svc.run_action(run_id, action, attempt=options["attempt"], candidate_sha=options["candidate_sha"])
+        elif action == "retry_publication":
+            self.svc.retry_publication_lookup(run_id, attempt=options["attempt"], candidate_sha=options["candidate_sha"])
         elif action == "approve_merge":
             self.svc.merge_with_policy(run_id, candidate=options["candidate_sha"], chat_id=self.chat_id)
         elif action in {"takeover", "sync", "reverify"}:
@@ -520,6 +526,8 @@ class ChatFactory:
         output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
         if project["status"] == "active" and not run["worker_fence"] and self.svc.rejected_claim(db, run):
             output["retry_claim"] = True
+        if checkpoint := self.svc.publication_lookup_checkpoint(db, run, project):
+            output["retry_publication"] = checkpoint
         checkpoint = self.account_checkpoint(db, run, project, neon_health=neon_health)
         if checkpoint:
             output["account_pause"] = checkpoint
@@ -558,10 +566,17 @@ class ChatFactory:
             output["model_usage"] = {name: count for name, count in totals.items() if count < 2**53}
         if run["state"] == "ready_to_publish":
             output["publish_review"] = self.svc.user_publication_preview(db, run, project)
-        if (project["status"] == "active" and run["state"] == "draft" and self.svc.policy_choice(project, "merge") == "ask"
-                and run["pr"] and run["candidate_sha"] == run["pr"].get("commit")
-                and (not self.svc.live or (project["required_ci"] and run["pr"].get("ci") == "passed"))
-                and not project["stack"] and self.svc.policy_current(db, project)):
+            if output["publish_review"] is None and (error := self.svc.ready_publication_error(run, project)):
+                output["error"] = error
+        error = run["error"] or ""
+        if run["state"] == "needs_you" and (
+            error in {STALE_PUBLICATION_ERROR, STALE_PUBLICATION_RENEW_ERROR}
+            or error.endswith((PUBLICATION_RECOVERY_GUIDANCE, PUBLICATION_LOOKUP_RETRY_GUIDANCE))
+        ):
+            output["error"] = error
+        if run["state"] == "awaiting_ci" and error == STALE_CI_REPAIR_ERROR:
+            output["error"] = error
+        if run["state"] == "draft" and not self.svc.policy_merge_error(db, run, project, candidate=run["candidate_sha"]):
             output["merge_approval"] = {"candidate_sha": run["candidate_sha"]}
         return output
 
@@ -576,7 +591,7 @@ class ChatFactory:
             rows = db.execute("""SELECT * FROM projects WHERE source_session=?
                 ORDER BY rowid DESC""", (self.chat_id,))
             for row in rows:
-                project = decode(row, "tasks", "chat_snapshot", "routing", "model_accounts")
+                project = decode(row, "tasks", "chat_snapshot", "required_ci", "routing", "model_accounts")
                 expires = deadline(project)
                 run_rows = db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],)).fetchall()
                 runs = {run["task_key"]: self.run_receipt(db, run, project, writers, neon_health=neon_health) for run in run_rows}

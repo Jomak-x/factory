@@ -225,8 +225,6 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
                 or (live.owner_publish_repository_id is not None and repo_id != live.owner_publish_repository_id)
                 or pr.get("headRefOid") != commit):
             return unknown
-        if repair_findings and object_field(pr["reviewThreads"], "pageInfo").get("hasPreviousPage") is not False:
-            incomplete = True
         for thread in pr["reviewThreads"]["nodes"]:
             nodes = thread["comments"]["nodes"]
             root = nodes[0]["id"] if len(nodes) == 1 else None
@@ -250,7 +248,8 @@ def external_review(live, number, commit, token, deadline, reviews, comments, tr
                     else:
                         incomplete = True
     if first_finding:
-        if findings and not incomplete and not roots:
+        if (findings and not incomplete and not roots
+                and object_field(pr["reviewThreads"], "pageInfo").get("hasPreviousPage") is False):
             first_finding["inline_findings"] = sorted(findings, key=lambda item: item["comment_id"])
         return first_finding
     if repair_findings and not any(author[0] == "coderabbit" and head == commit for _, author, head in reviews.values()):

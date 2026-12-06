@@ -103,6 +103,29 @@ class ReviewFeedbackTest(TestCase):
                                        login_pattern=GITHUB_LOGIN, gate_token="read")
                 self.assertEqual(result, {"state": expected, **({"review_id": 10} if expected == "findings" else {})})
 
+    def test_bounded_thread_page_has_identical_clearance_with_repair_enabled(self):
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->"
+                "\n\n## Actionable comments\n<li><!-- actionable-inline:" + "a" * 64 + " --><a>Finding</a></li>")
+        root = {**inline(11, user=RABBIT), "node_id": "PRRC_11", "body": "**Check the total.**", "line": 3, "side": "RIGHT"}
+        for node_id, resolved, page_complete, review_body, state in (
+            ("PRRC_11", True, False, body, "clear"),
+            ("other", True, False, body, "unknown"),
+            ("PRRC_11", True, False, body + "Unsupported review content", "unknown"),
+            ("PRRC_11", False, False, body, "findings"),
+            ("PRRC_11", False, True, body, "findings"),
+        ):
+            for repair in (False, True):
+                with self.subTest(node_id=node_id, resolved=resolved, page_complete=page_complete, body=review_body, repair=repair):
+                    thread = {"comments": {"nodes": [{"id": node_id}]}, "isResolved": resolved, "isOutdated": False}
+                    graph = {"data": {"repository": {"nameWithOwner": "test-org/sample", "databaseId": 9,
+                             "pullRequest": {"number": 7, "headRefOid": HEAD, "reviewThreads": {
+                                 "nodes": [thread], "pageInfo": {"hasPreviousPage": not page_complete}}}}}}
+                    self.live.github.request.side_effect = [([review(10, user=RABBIT, body=review_body)], ""), [root], graph]
+                    result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha, login_pattern=GITHUB_LOGIN,
+                                           gate_token="read", repair_findings=repair)
+                    self.assertEqual(result["state"], state)
+                    self.assertEqual(result.get("inline_findings"), [repair_anchor(root)] if repair and page_complete else None)
+
     def test_only_later_trusted_same_head_approval_supersedes_change_request(self):
         requested = review(10, user=RABBIT, state="CHANGES_REQUESTED", body="")
         approved = {**review(12, user=RABBIT, state="APPROVED", body=""), "submitted_at": "2026-01-02T00:00:00Z"}

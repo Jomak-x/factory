@@ -55,8 +55,8 @@ ORBIT_PLAN_REJECTIONS = {
     (422, "The demo supports the totals, names, and tags tasks"):
         "For the demo, use only the totals, names or tags task keys.",
     (422, "Choose only configured included Codex accounts for this plan"):
-        "A saved Codex account is no longer available. Choose configured included Codex accounts "
-        "in the source chat, then retry the edit.",
+        "A saved Codex account is no longer available. Ask the Factory operator to restore access "
+        "before retrying, or create a new plan using configured included Codex accounts.",
     (409, "The draft changed. Reload it before saving your revision."):
         "Reload the latest draft, reapply only your intended changes, and retry with the revision you loaded.",
     (409, "The Send off policy changed. Save the plan again."):

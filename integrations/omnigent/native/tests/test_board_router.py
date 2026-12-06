@@ -705,9 +705,12 @@ class RouterTests(unittest.TestCase):
         current = self.client.post(path, headers=headers, json={"project_id": project_id}).json()["drafts"][0]
         self.assertEqual((current["revision"], current["goal"]), (1, plan["goal"]))
         self.assertEqual(rejected.json(), {"detail": (
-            "A saved Codex account is no longer available. Choose configured included Codex accounts "
-            "in the source chat, then retry the edit."
+            "A saved Codex account is no longer available. Ask the Factory operator to restore access "
+            "before retrying, or create a new plan using configured included Codex accounts."
         )})
+        fresh = self.client.post(path, headers=headers, json={"plan": edit["plan"]})
+        self.assertEqual(fresh.status_code, 200, fresh.text)
+        self.assertNotEqual(fresh.json()["id"], project_id)
 
     def test_orbit_plan_can_retry_when_policy_changes_during_save(self):
         path = "/v1/extensions/factory-orbit/conv_first/draft"

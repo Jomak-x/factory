@@ -545,7 +545,7 @@ class ChatFactory:
                 'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume', 'account_budget_grant',
                 'repository_narrowed', 'repository_expanded', 'repository_retained',
                 'verification_started', 'check_reproduction_started',
-                'budget_checkpoint', 'delivery_evidence'
+                'budget_checkpoint', 'delivery_evidence', 'merge_evidence_blocked'
             ) GROUP BY kind
         ) OR idx IN (
             SELECT idx FROM events WHERE run_id=? AND kind IN ('session','helper_session') ORDER BY idx DESC LIMIT 16
@@ -578,6 +578,11 @@ class ChatFactory:
             output["error"] = error
         if run["state"] == "awaiting_ci" and error == STALE_CI_REPAIR_ERROR:
             output["error"] = error
+        if run["state"] == "draft":
+            for event in reversed(output["events"]):
+                if event["kind"] == "merge_evidence_blocked" and event["data"].get("candidate_sha") == run["candidate_sha"]:
+                    output["error"] = event["message"]
+                    break
         if run["state"] == "draft" and not self.svc.policy_merge_error(db, run, project, candidate=run["candidate_sha"]):
             output["merge_approval"] = {"candidate_sha": run["candidate_sha"]}
         return output

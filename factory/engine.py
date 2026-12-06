@@ -4436,12 +4436,19 @@ class Controller:
             return "Merge stacked drafts in GitHub"
         if not self.live and run["base_branch"] != f"demo/{project['id']}":
             return "Merge the parent draft and reverify this child first"
-        try:
-            delivery = change_evidence.inspect_evidence(self.repo, run) if self.live else None
-        except RuntimeError:
-            return "Factory could not verify the current draft evidence"
-        if self.accepted_verification(db, run, evidence=delivery) is None:
+        if self.accepted_verification(db, run) is None:
             return "Review the current verified draft before merging"
+        return None
+
+    def merge_evidence_error(self, db, run):
+        try:
+            delivery = change_evidence.inspect_evidence(self.repo, run)
+        except (RuntimeError, OSError):
+            return "Factory could not inspect the draft evidence. Retry the merge when the checkout is available."
+        if delivery and delivery["missing"]:
+            return "Merge blocked. Add the missing or invalid PR evidence and reverify: " + ", ".join(delivery["missing"])
+        if delivery and self.accepted_verification(db, run, evidence=delivery) is None:
+            return "Merge blocked. The candidate needs an accepted review covering its current PR evidence."
         return None
 
     def merge_with_policy(self, run_id, *, candidate=None, chat_id=None, automatic=False):
@@ -4458,6 +4465,14 @@ class Controller:
                     AND json_extract(data,'$.candidate_sha')=? LIMIT 1""",
                     (run_id, run["candidate_sha"])).fetchone():
                     return {"id": run_id}
+                if self.live and (error := self.merge_evidence_error(db, run)):
+                    previous = db.execute("""SELECT message FROM events WHERE run_id=? AND kind='merge_evidence_blocked'
+                        AND json_extract(data,'$.candidate_sha')=? ORDER BY idx DESC LIMIT 1""",
+                        (run_id, run["candidate_sha"])).fetchone()
+                    if not previous or previous["message"] != error:
+                        self.event(db, run_id, "merge_evidence_blocked", error, candidate_sha=run["candidate_sha"])
+            if error:
+                raise Conflict(error)
             def still_authorized(*, record_intent=False):
                 with self.connect(record_intent) as db:
                     current = self.row(db, "projects", project["id"])

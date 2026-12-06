@@ -263,6 +263,12 @@ class RequiredCILifecycleTests(TestCase):
             self.assertTrue(self.controller.step())
             self.assertEqual(self.run_row()["state"], "awaiting_ci")
             self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+            self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        blocked = [event for event in self.controller.detail(run["id"])["events"]
+                   if event["kind"] == "merge_evidence_blocked"]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]["data"]["candidate_sha"], run["candidate_sha"])
+        self.assertIn("after.png", blocked[0]["message"])
         self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("draft", "passed"))
         merge.assert_not_called()
         with patch.object(self.live, "merge_policy_draft", return_value=None) as merge:
@@ -278,7 +284,7 @@ class RequiredCILifecycleTests(TestCase):
         ):
             self.assertTrue(self.controller.step())
             self.controller.merge_or_sync(run["id"], "sync")
-            with self.assertRaisesRegex(Conflict, "Review the current verified draft"):
+            with self.assertRaisesRegex(Conflict, "after.png"):
                 self.controller.merge_with_policy(run["id"], candidate=run["candidate_sha"])
         self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("draft", "passed"))
         merge.assert_not_called()
@@ -1026,7 +1032,14 @@ class RequiredCILifecycleTests(TestCase):
         chat.action("publish_as_user", project["id"], **action)
         self.advance("awaiting_ci")
         self.sync()
-        visible = chat.state()["projects"][0]["tasks"][0]["run"]
+        with patch("factory.engine.change_evidence.inspect_evidence", side_effect=OSError("fixture")) as inspect:
+            visible = chat.state()["projects"][0]["tasks"][0]["run"]
+            inspect.assert_not_called()
+            with self.assertRaisesRegex(Conflict, "could not inspect"):
+                chat.action("approve_merge", project["id"], **action)
+            visible = chat.state()["projects"][0]["tasks"][0]["run"]
+            self.assertIn("could not inspect", visible["error"])
+            self.assertEqual(inspect.call_count, 1)
         self.assertEqual(visible["merge_approval"], {"candidate_sha": run["candidate_sha"]})
 
         self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))

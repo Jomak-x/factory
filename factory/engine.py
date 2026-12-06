@@ -1902,8 +1902,8 @@ class Controller:
     def pause_account(self, run, error, *, stage_project=None, recovery_only=False):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
-            takeover = recovery_only and current["state"] == "stopping" and current["stop_action"] == "takeover"
-            expected = {**run, "state": "stopping"} if takeover else run
+            stopping = recovery_only and current["state"] == "stopping" and current["stop_action"] in {"cancel", "takeover"}
+            expected = {**run, "state": "stopping"} if stopping else run
             if any(current[key] != expected[key] for key in STAGE_IDENTITY):
                 return
             if stage_project is not None and self.stage_obsolete(
@@ -1915,11 +1915,11 @@ class Controller:
                                 (run["id"], run["project_id"])).rowcount == 1
             if recovery_only:
                 message = f"The fenced Codex continuation stopped. {error} Choose Take over to recover the saved work."
-                if not takeover:
+                if not stopping:
                     db.execute("UPDATE runs SET state='needs_you',error=?,retry_after=NULL WHERE id=?", (message, run["id"]))
                 self.event(db, run["id"], "error", message, **self.continuation_identity(run), stage="build",
                            workspace_sha=error.workspace_sha, reason=error.reason, project_paused=paused)
-                return not takeover
+                return not stopping
             checks = db.execute("""
                 SELECT data FROM events WHERE run_id=? AND kind='verification'
                 AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?

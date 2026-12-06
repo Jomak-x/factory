@@ -191,6 +191,18 @@ class ContinuationTests(TestCase):
         receipt, = self.receipts("taken_over")
         self.assertIn("# latest edit at handback", (Path(receipt["workspace"]) / "orders.py").read_text())
 
+    def test_account_stop_pauses_siblings_without_overriding_run_cancellation(self):
+        def stop(_):
+            self.controller.run_action(self.run, "cancel")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("cancelled")
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.assertEqual(len(self.starts), 2)
+        self.assertEqual(self.live.checked, [])
+
     def test_shutdown_keeps_a_confirmed_continuation_account_stop(self):
         def stop(work):
             with (work / "orders.py").open("a") as source:

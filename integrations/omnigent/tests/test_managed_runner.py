@@ -18,10 +18,10 @@ import httpx
 
 from deploy.smoke import fixture_container_user
 from factory.gitops import Interrupted, WorkerFenceError
-from factory.omnigent_runner import FencedBuildFailure, OmnigentRunner, response_json
+from factory.omnigent_runner import FencedBuildFailure, FencedTurnDeadline, OmnigentRunner, response_json
 from factory.accounts import AccountPause
 from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
-from omnigent_factory_extension.codex_split_pause import record_account_pause
+from omnigent_factory_extension.codex_split_pause import record_account_pause, record_turn_deadline
 from omnigent_factory_extension.worker_control import WorkerControl
 
 HOST = "0" * 32
@@ -623,6 +623,53 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((self.workspace / "app.py").read_text(), "partial candidate\n")
         self.assertTrue((self.workspace / ".git").is_dir())
         self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_only_exact_broker_deadline_claims_a_fenced_builder_continuation(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription"}, self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98),
+        )
+
+        async def fail(host_id, prompt, interrupted, on_session, **_):
+            job = runner.control.job(host_id)
+            (job / "snapshot" / "app.py").write_text("partial work")
+            (job / "account").mkdir(mode=0o700)
+            record_turn_deadline(job / "account", host_id if exact else "e" * 32)
+            raise RuntimeError("Generic transport failure")
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        with patch.object(runner, "cancellable", side_effect=fail), patch.object(runner.control, "call", return_value=absent):
+            for exact, role, expected in ((False, "builder", FencedBuildFailure),
+                                          (True, "repair", FencedBuildFailure),
+                                          (True, "builder", FencedTurnDeadline)):
+                with self.subTest(exact=exact, role=role), self.assertRaises(expected) as error:
+                    runner.build(self.workspace, "Approved prompt", lambda: False, account=account, role=role)
+                self.assertIs(type(error.exception), expected)
+        self.assertEqual((self.workspace / "app.py").read_text(), "partial work")
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_continuation_uses_remaining_time_for_spool_and_runner(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription"}, self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98),
+        )
+        remaining = time.time() + 2
+
+        async def complete(host_id, prompt, interrupted, on_session, *, expires_at, **_):
+            state = runner.control.state(runner.control.job(host_id))
+            self.assertEqual(expires_at, remaining)
+            self.assertEqual(state["expires"], remaining)
+            self.assertTrue(state["continuation"])
+            return {}
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        with patch.object(runner, "cancellable", side_effect=complete), patch.object(runner.control, "call", return_value=absent):
+            self.assertEqual(runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                                          continuation_deadline=remaining), {})
 
     def test_split_codex_rejects_oversized_prompt_before_launch(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,

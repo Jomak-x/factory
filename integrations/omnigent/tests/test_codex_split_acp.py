@@ -20,9 +20,9 @@ if RequestError:
     from omnigent_factory_extension.codex_split_acp import Binding, FactoryCodexAgent
     from omnigent_factory_extension.codex_split_appserver import (
         CodexAccountExpectation, CodexAccountPreflightFailed, CodexToolEvent, CodexToolEventLimit, CodexTurnFailed,
-        CodexTurnResult, _tool_event,
+        CodexTurnDeadlineExceeded, CodexTurnResult, _tool_event,
     )
-    from omnigent_factory_extension.codex_split_pause import read_account_pause, read_public_search
+    from omnigent_factory_extension.codex_split_pause import read_account_pause, read_public_search, read_turn_deadline
 
 
 @unittest.skipUnless(RequestError, "Install the pinned codex-split extra")
@@ -46,6 +46,16 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def text(value):
         return [TextContentBlock(type="text", text=value)]
+
+    async def test_records_the_exact_job_turn_deadline(self):
+        self.client.turn.side_effect = CodexTurnDeadlineExceeded()
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "omnigent_factory_extension.codex_split_acp.CONTROL", Path(temporary),
+        ):
+            with self.assertRaises(RequestError):
+                await self.agent.prompt(self.session, self.text(self.prompt))
+            self.assertTrue(read_turn_deadline(Path(temporary), self.agent.binding.job_id))
+            self.assertFalse(read_turn_deadline(Path(temporary), "e" * 32))
 
     async def test_accepts_only_the_pinned_prompt_once_and_forwards_safe_events(self):
         with self.assertRaises(RequestError):

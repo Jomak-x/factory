@@ -3,6 +3,8 @@
 import asyncio
 from contextlib import nullcontext
 from dataclasses import dataclass
+import math
+import time
 import hashlib
 import hmac
 import json
@@ -26,9 +28,9 @@ from .codex_credentials import (
 from .codex_continuity import record_context, validate_context
 from .codex_split_appserver import (
     CodexAccountExpectation, CodexAccountPreflightFailed, CodexCancelled, CodexProtocolError,
-    CodexSplitAppServer, CodexToolEventLimit, CodexTurnFailed,
+    CodexSplitAppServer, CodexToolEventLimit, CodexTurnDeadlineExceeded, CodexTurnFailed,
 )
-from .codex_split_pause import record_account_pause, record_public_search, record_worker_activity
+from .codex_split_pause import record_account_pause, record_public_search, record_turn_deadline, record_worker_activity
 from .worker_control import validate_split_subscription
 
 
@@ -59,6 +61,7 @@ class Binding:
     no_delegation: bool = False
     continuity: bool = False
     context: dict | None = None
+    expires_at: float | None = None
 
     @classmethod
     def load(cls, directory=CONTROL):
@@ -68,7 +71,7 @@ class Binding:
         data = json.loads(path.read_text())
         if not isinstance(data, dict) or set(data) - {
             "job_id", "prompt_sha256", "timeout_seconds", "egress_proxy", "subscription", "no_delegation",
-            "continuity", "context",
+            "continuity", "context", "expires_at",
         }:
             raise ValueError("Invalid Codex job binding")
         job_id, digest = data.get("job_id"), data.get("prompt_sha256")
@@ -93,7 +96,13 @@ class Binding:
             if not proxy:
                 raise ValueError("A Codex subscription job requires approved account routing")
             account = CodexAccountExpectation(**subscription)
-        return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context)
+        expires_at = data.get("expires_at")
+        if expires_at is not None and (
+            type(expires_at) not in {int, float} or not math.isfinite(expires_at)
+            or account is None or account.allow_prepaid_credits
+        ):
+            raise ValueError("Invalid split Codex continuation deadline")
+        return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context, expires_at)
 
     def start_app_server(self, *, credential_lease=None):
         # Codex reads a per-job config from its supported application-home setting.
@@ -187,8 +196,13 @@ class FactoryCodexAgent:
                 session_update="tool_call_update", tool_call_id=event.item_id, status=status,
             ))
 
+    def turn_cancelled(self):
+        return self.cancelled.is_set() or (
+            self.binding.expires_at is not None and time.time() >= self.binding.expires_at
+        )
+
     def _run(self, text, on_event):
-        if self.cancelled.is_set():
+        if self.turn_cancelled():
             raise CodexCancelled("The Factory job was canceled")
         lease_scope = (codex_turn_lease(CREDENTIALS_DIRECTORY, lifetime=2 * self.binding.timeout_seconds)
                        if self.binding.account else nullcontext())
@@ -201,7 +215,7 @@ class FactoryCodexAgent:
                     process = self.start_process(credential_lease=lease)
                 try:
                     with self.client_factory(
-                        process, f"factory-{self.binding.job_id}", cancelled=self.cancelled.is_set,
+                        process, f"factory-{self.binding.job_id}", cancelled=self.turn_cancelled,
                         timeout=self.binding.timeout_seconds, account_expectation=self.binding.account,
                     ) as client:
                         if self.binding.continuity:
@@ -307,6 +321,9 @@ class FactoryCodexAgent:
                 record_account_pause(CONTROL, self.binding.job_id, reason)
             raise RequestError(-32010, "Factory Codex did not complete the turn",
                                {"reason": error.code or "unknown"}) from None
+        except CodexTurnDeadlineExceeded:
+            record_turn_deadline(CONTROL, self.binding.job_id)
+            raise RequestError(-32010, "The approved Factory Codex turn reached its deadline") from None
         except CodexToolEventLimit as error:
             raise RequestError(-32010, str(error)) from None
         except (CodexCancelled, CodexProtocolError, TimeoutError, OSError, ValueError):

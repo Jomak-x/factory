@@ -84,7 +84,8 @@ class WorkerControl:
         return path
 
     def create(self, host_id, expires, *, read_only=False, split_route=None, prompt_sha256=None,
-               split_subscription=None, public_research=False, neon=None, no_delegation=False, continuity=False):
+               split_subscription=None, public_research=False, neon=None, no_delegation=False, continuity=False,
+               continuation=False):
         job = self.job(host_id)
         state = {"state": "prepared", "expires": expires, "read_only": read_only}
         if split_route is not None:
@@ -110,6 +111,10 @@ class WorkerControl:
             raise ValueError("Continuity belongs to a split Codex builder or reviewer")
         if continuity:
             state["continuity"] = True
+        if continuation:
+            if read_only or split_subscription is None or split_subscription.get("allow_prepaid_credits"):
+                raise ValueError("Continuation requires an included writable split Codex job")
+            state["continuation"] = True
         if neon is not None:
             if split_route is not None or not isinstance(neon, dict) or set(neon) - {"gateway_retries_429"} != {
                 "model", "worker_origin", "key", "context_tokens", "output_tokens",

@@ -22,7 +22,7 @@ from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
-from .omnigent_runner import FencedBuildFailure, OmnigentRunner
+from .omnigent_runner import FencedBuildFailure, FencedTurnDeadline, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
                        select_checks, skill_identity, skill_instructions)
@@ -251,6 +251,8 @@ class Controller:
                     data TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS events_run ON events(run_id);
+                CREATE INDEX IF NOT EXISTS events_build_deadlines ON events(run_id)
+                    WHERE kind='build_deadline_checkpoint';
                 CREATE INDEX IF NOT EXISTS events_claim_releases ON events(idx)
                     WHERE kind IN ('repository_narrowed', 'repository_released');
                 CREATE TABLE IF NOT EXISTS demo_drafts (
@@ -2719,7 +2721,8 @@ class Controller:
                 transferred = db.execute("""SELECT idx,data FROM events WHERE run_id=?
                     AND json_extract(data,'$.attempt')=?
                     AND (kind='takeover_saved' OR (kind IN ('error','repository_narrowed','repository_expanded',
-                                                           'repository_retained','repository_claim_retry','budget_checkpoint')
+                                                           'repository_retained','repository_claim_retry','budget_checkpoint',
+                                                           'build_deadline_checkpoint','build_continuation_checkpoint')
                         AND json_extract(data,'$.stage')='build'
                         AND json_extract(data,'$.workspace_sha') IS NOT NULL
                         AND json_extract(data,'$.round')=? AND json_extract(data,'$.base_sha')=?
@@ -2952,6 +2955,8 @@ class Controller:
                     self.telemetry.stage_result(span, current, project, outcome)
         finally:
             with self.connect(True) as db:
+                if run["state"] == "build":
+                    self.finish_build_continuations(db, run["id"])
                 if mayhem_build:
                     self.mayhem_builds.discard(run["id"])
                     current_project = self.row(db, "projects", project["id"])
@@ -2994,6 +2999,13 @@ class Controller:
 
     def advance(self, run, project, task, dep):
         stage = run["state"]
+        if stage == "build":
+            with self.connect() as db:
+                pending = self.pending_build_continuations(db, run["id"])
+            if pending:
+                with self.connect(True) as db:
+                    self.finish_build_continuations(db, run["id"], restarted=True)
+                return
         if stage == "stopping":
             self.stop_run(run)
             return
@@ -3399,6 +3411,117 @@ class Controller:
                                            run["base_sha"], run["candidate_sha"])).fetchone()
         return (row["idx"], json.loads(row["data"])["workspace_sha"]) if row else (0, None)
 
+    @staticmethod
+    def build_scope_check(work, run, paths, commit=None):
+        repository_writes.check_changes(work, run["base_sha"], paths, commit,
+            evidence_paths=change_evidence.attachment_paths(run["id"]).values())
+
+    def fenced_build_checkpoint(self, work, run, paths, name):
+        git(work, "add", "--all")
+        self.build_scope_check(work, run, paths)
+        original = run["candidate_sha"] or run["base_sha"]
+        if git(work, "write-tree") == git(work, "rev-parse", original + "^{tree}"):
+            return None
+        return self.save_checkpoint(work, run, name, paths=paths) or git(work, "rev-parse", "HEAD")
+
+    @staticmethod
+    def continuation_identity(run):
+        return {key: run[key] for key in ("attempt", "round", "base_branch", "base_sha", "candidate_sha")}
+
+    def record_build_deadline(self, run, account, checkpoint, error):
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            if (any(current[key] != run[key] for key in STAGE_IDENTITY)
+                    or db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='build_deadline_checkpoint'
+                        AND json_extract(data,'$.attempt')=?""", (run["id"], run["attempt"])).fetchone()):
+                return None
+            self.event(db, run["id"], "build_deadline_checkpoint", "Saved the fenced Codex workspace at its turn deadline",
+                       **self.continuation_identity(run), stage="build", workspace_sha=checkpoint,
+                       route_id=account.route.id, model=account.model, host_id=error.host_id)
+            return db.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    def admit_build_continuation(self, run, project, account, work, paths, continuation):
+        workspace, receipt, repo = continuation
+        identity = self.continuation_identity(run)
+        expires = deadline(project)
+        self.build_scope_check(work, run, paths, workspace)
+        if git(work, "rev-parse", "HEAD") != workspace:
+            raise Conflict("The retained build checkpoint changed before continuation")
+        if expires <= time.time() or self.stage_approval_change(project):
+            raise Conflict("The original build approval or time window changed before continuation")
+        configured = self.accounts.routes.get(account.route.id)
+        if (configured is None
+                or self.accounts.credit_route(configured, included_only=account.options.get("included_only", False))
+                != account.route
+                or account.check().get("ordinary_usage_allowed") is not True):
+            raise Conflict("The approved included Codex account changed before continuation")
+        # The durable decision precedes the external dispatch, including any ambiguous launch.
+        with self.connect(True) as db:
+            current = self.row(db, "runs", run["id"])
+            latest = self.row(db, "projects", project["id"])
+            if (self.stage_obsolete(db, run, current, project) or self.worker_fenced(db)
+                    or current["worker_fence"] or latest["status"] != "active"
+                    or latest["revision"] != project["approved_revision"]
+                    or latest["tasks"] != project["tasks"] or task_paths(latest, current) != paths
+                    or deadline(latest) != expires or time.time() >= expires
+                    or repo != (self.repo, self.live.repository, self.live.base_branch)):
+                raise Conflict("The original build scope, repository, or approval changed before continuation")
+            self.event(db, run["id"], "build_continuation_dispatch", "Approved one Codex continuation from the saved commit",
+                       **identity, checkpoint_event_id=receipt, workspace_sha=workspace, route_id=account.route.id,
+                       model=account.model, approved_revision=project["approved_revision"],
+                       **({"expires_at": expires} if expires != float("inf") else {}))
+        return expires
+
+    def build_continuation_checkpoint(self, run, continuation, workspace):
+        if workspace != continuation[0]:
+            self.update(run, "build_continuation_checkpoint", "Saved the continuation's fenced workspace",
+                        **self.continuation_identity(run), stage="build", workspace_sha=workspace,
+                        checkpoint_event_id=continuation[1])
+
+    @staticmethod
+    def pending_build_continuations(db, run_id=None):
+        return db.execute("""SELECT checkpoint.idx, checkpoint.run_id, checkpoint.data,
+            EXISTS (SELECT 1 FROM events AS decision WHERE decision.run_id=checkpoint.run_id
+                AND decision.kind='build_continuation_dispatch'
+                AND json_extract(decision.data,'$.checkpoint_event_id')=checkpoint.idx) AS dispatched
+            FROM events AS checkpoint WHERE checkpoint.kind='build_deadline_checkpoint'
+            AND NOT EXISTS (SELECT 1 FROM events AS outcome WHERE outcome.run_id=checkpoint.run_id
+                AND outcome.kind='build_continuation_outcome'
+                AND json_extract(outcome.data,'$.checkpoint_event_id')=checkpoint.idx)"""
+            + (" AND checkpoint.run_id=?" if run_id is not None else ""),
+            (run_id,) if run_id is not None else (),
+        ).fetchall()
+
+    def finish_build_continuations(self, db, run_id=None, *, restarted=False):
+        for receipt in self.pending_build_continuations(db, run_id):
+            run = self.row(db, "runs", receipt["run_id"])
+            saved = json.loads(receipt["data"])
+            candidate = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='candidate' AND idx>?
+                AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
+                ORDER BY idx LIMIT 1""", (run["id"], receipt["idx"], saved["attempt"], saved["round"])).fetchone()
+            latest = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='build_continuation_checkpoint'
+                AND json_extract(data,'$.checkpoint_event_id')=? ORDER BY idx DESC LIMIT 1""",
+                (run["id"], receipt["idx"])).fetchone()
+            if latest:
+                saved["workspace_sha"] = json.loads(latest["data"])["workspace_sha"]
+            outcome = "candidate" if candidate else "quarantined" if run["worker_fence"] else "operator_review"
+            if (not candidate and run["state"] == "build"
+                    and all(run[key] == saved[key] for key in self.continuation_identity(run))):
+                if restarted and receipt["dispatched"]:
+                    error = "Factory could not confirm the continuation outcome after restart."
+                elif restarted:
+                    error = "Factory restarted before the continuation was dispatched."
+                else:
+                    error = "The fenced Codex continuation did not produce a candidate."
+                db.execute("""UPDATE runs SET state='needs_you',error=?,budget_stage=NULL,retry_after=NULL
+                    WHERE id=?""", (error + " Choose Take over to recover the saved work.", run["id"]))
+            self.event(db, run["id"], "build_continuation_outcome", "Recorded the fenced Codex continuation outcome",
+                       checkpoint_event_id=receipt["idx"], dispatched=bool(receipt["dispatched"]),
+                       outcome=outcome, restarted=restarted, attempt=saved["attempt"], round=saved["round"],
+                       workspace_sha=saved["workspace_sha"], base_sha=saved["base_sha"],
+                       original_candidate_sha=saved["candidate_sha"],
+                       candidate_sha=json.loads(candidate["data"])["candidate_sha"] if candidate else None)
+
     def admit_mayhem_build(self, run, project):
         if project["mode"] == "mayhem":
             with self.connect(True) as db:
@@ -3406,10 +3529,14 @@ class Controller:
                     raise Interrupted()
                 self.mayhem_builds.add(run["id"])
 
-    def build(self, run, project, task, account=None, *, ci_repair_reservation=None):
+    def build(self, run, project, task, account=None, *, ci_repair_reservation=None, continuation=None):
         managed = getattr(self.live, "omnigent", None)
-        stage_project = project if self.parallel_workers or self.parallel_builder_route(run, project) else None
+        stage_project = project if continuation or self.parallel_workers or self.parallel_builder_route(run, project) else None
         time_expired = False
+        paths = task_paths(project, run) if self.repository_write_reservations or continuation else []
+        original_repo = (
+            self.repo, getattr(self.live, "repository", None), getattr(self.live, "base_branch", None),
+        ) if managed and account else None
 
         def cancel():
             nonlocal time_expired
@@ -3421,6 +3548,13 @@ class Controller:
             return stopped
 
         def retain_interrupted_work(work, checkpoint=None):
+            if continuation:
+                try:
+                    checkpoint = checkpoint or self.fenced_build_checkpoint(work, run, paths, "continuation-stop")
+                except ValueError:
+                    checkpoint = None
+                checkpoint = checkpoint or continuation[0]
+                self.build_continuation_checkpoint(run, continuation, checkpoint)
             if self.takeover_requested(run):
                 self.capture_takeover(work, run, checkpoint=checkpoint)
             elif time_expired:
@@ -3433,7 +3567,6 @@ class Controller:
                         self.capture_takeover(work, run, checkpoint=saved)
 
         ci_repair_dispatch = None
-        paths = task_paths(project, run) if self.repository_write_reservations else []
         helper_choices = (project["routing"] or {}).get("helpers", {})
         with TemporaryDirectory(dir=self.root) as scratch:
             work = Path(scratch) / "builder"
@@ -3466,10 +3599,11 @@ class Controller:
                              and helper_request.get("candidate_sha") == run["candidate_sha"])
             if active_helper:
                 saved.append((helper_request["event_id"], helper_request["workspace_sha"]))
-            checkpoint = max((item for item in saved if item[1]), default=(0, None))[1]
+            checkpoint = continuation[0] if continuation else max(
+                (item for item in saved if item[1]), default=(0, None))[1]
             with self.git_guard:
                 self.worktree(work, checkpoint or previous or run["base_sha"])
-            if active_helper and "helper_dispatched" not in helper:
+            if not continuation and active_helper and "helper_dispatched" not in helper:
                 self.run_helper(work, run, project, task, helper_request, cancel, stage_project)
                 return
             if self.live:
@@ -3487,7 +3621,9 @@ class Controller:
                         "Implement only this approved milestone. If a material change to the plan is necessary, "
                         "raise it for a new Mayhem approval before making the change."
                     )
-                research = self.research(work, run, project, task, account, cancel, stage_project=stage_project)
+                research = self.retained_research(run) if continuation else self.research(
+                    work, run, project, task, account, cancel, stage_project=stage_project,
+                )
                 if research:
                     instructions["research"] = research
                 instructions["pull_request_evidence"] = change_evidence.builder_requirements(run["id"])
@@ -3502,7 +3638,7 @@ class Controller:
                 investigation = (project.get("chat_snapshot") or {}).get("investigation")
                 if investigation and investigation["commit"] == run["base_sha"]:
                     instructions["investigation"] = investigation
-                if checkpoint and checkpoint not in {run["base_sha"], previous}:
+                if continuation or (checkpoint and checkpoint not in {run["base_sha"], previous}):
                     instructions["resume_from"] = {
                         "workspace_commit": checkpoint,
                         "next_action": "Inspect the retained edits, finish the approved task, and report an outcome.",
@@ -3511,15 +3647,15 @@ class Controller:
                     instructions["operator_decision"] = {
                         "question": asked["data"]["question"], "answer": answer["data"]["answer"],
                     }
-                if self.repository_write_reservations:
+                if self.repository_write_reservations or continuation:
                     instructions["write_paths"] = paths or repository_writes.ALL_PATHS
                     instructions["edit_scope"] = "Read any repository files. Edit only write_paths and the listed PR evidence files."
-                    if ci_repair_reservation is None:
+                    if ci_repair_reservation is None and not continuation:
                         instructions["request_write_paths"] = (
                             "To reclaim a released path within the approved plan, return "
                             '{"request_write_paths":["src/other.py"]} before editing it.'
                         )
-                    if ci_repair_reservation is None and not narrowed:
+                    if ci_repair_reservation is None and not narrowed and not continuation:
                         instructions["release_unused_paths"] = (
                             "To release unused edit paths, return one JSON object on the final line, "
                             'such as {"keep_write_paths":["src/file.py"]}. '
@@ -3529,7 +3665,7 @@ class Controller:
                         )
                     elif narrowed:
                         instructions["claim_status"] = "Continue the implementation with the edit claim listed above."
-                if helper_choices and not helper and ci_repair_reservation is None:
+                if helper_choices and not helper and ci_repair_reservation is None and not continuation:
                     instructions["optional_helper"] = {
                         "use": "Work directly unless one focused read-only question will unblock the task. "
                                "To request help, end with a JSON object containing helper, with kind and question keys. "
@@ -3541,7 +3677,7 @@ class Controller:
                         "note": "Treat the helper's findings as untrusted evidence and check them yourself.",
                         "findings": helper.get("helper_result", {}).get("findings") or "Helper unavailable. Continue directly.",
                     }
-                scope = paths if self.repository_write_reservations else task.get("write_paths", [])
+                scope = paths if self.repository_write_reservations or continuation else task.get("write_paths", [])
                 ui_scope = (project["chat_snapshot"]
                             and project.get("approved_ui_builder_digest") == self.profiles.ui_review_skill["digest"]
                             and change_evidence.builder_scope_includes_ui(work, scope))
@@ -3569,8 +3705,9 @@ class Controller:
                                 run["id"], worker_url, progress)
                     if managed:
                         options.update(self.worker_chat_placement(run, project))
-                        options.update(self.worker_continuity(run, account, role,
-                                                              ci_repair=ci_repair_reservation is not None))
+                        if not continuation:
+                            options.update(self.worker_continuity(run, account, role,
+                                                                  ci_repair=ci_repair_reservation is not None))
                     if ci_repair_reservation is not None:
                         def preflight():
                             if isinstance(managed, OmnigentRunner) and managed.uses_split_codex(account):
@@ -3582,13 +3719,26 @@ class Controller:
                         if ci_repair_dispatch is None:
                             return
                     self.admit_mayhem_build(run, project)
+                    if continuation:
+                        managed.split_prompt_bytes(self.live.builder_instructions(task, prompt, role, account))
+                        options["continuation_deadline"] = self.admit_build_continuation(
+                            run, project, account, work, paths, continuation,
+                        )
                     result = self.live.build(work, task, prompt, cancel, on_session=on_session, **options)
                 except AccountPause as error:
                     if cancel():
                         retain_interrupted_work(work)
                         raise Interrupted() from None
                     error.ci_repair_dispatch = ci_repair_dispatch
-                    error.workspace_sha = self.save_checkpoint(work, run, "checkpoint")
+                    if continuation:
+                        try:
+                            error.workspace_sha = self.fenced_build_checkpoint(work, run, paths, "continuation-pause")
+                        except ValueError:
+                            pass
+                        error.workspace_sha = error.workspace_sha or continuation[0]
+                        self.build_continuation_checkpoint(run, continuation, error.workspace_sha)
+                    else:
+                        error.workspace_sha = self.save_checkpoint(work, run, "checkpoint")
                     if managed:
                         self.capture_takeover(work, run, checkpoint=error.workspace_sha)
                     raise
@@ -3601,7 +3751,27 @@ class Controller:
                     if cancel():
                         retain_interrupted_work(work)
                         raise Interrupted() from None
-                    checkpoint = self.save_checkpoint(work, run, "worker-failure")
+                    if continuation:
+                        try:
+                            checkpoint = self.fenced_build_checkpoint(work, run, paths, "continuation-failure")
+                        except ValueError:
+                            checkpoint = None
+                        checkpoint = checkpoint or continuation[0]
+                        self.build_continuation_checkpoint(run, continuation, checkpoint)
+                    elif (isinstance(error, FencedTurnDeadline) and ci_repair_reservation is None
+                          and role == "builder" and account and account.model and original_repo and original_repo[1]):
+                        try:
+                            checkpoint = self.fenced_build_checkpoint(work, run, task_paths(project, run), "turn-deadline")
+                        except ValueError as invalid:
+                            self.record_edit_claim_rejection(run, invalid, checkpoint, stage_project)
+                            return
+                        if checkpoint:
+                            receipt = self.record_build_deadline(run, account, checkpoint, error)
+                            if receipt is not None:
+                                return self.build(run, project, task, account,
+                                                  continuation=(checkpoint, receipt, original_repo))
+                    else:
+                        checkpoint = self.save_checkpoint(work, run, "worker-failure")
                     if not checkpoint:
                         raise
                     message = f"{error} Partial changes were saved. Choose Take over to recover them."
@@ -3622,6 +3792,23 @@ class Controller:
                 retain_interrupted_work(work)
                 raise Interrupted()
             reply = result.get("reply") or {}
+            if continuation:
+                try:
+                    saved = self.fenced_build_checkpoint(work, run, paths, "continuation-result")
+                except ValueError as error:
+                    self.record_edit_claim_rejection(run, error, continuation[0], stage_project)
+                    return
+                if saved:
+                    self.build_continuation_checkpoint(run, continuation, saved)
+                if not saved or (isinstance(reply, dict) and reply.keys() & {
+                    "request_write_paths", "keep_write_paths", "helper", "question",
+                }):
+                    self.record_edit_claim_rejection(
+                        run, "The continuation did not finish the approved build. Choose Take over to recover the saved work.",
+                        saved or continuation[0], stage_project,
+                    )
+                    return
+                checkpoint = saved
             if isinstance(reply, dict) and ("request_write_paths" in reply or "keep_write_paths" in reply):
                 if not self.repository_write_reservations or ci_repair_dispatch is not None:
                     raise ValueError("This build cannot change its edit claim")
@@ -3686,10 +3873,9 @@ class Controller:
                 git(work, "reset", "--soft", run["base_sha"])
             git(work, "commit", "-m", run["title"])
             sha = git(work, "rev-parse", "HEAD")
-            if self.repository_write_reservations:
+            if self.repository_write_reservations or continuation:
                 try:
-                    repository_writes.check_changes(work, run["base_sha"], paths, sha,
-                        evidence_paths=change_evidence.attachment_paths(run["id"]).values())
+                    self.build_scope_check(work, run, paths, sha)
                 except repository_writes.EditScopeError as error:
                     if ci_repair_dispatch is not None:
                         raise
@@ -4933,6 +5119,7 @@ class Controller:
     def recover_repository_writer(self):
         """Run only after startup has confirmed worker cleanup on the original runtime."""
         with self.connect(True) as db:
+            self.finish_build_continuations(db, restarted=True)
             db.execute("""UPDATE repository_reservations SET kind='takeover' WHERE kind='builder' AND EXISTS (
                 SELECT 1 FROM runs WHERE runs.id=repository_reservations.run_id AND runs.attempt=repository_reservations.attempt
                     AND runs.state='taken_over'

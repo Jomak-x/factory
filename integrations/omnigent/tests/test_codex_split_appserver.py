@@ -13,6 +13,7 @@ from omnigent_factory_extension.codex_split_appserver import (
     CodexProtocolError,
     CodexSplitAppServer,
     CodexToolEvent,
+    CodexTurnDeadlineExceeded,
     CodexTurnFailed,
 )
 
@@ -555,8 +556,18 @@ class CodexSplitAppServerTests(unittest.TestCase):
     def test_closes_on_deadline_during_initialization(self):
         process = self.start_process("stall")
         app_server = CodexSplitAppServer(process, "fixture-worker", timeout=0.2)
-        with self.assertRaises(TimeoutError):
+        with self.assertRaises(TimeoutError) as error:
             app_server.start()
+        self.assertNotIsInstance(error.exception, CodexTurnDeadlineExceeded)
+        self.assert_attachment_closed(process)
+
+    def test_reports_deadline_only_after_a_turn_is_acknowledged(self):
+        process = self.start_process("cancel_turn")
+        app_server = CodexSplitAppServer(process, "fixture-worker", timeout=3)
+        app_server.start()
+        app_server.timeout = 0.3
+        with self.assertRaises(CodexTurnDeadlineExceeded):
+            app_server.turn("prompt 1")
         self.assert_attachment_closed(process)
 
     def test_closes_when_cancelled_during_a_turn(self):

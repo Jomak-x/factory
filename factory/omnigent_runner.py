@@ -28,6 +28,14 @@ class FencedBuildFailure(RuntimeError):
     """A failed builder returned a validated workspace after the writer stopped."""
 
 
+class FencedTurnDeadline(FencedBuildFailure):
+    """The trusted split Codex broker attested a turn deadline and the workspace was sealed."""
+
+    def __init__(self, host_id):
+        super().__init__("The split Codex builder reached its turn deadline.")
+        self.host_id = host_id
+
+
 class MissingNeonUsage(RuntimeError):
     """The completed Pi turn has no request recorded on its approved lease."""
 
@@ -615,14 +623,15 @@ class OmnigentRunner:
                     "message": "Omnigent finished on its fenced disposable workspace."}
 
     async def cancellable(self, host_id, prompt, interrupted, on_session, account=None, role="builder",
-                          *, poll_activity=None, **placement):
+                          *, poll_activity=None, expires_at=None, **placement):
         task = asyncio.create_task(self.create_and_run(
             host_id, prompt, on_session, account, role, interrupted=interrupted, **placement,
         ))
         next_check = time.monotonic() + 20
         activity_poll_at = 0
         try:
-            async with asyncio.timeout(self.timeout):
+            timeout = self.timeout if expires_at is None else min(self.timeout, expires_at - time.time())
+            async with asyncio.timeout(max(0, timeout)):
                 while not task.done():
                     if poll_activity and time.monotonic() >= activity_poll_at:
                         poll_activity()
@@ -659,7 +668,8 @@ class OmnigentRunner:
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
-              public_research=False, on_activity=None, sendoff_labels=None, worker_context=None, on_context_resume=None):
+              public_research=False, on_activity=None, sendoff_labels=None, worker_context=None,
+              on_context_resume=None, continuation_deadline=None):
         if interrupted():
             raise Interrupted()
         binding = {}
@@ -671,11 +681,16 @@ class OmnigentRunner:
             if worker_context:
                 context = self.worker_context_path(worker_context, account)
                 binding["continuity"] = True
+        marker = self.subscription_marker(account)
+        if continuation_deadline is not None and not (
+            binding.get("split_route") and marker and not marker.get("allow_prepaid_credits")
+            and role == "builder" and not read_only
+        ):
+            raise ValueError("Continuation requires an included writable split Codex builder")
         if role == "helper":
             if not (read_only and binding.get("split_route")):
                 raise ValueError("An approved helper requires a read-only split Codex worker")
             binding["no_delegation"] = True
-        marker = self.subscription_marker(account)
         if marker:
             binding["split_subscription"] = marker
         if public_research:
@@ -697,21 +712,28 @@ class OmnigentRunner:
                 raise AccountPause("paid_cap", account.snapshot) from None
         result = self._build(host_id, workspace, instructions, interrupted, on_session, account,
                              role, read_only, capture_interrupted, binding, source_chat, task_title,
-                             on_activity=on_activity, sendoff_labels=sendoff_labels, context=context)
+                             on_activity=on_activity, sendoff_labels=sendoff_labels, context=context,
+                             continuation_deadline=continuation_deadline)
         if on_context_resume and result.get("context_resumed"):
             on_context_resume(result["session_url"])
         return result
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
                role, read_only, capture_interrupted, binding, source_chat, task_title, *,
-               lease=None, on_activity=None, sendoff_labels=None, context=None):
+               lease=None, on_activity=None, sendoff_labels=None, context=None, continuation_deadline=None):
         from .live import copy_tree, workspace_handoff
 
         if interrupted():
             raise Interrupted()
         if lease:
             binding = {**binding, "neon": lease.worker_config()}
-        job = self.control.create(host_id, expires=time.time() + self.timeout, read_only=read_only, **binding)
+        expires_at = time.time() + self.timeout
+        if continuation_deadline is not None:
+            expires_at = min(expires_at, continuation_deadline)
+            if expires_at <= time.time():
+                raise Interrupted()
+            binding = {**binding, "continuation": True}
+        job = self.control.create(host_id, expires=expires_at, read_only=read_only, **binding)
         worker = f"Omnigent {role}" if role in {"builder", "reviewer", "researcher", "helper"} else "Omnigent worker"
         last_activity = {}
 
@@ -782,6 +804,8 @@ class OmnigentRunner:
                         options["sendoff_labels"] = sendoff_labels
                 if monitor:
                     options["poll_activity"] = poll_activity
+                if continuation_deadline is not None:
+                    options["expires_at"] = expires_at
                 result = asyncio.run(self.cancellable(host_id, instructions, interrupted, on_session, **options))
                 if lease:
                     usage = account.policy.neon_budget.lease_usage(lease)
@@ -821,6 +845,15 @@ class OmnigentRunner:
                     failure = RuntimeError(f"The {worker} failed. Inspect its session.")
             finally:
                 self.fence(host_id)
+            fenced = self.control.state(job).get("state") == "fenced"
+            if (fenced and failure is not None and binding.get("split_route")
+                    and role == "builder" and not read_only
+                    and (subscription := binding.get("split_subscription"))
+                    and not subscription.get("allow_prepaid_credits")):
+                from omnigent_factory_extension.codex_split_pause import read_turn_deadline
+
+                if read_turn_deadline(job / "account", host_id):
+                    failure = FencedTurnDeadline(host_id)
             if monitor:
                 final_activity = poll_activity(stopped=True)
                 if final_activity and failure is None and pause is None and not stopped:
@@ -834,7 +867,7 @@ class OmnigentRunner:
             if stopped and (not seeded or read_only or not capture_interrupted or not capture_interrupted()):
                 raise Interrupted()
             if failure is not None and not stopped and (
-                read_only or role not in {"builder", "repair"} or not seeded or self.control.state(job).get("state") != "fenced"
+                read_only or role not in {"builder", "repair"} or not seeded or not fenced
             ):
                 raise failure from None
             if read_only:
@@ -863,6 +896,8 @@ class OmnigentRunner:
                 raise Interrupted()
             if pause:
                 raise pause
+            if isinstance(failure, FencedTurnDeadline):
+                raise failure from None
             if failure:
                 raise FencedBuildFailure(str(failure)) from None
             return completed(result)

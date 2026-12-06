@@ -78,10 +78,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..fcd6323
+index 0000000..df00bb6
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,615 @@
+@@ -0,0 +1,655 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -89,7 +89,10 @@ index 0000000..fcd6323
 +import { afterEach, expect, it, vi } from "vitest";
 +
 +import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
++import { OrbitPlanPreview } from "./OrbitCockpit";
 +import { FactoryChatActivity, FactoryChatFrame } from "./FactoryChatFrame";
++import { PlanSummary } from "./FactoryPlanEditor";
++import { FactoryStandaloneControls } from "./FactoryStandaloneControls";
 +import { factoryChatRequest, type ChatProject, type FactoryNeonCheckpoint, type FactoryRun } from "./factoryChatApi";
 +
 +vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: vi.fn() }));
@@ -132,6 +135,43 @@ index 0000000..fcd6323
 +  };
 +}
 +
++function findingRepairDraft(): ChatProject {
++  return { ...pausedReviewProject(), status: "planning", approved_revision: null,
++    tasks: [{ key: "checkout", title: "Checkout", description: "Review checkout changes", depends: [],
++      write_paths: ["factory/orders.py", "tests/test_orders.py"] }], chat_snapshot: {
++    label: "Repository", required_ci: [
++      { name: "Build", app_id: 23 }, { name: "CodeRabbit", app_id: 347564, repair_findings: true },
++    ],
++  } };
++}
++
++it("shows the saved check identities and scoped repair permission in Orbit approval", () => {
++  const project = findingRepairDraft();
++  render(<MemoryRouter><OrbitPlanPreview project={project} drafts={[project]} back={vi.fn()} onOpen={vi.fn()} /></MemoryRouter>);
++  expect(screen.getByText("factory/orders.py")).toBeTruthy();
++  expect(screen.getByText("tests/test_orders.py")).toBeTruthy();
++  expect(screen.getByText(/Build \(App 23\), CodeRabbit \(App 347564\).*within approved write paths may use repair rounds/)).toBeTruthy();
++});
++
++it.each(["chat", "standalone"] as const)("shows approved repair paths in %s approval", async (view) => {
++  const project = findingRepairDraft();
++  project.tasks.push({ key: "receipt", title: "Receipt", description: "Check the receipt", depends: [] });
++  if (view === "chat") {
++    render(<PlanSummary project={project} />);
++  } else {
++    render(
++      <QueryClientProvider client={new QueryClient()}>
++        <FactoryStandaloneControls project={project} demo={false} requiredCI={project.chat_snapshot?.required_ci}
++          boardRequest={vi.fn()} refresh={vi.fn()} />
++      </QueryClientProvider>,
++    );
++    await userEvent.click(screen.getByRole("button", { name: "Review approval" }));
++  }
++  expect(screen.getByText("factory/orders.py")).toBeTruthy();
++  expect(screen.getByText("tests/test_orders.py")).toBeTruthy();
++  expect(screen.getByText("None approved")).toBeTruthy();
++});
++
 +function renderPausedReview(project: ChatProject, mobile = false, runId?: string) {
 +  vi.mocked(useIsMobileViewport).mockReturnValue(mobile);
 +  render(
@@ -143,14 +183,14 @@ index 0000000..fcd6323
 +  );
 +}
 +
-+it.each([["takeover", "awaiting_ci"], ["takeover", "merged"], ["reverify", "awaiting_ci"], ["release", "merged"], ["release", "awaiting_ci"], ["release", "draft"]] as const)(
++it.each([["takeover", "awaiting_ci"], ["takeover", "merged"], ["reverify", "awaiting_ci"]] as const)(
 +  "binds private repair %s in %s to the exact published attempt", async (action, state) => {
 +  const candidate = "a".repeat(40);
 +  const run: FactoryRun = {
 +    id: reviewRun.id, title: "Repair checkout", round: 1, attempt: 2, state,
 +    base_sha: "b".repeat(40), candidate_sha: candidate,
 +    ci_repair_workspace: { attempt: 2, candidate_sha: candidate,
-+      ...(action !== "takeover" ? { workspace: "/workspaces/repair" } : {}) },
++      ...(action === "reverify" ? { workspace: "/workspaces/repair" } : {}) },
 +  };
 +  const project = { ...pausedReviewProject(run), status: state === "merged" ? "complete" : "active", account_pause_owner: null };
 +  vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
@@ -160,10 +200,10 @@ index 0000000..fcd6323
 +    await user.click(await screen.findByRole("button", { name: "Take over" }));
 +    await user.click(screen.getByRole("button", { name: "Take over private repair" }));
 +  } else {
-+    await user.click(await screen.findByRole("button", { name: action === "release" ? "Release editing access" : "Reverify workspace" }));
++    await user.click(await screen.findByRole("button", { name: "Reverify workspace" }));
 +  }
 +  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", {
-+    action, project_id: project.id, run_id: run.id, attempt: 2, ...(action === "release" ? {} : { candidate_sha: candidate }),
++    action, project_id: project.id, run_id: run.id, attempt: 2, candidate_sha: candidate,
 +  }));
 +});
 +
@@ -1880,7 +1920,7 @@ index 0000000..9e1c72d
 +                  <p>Checks · {project.chat_snapshot.checks.join(", ")}</p>
 +                )}
 +                {!!repository.required_ci?.length && (
-+                  <p>Required GitHub checks · {repository.required_ci.map(check => `${check.name} (App ${check.app_id})`).join(", ")}. Failures may use approved repair rounds.</p>
++                  <p>Required GitHub checks · {repository.required_ci.map(check => `${check.name} (App ${check.app_id})${check.repair_findings ? " · confirmed inline findings may use approved repair rounds" : ""}`).join(", ")}. Failures may use approved repair rounds.</p>
 +                )}
 +              </div>
 +            )}
@@ -4157,10 +4197,10 @@ index 0000000..694bd81
 +}
 diff --git a/web/src/components/factory/FactoryPlanEditor.tsx b/web/src/components/factory/FactoryPlanEditor.tsx
 new file mode 100644
-index 0000000..ad73027
+index 0000000..25c9389
 --- /dev/null
 +++ b/web/src/components/factory/FactoryPlanEditor.tsx
-@@ -0,0 +1,728 @@
+@@ -0,0 +1,741 @@
 +import { useId, useState } from "react";
 +import { ArrowUpRightIcon, PlusIcon, XIcon } from "lucide-react";
 +
@@ -4844,6 +4884,17 @@ index 0000000..ad73027
 +  );
 +}
 +
++export function RepairEditPaths({ paths }: { paths: PlanTask["write_paths"] }) {
++  return (
++    <div className="flex flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground">
++      <span>Repair edit paths</span>
++      {paths?.length ? paths.map((path) => (
++        <code key={path} className="break-all">{path}</code>
++      )) : <span>None approved</span>}
++    </div>
++  );
++}
++
 +export function PlanSummary({
 +  project,
 +  compact = false,
@@ -4851,6 +4902,7 @@ index 0000000..ad73027
 +  project: ChatProject;
 +  compact?: boolean;
 +}) {
++  const repairFindings = project.chat_snapshot?.required_ci?.some((check) => check.repair_findings);
 +  return (
 +    <>
 +      <div className="space-y-1">
@@ -4873,7 +4925,7 @@ index 0000000..ad73027
 +                    {task.title}
 +                  </summary>
 +                  <p className="mt-1 whitespace-pre-wrap break-words">{task.description}</p>
-+                  {task.write_paths?.length ? (
++                  {!repairFindings && task.write_paths?.length ? (
 +                    <p className="mt-1 break-words text-sm text-muted-foreground">
 +                      Editing {task.write_paths.join(", ")}
 +                    </p>
@@ -4882,6 +4934,7 @@ index 0000000..ad73027
 +              ) : (
 +                task.title
 +              )}
++              {repairFindings && <RepairEditPaths paths={task.write_paths} />}
 +            </li>
 +          ))}
 +        </ol>
@@ -5260,7 +5313,7 @@ index 0000000..07150de
 +  source_chat_info?: Record<string, { title: string; project_id: string | null; project_name: string | null; orbit: boolean }>;
 +  denied?: string;
 +  denialStatus?: number;
-+  required_ci?: { name: string; app_id: number }[];
++  required_ci?: { name: string; app_id: number; repair_findings?: boolean }[];
 +  profiles?: { id: string; checks?: string[] | null; skills: { name: string; digest: string; roles: string[] }[] }[];
 +  replays: {
 +    id: string;
@@ -6396,7 +6449,7 @@ index 0000000..1f6b815
 +    base_sha?: string | null;
 +    checks?: string[];
 +    approval_preview?: ProfilePreview;
-+    required_ci?: Array<{ name: string; app_id: number }>;
++    required_ci?: Array<{ name: string; app_id: number; repair_findings?: boolean }>;
 +    checks_sha256?: string;
 +  } | null;
 +}
@@ -7290,14 +7343,15 @@ index 0000000..0af758b
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..8fd6033
+index 0000000..bc09610
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,368 @@
 +import { useState, type Dispatch, type SetStateAction } from "react";
 +import { useMutation } from "@tanstack/react-query";
 +import { Button } from "@/components/ui/button";
 +import { Input } from "@/components/ui/input";
++import { RepairEditPaths } from "./FactoryPlanEditor";
 +import {
 +  githubDraftUrl,
 +  projectAllowsExpiredRenewal,
@@ -7353,7 +7407,7 @@ index 0000000..8fd6033
 +  const actions: Action[] = [];
 +  if (run.state === "draft" && run.pr) actions.push(demo ? "merge" : "sync");
 +  if ((run.state === "awaiting_ci" || run.can_recheck_ready_pr) && run.pr && !demo) actions.push("sync");
-+  if ((run.repository_reserved || run.ci_repair_workspace?.workspace) && !run.worker_fence) actions.push("release");
++  if (run.repository_reserved && !run.worker_fence) actions.push("release");
 +  if (run.state === "merged" && run.ci_repair_workspace && !workspace && !run.worker_fence) actions.push("takeover");
 +  if (project.status === "complete" || run.worker_fence) return actions;
 +  if (
@@ -7405,7 +7459,7 @@ index 0000000..8fd6033
 +  refresh: () => Promise<unknown>;
 +  skills?: { name: string; digest: string; roles: string[] }[] | undefined;
 +  checks?: string[] | null | undefined;
-+  requiredCI?: { name: string; app_id: number }[] | undefined;
++  requiredCI?: { name: string; app_id: number; repair_findings?: boolean }[] | undefined;
 +  renewalDraft?: RenewalDraft | null;
 +  setRenewalDraft?: Dispatch<SetStateAction<RenewalDraft | null>>;
 +}) {
@@ -7413,6 +7467,7 @@ index 0000000..8fd6033
 +  const confirm = renewalDraft?.confirming ? "renew" : otherConfirm;
 +  const minutes = renewalDraft?.minutes ?? String(project.max_minutes);
 +  const expired = !!project.time_window_expired;
++  const repairFindings = requiredCI?.some((check) => check.repair_findings);
 +  const dismissRenewal = () => setRenewalDraft?.((current) =>
 +    current?.confirming ? { ...current, confirming: false } : current,
 +  );
@@ -7578,7 +7633,7 @@ index 0000000..8fd6033
 +              <p>Execution profile · {project.profile}</p>
 +              {!!checks?.length && <p>Local checks · {checks.join(", ")}</p>}
 +              {!!requiredCI?.length && (
-+                <p>Required GitHub checks · {requiredCI.map(rule => `${rule.name} (App ${rule.app_id})`).join(", ")}</p>
++                <p>Required GitHub checks · {requiredCI.map(rule => `${rule.name} (App ${rule.app_id})${rule.repair_findings ? " · confirmed inline findings may use approved repair rounds" : ""}`).join(", ")}</p>
 +              )}
 +              {project.routing && (
 +                <section aria-label="Approved subscription models">
@@ -7604,6 +7659,7 @@ index 0000000..8fd6033
 +                <div key={task.key}>
 +                  <p className="font-medium">{task.title}</p>
 +                  <p className="whitespace-pre-wrap">{task.description}</p>
++                  {repairFindings && <RepairEditPaths paths={task.write_paths} />}
 +                  {!!task.depends.length && (
 +                    <p>Depends on {task.depends.join(", ")}</p>
 +                  )}
@@ -11444,10 +11500,10 @@ index 396b3a9..ea6a18f 100644
        if (conv?.inferenceConfigured) return "configured";
 diff --git a/web/src/components/factory/OrbitCockpit.tsx b/web/src/components/factory/OrbitCockpit.tsx
 new file mode 100644
-index 0000000..ea8a30b
+index 0000000..a835817
 --- /dev/null
 +++ b/web/src/components/factory/OrbitCockpit.tsx
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,526 @@
 +import {
 +  ArrowLeftIcon,
 +  ArrowRightIcon,
@@ -11466,6 +11522,7 @@ index 0000000..ea8a30b
 +import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";
 +import { Button } from "@/components/ui/button";
 +import { factoryRunLabel, FactoryRunStatus } from "./FactoryChatRuns";
++import { RepairEditPaths } from "./FactoryPlanEditor";
 +import {
 +  needsRunDecision,
 +  publicationForCandidate,
@@ -11866,8 +11923,9 @@ index 0000000..ea8a30b
 +  const next = drafts[index + 1];
 +  const tasks = project.tasks;
 +  const goal = project.goal.trim();
++  const repairFindings = project.chat_snapshot?.required_ci?.some(rule => rule.repair_findings);
 +  const showTasks =
-+    project.stack || tasks.length > 1 || tasks.some((task) => task.description.trim() !== goal);
++    repairFindings || project.stack || tasks.length > 1 || tasks.some((task) => task.description.trim() !== goal);
 +  const output =
 +    project.mode === "plan"
 +      ? "Plan only"
@@ -11922,6 +11980,13 @@ index 0000000..ea8a30b
 +      <header className="space-y-2">
 +        <h3 className="break-words text-xl font-medium leading-tight">{project.title}</h3>
 +        {output && <p className="text-xs text-muted-foreground">{output}</p>}
++        {!!project.chat_snapshot?.required_ci?.length && (
++          <p className="break-words text-sm text-muted-foreground">
++            Required GitHub checks · {project.chat_snapshot.required_ci.map(rule =>
++              `${rule.name} (App ${rule.app_id})${rule.repair_findings ? " · confirmed inline findings within approved write paths may use repair rounds" : ""}`
++            ).join(", ")}
++          </p>
++        )}
 +        {project.mode === "mayhem" && project.chat_snapshot && (
 +          <div className="space-y-1 break-words text-sm text-muted-foreground">
 +            <p>{project.chat_snapshot.label} · Base {project.chat_snapshot.base_branch}</p>
@@ -11948,6 +12013,7 @@ index 0000000..ea8a30b
 +                    {task.description}
 +                  </ProseMarkdown>
 +                )}
++                {repairFindings && <RepairEditPaths paths={task.write_paths} />}
 +                {!!task.depends.length && (
 +                  <p className="text-xs text-muted-foreground">
 +                    After{" "}

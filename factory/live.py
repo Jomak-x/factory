@@ -41,7 +41,8 @@ from .gitops import (DraftBaseMoved, Interrupted, RequiredOutputLines, Transient
                      execute, git, git_prefix, safe_ref)
 from .profiles import check_applies, check_identity, select_checks
 from .remote_verifier import RemoteVerifier
-from .required_ci import check_receipt, combined_state, required_checks
+from .required_ci import (CODERABBIT_RULE, PendingReviewEvidence, check_receipt, coderabbit_result, combined_state,
+                          external_review_message, required_checks)
 from .review_feedback import github_timeout, read_feedback
 
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -154,6 +155,7 @@ class GitHubRateLimited(GitHubError):
         super().__init__(method, path, status)
         self.retryable = True
         self.retry_after = retry_after
+        self.method = method
 
 
 def _github_id(value, label, *, allow_unset=False):
@@ -1308,12 +1310,36 @@ class FactoryLive:
         if rules is None:
             checks = {"ci": self.checks_rollup(commit, token)}
         else:
-            receipts = []
-            for rule in rules:
-                query = urlencode({"filter": "latest", "per_page": 100, "check_name": rule["name"], "app_id": rule["app_id"]})
-                page = self.github.request("GET", f"{self.github.repo_api}/commits/{commit}/check-runs?{query}", token)
-                receipts.append(check_receipt(rule, page, commit))
-            checks = {"ci": combined_state(receipts), "ci_checks": receipts}
+            def sample_checks():
+                receipts = []
+                rabbit_result = None
+                for rule in rules:
+                    query = urlencode({"filter": "latest", "per_page": 100, "check_name": rule["name"], "app_id": rule["app_id"]})
+                    page = self.github.request("GET", f"{self.github.repo_api}/commits/{commit}/check-runs?{query}", token)
+                    receipt = check_receipt(rule, page, commit)
+                    receipts.append(receipt)
+                    if (rule["name"], rule["app_id"]) == (CODERABBIT_RULE["name"], CODERABBIT_RULE["app_id"]):
+                        rabbit_result = coderabbit_result(receipt, page, current)
+                return {"ci": combined_state(receipts), "ci_checks": receipts}, rabbit_result
+
+            checks, rabbit_result = sample_checks()
+            review = None
+            if checks["ci"] == "passed" and rabbit_result == "completed":
+                try:
+                    review = read_feedback(self, number, expected_commit=commit, validate_sha=sha, login_pattern=GITHUB_LOGIN,
+                                           gate_token=token, repair_findings=any(rule.get("repair_findings") for rule in rules))
+                except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, IndexError, OSError):
+                    review = {"state": "unknown"}
+                latest, rabbit_result = sample_checks()
+                if latest != checks:
+                    review = {"state": "unknown"}
+                checks = latest
+            if rabbit_result in {"skipped", "unknown"}:
+                review = {"state": rabbit_result}
+            if review is not None:
+                checks["external_review"] = review
+                if checks["ci"] == "passed" and review["state"] != "clear":
+                    checks["ci"] = "blocked"
         current = observe()
         if current["state"] == "open" and current["ci"] != "stale":
             current.update(checks)
@@ -1329,6 +1355,8 @@ class FactoryLive:
         branch_path = f"{self.github.repo_api}/branches/{quote(branch, safe='')}"
         try:
             protection = self.github.request("GET", branch_path + "/protection", publish)
+        except GitHubRateLimited:
+            raise
         except GitHubError as error:
             if error.status not in (403, 404):
                 raise
@@ -1348,6 +1376,10 @@ class FactoryLive:
         current = self.verified_draft_status(pr, run_id, rules=required, allow_ready=True)
         if current["state"] == "merged":
             return sha(current["merge_commit_sha"])
+        if current["state"] == "open" and (message := external_review_message(current)):
+            raise PendingReviewEvidence(message, current)
+        if current["state"] == "open" and current.get("ci") not in ("passed", "stale") and "external_review" in current:
+            raise PendingReviewEvidence("Required GitHub checks changed during review. Refresh the exact head.", current)
         if current["state"] != "open" or current.get("ci") != "passed":
             raise RuntimeError("Required GitHub checks or the verified head and base are no longer current")
         raw = self.github.request("GET", endpoint, publish)

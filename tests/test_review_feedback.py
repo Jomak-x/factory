@@ -4,8 +4,9 @@ from unittest import TestCase
 from unittest.mock import ANY, Mock, call, patch
 
 from factory.gitops import TransientFailure
-from factory.live import FactoryLive
-from factory.review_feedback import StaleReviewFeedback
+from factory.live import FactoryLive, GITHUB_LOGIN, sha
+from factory.required_ci import external_review_message
+from factory.review_feedback import StaleReviewFeedback, read_feedback, repair_anchor
 
 
 HEAD = "a" * 40
@@ -39,6 +40,200 @@ class ReviewFeedbackTest(TestCase):
         self.live.github = SimpleNamespace(
             repo_api="/repos/test-org/sample", request=Mock(), token=Mock(return_value="test-read-token"),
         )
+
+    def test_repair_evidence_uses_only_the_current_visible_finding_title(self):
+        root = {**inline(11, user=RABBIT), "line": 3, "side": "RIGHT"}
+        body = "_⚠️ Potential issue_ | _🟠 Major_\n\n**The total loses values.**\n\nMore information."
+        self.assertEqual(repair_anchor({**root, "body": body})["title"], "The total loses values.")
+        for content in ("Plain comment", "```\n**Sample title**\n```", "<details>\n**Hidden**\n</details>",
+                        "<!-- ai-agent-prompt:start -->\n**Hidden**\n<!-- ai-agent-prompt:end -->"):
+            with self.subTest(content=content):
+                self.assertIsNone(repair_anchor({**root, "body": content}))
+        for changed in ({"side": "LEFT"}, {"line": False}, {"path": ".git/config"}, {"path": "../orders.py"}):
+            self.assertIsNone(repair_anchor({**root, "body": body, **changed}))
+
+    def test_coderabbit_gate_on_current_review_rows_and_thread_resolution(self):
+        layout = ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->"
+                  "\n\n## Actionable comments\n<details><ol>")
+        row = "<li><!-- actionable-inline:" + "a" * 64 + " --><a>Worker-provided prose</a></li>"
+        architecture = "<li><!-- actionable-architecture-row:start --><div>Run a tool</div><!-- actionable-architecture-row:end --></li>"
+        current = review(10, user=RABBIT, body=layout + row)
+        footer = "<details>\n<summary>Review info</summary><details>Read info</details></details>"
+        checkbox = ('<!-- autofix_checkbox_start -->\n- [ ] <!-- {"checkboxId":"4b0d0e0a-96d7-4f10-b296-3a18ea78f0b9"} --> '
+                    'Ask CodeRabbit to fix comments on this review\n<!-- autofix_checkbox_end -->')
+        unknown_section = "<details><summary>Additional reported issues</summary>Inspect the edge case.</details>"
+        nitpicks = "<details><summary>🧹 Nitpick comments (1)</summary>Check this assertion.</details>"
+        anchor = {**inline(11, user=RABBIT), "node_id": "PRRC_11"}
+
+        def threads(resolved, head=HEAD):
+            thread = {"comments": {"nodes": [{"id": "PRRC_11"}]}, "isResolved": resolved}
+            return {"data": {"repository": {"nameWithOwner": "test-org/sample", "databaseId": 9,
+                    "pullRequest": {"number": 7, "headRefOid": head,
+                    "reviewThreads": {"nodes": [thread]}}}}}
+
+        for label, reviews, comments, graph, expected in (
+            ("42 mixed", [{**current, "body": layout + row + row + architecture}], [anchor], None, "findings"),
+            ("44 architecture", [{**current, "body": layout + architecture}], [], None, "findings"),
+            ("inline only", [current], [anchor], threads(False), "findings"),
+            ("45 architecture", [{**current, "body": layout + architecture}], [], None, "findings"),
+            ("resolved", [current], [anchor], threads(True), "clear"),
+            ("confirmed inline with unknown body", [{**current, "body": "Unknown current layout"}], [anchor], threads(False), "findings"),
+            ("resolved inline with unknown body", [{**current, "body": "Unknown current layout"}], [anchor], threads(True), "unknown"),
+            ("oversized change request", [{**current, "state": "CHANGES_REQUESTED", "body": "x" * 65537}], [], None, "findings"),
+            ("resolved with metadata", [{**current, "body": layout + row + checkbox + footer}], [anchor], threads(True), "clear"),
+            ("unknown inside control", [{**current, "body": layout + row + checkbox.replace("Ask CodeRabbit", "Inspect")}],
+             [anchor], threads(True), "unknown"),
+            ("extra body finding", [{**current, "body": layout + row + nitpicks}], [anchor], threads(True), "unknown"),
+            ("metadata follows finding on same line", [{**current, "body": layout + row + nitpicks
+              + "<details><summary>Review info</summary>Metadata</details>"}], [anchor], threads(True), "unknown"),
+            ("unknown after metadata", [{**current, "body": layout + row + footer + unknown_section}],
+             [anchor], threads(True), "unknown"),
+            ("approved with unknown content", [{**current, "state": "APPROVED", "body": unknown_section}],
+             [], None, "unknown"),
+            ("empty approval", [{**current, "state": "APPROVED", "body": ""}], [], None, "clear"),
+            ("moved while reading", [current], [anchor], threads(True, OLD), "unknown"),
+            ("unmapped thread", [current], [], None, "unknown"),
+            ("new layout", [{**current, "body": "New format"}], [], None, "unknown"),
+            ("47 no review comments", [], [], None, "clear"),
+            ("49 exact inline without its submitted review", [], [anchor], None, "unknown"),
+            ("dismissed", [{**current, "state": "DISMISSED"}], [anchor], None, "clear"),
+            ("previous body", [{**current, "commit_id": OLD}], [], None, "clear"),
+            ("older root with no parent review", [], [{**anchor, "original_commit_id": OLD}], None, "unknown"),
+            ("wrong author", [{**current, "user": {**RABBIT, "id": 12}}], [anchor], None, "clear"),
+        ):
+            with self.subTest(label):
+                self.live.github.request.side_effect = [(reviews, ""), comments, *([graph] if graph else [])]
+                result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
+                                       login_pattern=GITHUB_LOGIN, gate_token="read")
+                self.assertEqual(result, {"state": expected, **({"review_id": 10} if expected == "findings" else {})})
+
+    def test_walkthrough_only_review_requires_exact_vendor_status_coverage_and_complete_reads(self):
+        actor = {"__typename": "Bot", "login": "coderabbitai", "id": "BOT_kgDOCCSy2w"}
+        clean = "No actionable comments were generated in the recent review."
+        retained = "Architecture findings still apply to this revision. See Security Architecture Review."
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n"
+                f"<!-- recent_review_status_start -->\n{clean}\n<!-- recent_review_status_end -->\n"
+                f'<!-- change_assessment_start -->\n<!-- change_assessment_commit:"{HEAD}" -->\n<!-- change_assessment_end -->\n'
+                f'<!-- final_review_risk_start -->\n<!-- final_review_risk_coverage:{{"sourceCommitId":"{HEAD}",'
+                f'"coveredCommitId":"{HEAD}","kind":"reviewed"}} -->\n<!-- final_review_risk_end -->\n'
+                "<!-- architecture_review_start -->\nAssessment.\n<!-- architecture_review_end -->")
+        comment = {"databaseId": 42, "author": actor, "editor": actor, "body": body}
+        open_thread = {"isResolved": False, "isOutdated": False}
+        for label, changes, head, more, threads, state in (
+            ("47 explicit clean", {}, HEAD, False, [], "clear"),
+            ("56 retained", {"body": body.replace(clean, retained).replace("Assessment.", "**Retained concerns**")},
+             HEAD, False, [], "findings"),
+            ("contradiction", {"body": body.replace("Assessment.", "**Retained concerns**")}, HEAD, False, [], "unknown"),
+            ("still open", {}, HEAD, False, [open_thread], "unknown"),
+            ("changed head", {}, OLD, False, [], "unknown"),
+            ("changed coverage", {"body": body.replace(HEAD, OLD, 1)}, HEAD, False, [], "unknown"),
+            ("ambiguous markers", {"body": body + body}, HEAD, False, [], "unknown"),
+            ("skipped", {"body": body.replace(clean, "Review skipped.")}, HEAD, False, [], "unknown"),
+            ("edited by user", {"editor": {"login": "owner"}}, HEAD, False, [], "unknown"),
+            ("lookalike", {"author": {**actor, "id": "other"}}, HEAD, False, [], "unknown"),
+            ("incomplete comments", {}, HEAD, True, [], "unknown"),
+        ):
+            with self.subTest(label):
+                graph = {"data": {"repository": {"nameWithOwner": self.live.repository, "databaseId": 9,
+                         "pullRequest": {"number": 7, "headRefOid": head, "comments": {
+                             "pageInfo": {"hasNextPage": more}, "nodes": [{**comment, **changes}]},
+                             "reviewThreads": {"pageInfo": {"hasPreviousPage": False}, "nodes": threads}}}}}
+                self.live.github.request.side_effect = [([], ""), [], graph]
+                result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha, login_pattern=GITHUB_LOGIN,
+                                       gate_token="read", repair_findings=True)
+                self.assertEqual(result, {"state": state, **({"walkthrough_id": 42} if state == "findings" else {})})
+                if state == "findings":
+                    message = external_review_message({"ci": "blocked", "commit": HEAD, "url": "https://github.com/o/r/pull/7",
+                                                       "external_review": result}, repairable=True)
+                    self.assertIn("https://github.com/o/r/pull/7#issuecomment-42", message)
+
+
+    def test_bounded_thread_page_has_identical_clearance_with_repair_enabled(self):
+        body = ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->"
+                "\n\n## Actionable comments\n<li><!-- actionable-inline:" + "a" * 64 + " --><a>Finding</a></li>")
+        root = {**inline(11, user=RABBIT), "node_id": "PRRC_11", "body": "**Check the total.**", "line": 3, "side": "RIGHT"}
+        for node_id, resolved, page_complete, review_body, state in (
+            ("PRRC_11", True, False, body, "clear"),
+            ("other", True, False, body, "unknown"),
+            ("PRRC_11", True, False, body + "Unsupported review content", "unknown"),
+            ("PRRC_11", False, True, "Unknown review format", "findings"),
+            ("PRRC_11", False, False, body, "findings"),
+            ("PRRC_11", False, True, body, "findings"),
+        ):
+            for repair in (False, True):
+                with self.subTest(node_id=node_id, resolved=resolved, page_complete=page_complete, body=review_body, repair=repair):
+                    thread = {"comments": {"nodes": [{"id": node_id}]}, "isResolved": resolved, "isOutdated": False}
+                    graph = {"data": {"repository": {"nameWithOwner": "test-org/sample", "databaseId": 9,
+                             "pullRequest": {"number": 7, "headRefOid": HEAD, "reviewThreads": {
+                                 "nodes": [thread], "pageInfo": {"hasPreviousPage": not page_complete}}}}}}
+                    self.live.github.request.side_effect = [([review(10, user=RABBIT, body=review_body)], ""), [root], graph]
+                    result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha, login_pattern=GITHUB_LOGIN,
+                                           gate_token="read", repair_findings=repair)
+                    self.assertEqual(result["state"], state)
+                    self.assertEqual(result.get("inline_findings"), [repair_anchor(root)] if repair and page_complete and review_body == body else None)
+
+    def test_only_later_trusted_same_head_approval_supersedes_change_request(self):
+        requested = review(10, user=RABBIT, state="CHANGES_REQUESTED", body="")
+        approved = {**review(12, user=RABBIT, state="APPROVED", body=""), "submitted_at": "2026-01-02T00:00:00Z"}
+        root = {**inline(11, user=RABBIT), "node_id": "PRRC_11"}
+        for later, resolved, expected in (
+            (approved, True, "clear"),
+            (approved, False, "findings"),
+            ({**approved, "state": "COMMENTED"}, True, "findings"),
+            ({**approved, "user": HUMAN}, True, "findings"),
+            ({**approved, "commit_id": OLD}, True, "findings"),
+            ({**approved, "submitted_at": "2025-12-31T23:59:59Z"}, True, "findings"),
+            ({**approved, "submitted_at": requested["submitted_at"]}, True, "findings"),
+            ({**approved, "submitted_at": "unknown"}, True, "findings"),
+        ):
+            with self.subTest(later=later, resolved=resolved):
+                thread = {"comments": {"nodes": [{"id": "PRRC_11"}]}, "isResolved": resolved}
+                graph = {"data": {"repository": {"nameWithOwner": "test-org/sample", "databaseId": 9,
+                         "pullRequest": {"number": 7, "headRefOid": HEAD, "reviewThreads": {"nodes": [thread]}}}}}
+                self.live.github.request.side_effect = [([later, requested], ""), [root], graph]
+                result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
+                                       login_pattern=GITHUB_LOGIN, gate_token="read")
+                self.assertEqual(result["state"], expected)
+
+        for independent, expected in (
+            ("Unrecognized outstanding concern", "unknown"),
+            ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->\n\n"
+             "## Actionable comments\n<li><!-- actionable-architecture-row:start -->Concern</li>", "findings"),
+        ):
+            with self.subTest(independent=independent):
+                self.live.github.request.side_effect = [([approved, {**requested, "body": independent}], ""), []]
+                self.assertEqual(read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
+                                 login_pattern=GITHUB_LOGIN, gate_token="read")["state"], expected)
+
+    def test_prior_inline_root_is_checked_on_the_current_pr(self):
+        previous = review(9, user=RABBIT, commit=OLD, body="Historical body-only finding")
+        current = review(10, user=RABBIT, body="")
+        root = {**inline(11, user=RABBIT, review_id=9, original=OLD), "node_id": "PRRC_11"}
+        for resolved, outdated, repository, head, expected in (
+            (False, False, "Test-Org/Sample", HEAD, "findings"),
+            (True, False, "test-org/sample", HEAD, "clear"),
+            (False, True, "test-org/sample", HEAD, "clear"),
+            (False, None, "test-org/sample", HEAD, "unknown"),
+            (False, False, "another/sample", HEAD, "unknown"),
+            (False, False, "test-org/sample", OLD, "unknown"),
+        ):
+            with self.subTest(resolved=resolved, outdated=outdated, repository=repository, head=head):
+                thread = {"comments": {"nodes": [{"id": "PRRC_11"}]}, "isResolved": resolved,
+                          "isOutdated": outdated}
+                graph = {"data": {"repository": {"nameWithOwner": repository, "databaseId": 9,
+                         "pullRequest": {"number": 7, "headRefOid": head, "reviewThreads": {"nodes": [thread]}}}}}
+                self.live.github.request.side_effect = [([previous, current], ""), [root], graph]
+                result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
+                                       login_pattern=GITHUB_LOGIN, gate_token="read")
+                self.assertEqual(result, {"state": expected, **({"review_id": 9} if expected == "findings" else {})})
+        for older, comments in (
+            (previous, []), (previous, [{**root, "user": HUMAN}]),
+            ({**previous, "user": HUMAN}, [root]), ({**previous, "state": "DISMISSED"}, [root]),
+        ):
+            with self.subTest(older=older, comments=comments):
+                self.live.github.request.side_effect = [([older, current], ""), comments]
+                self.assertEqual(read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
+                                  login_pattern=GITHUB_LOGIN, gate_token="read"), {"state": "clear"})
 
     def test_exact_head_filters_and_canonical_links(self):
         rabbit_body = """<!-- coderabbit-ai-generated:v1 -->

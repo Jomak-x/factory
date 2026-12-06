@@ -74,7 +74,11 @@ class RequiredCheckTests(TestCase):
     def test_operator_policy_validation(self):
         self.assertEqual(required_checks({}), [])
         self.assertEqual(required_checks({"required_ci_checks": [RULE]}), [RULE])
-        for invalid in [[RULE, RULE], [{"name": "suite"}], [{**RULE, "app_id": True}],
+        rabbit = {"name": "CodeRabbit", "app_id": 347564}
+        opted = {**rabbit, "repair_findings": True}
+        self.assertEqual(required_checks({"required_ci_checks": [opted]}), [opted])
+        for invalid in [[{**RULE, "repair_findings": True}], [rabbit, opted], [{**opted, "repair_findings": 1}],
+                        [{**opted, "app_id": 23}], [RULE, RULE], [{"name": "suite"}], [{**RULE, "app_id": True}],
                         [{**RULE, "name": "tab\there"}], [{**RULE, "shell": "false"}]]:
             with self.assertRaises(ValueError):
                 required_checks({"required_ci_checks": invalid})
@@ -176,7 +180,7 @@ class RequiredCILifecycleTests(TestCase):
             self.build_prompts.append(prompt)
             path = work / "orders.py"
             source = path.read_text()
-            if "required_ci_failure" in prompt:
+            if "required_ci_failure" in prompt or "external_review_finding" in prompt:
                 source = source.replace("return 0 if items is None else len(items)", "return sum(items or [])")
             else:
                 source = source.replace("return sum(items)", "return 0 if items is None else len(items)")
@@ -284,6 +288,367 @@ class RequiredCILifecycleTests(TestCase):
             inspect.assert_called()
         with patch("factory.engine.change_evidence.inspect_evidence", side_effect=OSError("unavailable")):
             self.assertIsNone(chat.state()["projects"][0]["tasks"][0]["run"]["publish_review"])
+
+    def test_configured_coderabbit_blocks_green_handoff_without_arming_repair(self):
+        self.approve()
+        rule = {"name": "CodeRabbit", "app_id": 347564}
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET required_ci=? WHERE id=?", (json.dumps([rule]), self.project_id))
+        self.live.required_ci_checks = [rule]
+        original = self.forge.request
+        report = {"title": "Finished", "summary": "Result: Success - Review completed\nDetails"}
+        linked = {"number": 1, "head": {"sha": self.run_row()["candidate_sha"]}, "base": {"sha": self.base}}
+
+        def request(method, url, token, data=None):
+            if "/check-runs?" in url:
+                entry = {**check_run(self.run_row()["candidate_sha"]), "name": "CodeRabbit",
+                         "app": {"id": 347564}, "output": report, "pull_requests": [linked]}
+                if linked.get("pending"):
+                    entry.update(status="in_progress", conclusion=None, id=entry["id"] + 1)
+                return {"total_count": 1, "check_runs": [entry]}
+            return original(method, url, token, data)
+        with patch.object(self.forge, "request", side_effect=request), patch("factory.live.read_feedback") as read:
+            read.return_value = {"state": "findings", "review_id": 6209813016}
+            self.sync()
+            run = self.run_row()
+            self.assertEqual((run["state"], run["pr"]["ci"], run["pr"]["ci_checks"][0]["state"]),
+                             ("awaiting_ci", "blocked", "passed"))
+            self.assertIn("#pullrequestreview-6209813016", run["error"])
+            self.assertEqual(run["round"], 0)
+            report["title"] = "Review skipped"
+            self.sync()
+            self.assertEqual(self.run_row()["pr"]["external_review"], {"state": "skipped"})
+            read.assert_called_once()
+            report["title"] = "Finished"
+            linked["number"] = 2
+            self.sync()
+            self.assertEqual(self.run_row()["pr"]["external_review"], {"state": "unknown"})
+            read.assert_called_once()
+            linked["number"] = 1
+            read.side_effect = RuntimeError("unavailable")
+            self.sync()
+            self.assertEqual(self.run_row()["pr"]["external_review"], {"state": "unknown"})
+            read.side_effect = None
+            read.return_value = {"state": "clear"}
+            self.sync()
+            self.assertEqual(self.run_row()["state"], "draft")
+            self.assertEqual(len(self.build_prompts), 1)
+            def rerun_during_review(*args, **kwargs):
+                linked["pending"] = True
+                return {"state": "clear"}
+            read.side_effect = rerun_during_review
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("awaiting_ci", "pending"))
+
+    def test_scoped_inline_finding_repairs_same_green_draft(self):
+        rule = {"name": "CodeRabbit", "app_id": 347564, "repair_findings": True}
+        self.live.required_ci_checks = [rule, RULE]
+        chat = ChatFactory(self.controller, "conv_scoped_review")
+        task = {**demo.TASKS[0], "write_paths": ["orders.py"]}
+        project = chat.stage({"title": "Orders", "goal": "Preserve totals", "mode": "pr", "tasks": [task]})
+        self.assertEqual(chat.state()["projects"][0]["chat_snapshot"]["required_ci"], [rule, RULE])
+        chat.action("send", project["id"], project["revision"])
+        self.advance("awaiting_ci")
+        first = self.run_row()
+        commit = first["candidate_sha"]
+        path = "outside.py"
+        stage = "unknown"
+        original = self.forge.request
+        actor = {"id": 136622811, "type": "Bot", "login": "coderabbitai[bot]"}
+        layout = ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->"
+                  "\n\n## Actionable comments\n<li><!-- actionable-inline:" + "a" * 64 + " --><a>Finding</a></li>")
+
+        def request(method, url, token, data=None, **kwargs):
+            head = self.forge.ref(self.forge.pull["head"])
+            if "/check-runs?" in url and "app_id=347564" in url:
+                entry = {**check_run(head), "id": 65, "name": "CodeRabbit", "app": {"id": 347564},
+                         "output": {"title": "Finished", "summary": "Result: Success - Review completed"},
+                         "pull_requests": [{"number": 1, "head": {"sha": head}, "base": {"sha": self.base}}]}
+                return {"total_count": 1, "check_runs": [entry]}
+            if "/reviews?" in url:
+                body = {"unknown": "Unstructured feedback", "clear": "", "finding": layout}[stage]
+                return ([{"id": 10, "user": actor, "commit_id": head, "body": body, "state": "COMMENTED",
+                          "submitted_at": "2026-01-01T00:00:00Z"}], "")
+            if "/comments?" in url:
+                return [] if stage != "finding" else [{
+                    "id": 11, "pull_request_review_id": 10, "node_id": "PRRC_11", "user": actor,
+                    "original_commit_id": head, "commit_id": head, "path": path, "line": 3, "side": "RIGHT",
+                    "body": '<!-- coderabbit-ai-generated:v1 -->\n\n**<picture><img '
+                            'src="https://storage.googleapis.com/coderabbit_public_assets/review-comment-icons-v1/major-16.svg" '
+                            'width="16" height="16" align="absmiddle" alt=""></picture> Major** · '
+                            '**Functional Correctness** · **Quick win**\n\n**Nonempty orders lose their total.**\n'
+                            '<!-- ai-agent-prompt:start -->'
+                            "SENTINEL_PRIVATE_EMBEDDED_PROMPT<!-- ai-agent-prompt:end -->",
+                }]
+            if url == "/graphql":
+                thread = {"isResolved": False, "isOutdated": False, "comments": {"nodes": [{"id": "PRRC_11"}]}}
+                return {"data": {"repository": {"nameWithOwner": self.forge.repository, "databaseId": 9,
+                        "pullRequest": {"number": 1, "headRefOid": head,
+                        "reviewThreads": {"pageInfo": {"hasPreviousPage": False}, "nodes": [thread]}}}}}
+            return original(method, url, token, data)
+
+        with patch.object(self.forge, "request", side_effect=request):
+            self.sync()
+            self.assertEqual(self.run_row()["pr"]["external_review"], {"state": "unknown"})
+            stage = "finding"
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("awaiting_ci", 0))
+            path = "orders.py"
+            actor["id"] = 999
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("awaiting_ci", 0))
+            actor["id"] = 136622811
+            self.live.required_ci_checks = [RULE]
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("awaiting_ci", 0))
+            self.live.required_ci_checks = [rule, RULE]
+            with self.controller.connect() as db:
+                record = self.controller.row(db, "runs", first["id"])
+                approved = self.controller.row(db, "projects", project["id"])
+            finding = record["pr"]
+            for declared, claimed in (([], ["orders.py"]), (["other.py"], ["orders.py"]), (["orders.py"], ["."])):
+                with self.subTest(declared=declared, claimed=claimed):
+                    self.assertFalse(self.controller.repairable_observation({**record, "edit_paths": json.dumps(claimed)},
+                        {**approved, "tasks": [{**task, "write_paths": declared}]}, finding))
+            self.forge.pull["draft"] = False
+            self.sync()
+            held = chat.state()["projects"][0]["tasks"][0]["run"]
+            self.assertEqual((held["state"], held["round"], held["pr"]["is_draft"]), ("awaiting_ci", 0, False))
+            self.assertIn("return this PR to draft on GitHub", held["error"])
+            self.assertEqual(self.forge.writes, ["POST"])
+            self.forge.pull["draft"] = True  # The owner explicitly restores eligibility.
+            self.sync()
+            self.assertEqual(self.run_row()["state"], "build")
+            self.assertEqual([check["state"] for check in self.run_row()["pr"]["ci_checks"]], ["passed", "passed"])
+            # The pre-dispatch read must retire the reservation if the anchor changes.
+            path = "outside.py"
+            self.assertTrue(self.controller.step())
+            self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("awaiting_ci", 0))
+            self.assertEqual(len(self.build_prompts), 1)
+            path = "orders.py"
+            self.sync()
+            self.advance("awaiting_ci")
+            current = self.run_row()
+            self.assertNotEqual(current["candidate_sha"], commit)
+            self.assertEqual((current["base_sha"], current["pr"]["number"]), (self.base, first["pr"]["number"]))
+            self.assertEqual(self.forge.writes, ["POST", "PATCH"])
+            self.assertIn("Nonempty orders lose their total.", self.build_prompts[-1])
+            self.assertNotIn("SENTINEL_PRIVATE_EMBEDDED_PROMPT", self.build_prompts[-1])
+            self.assertNotIn("required_ci_failure", self.build_prompts[-1])
+            self.assertEqual(self.live.critique.call_count, 2)
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET max_rounds=? WHERE id=?", (current["round"], project["id"]))
+            self.sync()
+            self.assertEqual(self.run_row()["state"], "needs_you")
+            self.controller.merge_or_sync(current["id"], "sync", active_only=True)
+            self.assertEqual(self.run_row()["state"], "needs_you")
+            stage = "clear"
+            # Discover the checkpoint through the actual background poll query.
+            with ThreadPoolExecutor(1) as pool:
+                worker = pool.submit(self.controller.github_loop)
+                try:
+                    timeout = time.monotonic() + 5
+                    while self.run_row()["state"] != "draft" and time.monotonic() < timeout:
+                        time.sleep(0.02)
+                    self.assertEqual(self.run_row()["state"], "draft")
+                finally:
+                    self.controller.halt.set()
+                    self.controller.github_wakeup.set()
+                    worker.result(timeout=3)
+                    self.controller.halt.clear()
+            self.assertEqual(len(self.build_prompts), 2)
+            stage = "finding"
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET approved_at=?,max_minutes=1 WHERE id=?", (time.time() - 120, project["id"]))
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["budget_stage"]), ("needs_you", "awaiting_ci"))
+            stage = "clear"
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["budget_stage"]), ("draft", None))
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET approved_at=? WHERE id=?", (time.time(), project["id"]))
+            stage = "unknown"
+            self.sync()
+            self.assertEqual(self.run_row()["state"], "awaiting_ci")
+            stage = "clear"
+            self.sync()
+            self.assertEqual(self.run_row()["state"], "draft")
+
+            git(self.forge.bare, "update-ref", "refs/heads/" + current["pr"]["head"], commit, current["candidate_sha"])
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("needs_you", "stale"))
+            self.assertEqual(self.forge.writes, ["POST", "PATCH"])
+
+    def test_unreadable_review_preserves_pinned_stack_until_confirmed_finding(self):
+        self.check_review_hold_then_failure("unknown", renew=False)
+
+    def test_pending_check_then_finding_invalidates_renewed_pinned_child(self):
+        self.check_review_hold_then_failure("pending", renew=True)
+
+    def test_skipped_review_then_finding_invalidates_renewed_pinned_child(self):
+        self.check_review_hold_then_failure("skipped", renew=True)
+
+    def test_confirmed_finding_invalidates_child_waiting_for_an_answer(self):
+        self.check_review_hold_then_failure("unknown", renew=False, paused_reason="question")
+
+    def test_advanced_base_invalidates_budget_paused_child(self):
+        self.check_review_hold_then_failure("unknown", renew=False, moved=True)
+
+    def check_review_hold_then_failure(self, intermediate, *, renew, paused_reason=None, moved=False):
+        chat, project_id = self.send_chat_stack("conv_stack_review")
+        parent, child = [task["run"]["id"] for task in chat.state()["projects"][0]["tasks"]]
+
+        def run(run_id):
+            return self.controller.detail(run_id)["run"]
+
+        for _ in range(12):
+            if run(parent)["state"] == "awaiting_ci":
+                break
+            self.assertTrue(self.controller.step())
+        chat.action("sync", project_id, run_id=parent)
+        self.assertEqual(run(parent)["state"], "draft")
+        self.assertTrue(self.controller.step())
+        pinned = run(child)
+        self.assertEqual((pinned["state"], pinned["base_sha"]), ("build", run(parent)["candidate_sha"]))
+
+        observe = self.live.verified_draft_status
+        review = {"state": "unknown"}
+
+        def observe_with_review(*args, **kwargs):
+            if review["state"] == "backoff":
+                raise GitHubRateLimited("GET", "/pulls", 429, 30)
+            receipt = observe(*args, **kwargs)
+            if review["state"] == "moved":
+                return {**receipt, "ci": "stale", "base_sha": "b" * 40}
+            self.assertEqual(receipt["ci"], "passed")
+            if review["state"] == "ordinary_pending":
+                return {**receipt, "ci": "pending", "ci_checks": [{**RULE, "state": "pending", "run_id": 79}]}
+            if review["state"] == "pending":
+                return {**receipt, "ci": "pending", "ci_checks": [{"name": "CodeRabbit", "app_id": 347564,
+                                                                  "state": "pending", "run_id": 78}]}
+            return {**receipt, "ci": "passed" if review["state"] == "clear" else "blocked",
+                    "external_review": dict(review)}
+
+        with patch.object(self.live, "verified_draft_status", side_effect=observe_with_review):
+            for state in ("backoff", "unknown", "ordinary_pending", "clear", "skipped", "pending", "unknown"):
+                review["state"] = state
+                chat.action("sync", project_id, run_id=parent)
+                self.assertEqual(run(parent)["state"], "draft" if state == "clear" else "awaiting_ci")
+                self.assertEqual(run(child), pinned)
+                with self.controller.connect() as db:
+                    project = self.controller.row(db, "projects", project_id)
+                    available = self.controller.dependencies(db, project, project["tasks"][1])
+                self.assertEqual(available is not None, state == "clear")
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET budget_renewed_at=? WHERE id=?", (time.time() - 86401, project_id))
+            chat.action("sync", project_id, run_id=parent)
+            self.assertEqual((run(parent)["state"], run(parent)["budget_stage"]), ("needs_you", "awaiting_ci"))
+            self.assertEqual(run(child), pinned)
+            self.controller = Controller(self.controller.root, self.live, profiles=self.controller.profiles)
+            chat = ChatFactory(self.controller, chat.chat_id)
+            chat.action("renew", project_id, minutes=5, only_if_expired=True)
+            chat.action("sync", project_id, run_id=parent)
+            self.assertEqual(run(parent)["state"], "awaiting_ci")
+            self.assertEqual(run(child), pinned)
+
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET budget_renewed_at=? WHERE id=?", (time.time() - 86401, project_id))
+            self.assertTrue(self.controller.step())
+            paused = run(child)
+            self.assertEqual((paused["state"], paused["budget_stage"], paused["base_sha"]),
+                             ("needs_you", "build", pinned["base_sha"]))
+            if renew:
+                review["state"] = intermediate
+                chat.action("sync", project_id, run_id=parent)
+                self.assertEqual(run(child), paused)
+                chat.action("renew", project_id, minutes=5, only_if_expired=True)
+                self.assertEqual((run(child)["state"], run(child)["base_sha"]), ("build", pinned["base_sha"]))
+            if paused_reason == "question":
+                with self.controller.connect(True) as db:
+                    db.execute("UPDATE runs SET budget_stage=NULL,error=? WHERE id=?", ("The worker is waiting for your answer", child))
+            review.update(state="moved" if moved else "findings", review_id=10)
+            chat.action("sync", project_id, run_id=parent)
+            stale = run(child)
+            with self.subTest("invalidation"):
+                self.assertEqual((stale["state"], stale["attempt"], stale["base_sha"], stale["budget_stage"]),
+                                 ("queued", pinned["attempt"] + 1, None, None))
+                if not moved:
+                    self.assertIn("prerequisite failed", self.controller.detail(child)["events"][-1]["message"])
+            if moved:
+                return
+            if not renew:
+                chat.action("renew", project_id, minutes=5, only_if_expired=True)
+            chat.action("sync", project_id, run_id=parent)
+            self.assertEqual(run(parent)["pr"]["external_review"], review)
+            with self.subTest("renewal"):
+                self.assertEqual(run(child), stale)
+                self.assertIsNone(self.controller.next_run())
+
+    def test_auto_merge_rechecks_prewrite_review_failure_but_never_repeats_uncertain_write(self):
+        self.check_prewrite_retry(rate_limited=False)
+
+    def test_auto_merge_defers_prewrite_backoff_and_preserves_the_uncertain_write_fence(self):
+        self.check_prewrite_retry(rate_limited=True)
+
+    def check_prewrite_retry(self, *, rate_limited):
+        rabbit = {"name": "CodeRabbit", "app_id": 347564}
+        self.live.required_ci_checks = [rabbit]
+        _, _, run = self.stage_legacy_publication(merge="auto")
+        self.advance("awaiting_ci")
+        commit = run["candidate_sha"]
+        reads, writes = [], []
+        original = self.forge.request
+
+        backoff = False
+        def request(method, url, token, data=None):
+            nonlocal backoff
+            if backoff:
+                backoff = False
+                raise GitHubRateLimited(method, url, 429, 30)
+            if "/check-runs?" in url:
+                return {"total_count": 1, "check_runs": [{**check_run(commit), "name": rabbit["name"],
+                    "app": {"id": rabbit["app_id"]}, "pull_requests": [{"number": 1, "head": {"sha": commit},
+                    "base": {"sha": self.base}}], "output": {"title": "Finished",
+                    "summary": "Result: Success - Review completed"}}]}
+            if url.endswith("/protection"):
+                return {"enforce_admins": {"enabled": True}, "required_status_checks": {
+                    "strict": True, "checks": [{"context": rabbit["name"], "app_id": rabbit["app_id"]}]}}
+            if url == self.forge.repo_api:
+                return {"allow_squash_merge": True}
+            if method == "PUT":
+                writes.append((method, data["sha"]))
+                raise RuntimeError("Remote merge outcome unknown")
+            return original(method, url, token, data)
+
+        def feedback(*args, expected_commit, **kwargs):
+            nonlocal backoff
+            self.assertEqual(expected_commit, commit)
+            reads.append(expected_commit)
+            if len(reads) == 2:
+                if rate_limited:
+                    backoff = True
+                    raise GitHubRateLimited("GET", "/reviews", 429, 30)
+                raise OSError("review evidence temporarily unavailable")
+            if len(reads) == 3:
+                return {"state": "findings", "review_id": 9}
+            return {"state": "clear"}
+
+        self.forge.pull["draft"] = False
+        with patch.object(self.forge, "request", side_effect=request), patch("factory.live.read_feedback", feedback):
+            def sync():
+                self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+
+            sync()  # First observation clear, prewrite observation unavailable.
+            self.assertEqual(writes, [])
+            self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["external_review"]),
+                             ("awaiting_ci", {"state": "unknown"}))
+            sync()  # A confirmed finding still blocks.
+            self.assertEqual(writes, [])
+            sync()  # Fresh exact clear evidence now reaches the merge.
+            self.assertEqual(writes, [("PUT", commit)])
+            sync()  # The PUT response was lost. Leave the same head fenced.
+            self.assertEqual(writes, [("PUT", commit)])
+            self.assertEqual(len(reads), 6)
 
     def test_restored_research_recovers_the_already_written_draft_without_new_writes(self):
         profiles, _, run = self.stage_legacy_publication(merge="auto")
@@ -2681,7 +3046,23 @@ class RequiredCILifecycleTests(TestCase):
             authorize()
             self.assertEqual(pr["commit"], repair["candidate_sha"])
             return pr["commit"]
+        observe = self.live.verified_draft_status
+
+        def reported_finding(*args, **kwargs):
+            receipt = observe(*args, **kwargs)
+            self.assertEqual(receipt["ci"], "passed")
+            return {**receipt, "ci": "blocked", "external_review": {"state": "findings", "review_id": 6209813016}}
+
         with patch.object(self.live, "merge_policy_draft", side_effect=merge) as write:
+            with patch.object(self.live, "verified_draft_status", side_effect=reported_finding):
+                self.controller.merge_or_sync(repair["id"], "sync", active_only=True)
+            write.assert_not_called()
+            current = self.run_row()
+            self.assertEqual((current["state"], current["pr"]["ci_checks"][0]["state"]), ("awaiting_ci", "passed"))
+            visible = ChatFactory(self.controller, "conv_split_codex_repair").state()["projects"][0]["tasks"][0]["run"]
+            self.assertIn("latest complete operator answer", visible["error"])
+            self.assertIn("#pullrequestreview-6209813016", visible["error"])
+            self.assertEqual(visible["ci_repair_workspace"], {**identity, "workspace": str(workspace)})
             self.controller.merge_or_sync(repair["id"], "sync", active_only=True)
         write.assert_called_once()
         self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("merged", repair["round"]))

@@ -1894,7 +1894,7 @@ class Controller:
                 sibling_pause = json.loads(last["data"])
                 route = self.accounts.routes.get(sibling_pause.get("route_id"))
                 owned = (last["message"] == last["error"] and sibling_pause.get("project_paused") is True
-                         and sibling_pause.get("reason") == "paid_cap" and route and route.provider == "neon"
+                         and sibling_pause.get("reason") in {"paid_cap", "neon_gateway"} and route and route.provider == "neon"
                          and all(sibling_pause.get(key) == last[key]
                                  for key in ("attempt", "round", "base_sha", "candidate_sha")))
         if owned:

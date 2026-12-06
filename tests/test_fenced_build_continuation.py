@@ -149,6 +149,7 @@ class ContinuationTests(TestCase):
         self.controller.repository_write_reservations = False
         self.advance("needs_you")
         self.assertEqual(self.receipts("account_pause"), [])
+        self.assertEqual(self.current()["project"]["status"], "paused")
         self.assertIn("Take over", self.current()["run"]["error"])
         self.assertFalse(self.controller.step())
         self.assertEqual(len(self.starts), 2)
@@ -230,6 +231,25 @@ class ContinuationTests(TestCase):
         self.assertEqual(len(self.starts), 1)
         self.assertEqual(self.receipts("build_continuation_dispatch"), [])
         self.assertIn("sum(items or [])", (self.takeover() / "orders.py").read_text())
+
+    def test_crash_after_the_first_git_save_recovers_the_original_checkpoint(self):
+        class LostController(BaseException):
+            pass
+
+        with patch.object(self.controller, "record_build_deadline", side_effect=LostController), self.assertRaises(LostController):
+            self.controller.step()
+        self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        self.controller.recover_repository_writer()
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertFalse(self.controller.step())
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+        saved, = self.receipts("build_deadline_checkpoint")
+        workspace = self.takeover()
+        self.assertEqual(git(workspace, "rev-parse", "HEAD"), saved["workspace_sha"])
+        self.assertIn("sum(items or [])", (workspace / "orders.py").read_text())
 
     def test_crash_between_git_save_and_ledger_reconciles_the_latest_checkpoint(self):
         class LostController(BaseException):

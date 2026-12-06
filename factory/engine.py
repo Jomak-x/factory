@@ -2502,6 +2502,7 @@ class Controller:
         with self.connect(True) as db:
             fenced = self.worker_fenced(db)
             writers = self.repository_writers(db)
+            pending_continuations = {receipt["project_id"] for receipt in self.pending_build_continuations(db)}
             for row in db.execute("""SELECT runs.* FROM runs JOIN projects ON runs.project_id=projects.id
                 WHERE runs.state IN ('queued','build','verify','review','publish','stopping')
                 ORDER BY (runs.state='stopping') DESC, (runs.state!='queued') DESC, runs.rowid"""):
@@ -2519,7 +2520,7 @@ class Controller:
                     return run, project, None, None
                 held = project["account_pause_owner"] == CONTINUATION_PROJECT_HOLD
                 draining = project["mayhem_exited"] and run["state"] in MAYHEM_DRAIN_STAGES
-                if fenced or (held and not draining):
+                if fenced or ((held or project["id"] in pending_continuations) and not draining):
                     continue
                 if project["status"] != "active" and not self.mayhem_work_may_finish(project, run) and (
                     project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]
@@ -2880,6 +2881,7 @@ class Controller:
         if self.halt.is_set():
             return False
         running = self.active_side_stages()
+        self.reconcile_idle_continuations(running)
         side = running[0] if running and not self.parallel_workers else None
         if self.parallel_workers:
             next_item = partial(self.next_run, running=running)
@@ -2934,7 +2936,7 @@ class Controller:
         )
         if reserve_writer and not writer_reserved and not self.reserve_stage_writer(run, project):
             return
-        unconfirmed_cleanup = keep_claim = account_stop_unrecorded = False
+        unconfirmed_cleanup = keep_claim = account_stop_unrecorded = uncertain_continuation = False
         stage_project = project if self.parallel_workers or run["state"] == "verify" or self.parallel_builder_route(
             run, project
         ) else None
@@ -2972,6 +2974,7 @@ class Controller:
                     account_stop_unrecorded = True
                     outcome = "needs_you"
                 except Exception as exc:
+                    uncertain_continuation = True
                     if getattr(exc, "retryable", False) and run["infra_retries"] < 2:
                         count = run["infra_retries"] + 1
                         delay = (8, 25)[count - 1]
@@ -2996,7 +2999,7 @@ class Controller:
         finally:
             with self.connect(True) as db:
                 if run["state"] == "build" and not account_stop_unrecorded:
-                    self.finish_build_continuations(db, run["id"])
+                    self.finish_build_continuations(db, run["id"], uncertain=uncertain_continuation)
                 if mayhem_build:
                     self.mayhem_builds.discard(run["id"])
                     current_project = self.row(db, "projects", project["id"])
@@ -3567,11 +3570,12 @@ class Controller:
 
     @staticmethod
     def pending_build_continuations(db, run_id=None):
-        return db.execute("""SELECT checkpoint.idx, checkpoint.run_id, checkpoint.data,
+        return db.execute("""SELECT checkpoint.idx, checkpoint.run_id, owner.project_id, checkpoint.data,
             EXISTS (SELECT 1 FROM events AS decision WHERE decision.run_id=checkpoint.run_id
                 AND decision.kind='build_continuation_dispatch'
                 AND json_extract(decision.data,'$.checkpoint_event_id')=checkpoint.idx) AS dispatched
-            FROM events AS checkpoint WHERE checkpoint.kind='build_deadline_checkpoint'
+            FROM events AS checkpoint JOIN runs AS owner ON owner.id=checkpoint.run_id
+            WHERE checkpoint.kind='build_deadline_checkpoint'
             AND NOT EXISTS (SELECT 1 FROM events AS outcome WHERE outcome.run_id=checkpoint.run_id
                 AND outcome.kind='build_continuation_outcome'
                 AND json_extract(outcome.data,'$.checkpoint_event_id')=checkpoint.idx)"""
@@ -3579,7 +3583,22 @@ class Controller:
             (run_id,) if run_id is not None else (),
         ).fetchall()
 
-    def finish_build_continuations(self, db, run_id=None, *, restarted=False):
+    def reconcile_idle_continuations(self, running):
+        busy = {stage.run_id for stage in running}
+        with self.connect() as db:
+            idle = [receipt for receipt in self.pending_build_continuations(db) if receipt["run_id"] not in busy]
+        if idle:
+            with self.connect(True) as db:
+                for receipt in idle:
+                    self.finish_build_continuations(db, receipt["run_id"], uncertain=True)
+                    run = self.row(db, "runs", receipt["run_id"])
+                    saved = json.loads(receipt["data"])
+                    if (self.repository_write_reservations and not run["worker_fence"]
+                            and (run["attempt"], run["round"]) == (saved["attempt"], saved["round"])
+                            and not (run["state"] == "stopping" and run["stop_action"] == "takeover")):
+                        repository_writes.release(db, run, "builder")
+
+    def finish_build_continuations(self, db, run_id=None, *, restarted=False, uncertain=False):
         for receipt in self.pending_build_continuations(db, run_id):
             run = self.row(db, "runs", receipt["run_id"])
             saved = json.loads(receipt["data"])
@@ -3591,15 +3610,16 @@ class Controller:
                 (run["id"], receipt["idx"])).fetchone()
             if latest:
                 saved["workspace_sha"] = json.loads(latest["data"])["workspace_sha"]
-            elif receipt["dispatched"]:
+            elif receipt["dispatched"] and not candidate:
                 # The scoped Git ref is written after validation and before recording the save in SQLite.
                 if checkpoint := self.checkpoint_at_ref(self.continuation_ref(run, receipt["idx"])):
                     saved["workspace_sha"] = checkpoint
             outcome = "candidate" if candidate else "quarantined" if run["worker_fence"] else "operator_review"
             same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
-            unknown_dispatch = restarted and receipt["dispatched"] and run["state"] in {"build", "stopping", "needs_you"}
+            unknown_outcome = ((restarted or (uncertain and receipt["dispatched"]))
+                               and run["state"] in {"build", "stopping", "needs_you"})
             project_paused = False
-            if not candidate and same_build and (unknown_dispatch or run["worker_fence"]):
+            if not candidate and same_build and (unknown_outcome or run["worker_fence"]):
                 # An uncertain dispatch or stop cannot rule out an earlier broker account stop.
                 project_paused = self.hold_continuation_project(db, run["project_id"])
             if not candidate and same_build and run["state"] == "build":

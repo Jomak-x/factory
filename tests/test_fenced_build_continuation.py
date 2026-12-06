@@ -1,4 +1,5 @@
 """Exercise deadline recovery with the normal controller, Git and SQLite."""
+from json import dumps
 from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
@@ -415,6 +416,20 @@ class ContinuationTests(TestCase):
         self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
         self.assertIn("# saved while the account stop could not be written", (self.takeover() / "orders.py").read_text())
 
+    def test_unrecorded_preflight_stop_also_holds_the_project_after_restart(self):
+        def stop():
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.account.check = stop
+        with patch.object(self.controller, "pause_continuation_account", side_effect=OperationalError("Fixture ledger busy")):
+            self.assertTrue(self.controller.step())
+        self.assertTrue(self.controller.halt.is_set())
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        self.controller.recover_repository_writer()
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+
     def test_account_stop_survives_restart_before_the_new_checkpoint_receipt(self):
         class LostController(BaseException):
             pass
@@ -622,6 +637,41 @@ class ContinuationTests(TestCase):
         self.assertEqual(self.current()["project"]["status"], "paused")
         self.assertFalse(self.controller.step())
         self.assertEqual(len(self.starts), 2)
+
+    def test_dispatched_continuation_without_a_terminal_receipt_holds_siblings(self):
+        def fail(_):
+            raise RuntimeError("Fixture transport stopped without a terminal receipt")
+
+        self.continue_result = fail
+        self.advance("needs_you")
+        outcome, = self.receipts("build_continuation_outcome")
+        self.assertTrue(outcome["dispatched"])
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+
+    def test_finalization_failure_defers_siblings_until_the_receipt_is_reconciled(self):
+        def fail(_):
+            raise FencedBuildFailure("Fixture worker returned its fenced workspace")
+
+        with self.controller.connect(True) as db:
+            project = self.controller.row(db, "projects", self.project)
+            task = {**demo.TASKS[1], "depends": [], "write_paths": ["other.py"]}
+            db.execute("UPDATE projects SET tasks=? WHERE id=?", (dumps([*project["tasks"], task]), self.project))
+            sibling = self.controller.queue(db, self.project, task)
+
+        self.continue_result = fail
+        with (patch.object(self.controller, "finish_build_continuations", side_effect=OperationalError("Fixture ledger busy")),
+              self.assertRaisesRegex(OperationalError, "Fixture ledger busy")):
+            self.controller.step()
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertEqual(self.receipts("build_continuation_outcome"), [])
+        self.assertIsNone(self.controller.next_run())
+        self.controller.step()
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+        self.assertTrue(self.receipts("build_continuation_outcome"))
+        with self.controller.connect() as db:
+            self.assertEqual(self.controller.repository_writers(db), [])
+        self.controller.project_action(self.project, "resume")
+        self.assertEqual(self.controller.next_run()[0]["id"], sibling)
 
     def test_restart_does_not_replay_a_dispatch_with_unknown_outcome(self):
         class LostController(BaseException):

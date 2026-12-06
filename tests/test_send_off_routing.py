@@ -615,6 +615,47 @@ class RoutingTests(unittest.TestCase):
         result = self.engine.run_record(run_id)
         self.assertEqual((result["run"]["state"], result["run"]["candidate_sha"]), ("publish", run["candidate_sha"]))
 
+    def test_failed_checks_resume_the_same_paid_reviewer_for_reproduction(self):
+        self.configure_account_pool()
+        budget = self.engine.accounts.neon_budget
+        self.config["send_off_model_choices"]["reviewer"].append({"route": "paid", "model": "neon/fixture"})
+        self.config["send_off_model_tiers"]["neon/fixture"] = "routine"
+        self.configure()
+        self.engine.accounts.neon_budget = budget
+        chat = ChatFactory(self.engine, "conv_failed_review")
+        project = chat.stage({"title": "Fix initials", "goal": "Correct initials", "mode": "pr",
+                              "send_off_account_pool": ["codex", "paid", "alternate"], "tasks": [demo.TASKS[1]]})
+        chat.action("send", project["id"], project["revision"])
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        original = self.engine.demo_checks
+        def failing(*args, **kwargs):
+            return [{**item, "code": 1, "output": "fixture failure"} for item in original(*args, **kwargs)]
+        with patch.object(self.engine, "demo_checks", side_effect=failing):
+            for expected in ("build", "verify", "review"):
+                self.assertTrue(self.engine.step())
+                self.assert_state(run_id, expected)
+            with patch.object(self.engine, "review_finding", side_effect=AccountPause("paid_cap", {"id": "paid"})):
+                self.assertTrue(self.engine.step())
+            with self.engine.connect() as db:
+                run = self.engine.row(db, "runs", run_id)
+                project = self.engine.row(db, "projects", project["id"])
+                history = self.engine.account_history(db, run)
+                pause = history["account_pause"]
+                self.assertIs(pause["checks_passed"], False)
+                self.assertEqual(self.engine.reviewer_checkpoint_fallbacks(db, run, project, history), [])
+                offer = self.engine.neon_checkpoint_offer(db, project, run, pause)
+                self.assertIsNotNone(offer)
+                self.assertEqual((offer["model"], offer["increase_cents"]), ("neon/fixture", 0))
+            self.engine.resume_account(run_id, "paid", chat_id=chat.chat_id, revision=project["revision"],
+                                       checkpoint_event_id=pause["event_id"])
+            self.assert_state(run_id, "review")
+            with patch.object(self.engine, "review_finding", return_value={"verdict": "accept"}):
+                self.assertTrue(self.engine.step())
+            events = self.engine.detail(run_id)["events"]
+            self.assertTrue(any(event["kind"] == "check_reproduction_started" for event in events))
+            self.assertFalse(any(event["kind"] == "draft" for event in events))
+            self.assertNotIn(self.engine.detail(run_id)["run"]["state"], {"publish", "ready_to_publish"})
+
     def test_checkpoint_extension_preserves_revision_and_reservations_across_siblings(self):
         self.configure_account_pool(maximum=6_001)
         owner = "conv_budget_owner"

@@ -1638,9 +1638,8 @@ class Controller:
         if not workspace or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", workspace):
             return None
         if pause["stage"] == "review":
-            verification = self.review_checkpoint_verification(db, run)
-            if (workspace != run["candidate_sha"] or not verification or verification >= pause["event_id"]
-                    or pause.get("checks_passed") is not True):
+            verification = self.review_checkpoint_verification(db, run, passed=pause.get("checks_passed"))
+            if workspace != run["candidate_sha"] or not verification or verification >= pause["event_id"]:
                 return None
         elif workspace not in {run["base_sha"], run["candidate_sha"]}:
             ref = f"refs/heads/evidence/{run['id']}/checkpoint-{workspace}"
@@ -1825,15 +1824,17 @@ class Controller:
             db.execute("UPDATE projects SET status='active',account_pause_owner=NULL WHERE id=?", (project["id"],))
 
     @staticmethod
-    def review_checkpoint_verification(db, run):
+    def review_checkpoint_verification(db, run, *, passed=True):
         check = db.execute("""SELECT kind,data,idx FROM events WHERE run_id=? AND kind IN (
             'candidate','verification_started','verification','review','challenge','check_reproduction_started'
             ) ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
         if not check or check["kind"] != "verification":
             return None
         verification = json.loads(check["data"])
-        if (verification.get("passed") is True and verification.get("candidate")
-                and all(item.get("code") == 0 for item in verification["candidate"])
+        if (type(passed) is bool and verification.get("passed") is passed and verification.get("candidate")
+                and not verification.get("missing_regressions")
+                and all(type(item.get("code")) is int for item in verification["candidate"])
+                and all(item["code"] == 0 for item in verification["candidate"]) == passed
                 and all(verification.get(key) == run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))):
             return check["idx"]
         return None

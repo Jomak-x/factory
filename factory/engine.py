@@ -1798,7 +1798,9 @@ class Controller:
             return self.reverify_takeover(run_id)
         if action == "release":
             return self.release_takeover(run_id, attempt)
-        if action == "retry" and self.retry_publication_lookup(run_id, attempt=attempt, candidate_sha=candidate_sha):
+        if action == "retry" and self.retry_publication_lookup(
+            run_id, attempt=attempt, candidate_sha=candidate_sha, ordinary_retry=True,
+        ):
             return {"id": run_id}
         guard = self.publish_guard if action in {"retry", "retry_claim"} else nullcontext()
         with guard, self.connect(True) as db:
@@ -1817,6 +1819,10 @@ class Controller:
             elif action == "retry":
                 if state not in {"needs_you", "taken_over", "cancelled"}:
                     raise Conflict("Only a stopped run can be retried")
+                if (attempt is not None or candidate_sha is not None) and (
+                    attempt != run["attempt"] or candidate_sha != run["candidate_sha"]
+                ):
+                    raise Conflict("The run changed. Review the current attempt before retrying.")
                 recovery = self.publication_recovery_block(db, run)
                 if recovery is not None:
                     raise Conflict(recovery["message"])
@@ -1866,7 +1872,7 @@ class Controller:
             AND json_extract(blocked.data,'$.candidate_sha')=?
             AND (json_extract(blocked.data,'$.reason') IS NOT 'lookup_unavailable' OR NOT EXISTS (
                 SELECT 1 FROM events AS recovered WHERE recovered.run_id=blocked.run_id AND recovered.idx>blocked.idx
-                AND recovered.kind='draft' AND json_extract(recovered.data,'$.commit')=?
+                AND recovered.kind IN ('draft','publication_requeued') AND json_extract(recovered.data,'$.commit')=?
                 AND json_extract(recovered.data,'$.base_sha')=?
             )) ORDER BY blocked.idx DESC LIMIT 1""",
             (run["id"], run["candidate_sha"], run["candidate_sha"], run["base_sha"])).fetchone()
@@ -1880,13 +1886,13 @@ class Controller:
             return {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"]}
         return None
 
-    def retry_publication_lookup(self, run_id, *, attempt=None, candidate_sha=None):
+    def retry_publication_lookup(self, run_id, *, attempt=None, candidate_sha=None, ordinary_retry=False):
         with self.draft_sync_lock(run_id):
             with self.connect() as db:
                 run = self.row(db, "runs", run_id)
                 project = self.row(db, "projects", run["project_id"])
                 checkpoint = self.publication_lookup_checkpoint(db, run, project)
-                if not checkpoint and attempt is None and candidate_sha is None:
+                if not checkpoint and ordinary_retry:
                     return False
                 if checkpoint != {"attempt": attempt, "candidate_sha": candidate_sha}:
                     raise Conflict("This draft lookup changed. Refresh the Sendoff before retrying.")
@@ -3626,7 +3632,13 @@ class Controller:
             # Retries can observe the new head while GitHub still displays the last saved receipt's description.
             intent = {**intent, "previous_pr_commit": previous.get("commit")}
         try:
-            receipt = self.live.recover_published_draft(intent, run["id"])
+            if recovery == "retry":
+                with self.github_read_slots:
+                    if self.interrupted(run, stage_project=project):
+                        raise Conflict("The Sendoff changed before GitHub was checked. Refresh before retrying.")
+                    receipt = self.live.recover_published_draft(intent, run["id"], confirm_absence=True)
+            else:
+                receipt = self.live.recover_published_draft(intent, run["id"])
         except (RuntimeError, ValueError) as error:
             if recovery == "budget":
                 return False
@@ -3657,6 +3669,17 @@ class Controller:
             return self.apply_publication_recovery(run, project, expected, receipt, recovery)
 
     def apply_publication_recovery(self, run, project, expected, receipt, recovery):
+        if "absent_branch" in receipt:
+            if (recovery != "retry" or run["pr"] or receipt["absent_branch"] != expected["branch"]
+                    or receipt.get("base_sha") != expected["base_sha"] or receipt.get("candidate_sha") != run["candidate_sha"]):
+                return False
+            resumed = self.update(run, "publication_requeued", "GitHub reported no branch or draft. Queued the saved publication again.",
+                                  fields={"state": "publish", "error": None}, stage_project=project, require_unexpired=True,
+                                  branch=expected["branch"], commit=run["candidate_sha"], base_sha=run["base_sha"],
+                                  attempt=run["attempt"], round=run["round"])
+            if resumed:
+                self.wakeup.set()
+            return resumed
         if "pending_branch" in receipt:
             number = receipt.get("pending_pull_number")
             previous_number = (run["pr"] or {}).get("number")

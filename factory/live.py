@@ -1165,8 +1165,8 @@ class FactoryLive:
         self.require_publish_base(base_branch, verified_base, token)
         return {**self.github.pr(result), "base_sha": verified_base}
 
-    def recover_published_draft(self, intent, run_id):
-        """Read the existing draft or confirm a partial publication without writes."""
+    def recover_published_draft(self, intent, run_id, *, confirm_absence=False):
+        """Read and classify the existing publication without writing to GitHub."""
         if not isinstance(intent, dict) or intent.get("repository") != self.repository:
             return None
         if intent.get("owner_publish") != self.owner_publish_identity:
@@ -1191,8 +1191,18 @@ class FactoryLive:
         token = self.github.token("reconcile")
         try:
             found = self.github.request("GET", f"{self.github.repo_api}/pulls?{query}", token)
-            if found == [] and number is None and self.branch_sha(branch, token) == candidate:
-                return {"pending_branch": branch, "candidate_sha": candidate}
+            if found == [] and number is None:
+                try:
+                    observed_head = self.branch_sha(branch, token)
+                except GitHubError as error:
+                    if error.status != 404:
+                        raise
+                    if (confirm_absence and "observed_head" in intent and intent["observed_head"] is None
+                            and self.branch_sha(base_branch, token) == verified_base):
+                        return {"absent_branch": branch, "base_sha": verified_base, "candidate_sha": candidate}
+                    return None
+                if observed_head == candidate:
+                    return {"pending_branch": branch, "candidate_sha": candidate}
             if not isinstance(found, list) or len(found) != 1 or not isinstance(found[0], dict):
                 return None
             draft = found[0]

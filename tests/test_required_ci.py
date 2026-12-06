@@ -623,8 +623,11 @@ class RequiredCILifecycleTests(TestCase):
         failed = self.run_row()
         self.assertEqual((failed["state"], failed["candidate_sha"]), ("needs_you", run["candidate_sha"]))
         self.assertIn("needs operator review", failed["error"])
-        self.assertEqual(post_retry(checkpoint).status_code, 409)
-        self.assertEqual(post_retry({}).status_code, 200)
+        self.assertEqual(post_retry({**checkpoint, "attempt": run["attempt"] + 1}).status_code, 409)
+        self.assertEqual(post_retry({**checkpoint, "candidate_sha": "f" * 40}).status_code, 409)
+        with self.assertRaisesRegex(Conflict, "draft lookup changed"):
+            self.controller.retry_publication_lookup(run["id"], **checkpoint)
+        self.assertEqual(post_retry(checkpoint).status_code, 200)
         retried = self.run_row()
         self.assertEqual((retried["state"], retried["attempt"]), ("queued", run["attempt"] + 1))
         self.assertEqual(self.forge.writes, ["POST"])
@@ -668,6 +671,64 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual((stopped["state"], stopped["pr"], stopped["candidate_sha"]),
                          ("stopping", None, run["candidate_sha"]))
         self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_retry_lookup_requeues_only_after_confirming_no_publication_on_the_verified_base(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        approved = self.controller.profiles
+        ChatFactory(self.controller, "conv_legacy_publication").action(
+            "publish_as_user", project["id"], run_id=run["id"], candidate_sha=run["candidate_sha"],
+        )
+
+        def interrupt_before_push(path, command, *args, **kwargs):
+            if command == "push":
+                raise SystemExit()
+            return git(path, command, *args, **kwargs)
+
+        with patch("factory.live.git", side_effect=interrupt_before_push):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.assertIsNone(self.forge.pull)
+        self.assertTrue(any(event["kind"] == "publish_intent" for event in self.controller.detail(run["id"])["events"]))
+        self.controller.profiles = Profiles(profiles)
+        with patch.object(self.forge, "request", side_effect=GitHubError("GET", "/pulls", 403)):
+            self.assertTrue(self.controller.step())
+        paused = self.run_row()
+        self.assertEqual(paused["state"], "needs_you")
+        self.controller.profiles = approved
+        checkpoint = {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"]}
+
+        branch = f"factory/{project['id']}/{run['task_key']}"
+        base_ref = f"refs/heads/{run['base_branch']}"
+        moved_base = git(self.forge.bare, "commit-tree", f"{run['base_sha']}^{{tree}}", "-p", run["base_sha"],
+                         "-m", "Move base independently")
+        git(self.forge.bare, "update-ref", base_ref, moved_base)
+        with self.assertRaisesRegex(Conflict, "could not confirm an exact draft"):
+            self.controller.run_action(run["id"], "retry", **checkpoint)
+        self.assertEqual(self.run_row(), paused)
+        git(self.forge.bare, "update-ref", base_ref, run["base_sha"])
+
+        request = self.forge.request
+        self.controller.github_read_slots = threading.BoundedSemaphore(1)
+
+        def check_read_slot(method, *args):
+            self.assertEqual(method, "GET")
+            self.assertFalse(self.controller.github_read_slots.acquire(blocking=False))
+            return request(method, *args)
+
+        with patch.object(self.forge, "request", side_effect=check_read_slot) as read:
+            self.controller.run_action(run["id"], "retry", **checkpoint)
+        self.assertGreater(read.call_count, 0)
+        resumed = self.run_row()
+        self.assertEqual((resumed["state"], resumed["pr"], resumed["error"]), ("publish", None, None))
+        for field in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(resumed[field], run[field])
+        with self.assertRaises(GitHubError):
+            self.forge.ref(branch)
+        self.assertEqual(self.forge.writes, [])
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.run_row()["pr"]["commit"], run["candidate_sha"])
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
 
     def test_long_github_retry_hint_preserves_the_expired_checkpoint(self):
         profiles, project, run = self.stage_legacy_publication()

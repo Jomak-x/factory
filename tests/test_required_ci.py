@@ -323,8 +323,11 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.forge.writes, ["POST"])
 
     def test_failed_ci_observation_with_stale_approval_does_not_reserve_repair(self):
-        profiles, _, run = self.stage_legacy_publication()
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        chat_id = "conv_legacy_publication"
         approved_profiles = self.controller.profiles
+        ChatFactory(self.controller, chat_id).action("publish_as_user", project["id"], run_id=run["id"],
+                                                    candidate_sha=run["candidate_sha"])
         with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
             with self.assertRaises(SystemExit):
                 self.controller.step()
@@ -339,11 +342,17 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(observed["pr"]["commit"], run["candidate_sha"])
         events = self.controller.detail(run["id"])["events"]
         self.assertFalse(any(event["kind"] == "ci_repair" for event in events))
+        visible = ChatFactory(self.controller, chat_id).state()["projects"][0]["tasks"][0]["run"]
+        self.assertIn("Restore the approved Sendoff configuration", visible["error"])
+        self.assertEqual(events[-1]["kind"], "ci_approval_changed")
+        self.controller.merge_or_sync(run["id"], "sync", active_only=True)
+        self.assertEqual(self.controller.detail(run["id"])["events"], events)
 
         self.controller.profiles = approved_profiles
         self.controller.merge_or_sync(run["id"], "sync", active_only=True)
         repair = self.run_row()
         self.assertEqual((repair["state"], repair["round"]), ("build", run["round"] + 1))
+        self.assertIsNone(repair["error"])
         reservations = [event for event in self.controller.detail(run["id"])["events"] if event["kind"] == "ci_repair"]
         self.assertEqual(len(reservations), 1)
         self.assertTrue(reservations[0]["data"]["reservation_only"])
@@ -528,6 +537,7 @@ class RequiredCILifecycleTests(TestCase):
     def test_persistent_github_lookup_failure_releases_the_same_chat_queue(self):
         profiles, project, run = self.stage_legacy_publication(ask=True)
         chat_id = "conv_legacy_publication"
+        approved_profiles = self.controller.profiles
         ChatFactory(self.controller, chat_id).action("publish_as_user", project["id"], run_id=run["id"],
                                                     candidate_sha=run["candidate_sha"])
         with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
@@ -549,9 +559,44 @@ class RequiredCILifecycleTests(TestCase):
         blocked = ChatFactory(self.controller, chat_id).state()["projects"][0]["tasks"][0]["run"]
         self.assertEqual((blocked["state"], blocked["pr"]), ("needs_you", None))
         self.assertIn("could not confirm", blocked["error"])
-        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+        self.assertIn("Retry in Factory Board to check GitHub again", blocked["error"])
+        with patch.object(self.forge, "request") as read:
+            with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
+                self.controller.run_action(run["id"], "retry")
+        read.assert_not_called()
+        self.controller.profiles = approved_profiles
+        with patch.object(self.forge, "request", side_effect=limited):
+            with self.assertRaisesRegex(Conflict, "GitHub lookup is unavailable"):
+                self.controller.run_action(run["id"], "retry")
+        latest = self.run_row()
+        self.assertEqual(latest["state"], "needs_you")
+        for field in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(latest[field], run[field])
+
+        body = self.forge.pull["body"]
+        self.forge.pull["body"] = "Unrecognized draft"
+        with self.assertRaisesRegex(Conflict, "could not confirm an exact draft"):
             self.controller.run_action(run["id"], "retry")
+        self.assertEqual(self.run_row(), latest)
+        self.forge.pull["body"] = body
+        password = "local-fixture-owner-password"
+        with patch.dict("os.environ", FACTORY_USER="factory", FACTORY_PASSWORD=password):
+            app = make_app(config={}, worker=False)
+        app.state.service = self.controller
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        with patch.object(self.forge, "request", wraps=self.forge.request) as read:
+            response = client.post(f"/api/runs/{run['id']}/action", json={"action": "retry"}, auth=("factory", password))
+        self.assertEqual((response.status_code, response.json()), (200, {"id": run["id"]}))
+        self.assertGreater(read.call_count, 0)
+        self.assertTrue(all(call.args[0] == "GET" for call in read.call_args_list))
+        recovered = self.run_row()
+        self.assertEqual((recovered["state"], recovered["pr"]["commit"], recovered["pr"]["number"]),
+                         ("awaiting_ci", run["candidate_sha"], self.forge.pull["number"]))
+        for field in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(recovered[field], run[field])
         self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
 
     def test_long_github_retry_hint_preserves_the_expired_checkpoint(self):
         profiles, project, run = self.stage_legacy_publication()
@@ -720,6 +765,7 @@ class RequiredCILifecycleTests(TestCase):
     def test_stale_approval_reports_a_saved_draft_whose_base_moved(self):
         profiles, project, run = self.stage_legacy_publication(ask=True)
         chat_id = "conv_legacy_publication"
+        approved_profiles = self.controller.profiles
         ChatFactory(self.controller, chat_id).action("publish_as_user", project["id"], run_id=run["id"],
                                                     candidate_sha=run["candidate_sha"])
         with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
@@ -744,6 +790,11 @@ class RequiredCILifecycleTests(TestCase):
                                         "observed_base_sha": advanced_base})
         with self.assertRaisesRegex(Conflict, "approve a new plan"):
             self.controller.run_action(run["id"], "retry")
+        self.controller.profiles = approved_profiles
+        with patch.object(self.forge, "request") as read:
+            with self.assertRaisesRegex(Conflict, "approve a new plan"):
+                self.controller.run_action(run["id"], "retry")
+        read.assert_not_called()
         self.assertEqual(self.forge.writes, ["POST"])
 
     def test_stale_ready_candidate_tells_the_operator_how_to_replan(self):

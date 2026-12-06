@@ -46,7 +46,9 @@ STALE_PUBLICATION_RENEW_ERROR = (
     "Stop this Sendoff and approve a new plan to use the current configuration."
 )
 PUBLICATION_RECOVERY_GUIDANCE = "Review the branch and any pull request on GitHub, then stop this Sendoff and approve a new plan."
+PUBLICATION_LOOKUP_RETRY_GUIDANCE = "Restore the approved Sendoff configuration, then select Retry in Factory Board to check GitHub again."
 PUBLICATION_RECOVERY_MAX_DELAY = 60
+STALE_CI_REPAIR_ERROR = "Required GitHub checks failed. Restore the approved Sendoff configuration to allow repair."
 SEND_OFF_OPTIONS = ("send_off_account", "send_off_account_pool", "send_off_models", "neon_cap_cents")
 GITHUB_SYNC_INTERVAL = 60
 DIFF_PREVIEW_LIMIT = 12000
@@ -1792,6 +1794,8 @@ class Controller:
             return self.reverify_takeover(run_id)
         if action == "release":
             return self.release_takeover(run_id, attempt)
+        if action == "retry" and self.retry_publication_lookup(run_id):
+            return {"id": run_id}
         guard = self.publish_guard if action in {"retry", "retry_claim"} else nullcontext()
         with guard, self.connect(True) as db:
             run = self.row(db, "runs", run_id)
@@ -1809,9 +1813,7 @@ class Controller:
             elif action == "retry":
                 if state not in {"needs_you", "taken_over", "cancelled"}:
                     raise Conflict("Only a stopped run can be retried")
-                recovery = db.execute("""SELECT message FROM events WHERE run_id=? AND kind='publication_recovery_blocked'
-                    AND json_extract(data,'$.candidate_sha')=? ORDER BY idx DESC LIMIT 1""",
-                    (run_id, run["candidate_sha"])).fetchone()
+                recovery = self.publication_recovery_block(db, run)
                 if recovery is not None:
                     raise Conflict(recovery["message"])
                 if repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db)).get("repository_reserved"):
@@ -1852,6 +1854,32 @@ class Controller:
                 self.event(db, run_id, "stop", "Waiting for the worker to stop", action=action)
         self.wakeup.set()
         return {"id": run_id}
+
+    @staticmethod
+    def publication_recovery_block(db, run):
+        return db.execute("""SELECT message, json_extract(data,'$.reason') AS reason FROM events
+            WHERE run_id=? AND kind='publication_recovery_blocked' AND json_extract(data,'$.candidate_sha')=?
+            ORDER BY idx DESC LIMIT 1""", (run["id"], run["candidate_sha"])).fetchone()
+
+    def retry_publication_lookup(self, run_id):
+        with self.publish_guard:
+            with self.connect() as db:
+                run = self.row(db, "runs", run_id)
+                recovery = self.publication_recovery_block(db, run)
+                if (not self.live or run["state"] != "needs_you" or run["budget_stage"] or recovery is None
+                        or recovery["reason"] != "lookup_unavailable" or run["error"] != recovery["message"]):
+                    return False
+                project = self.row(db, "projects", run["project_id"])
+                if self.halt.is_set() or run["worker_fence"] or project["status"] != "active":
+                    raise Conflict("Activate the Sendoff and confirm its worker stopped before retrying the lookup.")
+                if project["approved_revision"] != project["revision"] or self.stage_approval_change(project):
+                    raise Conflict(PUBLICATION_LOOKUP_RETRY_GUIDANCE)
+                if time.time() >= deadline(project):
+                    raise Conflict("Renew the project time window before retrying the GitHub lookup.")
+                task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
+            if not self.recover_publication(run, project, task, recovery="retry"):
+                raise Conflict("Factory could not confirm an exact draft on GitHub. Review the branch before approving a new plan.")
+            return True
 
     @staticmethod
     def rejected_claim(db, run):
@@ -3545,6 +3573,8 @@ class Controller:
         elif recovery == "approval":
             message = "Recovered the existing draft after the approved configuration changed"
             recovered = {"recovered_after_approval_change": True}
+        elif recovery == "retry":
+            message = "Recovered the existing draft after the operator retried its GitHub lookup"
         recorded = self.update(run, "draft", message, fields={"state": state, "pr": json_dump(receipt)},
                                **receipt, **recovered)
         if recorded and self.live:
@@ -3579,6 +3609,8 @@ class Controller:
         except (RuntimeError, ValueError) as error:
             if recovery == "budget":
                 return False
+            if recovery == "retry":
+                raise Conflict("The GitHub lookup is unavailable. Retry when GitHub is available.") from None
             retries = run["infra_retries"]
             hint = getattr(error, "retry_after", 0)
             if not isinstance(hint, (int, float)):
@@ -3625,7 +3657,8 @@ class Controller:
             details.update(base_sha=run["base_sha"], observed_base_sha=observed_base_sha)
         else:
             message = f"Factory could not confirm whether the approved draft for {branch} exists."
-        message = f"{message} {PUBLICATION_RECOVERY_GUIDANCE}"
+        guidance = PUBLICATION_LOOKUP_RETRY_GUIDANCE if reason == "lookup_unavailable" else PUBLICATION_RECOVERY_GUIDANCE
+        message = f"{message} {guidance}"
         return self.update(run, "publication_recovery_blocked", message,
                            fields={"state": "needs_you", "error": message, "budget_stage": None},
                            require_unexpired=reason == "lookup_unavailable", **details)
@@ -3826,7 +3859,9 @@ class Controller:
             elif receipt["ci"] == "failed" and project["mayhem_exited"]:
                 state, kind, message = "draft", "ci_blocked", "Required CI failed after Mayhem exited"
                 error = message
-            elif receipt["ci"] == "failed" and project["status"] == "active" and not self.stage_approval_change(project):
+            elif receipt["ci"] == "failed" and self.stage_approval_change(project):
+                kind, message, error = "ci_approval_changed", STALE_CI_REPAIR_ERROR, STALE_CI_REPAIR_ERROR
+            elif receipt["ci"] == "failed" and project["status"] == "active":
                 attempted = db.execute("""SELECT 1 FROM events AS reserved WHERE reserved.run_id=?
                     AND reserved.kind='ci_repair' AND json_extract(reserved.data,'$.candidate_sha')=?
                     AND NOT EXISTS (SELECT 1 FROM events AS retired WHERE retired.run_id=reserved.run_id

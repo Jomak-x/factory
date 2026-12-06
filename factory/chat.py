@@ -5,7 +5,8 @@ import time
 
 from . import repository_writes
 from .accounts import reported_usage
-from .engine import (PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS, STALE_PUBLICATION_ERROR,
+from .engine import (PUBLICATION_LOOKUP_RETRY_GUIDANCE, PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS,
+                     STALE_CI_REPAIR_ERROR, STALE_PUBLICATION_ERROR,
                      STALE_PUBLICATION_RENEW_ERROR, Conflict, deadline, decode, hide_worker_chat_links,
                      sendoff_can_delete, task_paths)
 from .gitops import TransientFailure
@@ -518,8 +519,10 @@ class ChatFactory:
         error = run["error"] or ""
         if run["state"] == "needs_you" and (
             error in {STALE_PUBLICATION_ERROR, STALE_PUBLICATION_RENEW_ERROR}
-            or error.endswith(PUBLICATION_RECOVERY_GUIDANCE)
+            or error.endswith((PUBLICATION_RECOVERY_GUIDANCE, PUBLICATION_LOOKUP_RETRY_GUIDANCE))
         ):
+            output["error"] = error
+        if run["state"] == "awaiting_ci" and error == STALE_CI_REPAIR_ERROR:
             output["error"] = error
         if run["state"] == "draft" and not self.svc.policy_merge_error(db, run, project, candidate=run["candidate_sha"]):
             output["merge_approval"] = {"candidate_sha": run["candidate_sha"]}

@@ -6722,7 +6722,7 @@ index 0000000..0af758b
 +}
 diff --git a/web/src/components/factory/FactoryStandaloneControls.tsx b/web/src/components/factory/FactoryStandaloneControls.tsx
 new file mode 100644
-index 0000000..049cfc9
+index 0000000..f769978
 --- /dev/null
 +++ b/web/src/components/factory/FactoryStandaloneControls.tsx
 @@ -0,0 +1,352 @@
@@ -6770,7 +6770,7 @@ index 0000000..049cfc9
 +  stop: "Stop intake and cancel the project's queued and running tasks.",
 +  takeover: "Stop the worker and retain its workspace for your edits.",
 +  cancel: "Stop this run attempt.",
-+  retry: "Start a new attempt of this task under the approved project.",
++  retry: "Retry under the approved Sendoff configuration.",
 +  reverify: "Submit the retained workspace for independent verification.",
 +  release: "Stop editing before releasing access. Factory keeps the checkout for later review.",
 +  merge: "Merge the verified draft into the local fixture branch.",

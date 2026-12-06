@@ -527,6 +527,9 @@ class OperationsTest(unittest.TestCase):
             self.controller.run_action(run_id, "retry")
         self.controller.recover_fences(("docker",))
         self.assertIsNone(self.controller.detail(run_id)["run"]["worker_fence"])
+        with self.controller.connect() as db:
+            project = self.controller.row(db, "projects", detail["run"]["project_id"])
+        self.assertEqual((project["status"], project["account_pause_owner"]), ("paused", None))
 
     def test_transient_retry_is_durable_and_keeps_the_same_candidate(self):
         self.start()

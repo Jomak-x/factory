@@ -4537,13 +4537,16 @@ class Controller:
     def recover_fences(self, scopes):
         with self.connect(True) as db:
             for scope in scopes:
-                for row in db.execute("""SELECT runs.id,projects.status FROM runs JOIN projects
+                for row in db.execute("""SELECT runs.id,runs.project_id,projects.status FROM runs JOIN projects
                     ON projects.id=runs.project_id WHERE runs.worker_fence=?""", (scope,)):
                     if row["status"] == "complete":
                         db.execute("UPDATE runs SET worker_fence=NULL,state='stopping',stop_action='cancel' WHERE id=?",
                                    (row["id"],))
                     else:
                         db.execute("UPDATE runs SET worker_fence=NULL WHERE id=?", (row["id"],))
+                    db.execute("""UPDATE projects SET account_pause_owner=NULL WHERE id=? AND account_pause_owner='worker_fence'
+                        AND NOT EXISTS (SELECT 1 FROM runs WHERE project_id=projects.id AND worker_fence IS NOT NULL)""",
+                               (row["project_id"],))
                     self.event(db, row["id"], "worker_recovered", "Startup confirmed orphan worker termination")
 
     def recover_repository_writer(self):

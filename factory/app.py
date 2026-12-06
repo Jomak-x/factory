@@ -243,7 +243,9 @@ class ChatAction(BaseModel):
         optional = {
             "stage": {"request_id"} if not self.project_id else set(),
             "follow_up": {"request_id"},
-            "account_resume": {"route_id", "previous_cap_cents", "approved_cap_cents", "revision", "checkpoint_event_id"},
+            "account_resume": {
+                "route_id", "model", "previous_cap_cents", "approved_cap_cents", "revision", "checkpoint_event_id",
+            },
             "renew": {"only_if_expired"},
             "collect_learning": {"retrospective"},
             "stage_learning": {"learning_source"},

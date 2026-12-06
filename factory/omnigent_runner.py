@@ -28,6 +28,10 @@ class FencedBuildFailure(RuntimeError):
     """A failed builder returned a validated workspace after the writer stopped."""
 
 
+class SplitPromptTooLarge(ValueError):
+    """The complete split Codex prompt exceeds its transport limit."""
+
+
 class MissingNeonUsage(RuntimeError):
     """The completed Pi turn has no request recorded on its approved lease."""
 
@@ -654,7 +658,7 @@ class OmnigentRunner:
 
         encoded = instructions.encode("utf-8")
         if len(encoded) > MAX_PROMPT:
-            raise ValueError("The approved Codex prompt is too large. Shorten the skill instructions or split the task.")
+            raise SplitPromptTooLarge("The approved Codex prompt is too large. Shorten the skill instructions or split the task.")
         return encoded
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,

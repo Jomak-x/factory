@@ -22,6 +22,7 @@ from factory.chat import ChatFactory
 from factory.collaboration import Collaboration
 from factory import change_evidence, demo
 from factory.engine import Conflict, Controller, STALE_BASE_ERROR
+from factory.worker_evidence import render_worker_brief
 from factory.gitops import DraftBaseMoved, Interrupted, execute, git
 from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited
 from factory.omnigent_runner import OmnigentRunner
@@ -2529,6 +2530,42 @@ class RequiredCILifecycleTests(TestCase):
         self.enterContext(patch.object(self.controller, "account_binding", return_value=account))
         return repair, runner, builder
 
+    def test_split_ci_repair_preserves_an_exact_limit_approved_brief(self):
+        repair, runner, builder = self.stage_split_codex_repair(routed=True)
+        from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
+
+        account = self.controller.account_binding(repair)
+        skill = "Approved repair instructions"
+        approved = []
+
+        def exact_limit_brief(task, evidence):
+            brief = render_worker_brief(task, evidence)
+            complete = self.live.builder_instructions(task, f"{skill}\n\n{brief}", "repair", account)
+            remaining = MAX_PROMPT - len(complete.encode()) - 2
+            padding = "é" * (remaining // 2) + "x" * (remaining % 2)
+            brief = padding + "\n\n" + brief
+            approved.append(self.live.builder_instructions(task, f"{skill}\n\n{brief}", "repair", account))
+            return brief
+
+        def launch(host_id, work, instructions, interrupted, on_session, *args, **options):
+            return builder(work, {}, instructions, interrupted)
+
+        def role_skills(project, role, **options):
+            return (skill if role == "builder" else ""), []
+
+        runner._build.side_effect = launch
+        with patch.object(self.controller, "worker_instructions", side_effect=role_skills), patch(
+            "factory.engine.render_worker_brief", side_effect=exact_limit_brief,
+        ):
+            self.assertTrue(self.controller.step())
+        runner._build.assert_called_once()
+        self.assertEqual(len(approved[0].encode()), MAX_PROMPT)
+        self.assertEqual(runner._build.call_args.args[2], approved[0])
+        events = self.controller.detail(repair["id"])["events"]
+        dispatch, = [event["data"] for event in events if event["kind"] == "ci_repair_dispatched"]
+        self.assertIn(f'"workspace_sha": "{repair["candidate_sha"]}"', dispatch["checkout"])
+        self.assertIn(f'"base_sha": "{repair["base_sha"]}"', dispatch["checkout"])
+
     def test_oversize_final_codex_prompt_does_not_dispatch_ci_repair(self):
         repair, runner, builder = self.stage_split_codex_repair(routed=True)
         self.assertEqual((repair["repair_round"], repair["repair_attempt"]), (repair["round"], repair["attempt"]))
@@ -2622,6 +2659,7 @@ class RequiredCILifecycleTests(TestCase):
             self.assertEqual(dispatched["candidate_sha"], repair["candidate_sha"])
             self.assertIn("Implement the approved task in this disposable workspace.", instructions)
             self.assertIn("required_ci_failure", instructions)
+            self.assertIn(f'"workspace_sha": "{repair["candidate_sha"]}"', instructions)
             return builder(work, {}, instructions, interrupted)
 
         runner._build.side_effect = launch

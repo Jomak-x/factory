@@ -22,7 +22,7 @@ from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
-from .omnigent_runner import FencedBuildFailure, OmnigentRunner
+from .omnigent_runner import FencedBuildFailure, OmnigentRunner, SplitPromptTooLarge
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
                        select_checks, skill_identity, skill_instructions)
@@ -3560,7 +3560,8 @@ class Controller:
                             and project.get("approved_ui_builder_digest") == self.profiles.ui_review_skill["digest"]
                             and change_evidence.builder_scope_includes_ui(work, scope))
                 skill_text, applied_skills = self.worker_instructions(project, "builder", ui_changed=ui_scope)
-                prompt = "\n\n".join(part for part in (checkout, skill_text, render_worker_brief(task, instructions)) if part)
+                approved_brief = "\n\n".join(part for part in (skill_text, render_worker_brief(task, instructions)) if part)
+                prompt = f"{checkout}\n\n{approved_brief}"
                 role = ("repair" if run["repair_round"] == run["round"] and
                         run["repair_attempt"] == run["attempt"] else "builder")
                 worker_url = None
@@ -3587,11 +3588,16 @@ class Controller:
                                                               ci_repair=ci_repair_reservation is not None))
                     if ci_repair_reservation is not None:
                         def preflight():
+                            nonlocal prompt
                             if isinstance(managed, OmnigentRunner) and managed.uses_split_codex(account):
-                                managed.split_prompt_bytes(self.live.builder_instructions(task, prompt, role, account))
+                                try:
+                                    managed.split_prompt_bytes(self.live.builder_instructions(task, prompt, role, account))
+                                except SplitPromptTooLarge:
+                                    managed.split_prompt_bytes(self.live.builder_instructions(task, approved_brief, role, account))
+                                    prompt = approved_brief
 
                         ci_repair_dispatch = self.recheck_ci_repair(
-                            run, project, admit=ci_repair_reservation, preflight=preflight,
+                            run, project, admit=ci_repair_reservation, preflight=preflight, checkout=checkout,
                         )
                         if ci_repair_dispatch is None:
                             return
@@ -4232,7 +4238,7 @@ class Controller:
             run["id"], dispatch_id, run["attempt"], run["round"], run["base_sha"], run["candidate_sha"],
         )).fetchone() is not None
 
-    def recheck_ci_repair(self, run, project, *, admit=None, preflight=None):
+    def recheck_ci_repair(self, run, project, *, admit=None, preflight=None, checkout=None):
         with self.draft_sync_lock(run["id"]):
             with self.github_read_slots:
                 if self.interrupted(run, stage_project=project):
@@ -4259,7 +4265,7 @@ class Controller:
                     except ValueError as exc:
                         self.refuse_ci_repair(run, project, admit, str(exc)[:1500])
                         return None
-                return self.record_ci_repair_dispatch(run, project, admit)
+                return self.record_ci_repair_dispatch(run, project, admit, checkout)
 
     def refuse_ci_repair(self, run, project, reservation_id, error):
         with self.connect(True) as db:
@@ -4320,7 +4326,7 @@ class Controller:
             return None
         return reservation["idx"]
 
-    def record_ci_repair_dispatch(self, run, project, reservation_id):
+    def record_ci_repair_dispatch(self, run, project, reservation_id, checkout):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
             if current["pr"] != run["pr"] or self.stage_obsolete(db, run, current, project):
@@ -4333,7 +4339,7 @@ class Controller:
             self.event(db, run["id"], "ci_repair_dispatched", "Admitted the required CI repair to the builder",
                        reservation_id=reservation_id, attempt=run["attempt"], round=run["round"],
                        base_sha=run["base_sha"], candidate_sha=run["candidate_sha"],
-                       ci_checks=run["pr"]["ci_checks"])
+                       ci_checks=run["pr"]["ci_checks"], checkout=checkout)
             return db.execute("SELECT last_insert_rowid()").fetchone()[0]
 
     def record_ci_repair_interruption(self, run, dispatch_id):

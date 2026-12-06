@@ -3837,7 +3837,8 @@ class Controller:
                 role = ("repair" if run["repair_round"] == run["round"] and
                         run["repair_attempt"] == run["attempt"] else "builder")
                 ordinary_builder = project["mode"] != "mayhem" and role == "builder" and ci_repair_reservation is None
-                deadline_recovery = bool(ordinary_builder and account and account.model and original_repo and original_repo[1])
+                deadline_recovery = bool(ordinary_builder and original_repo and original_repo[1]
+                                         and getattr(account, "model", None))
                 worker_url = None
 
                 def on_session(url):

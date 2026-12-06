@@ -937,7 +937,8 @@ class Controller:
         return not capacity or capacity.model_ready()
 
     def uses_claim_admission(self, project):
-        return self.parallel_workers and self.repository_write_reservations and project["mode"] in {"pr", "auto"}
+        return (self.parallel_workers and self.repository_write_reservations
+                and project["mode"] in {"pr", "auto"} and not project["issue_intake"])
 
     def validate_queued_approval(self, db, project):
         if project["approved_revision"] != project["revision"]:

@@ -1900,12 +1900,15 @@ class Controller:
                 for choice in choices if choice["model"] != builder[1]
                 and (route := self.accounts.routes.get(choice["route"])) and route.kind == "subscription"]
 
-    def resume_review_on_included_route(self, chat_id, project_id, run_id, revision, checkpoint_event_id, route_id, model):
+    def resume_review_on_included_route(self, chat_id, project_id, run_id, revision, checkpoint_event_id, route_id, model,
+                                        *, policy_scope=None):
         def eligible(db):
             run = self.row(db, "runs", run_id)
             project = self.row(db, "projects", project_id)
             if project["source_session"] != chat_id or run["project_id"] != project_id:
                 raise KeyError("Run is not in this chat and plan")
+            if not self.checkpoint_scope_current(db, project, policy_scope):
+                raise Conflict("The chat project's Send off policy changed. Save the plan again.")
             history = self.account_history(db, run)
             pause = history.get("account_pause") or {}
             if revision != project["revision"] or checkpoint_event_id != pause.get("event_id") or not any(
@@ -1916,6 +1919,7 @@ class Controller:
             return run, project, pause
 
         with self.connect() as db:
+            db.execute("BEGIN")
             _, project, _ = eligible(db)
         try:
             account = self.accounts.bind_choice(project["routing"], {"route": route_id, "model": model},
@@ -1923,10 +1927,12 @@ class Controller:
         except AccountPause as error:
             raise Conflict(str(error)) from None
         with self.publish_guard, self.connect(True) as db:
-            run, project, pause = eligible(db)
+            run, latest, pause = eligible(db)
+            if any(latest[key] != project[key] for key in ("policy_scope", "policy_snapshot")):
+                raise Conflict("The chat project's Send off policy changed. Save the plan again.")
             db.execute("""UPDATE runs SET state='review',error=NULL,infra_retries=0,retry_after=NULL,capacity_wait=0
                 WHERE id=?""", (run_id,))
-            self.resume_checkpoint_project(db, run, project, pause)
+            self.resume_checkpoint_project(db, run, latest, pause)
             self.event(db, run_id, "account_resume", "Operator selected an included reviewer for the verified candidate",
                        route_id=route_id, snapshot=account.snapshot, role="reviewer", model=model, stage="review",
                        reviewer_fallback=True, checkpoint_event_id=checkpoint_event_id, plan_revision=revision,

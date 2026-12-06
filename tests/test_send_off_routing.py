@@ -615,6 +615,60 @@ class RoutingTests(unittest.TestCase):
         result = self.engine.run_record(run_id)
         self.assertEqual((result["run"]["state"], result["run"]["candidate_sha"]), ("publish", run["candidate_sha"]))
 
+    def test_neon_review_rechecks_the_native_policy_after_probing_the_included_route(self):
+        chat, draft, run_id, _ = self.stage_neon_review_checkpoint()
+        with patch.object(self.engine, "review_finding", side_effect=AccountPause("paid_cap", {"id": "paid"})):
+            self.assertTrue(self.engine.step())
+        with self.engine.connect() as db:
+            run = self.engine.row(db, "runs", run_id)
+            pause = self.engine.account_history(db, run)["account_pause"]
+            saved_scope = self.engine.row(db, "projects", draft["id"])["policy_scope"]
+        scope = "native:original_review"
+        bind = self.engine.accounts.bind_choice
+
+        def resume(policy_scope=scope):
+            return self.engine.resume_review_on_included_route(
+                chat.chat_id, draft["id"], run_id, draft["revision"], pause["event_id"],
+                "alternate", "fixture-reviewer", policy_scope=policy_scope,
+            )
+
+        def set_project_scope(value):
+            with self.engine.connect(True) as db:
+                db.execute("UPDATE projects SET policy_scope=? WHERE id=?", (value, draft["id"]))
+
+        def rebind_project(*args, **kwargs):
+            set_project_scope(scope)
+            return bind(*args, **kwargs)
+
+        with patch.object(self.engine.accounts, "bind_choice", side_effect=rebind_project) as probe:
+            with self.assertRaisesRegex(Conflict, "Send off policy changed"):
+                resume()
+            probe.assert_called_once()
+        with patch.object(self.engine.accounts, "bind_choice") as probe:
+            with self.assertRaisesRegex(Conflict, "Send off policy changed"):
+                resume("native:different_review")
+            probe.assert_not_called()
+        set_project_scope(saved_scope)
+
+        def edit_native_policy(*args, **kwargs):
+            self.engine.save_policy(scope, 0, {"max_minutes": 1})
+            return bind(*args, **kwargs)
+
+        with patch.object(self.engine.accounts, "bind_choice", side_effect=edit_native_policy) as probe:
+            with self.assertRaisesRegex(Conflict, "Send off policy changed"):
+                resume()
+            probe.assert_called_once()
+        with patch.object(self.engine.accounts, "bind_choice") as probe:
+            with self.assertRaisesRegex(Conflict, "Send off policy changed"):
+                resume()
+            probe.assert_not_called()
+
+        self.assert_state(run_id, "needs_you")
+        self.assertFalse(any(event["kind"] == "account_resume" for event in self.engine.run_record(run_id)["events"]))
+        self.engine.save_policy(scope, 1, {})
+        resume()
+        self.assert_state(run_id, "review")
+
     def test_failed_checks_resume_the_same_paid_reviewer_for_reproduction(self):
         self.configure_account_pool()
         budget = self.engine.accounts.neon_budget

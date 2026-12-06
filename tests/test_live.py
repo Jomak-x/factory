@@ -274,9 +274,15 @@ class LivePublishTest(TestCase):
         with (
             patch("factory.live.bounded_runner", side_effect=deadline),
             patch("factory.live.execute", return_value=(1, "No such container")),
-            self.assertRaises(WorkerFenceError),
+            self.assertRaises(LocalVerifierDeadline) as refused,
         ):
             self.live.run_verifier_check(self.repo, check, lambda: False)
+        self.assertIsNone(refused.exception.runtime)
+        with (patch("factory.live.bounded_runner", side_effect=deadline),
+              patch("factory.live.execute", side_effect=[(0, "true"), (1, "No such container")]),
+              self.assertRaisesRegex(RuntimeError, "Goose exited with status 124") as goose):
+            self.live.goose(self.repo, "Fixture", lambda: False)
+        self.assertNotIsInstance(goose.exception, WorkerFenceError)
 
     def test_verifier_timeout_carries_completed_check_failures(self):
         self.live.verify_checks += [{"name": "later", "command": ["python", "later.py"]}]

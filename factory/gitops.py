@@ -17,11 +17,12 @@ class TransientFailure(RuntimeError):
 
 
 class LocalVerifierDeadline(RuntimeError):
-    """A local verifier reached its runner deadline and was fenced."""
+    """A local verifier timed out. Bound retries require confirmed cleanup and runtime identity."""
 
-    def __init__(self, message, signature):
+    def __init__(self, message, signature=None, runtime=None):
         super().__init__(message)
         self.signature = signature
+        self.runtime = runtime
         self.completed = ()
 
 

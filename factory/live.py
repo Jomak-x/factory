@@ -500,6 +500,12 @@ def workspace_handoff(workspace: Path):
 class ContainerDeadline(TimeoutError):
     """The local runner stopped waiting for its container command."""
 
+    removed = False
+
+
+class ContainerCleanupUnavailable(OSError):
+    """Docker cleanup failed before returning a result."""
+
 
 def bounded_runner(command, timeout, interrupted, output_lines=None):
     """Preserve a small receipt without buffering attacker-controlled stdout."""
@@ -701,13 +707,14 @@ class FactoryLive:
         if self.omnigent:
             self.omnigent.clean_orphans()
 
-    def stop_container(self, name, *, require_removal=False):
+    def stop_container(self, name):
         try:
             code, output = execute([*self.docker, "rm", "--force", name], timeout=20)
         except OSError:
-            raise WorkerFenceError("Could not confirm the live container stopped") from None
-        if code and (require_removal or "No such container" not in output):
+            raise ContainerCleanupUnavailable("Could not confirm the live container stopped") from None
+        if code and "No such container" not in output:
             raise WorkerFenceError("Could not confirm the live container stopped")
+        return code == 0
 
     def run_container(self, workspace, image, args, *, interrupted, network="none",
                       executable=None, extra=(), workspace_readonly=False, pids_limit=128, output_lines=None):
@@ -734,7 +741,7 @@ class FactoryLive:
         ]
         if executable is not None:
             command += ["--entrypoint", executable]
-        timed_out = False
+        deadline = None
         try:
             code, output = bounded_runner([*command, image, *args], self.timeout, interrupted, output_lines)
             if code == 137:
@@ -743,11 +750,13 @@ class FactoryLive:
                 if inspected == 0 and state.strip() == "true":
                     return 125, "Container reached its configured memory limit"
             return code, output
-        except ContainerDeadline:
-            timed_out = True
+        except ContainerDeadline as error:
+            deadline = error
             raise
         finally:
-            self.stop_container(name, require_removal=timed_out)
+            removed = self.stop_container(name)
+            if deadline is not None:
+                deadline.removed = removed is True
 
     def goose(self, workspace, prompt, interrupted, *, read_only=False):
         if self.goose_image is None:
@@ -994,11 +1003,17 @@ class FactoryLive:
                         snapshot, self.verifier_image, command[1:], executable=command[0],
                         interrupted=interrupted, **container_options, **output_options,
                     )
-                except ContainerDeadline:
-                    raise LocalVerifierDeadline(
-                        f"Verifier reached the local runner time limit for {check['name']}",
-                        self.local_verifier_signature(),
-                    ) from None
+                except ContainerCleanupUnavailable:
+                    raise WorkerFenceError("Could not confirm the live container stopped") from None
+                except ContainerDeadline as error:
+                    message = f"Verifier reached the local runner time limit for {check['name']}"
+                    if not error.removed:
+                        raise LocalVerifierDeadline(f"{message}; Docker did not confirm removal") from None
+                    try:
+                        runtime = self.worker_runtime_fingerprint()
+                    except (RuntimeError, OSError):
+                        raise LocalVerifierDeadline(f"{message}; Docker runtime could not be confirmed") from None
+                    raise LocalVerifierDeadline(message, self.local_verifier_signature(), runtime) from None
         if code in (124, 125, 126, 127):
             raise RuntimeError(f"Verifier could not complete {check['name']}: {output[:500]}")
         evidence = {}

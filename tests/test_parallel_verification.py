@@ -231,6 +231,12 @@ class ParallelVerificationTests(TestCase):
         verifier.docker, verifier.container_label, verifier.container_user = ["fixture-docker"], "fixture", "1000:1000"
         self.live.verify = verifier.verify
         self.live.local_verifier_signature = verifier.local_verifier_signature
+        verifier.omnigent = None
+        self.live.worker_runtime_fingerprint = verifier.worker_runtime_fingerprint
+        with patch("factory.live.execute", return_value=(0, "fixture-daemon")):
+            original_runtime = verifier.worker_runtime_fingerprint()
+        self.controller.worker_runtime = original_runtime
+        self.controller.record_worker_runtime(original_runtime, clean=False)
         self.live.verification_slot = verifier.verification_slot
         self.live.verifier_checks_for = verifier.verifier_checks_for
         self.live.baseline_check_ids = verifier.baseline_check_ids
@@ -252,8 +258,13 @@ class ParallelVerificationTests(TestCase):
             return (1, "baseline fails") if len(launches) % 2 else (0, "checks passed")
 
         def remove(command, *, timeout):
+            if command[1] == "info":
+                return 0, "fixture-daemon"
             self.assertEqual(command, ["fixture-docker", "rm", "--force", launches[-1][3]])
             stops.append(command[-1])
+            if len(stops) == 2:
+                with self.controller.connect(True) as db:
+                    db.execute("UPDATE projects SET approved_at=0 WHERE id=?", (pinned["project_id"],))
             return 0, ""
 
         run_check = verifier.run_verifier_check
@@ -267,19 +278,24 @@ class ParallelVerificationTests(TestCase):
             self.assertEqual((waiting["state"], waiting["infra_retries"]), ("verify", 1))
             self.assertEqual(self.proofs(run_id), [])
             self.assertEqual(self.live.published, [])
+            prior = self.controller.local_verifier_retry(waiting)
+            self.assertEqual(prior["worker_runtime"], original_runtime)
+            with self.controller.connect() as db:
+                project = self.controller.row(db, "projects", pinned["project_id"])
+            self.assertEqual(prior["checks_sha256"], project["approved_checks_sha256"])
             self.controller.telemetry.close()
-            self.controller = Controller(self.root, self.live)
+            self.controller.record_worker_runtime(original_runtime, clean=True)
+            moved = Controller(self.root, self.live, worker_runtime="replacement-daemon")
+            with self.assertRaisesRegex(RuntimeError, "Restore the original local verifier"):
+                moved.verify(waiting, project, demo.TASKS[0])
+            moved.telemetry.close()
+            self.controller = Controller(self.root, self.live, worker_runtime=original_runtime)
             self.controller.chat_fixture_model = True
-            with patch("factory.engine.time.time", return_value=waiting["retry_after"] - 1):
-                self.assertFalse(self.controller.step())
+            with patch.dict(check, command=["python", "different.py"]):
+                with self.assertRaisesRegex(RuntimeError, "Approve the exact verifier checks"):
+                    self.controller.verify(waiting, project, demo.TASKS[0])
             available[0] = 700
-            with patch("factory.engine.time.time", return_value=waiting["retry_after"]):
-                self.assertTrue(self.controller.step())
-            remote.check.assert_not_called()
-            blocked = self.row(run_id)
-            self.assertEqual((blocked["state"], blocked["capacity_wait"], blocked["infra_retries"]), ("verify", 1, 1))
-            with patch("factory.engine.time.time", return_value=time() + 86400):
-                self.assertTrue(self.controller.step())
+            self.assertTrue(self.controller.step())
             self.assertEqual(self.row(run_id)["budget_stage"], "verify")
             self.controller.project_action(pinned["project_id"], "renew", minutes=5)
             renewed = self.row(run_id)
@@ -315,6 +331,40 @@ class ParallelVerificationTests(TestCase):
                          (pinned["base_sha"], pinned["candidate_sha"], pinned["attempt"], pinned["round"]))
         self.assertEqual(self.live.built, [demo.TASKS[0]["key"]])
         self.assertEqual(draft["pr"]["commit"], pinned["candidate_sha"])
+
+    def test_legacy_approval_cannot_retry_a_local_deadline(self):
+        self.start(parallel=False)
+        run_id, = self.send(demo.TASKS[0])
+        run = self.advance(run_id, "verify")
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET approved_checks_sha256=NULL,chat_snapshot=NULL WHERE id=?",
+                       (run["project_id"],))
+        self.controller.worker_runtime = "fixture-daemon"
+        with patch.object(self.live, "verify", side_effect=LocalVerifierDeadline("Timed out", "settings", "fixture-daemon")):
+            self.assertTrue(self.controller.step())
+        stopped = self.row(run_id)
+        self.assertEqual((stopped["state"], stopped["candidate_sha"]), ("needs_you", run["candidate_sha"]))
+        self.assertIsNone(self.controller.local_verifier_retry(stopped))
+
+    def test_ambiguous_local_removal_after_expiry_needs_operator_review(self):
+        self.start(parallel=False)
+        run_id, = self.send(demo.TASKS[0])
+        run = self.advance(run_id, "verify")
+        self.controller.worker_runtime = "fixture-daemon"
+        self.live.worker_runtime_fingerprint = lambda: "fixture-daemon"
+
+        def incomplete(*args, **kwargs):
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET approved_at=0 WHERE id=?", (run["project_id"],))
+            raise LocalVerifierDeadline("Docker did not confirm removal")
+
+        with patch.object(self.live, "verify", side_effect=incomplete):
+            self.assertTrue(self.controller.step())
+        stopped = self.row(run_id)
+        self.assertEqual((stopped["state"], stopped["candidate_sha"]), ("needs_you", run["candidate_sha"]))
+        self.assertIsNone(stopped["worker_fence"])
+        self.assertIsNone(stopped["budget_stage"])
+        self.assertIsNone(self.controller.local_verifier_retry(stopped))
 
     def test_local_verifier_timeout_stops_with_an_earlier_candidate_failure(self):
         self.start(parallel=False)

@@ -87,6 +87,10 @@ class CheckCoverageConflict(Conflict):
     pass
 
 
+class UnrecordedContinuationStop(RuntimeError):
+    """A confirmed account stop could not be written to the ledger."""
+
+
 @dataclass(frozen=True)
 class SideStage:
     run_id: str
@@ -2924,7 +2928,7 @@ class Controller:
         )
         if reserve_writer and not writer_reserved and not self.reserve_stage_writer(run, project):
             return
-        unconfirmed_cleanup = keep_claim = False
+        unconfirmed_cleanup = keep_claim = account_stop_unrecorded = False
         stage_project = project if self.parallel_workers or run["state"] == "verify" or self.parallel_builder_route(
             run, project
         ) else None
@@ -2959,6 +2963,7 @@ class Controller:
                         fields["pr"] = json_dump({**run["pr"], "ci": "stale", "ci_checks": []})
                     self.update(run, "stale", str(exc), fields=fields)
                 except Exception as exc:
+                    account_stop_unrecorded = isinstance(exc, UnrecordedContinuationStop)
                     if getattr(exc, "retryable", False) and run["infra_retries"] < 2:
                         count = run["infra_retries"] + 1
                         delay = (8, 25)[count - 1]
@@ -2983,7 +2988,7 @@ class Controller:
         finally:
             with self.connect(True) as db:
                 if run["state"] == "build":
-                    self.finish_build_continuations(db, run["id"])
+                    self.finish_build_continuations(db, run["id"], account_stop_unrecorded=account_stop_unrecorded)
                 if mayhem_build:
                     self.mayhem_builds.discard(run["id"])
                     current_project = self.row(db, "projects", project["id"])
@@ -3566,7 +3571,7 @@ class Controller:
             (run_id,) if run_id is not None else (),
         ).fetchall()
 
-    def finish_build_continuations(self, db, run_id=None, *, restarted=False):
+    def finish_build_continuations(self, db, run_id=None, *, restarted=False, account_stop_unrecorded=False):
         for receipt in self.pending_build_continuations(db, run_id):
             run = self.row(db, "runs", receipt["run_id"])
             saved = json.loads(receipt["data"])
@@ -3586,7 +3591,7 @@ class Controller:
             same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
             unknown_dispatch = restarted and receipt["dispatched"] and run["state"] in {"build", "stopping", "needs_you"}
             project_paused = False
-            if not candidate and same_build and (unknown_dispatch or run["worker_fence"]):
+            if not candidate and same_build and (unknown_dispatch or run["worker_fence"] or account_stop_unrecorded):
                 # An uncertain dispatch or stop cannot rule out an earlier broker account stop.
                 project_paused = self.hold_continuation_project(db, run["project_id"])
             if not candidate and same_build and run["state"] == "build":
@@ -3605,7 +3610,7 @@ class Controller:
             self.event(db, run["id"], "build_continuation_outcome", "Recorded the fenced Codex continuation outcome",
                        checkpoint_event_id=receipt["idx"], dispatched=bool(receipt["dispatched"]),
                        outcome=outcome, restarted=restarted, project_paused=project_paused,
-                       attempt=saved["attempt"], round=saved["round"],
+                       account_stop_unrecorded=account_stop_unrecorded, attempt=saved["attempt"], round=saved["round"],
                        workspace_sha=saved["workspace_sha"], base_sha=saved["base_sha"],
                        original_candidate_sha=saved["candidate_sha"],
                        candidate_sha=json.loads(candidate["data"])["candidate_sha"] if candidate else None)
@@ -3833,18 +3838,25 @@ class Controller:
                     if continuation:
                         # Persist the account stop before saving new edits so restart also holds queued siblings.
                         error.workspace_sha = continuation[0]
-                        needs_review = self.pause_account(run, error, stage_project=stage_project, recovery_only=True)
+                        needs_review = False
                         try:
-                            saved = self.fenced_build_checkpoint(
-                                work, run, paths, "continuation-pause", continuation=continuation,
-                            )
-                        except ValueError:
-                            saved = None
-                        if saved and saved != continuation[0]:
-                            checkpoint_run = {**run, "state": "needs_you"} if needs_review else run
-                            self.build_continuation_checkpoint(work, checkpoint_run, continuation, saved)
-                        elif not needs_review:
-                            self.capture_takeover(work, run, checkpoint=continuation[0])
+                            needs_review = self.pause_account(run, error, stage_project=stage_project, recovery_only=True)
+                        except sqlite3.Error as receipt_error:
+                            raise UnrecordedContinuationStop(
+                                f"The fenced Codex continuation stopped. {error} Choose Take over to recover the saved work."
+                            ) from receipt_error
+                        finally:
+                            try:
+                                saved = self.fenced_build_checkpoint(
+                                    work, run, paths, "continuation-pause", continuation=continuation,
+                                )
+                            except ValueError:
+                                saved = None
+                            if saved and saved != continuation[0]:
+                                checkpoint_run = {**run, "state": "needs_you"} if needs_review else run
+                                self.build_continuation_checkpoint(work, checkpoint_run, continuation, saved)
+                            elif not needs_review:
+                                self.capture_takeover(work, run, checkpoint=continuation[0])
                         return
                     if cancel():
                         retain_interrupted_work(work)

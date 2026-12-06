@@ -1,5 +1,6 @@
 """Exercise deadline recovery with the normal controller, Git and SQLite."""
 from pathlib import Path
+from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
 from time import time
 from types import SimpleNamespace
@@ -303,6 +304,21 @@ class ContinuationTests(TestCase):
             self.advance("taken_over")
         receipt, = self.receipts("taken_over")
         self.assertIn("# latest checkpoint during takeover", (Path(receipt["workspace"]) / "orders.py").read_text())
+
+    def test_failed_account_stop_transaction_still_holds_siblings_and_keeps_the_checkpoint(self):
+        def stop(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# retained after a failed account-stop transaction\n")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        with patch.object(self.controller, "pause_account", side_effect=OperationalError("Fixture ledger busy")):
+            self.advance("needs_you")
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertEqual(self.current()["project"]["account_pause_owner"], CONTINUATION_PROJECT_HOLD)
+        outcome, = self.receipts("build_continuation_outcome")
+        self.assertTrue(outcome["project_paused"])
+        self.assertIn("# retained after a failed account-stop transaction", (self.takeover() / "orders.py").read_text())
 
     def test_account_stop_survives_restart_before_the_new_checkpoint_receipt(self):
         class LostController(BaseException):

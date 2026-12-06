@@ -1193,15 +1193,17 @@ class FactoryLive:
                     return None
             if self.branch_sha(branch, token) != candidate:
                 return None
-            if (intent.get("description_pinned") is True
-                    and f"<!-- factory-candidate:{candidate} -->" not in body_lines):
+            marks_candidate = f"<!-- factory-candidate:{candidate} -->" in body_lines
+            pending = {"pending_branch": branch, "pending_pull_number": actual_number, "candidate_sha": candidate}
+            if intent.get("description_pinned") is True and not marks_candidate:
                 previous = intent.get("observed_head")
                 if (number is not None and isinstance(previous, str) and SHA.fullmatch(previous)
                         and f"<!-- factory-candidate:{previous} -->" in body_lines):
-                    return {"pending_branch": branch, "pending_pull_number": number, "candidate_sha": candidate}
+                    return pending
                 return None
-            if self.branch_sha(base_branch, token) != verified_base:
-                return None
+            observed_base = self.branch_sha(base_branch, token)
+            if observed_base != verified_base:
+                return {**pending, "observed_base_sha": observed_base} if marks_candidate else None
         except GitHubError as error:
             if error.status != 404:
                 raise

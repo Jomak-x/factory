@@ -3541,28 +3541,38 @@ class Controller:
             return False
         if "pending_branch" in receipt:
             number = receipt.get("pending_pull_number")
+            previous_number = (run["pr"] or {}).get("number")
             if (recovery == "budget" or receipt["pending_branch"] != expected["branch"]
                     or receipt.get("candidate_sha") != run["candidate_sha"]
-                    or (number is not None and number != (run["pr"] or {}).get("number"))):
+                    or (number is not None and previous_number is not None and number != previous_number)):
                 return False
-            return self.block_publication_recovery(run, expected["branch"],
-                                                   reason="draft_metadata" if number is not None else "branch_only",
-                                                   pull_number=number)
+            observed_base = receipt.get("observed_base_sha")
+            reason = "draft_metadata" if number is not None else "branch_only"
+            if observed_base is not None:
+                reason = "draft_base"
+            return self.block_publication_recovery(run, expected["branch"], reason=reason,
+                                                   pull_number=number, observed_base_sha=observed_base)
         return self.record_draft(run, project, receipt, recovery=recovery)
 
-    def block_publication_recovery(self, run, branch, *, reason, pull_number=None):
+    def block_publication_recovery(self, run, branch, *, reason, pull_number=None, observed_base_sha=None):
+        details = {"reason": reason, "branch": branch, "candidate_sha": run["candidate_sha"]}
+        if pull_number is not None:
+            details["pull_number"] = pull_number
         if reason == "branch_only":
             message = f"GitHub has the verified commit {run['candidate_sha']} on {branch} with no pull request."
         elif reason == "draft_metadata":
             message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
                        "Its description still records the previous commit.")
+        elif reason == "draft_base":
+            message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
+                       f"Its base moved from {run['base_sha']} to {observed_base_sha}.")
+            details.update(base_sha=run["base_sha"], observed_base_sha=observed_base_sha)
         else:
             message = f"Factory could not confirm whether the approved draft for {branch} exists."
         message = f"{message} {PUBLICATION_RECOVERY_GUIDANCE}"
         return self.update(run, "publication_recovery_blocked", message,
                            fields={"state": "needs_you", "error": message, "budget_stage": None},
-                           reason=reason, branch=branch, candidate_sha=run["candidate_sha"],
-                           **({"pull_number": pull_number} if pull_number is not None else {}))
+                           **details)
 
     def native_review(self, receipt, previous):
         runner = getattr(self.live, "omnigent", None)

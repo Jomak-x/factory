@@ -519,9 +519,12 @@ class LivePublishTest(TestCase):
         self.assertIn(f"<!-- factory-candidate:{newer} -->", self.remote.entries[0]["body"].splitlines())
         self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"), updated)
         self.remote.base = "c" * 40
-        self.assertIsNone(self.live.recover_published_draft(intents[-1], "run-1"))
+        self.assertEqual(self.live.recover_published_draft(intents[-1], "run-1"),
+                         {**pending, "observed_base_sha": self.remote.base})
         with self.assertRaises(DraftBaseMoved):
             self.publish(newer, previous_sha=first["commit"], prior_intent=intents[-1])
+        self.remote.entries[0]["body"] = f"<!-- factory-run:run-1 -->\n<!-- factory-candidate:{'d' * 40} -->"
+        self.assertIsNone(self.live.recover_published_draft({**intents[-1], "description_pinned": False}, "run-1"))
         self.assertEqual(self.remote.created, 1)
         self.assertEqual(self.remote.patched, 1)
 
@@ -742,7 +745,10 @@ class LivePublishTest(TestCase):
         self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
         self.remote.head = self.candidate
         self.remote.base = "c" * 40
-        self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
+        self.assertEqual(self.live.recover_published_draft(intent, "run-1"), {
+            "pending_branch": intent["branch"], "pending_pull_number": intent["number"],
+            "candidate_sha": self.candidate, "observed_base_sha": self.remote.base,
+        })
         self.remote.base = None
         self.assertIsNone(self.live.recover_published_draft(intent, "run-1"))
 

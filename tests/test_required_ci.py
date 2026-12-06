@@ -485,6 +485,35 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.forge.writes, ["POST"])
         self.assertEqual(len(self.build_prompts), 2)
 
+    def test_stale_approval_reports_a_saved_draft_whose_base_moved(self):
+        profiles, project, run = self.stage_legacy_publication(ask=True)
+        chat_id = "conv_legacy_publication"
+        ChatFactory(self.controller, chat_id).action("publish_as_user", project["id"], run_id=run["id"],
+                                                    candidate_sha=run["candidate_sha"])
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        branch = self.forge.pull["head"]
+        self.assertIn(f"<!-- factory-candidate:{run['candidate_sha']} -->", self.forge.pull["body"].splitlines())
+        self.assertIsNone(self.run_row()["pr"])
+        advanced_base = git(self.forge.bare, "commit-tree", f"{run['base_sha']}^{{tree}}", "-p", run["base_sha"],
+                            "-m", "Advance base independently")
+        git(self.forge.bare, "update-ref", f"refs/heads/{run['base_branch']}", advanced_base)
+
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        self.assertTrue(self.controller.step())
+        self.assertFalse(self.controller.step())
+        visible = ChatFactory(self.controller, chat_id).state()["projects"][0]["tasks"][0]["run"]
+        self.assertEqual((visible["state"], visible["budget_stage"], visible["pr"]), ("needs_you", None, None))
+        self.assertIn(f"Draft #{self.forge.pull['number']}", visible["error"])
+        event = next(event for event in visible["events"] if event["kind"] == "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"branch": branch, "candidate_sha": run["candidate_sha"], "reason": "draft_base",
+                                        "pull_number": self.forge.pull["number"], "base_sha": run["base_sha"],
+                                        "observed_base_sha": advanced_base})
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(run["id"], "retry")
+        self.assertEqual(self.forge.writes, ["POST"])
+
     def test_stale_ready_candidate_tells_the_operator_how_to_replan(self):
         profiles, project, run = self.stage_legacy_publication(ask=True)
         self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))

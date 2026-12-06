@@ -907,6 +907,8 @@ class WorkspaceSnapshotTest(TestCase):
             copy_tree(source, snapshot)
             self.assertTrue((snapshot / "app.py").exists())
             self.assertFalse((snapshot / ".git").exists())
-            (source / "link").symlink_to(root / "somewhere")
-            with self.assertRaisesRegex(ValueError, "symlink"):
+            scratch = source / "scratch"
+            scratch.mkdir()
+            (scratch / "link\nname").symlink_to(root / "somewhere")
+            with self.assertRaisesRegex(ValueError, r"symlink or nonregular file: 'scratch/link\\nname'$"):
                 copy_tree(source, root / "invalid")

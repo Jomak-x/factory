@@ -69,7 +69,9 @@ def builder_requirements(run_id):
     return {"attachments": paths, "instructions": [
         f"For UI changes, run the affected view with test data and save a real screenshot to {paths['after.png']}. "
         f"Add {paths['before.png']} when it helps explain the change. Keep credentials and private data out of the capture. "
-        "If you cannot capture the running UI, report the blocker.",
+        "Use a temporary directory outside the workspace for fixture checkouts, dependencies, browser profiles, "
+        "and build output. Before handoff, remove any scratch files you created inside the workspace and keep "
+        "the screenshots at the listed paths. If you cannot capture the running UI, report the blocker.",
         f"For backend, API, or database changes, save a short Mermaid diagram to {paths['architecture.mmd']}. "
         "Show the changed flow, including the important decision or failure path when it changes.",
         "For mixed changes, provide both attachments. The three listed evidence files are allowed alongside any "

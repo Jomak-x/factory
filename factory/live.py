@@ -459,7 +459,8 @@ def copy_tree(source: Path, destination: Path):
                 raise ValueError("Nested Git metadata is unsupported")
             mode = (root / name).lstat().st_mode
             if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
-                raise ValueError("Workspace contains a symlink or nonregular file")
+                entry = ascii(str(relative / name))[:400]
+                raise ValueError(f"Workspace contains a symlink or nonregular file: {entry}")
             files += 1
         dirs[:] = [name for name in dirs if name.casefold() != ".git"]
         for name in names:

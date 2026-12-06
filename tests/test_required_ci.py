@@ -559,12 +559,17 @@ class RequiredCILifecycleTests(TestCase):
         blocked = ChatFactory(self.controller, chat_id).state()["projects"][0]["tasks"][0]["run"]
         self.assertEqual((blocked["state"], blocked["pr"]), ("needs_you", None))
         self.assertIn("could not confirm", blocked["error"])
-        self.assertIn("Retry in Factory Board to check GitHub again", blocked["error"])
+        self.assertIn("retry the GitHub lookup from the run", blocked["error"])
         with patch.object(self.forge, "request") as read:
             with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
                 self.controller.run_action(run["id"], "retry")
         read.assert_not_called()
         self.controller.profiles = approved_profiles
+        with patch.object(self.forge, "request") as read:
+            with self.assertRaisesRegex(Conflict, "draft lookup changed"):
+                self.controller.retry_publication_lookup(run["id"], attempt=run["attempt"] + 1,
+                                                         candidate_sha=run["candidate_sha"])
+        read.assert_not_called()
         with patch.object(self.forge, "request", side_effect=limited):
             with self.assertRaisesRegex(Conflict, "GitHub lookup is unavailable"):
                 self.controller.run_action(run["id"], "retry")
@@ -593,10 +598,60 @@ class RequiredCILifecycleTests(TestCase):
         recovered = self.run_row()
         self.assertEqual((recovered["state"], recovered["pr"]["commit"], recovered["pr"]["number"]),
                          ("awaiting_ci", run["candidate_sha"], self.forge.pull["number"]))
+        self.assertIsNone(recovered["error"])
         for field in ("attempt", "round", "base_sha", "candidate_sha"):
             self.assertEqual(recovered[field], run[field])
+        with self.controller.connect(True) as db:
+            approved_project = self.controller.row(db, "projects", project["id"])
+            db.execute("UPDATE runs SET round=? WHERE id=?", (approved_project["max_rounds"], run["id"]))
+        self.fail_ci()
+        self.controller.merge_or_sync(run["id"], "sync")
+        failed = self.run_row()
+        self.assertEqual((failed["state"], failed["candidate_sha"]), ("needs_you", run["candidate_sha"]))
+        self.assertIn("needs operator review", failed["error"])
+        self.controller.run_action(run["id"], "retry")
+        retried = self.run_row()
+        self.assertEqual((retried["state"], retried["attempt"]), ("queued", run["attempt"] + 1))
         self.assertEqual(self.forge.writes, ["POST"])
         self.assertEqual(len(self.build_prompts), 1)
+
+    def test_retry_lookup_does_not_block_project_stop_or_commit_an_obsolete_draft(self):
+        profiles, project, run = self.stage_legacy_publication()
+        approved = self.controller.profiles
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        self.controller.profiles = Profiles(profiles)
+        with patch.object(self.forge, "request", side_effect=GitHubError("GET", "/pulls", 403)):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        self.controller.profiles = approved
+        sibling = self.controller.create({"title": "Sibling Sendoff", "goal": "Runtime isolation", "mode": "pr",
+                                          "tasks": demo.TASKS[:1]})
+        self.controller.project_action(sibling["id"], "approve", sibling["revision"])
+        read_started, finish_read = threading.Event(), threading.Event()
+        request = self.forge.request
+
+        def delay_read(method, path, *args):
+            read_started.set()
+            self.assertTrue(finish_read.wait(6))
+            return request(method, path, *args)
+
+        with patch.object(self.forge, "request", side_effect=delay_read), ThreadPoolExecutor(max_workers=2) as lanes:
+            retry = lanes.submit(self.controller.run_action, run["id"], "retry")
+            try:
+                self.assertTrue(read_started.wait(3))
+                sibling_stop = lanes.submit(self.controller.project_action, sibling["id"], "stop")
+                self.assertEqual(sibling_stop.result(timeout=2), {"id": sibling["id"]})
+                self.controller.project_action(project["id"], "stop")
+            finally:
+                finish_read.set()
+            with self.assertRaisesRegex(Conflict, "changed while GitHub was checked"):
+                retry.result(timeout=3)
+        stopped = self.controller.detail(run["id"])["run"]
+        self.assertEqual((stopped["state"], stopped["pr"], stopped["candidate_sha"]),
+                         ("stopping", None, run["candidate_sha"]))
+        self.assertEqual(self.forge.writes, ["POST"])
 
     def test_long_github_retry_hint_preserves_the_expired_checkpoint(self):
         profiles, project, run = self.stage_legacy_publication()

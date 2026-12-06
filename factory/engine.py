@@ -46,7 +46,7 @@ STALE_PUBLICATION_RENEW_ERROR = (
     "Stop this Sendoff and approve a new plan to use the current configuration."
 )
 PUBLICATION_RECOVERY_GUIDANCE = "Review the branch and any pull request on GitHub, then stop this Sendoff and approve a new plan."
-PUBLICATION_LOOKUP_RETRY_GUIDANCE = "Restore the approved Sendoff configuration, then select Retry in Factory Board to check GitHub again."
+PUBLICATION_LOOKUP_RETRY_GUIDANCE = "Restore the approved Sendoff configuration, then retry the GitHub lookup from the run."
 PUBLICATION_RECOVERY_MAX_DELAY = 60
 STALE_CI_REPAIR_ERROR = "Required GitHub checks failed. Restore the approved Sendoff configuration to allow repair."
 SEND_OFF_OPTIONS = ("send_off_account", "send_off_account_pool", "send_off_models", "neon_cap_cents")
@@ -1857,21 +1857,38 @@ class Controller:
 
     @staticmethod
     def publication_recovery_block(db, run):
-        return db.execute("""SELECT message, json_extract(data,'$.reason') AS reason FROM events
-            WHERE run_id=? AND kind='publication_recovery_blocked' AND json_extract(data,'$.candidate_sha')=?
-            ORDER BY idx DESC LIMIT 1""", (run["id"], run["candidate_sha"])).fetchone()
+        return db.execute("""SELECT blocked.message, json_extract(blocked.data,'$.reason') AS reason
+            FROM events AS blocked WHERE blocked.run_id=? AND blocked.kind='publication_recovery_blocked'
+            AND json_extract(blocked.data,'$.candidate_sha')=?
+            AND (json_extract(blocked.data,'$.reason') IS NOT 'lookup_unavailable' OR NOT EXISTS (
+                SELECT 1 FROM events AS recovered WHERE recovered.run_id=blocked.run_id AND recovered.idx>blocked.idx
+                AND recovered.kind='draft' AND json_extract(recovered.data,'$.commit')=?
+                AND json_extract(recovered.data,'$.base_sha')=?
+            )) ORDER BY blocked.idx DESC LIMIT 1""",
+            (run["id"], run["candidate_sha"], run["candidate_sha"], run["base_sha"])).fetchone()
 
-    def retry_publication_lookup(self, run_id):
-        with self.publish_guard:
+    def publication_lookup_checkpoint(self, db, run, project):
+        if (not self.live or run["state"] != "needs_you" or run["budget_stage"] or run["worker_fence"]
+                or project["status"] != "active"):
+            return None
+        recovery = self.publication_recovery_block(db, run)
+        if recovery and recovery["reason"] == "lookup_unavailable" and run["error"] == recovery["message"]:
+            return recovery
+        return None
+
+    def retry_publication_lookup(self, run_id, *, attempt=None, candidate_sha=None):
+        with self.draft_sync_lock(run_id):
             with self.connect() as db:
                 run = self.row(db, "runs", run_id)
-                recovery = self.publication_recovery_block(db, run)
-                if (not self.live or run["state"] != "needs_you" or run["budget_stage"] or recovery is None
-                        or recovery["reason"] != "lookup_unavailable" or run["error"] != recovery["message"]):
-                    return False
                 project = self.row(db, "projects", run["project_id"])
-                if self.halt.is_set() or run["worker_fence"] or project["status"] != "active":
-                    raise Conflict("Activate the Sendoff and confirm its worker stopped before retrying the lookup.")
+                checkpoint = self.publication_lookup_checkpoint(db, run, project)
+                if attempt is not None or candidate_sha is not None:
+                    if not checkpoint or attempt != run["attempt"] or candidate_sha != run["candidate_sha"]:
+                        raise Conflict("This draft lookup changed. Refresh the Sendoff before retrying.")
+                if not checkpoint:
+                    return False
+                if self.halt.is_set():
+                    raise Conflict("Factory is stopping")
                 if project["approved_revision"] != project["revision"] or self.stage_approval_change(project):
                     raise Conflict(PUBLICATION_LOOKUP_RETRY_GUIDANCE)
                 if time.time() >= deadline(project):
@@ -3575,7 +3592,8 @@ class Controller:
             recovered = {"recovered_after_approval_change": True}
         elif recovery == "retry":
             message = "Recovered the existing draft after the operator retried its GitHub lookup"
-        recorded = self.update(run, "draft", message, fields={"state": state, "pr": json_dump(receipt)},
+        recorded = self.update(run, "draft", message, fields={"state": state, "pr": json_dump(receipt), "error": None},
+                               stage_project=project if recovery == "retry" else None,
                                **receipt, **recovered)
         if recorded and self.live:
             if self.policy_choice(project, "merge") == "auto" and not project["required_ci"]:
@@ -3626,6 +3644,16 @@ class Controller:
             return self.block_publication_recovery(run, expected["branch"], reason="lookup_unavailable")
         if receipt is None:
             return False
+        if recovery != "retry":
+            return self.apply_publication_recovery(run, project, expected, receipt, recovery)
+        with self.publish_guard:
+            with self.connect() as db:
+                if (self.observed_draft_project(db, run, project, active_only=True) is None
+                        or time.time() >= deadline(project) or self.stage_approval_change(project)):
+                    raise Conflict("The Sendoff changed while GitHub was checked. Refresh before retrying.")
+            return self.apply_publication_recovery(run, project, expected, receipt, recovery)
+
+    def apply_publication_recovery(self, run, project, expected, receipt, recovery):
         if "pending_branch" in receipt:
             number = receipt.get("pending_pull_number")
             previous_number = (run["pr"] or {}).get("number")
@@ -3638,10 +3666,11 @@ class Controller:
             if observed_base is not None:
                 reason = "draft_base"
             return self.block_publication_recovery(run, expected["branch"], reason=reason,
-                                                   pull_number=number, observed_base_sha=observed_base)
+                                                   pull_number=number, observed_base_sha=observed_base,
+                                                   stage_project=project if recovery == "retry" else None)
         return self.record_draft(run, project, receipt, recovery=recovery)
 
-    def block_publication_recovery(self, run, branch, *, reason, pull_number=None, observed_base_sha=None):
+    def block_publication_recovery(self, run, branch, *, reason, pull_number=None, observed_base_sha=None, stage_project=None):
         details = {"reason": reason, "branch": branch, "candidate_sha": run["candidate_sha"]}
         if pull_number is not None:
             details["pull_number"] = pull_number
@@ -3661,7 +3690,7 @@ class Controller:
         message = f"{message} {guidance}"
         return self.update(run, "publication_recovery_blocked", message,
                            fields={"state": "needs_you", "error": message, "budget_stage": None},
-                           require_unexpired=reason == "lookup_unavailable", **details)
+                           require_unexpired=reason == "lookup_unavailable", stage_project=stage_project, **details)
 
     def native_review(self, receipt, previous, *, project):
         runner = getattr(self.live, "omnigent", None)

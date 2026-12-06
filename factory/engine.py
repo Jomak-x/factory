@@ -36,6 +36,7 @@ WORKING = {"queued", "build", "verify", "review", "publish", "stopping"}
 TERMINAL = {"merged", "taken_over", "cancelled"}
 KEY = re.compile(r"[a-z][a-z0-9-]{0,31}")
 BUDGET_ERROR = "Project time budget exhausted"
+CLAIM_ADMISSION_WAIT = "Waiting for an approved edit path to become available"
 QUESTION_ERROR = "The worker is waiting for your answer"
 CAPACITY_ERROR = "Out of compute capacity. Queued until a worker is available."
 CAPACITY_RETRY_SECONDS = 15
@@ -935,13 +936,19 @@ class Controller:
             return False
         return not capacity or capacity.model_ready()
 
-    def start_queued_project(self, db, project):
+    def uses_claim_admission(self, project):
+        return self.parallel_workers and self.repository_write_reservations and project["mode"] in {"pr", "auto"}
+
+    def validate_queued_approval(self, db, project):
         if project["approved_revision"] != project["revision"]:
             raise Conflict("Review the current plan revision before starting")
         signature, checks, rules = self.validate_project_approval(db, project)
         if (signature != project["profile_signature"] or checks != project["approved_checks_sha256"]
                 or rules != (project["required_ci"] or [])):
             raise Conflict("The approved checks or skill profile changed. Review a new plan before starting.")
+
+    def start_queued_project(self, db, project):
+        self.validate_queued_approval(db, project)
         db.execute("""UPDATE projects SET status='active',approved_at=?,queue_error=NULL WHERE id=?""",
                    (time.time(), project["id"]))
         db.execute("UPDATE runs SET capacity_wait=0 WHERE project_id=? AND state='queued'", (project["id"],))
@@ -1045,11 +1052,17 @@ class Controller:
                         if project["status"] == "queued":
                             self.show_queued_capacity(db, project_id)
                         db.execute("UPDATE projects SET queue_wait_chat=0 WHERE id=?", (project_id,))
+                    elif self.uses_claim_admission(project):
+                        if project["status"] == "queue_blocked":
+                            self.validate_queued_approval(db, project)
+                            db.execute("UPDATE projects SET status='queued',queue_error=NULL WHERE id=?", (project_id,))
+                        # Repeated Send releases a manual hold. The scheduler owns initial admission.
+                        db.execute("UPDATE projects SET queue_wait_chat=0 WHERE id=?", (project_id,))
                     else:
                         self.start_queued_project(db, project)
                 else:
                     signature, checks, rules = self.validate_project_approval(db, project)
-                    wait = hold or capacity_wait
+                    wait = hold or capacity_wait or self.uses_claim_admission(project)
                     status = "planning" if project["mode"] == "plan" else "queued" if wait else "active"
                     now = time.time()
                     ui = self.profiles.ui_review_skill
@@ -2544,8 +2557,8 @@ class Controller:
         project_filter = " AND id=?" if project_id is not None else ""
         ids = () if project_id is None else (project_id,)
         queued = "SELECT id FROM projects WHERE status='queued'" + project_filter
-        db.execute(f"UPDATE projects SET queue_error=? WHERE queue_error IS NULL AND id IN ({queued})",
-                   (CAPACITY_ERROR, *ids))
+        db.execute(f"UPDATE projects SET queue_error=? WHERE (queue_error IS NULL OR queue_error=?) AND id IN ({queued})",
+                   (CAPACITY_ERROR, CLAIM_ADMISSION_WAIT, *ids))
         db.execute(f"""UPDATE runs SET capacity_wait=1 WHERE state='queued' AND capacity_wait=0
                    AND project_id IN ({queued})""", ids)
 
@@ -2556,6 +2569,7 @@ class Controller:
             if not self.model_capacity_ready():
                 self.show_queued_capacity(db)
                 return False
+            writers = self.repository_writers(db)
             side_chat = self.row(db, "projects", side.project_id)["source_session"] if side else None
             checked_chats = set()
             changed = False
@@ -2569,6 +2583,14 @@ class Controller:
                     if self.chat_has_pending_work(db, chat_id):
                         continue
                 project = self.row(db, "projects", row["id"])
+                if self.uses_claim_admission(project) and all(
+                    repository_writes.conflicting_claims(task.get("write_paths"), writers, run_id="")[0]
+                    for task in project["tasks"] if not task["depends"]
+                ):
+                    db.execute("UPDATE projects SET queue_error=? WHERE id=? AND queue_error IS NOT ?",
+                               (CLAIM_ADMISSION_WAIT, project["id"], CLAIM_ADMISSION_WAIT))
+                    db.execute("UPDATE runs SET capacity_wait=0 WHERE project_id=? AND capacity_wait=1", (project["id"],))
+                    continue
                 if self.issue_consumer_in_use(db, project):
                     continue
                 if side and side.route:

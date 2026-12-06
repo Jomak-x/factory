@@ -95,6 +95,10 @@ class OrbitDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     view: Literal["drafts", "control"] = "drafts"
+    recovery: Literal["handback"] | None = None
+    attempt: int | None = Field(None, strict=True, ge=0)
+    checkpoint_event_id: int | None = Field(None, strict=True, gt=0)
+    workspace_sha: str | None = Field(None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
     mayhem: StrictBool = False
     plan: Edit | None = None
     project_id: RecordId | None = None
@@ -107,6 +111,12 @@ class OrbitDraft(BaseModel):
 
     @model_validator(mode="after")
     def edit_target(self):
+        recovery_fields = {"recovery", "attempt", "checkpoint_event_id", "workspace_sha"}
+        if self.model_fields_set & recovery_fields:
+            required = recovery_fields | {"view", "project_id", "run_id", "revision"}
+            if self.view != "control" or self.model_fields_set != required or any(getattr(self, key) is None for key in required):
+                raise ValueError("Use the exact recovery request from this Control run receipt")
+            return self
         if "learning" in self.model_fields_set:
             if self.learning is None or not self.request_id or self.model_fields_set - {"learning", "request_id"}:
                 raise ValueError("Create a learning draft with its feedback, edit paths and request ID")
@@ -547,6 +557,9 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
             receipt = chat.stage_learning(lesson.note, lesson.write_paths, body.request_id)
             return {"id": receipt["id"], "revision": receipt["revision"], "state": chat.project(receipt["id"])["status"]}
         if body.view == "control":
+            if body.recovery == "handback":
+                chat.request_failed_handback(body.project_id, body.run_id, body.revision, body.attempt,
+                                             body.checkpoint_event_id, body.workspace_sha)
             if body.run_id:
                 return chat.control_run(body.project_id, body.run_id, body.after_event)
             return chat.control_status(body.project_id)

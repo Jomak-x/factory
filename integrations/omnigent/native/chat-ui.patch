@@ -8922,10 +8922,10 @@ index 0cef1cd..5dcc512 100644
          return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 diff --git a/omnigent/tools/factory_orbit.py b/omnigent/tools/factory_orbit.py
 new file mode 100644
-index 0000000..5733afe
+index 0000000..3869d15
 --- /dev/null
 +++ b/omnigent/tools/factory_orbit.py
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,228 @@
 +"""Orbit's session-bound plan tool for Omnigent runners."""
 +
 +import json
@@ -8964,6 +8964,11 @@ index 0000000..5733afe
 +            'Orbit Control mode. Call sys_factory_plan with {"view":"control"} for fresh cockpit status '
 +            "across Drafts, In flight, and Review. Use the section counts, recent entries, and run "
 +            "states to distinguish work waiting for approval, queued work, active work, and review. "
++            "Read recovery for the blocking cause, approved edit paths, saved checkpoint and next step. "
++            "A claim_wait continues automatically. Keep the existing attempt, and let the owning worker or editor release its paths. "
++            "Report a worker fence or obsolete claim to the operator for confirmed cleanup. "
++            "For a failed builder, if the owner asks to recover its saved edits, send the exact request_handback from the receipt. "
++            "Report the same run's handback status and direct the owner to review, reverify, or release its checkout when finished. "
 +            "For a paused run, read account_pause for the reason, account, and recovery action. "
 +            "To investigate what happened, read the run event history with project_id and run_id. "
 +            "Follow next_after_event until you have the relevant history. Report status and review "
@@ -9046,8 +9051,12 @@ index 0000000..5733afe
 +                },
 +                "project_id": {"type": "string", "description": "An existing draft or Send off ID in this chat."},
 +                "run_id": {"type": "string", "description": "The run ID of this Send off in Control."},
++                "recovery": {"type": "string", "enum": ["handback"], "description": "Request the exact saved failed-builder handback offered by Control when the owner asks to recover it."},
++                "attempt": {"type": "integer", "minimum": 0},
++                "checkpoint_event_id": {"type": "integer", "minimum": 1},
++                "workspace_sha": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
 +                "after_event": {"type": "integer", "minimum": 0, "description": "Event history continuation cursor."},
-+                "revision": {"type": "integer", "description": "Existing draft revision."},
++                "revision": {"type": "integer", "description": "Existing draft revision or the approved revision in the recovery receipt."},
 +                "stack": {"type": "boolean", "description": "Choose stacked PRs when creating a draft."},
 +                "mayhem": {"type": "boolean", "description": "Save dependent, non-stacked Mayhem milestones."},
 +                "request_id": {

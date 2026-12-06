@@ -2283,10 +2283,13 @@ class Controller:
                     raise Conflict("This run has no active work to stop")
                 if action == "takeover" and not run["base_sha"]:
                     raise Conflict("Wait for the run to pin a base before taking over")
-                db.execute("UPDATE runs SET state='stopping', stop_action=? WHERE id=?", (action, run_id))
-                self.event(db, run_id, "stop", "Waiting for the worker to stop", action=action)
+                self.request_stop(db, run_id, action)
         self.wakeup.set()
         return {"id": run_id}
+
+    def request_stop(self, db, run_id, action, **receipt):
+        db.execute("UPDATE runs SET state='stopping', stop_action=? WHERE id=?", (action, run_id))
+        self.event(db, run_id, "stop", "Waiting for the worker to stop", action=action, **receipt)
 
     @staticmethod
     def publication_recovery_block(db, run):
@@ -2706,33 +2709,36 @@ class Controller:
             return work
         return None
 
+    def takeover_checkpoint(self, db, run):
+        pause = self.account_history(db, run).get("account_pause", {})
+        questions = self.question_events(db, run)
+        candidate_event = db.execute("SELECT MAX(idx) FROM events WHERE run_id=? AND kind='candidate'",
+                                     (run["id"],)).fetchone()[0] or 0
+        transferred = db.execute("""SELECT idx,data FROM events WHERE run_id=?
+            AND json_extract(data,'$.attempt')=?
+            AND (kind='takeover_saved' OR (kind IN ('error','repository_narrowed','repository_expanded',
+                                                   'repository_retained','repository_claim_retry','budget_checkpoint')
+                AND json_extract(data,'$.stage')='build'
+                AND json_extract(data,'$.workspace_sha') IS NOT NULL
+                AND json_extract(data,'$.round')=? AND json_extract(data,'$.base_sha')=?
+                AND json_extract(data,'$.candidate_sha') IS ?))
+            ORDER BY idx DESC LIMIT 1""", (run["id"], run["attempt"], run["round"],
+                                          run["base_sha"], run["candidate_sha"])).fetchone()
+        saved = [(pause.get("event_id", 0), self.build_checkpoint(run, pause))]
+        saved.extend((item["idx"], item["data"]["workspace_sha"]) for item in questions
+                     if item["kind"] == "question")
+        if transferred:
+            saved.append((transferred["idx"], json.loads(transferred["data"])["workspace_sha"]))
+        return max((item for item in saved if item[1] and item[0] > candidate_event),
+                         default=(0, None))[1]
+
     def stop_run(self, run):
         takeover = run["stop_action"] == "takeover"
         state = "taken_over" if takeover else "cancelled"
         data = {}
         if takeover:
             with self.connect() as db:
-                pause = self.account_history(db, run).get("account_pause", {})
-                questions = self.question_events(db, run)
-                candidate_event = db.execute("SELECT MAX(idx) FROM events WHERE run_id=? AND kind='candidate'",
-                                             (run["id"],)).fetchone()[0] or 0
-                transferred = db.execute("""SELECT idx,data FROM events WHERE run_id=?
-                    AND json_extract(data,'$.attempt')=?
-                    AND (kind='takeover_saved' OR (kind IN ('error','repository_narrowed','repository_expanded',
-                                                           'repository_retained','repository_claim_retry','budget_checkpoint')
-                        AND json_extract(data,'$.stage')='build'
-                        AND json_extract(data,'$.workspace_sha') IS NOT NULL
-                        AND json_extract(data,'$.round')=? AND json_extract(data,'$.base_sha')=?
-                        AND json_extract(data,'$.candidate_sha') IS ?))
-                    ORDER BY idx DESC LIMIT 1""", (run["id"], run["attempt"], run["round"],
-                                                  run["base_sha"], run["candidate_sha"])).fetchone()
-            saved = [(pause.get("event_id", 0), self.build_checkpoint(run, pause))]
-            saved.extend((item["idx"], item["data"]["workspace_sha"]) for item in questions
-                         if item["kind"] == "question")
-            if transferred:
-                saved.append((transferred["idx"], json.loads(transferred["data"])["workspace_sha"]))
-            checkpoint = max((item for item in saved if item[1] and item[0] > candidate_event),
-                             default=(0, None))[1]
+                checkpoint = self.takeover_checkpoint(db, run)
             source = checkpoint or run["candidate_sha"] or run["base_sha"]
         else:
             source = None

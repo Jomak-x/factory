@@ -902,7 +902,7 @@ class OmnigentRunner:
                     if failure and not stopped:
                         raise failure from None
                     raise
-            if stopped:
+            if stopped and not (pause and continuation_deadline is not None):
                 raise Interrupted()
             if pause:
                 raise pause

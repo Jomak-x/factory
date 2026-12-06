@@ -177,6 +177,20 @@ class ContinuationTests(TestCase):
         self.assertEqual(self.receipts("account_pause"), [])
         self.assertIn("# checkpoint at project expiry", (self.takeover() / "orders.py").read_text())
 
+    def test_account_stop_pauses_the_project_when_takeover_is_already_requested(self):
+        def stop(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# latest edit at handback\n")
+            self.controller.run_action(self.run, "takeover")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("taken_over")
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertEqual(self.receipts("account_pause"), [])
+        receipt, = self.receipts("taken_over")
+        self.assertIn("# latest edit at handback", (Path(receipt["workspace"]) / "orders.py").read_text())
+
     def test_account_pause_during_preflight_preserves_the_first_checkpoint(self):
         def pause():
             raise AccountPause("quota", {"id": "codex"})
@@ -378,6 +392,7 @@ class ContinuationTests(TestCase):
         self.assertEqual(self.current()["run"]["state"], "needs_you")
         self.assertTrue(outcome["dispatched"])
         self.assertTrue(outcome["restarted"])
+        self.assertEqual(self.current()["project"]["status"], "paused")
         self.assertFalse(self.controller.step())
         self.assertEqual(len(self.starts), 2)
         checkpoint, = self.receipts("build_deadline_checkpoint")

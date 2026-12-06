@@ -653,6 +653,34 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((self.workspace / "app.py").read_text(), "partial work")
         self.assertEqual(list(self.spool.iterdir()), [])
 
+    def test_continuation_preserves_the_account_stop_when_taking_over_the_fenced_workspace(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
+                                self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98), snapshot={"id": "codex"},
+        )
+        stopped = False
+
+        async def stop(host_id, prompt, interrupted, on_session, **_):
+            nonlocal stopped
+            job = runner.control.job(host_id)
+            (job / "snapshot" / "app.py").write_text("partial work")
+            account_dir = job / "account"
+            account_dir.mkdir(mode=0o700)
+            record_account_pause(account_dir, host_id, "quota")
+            stopped = True
+            raise RuntimeError("Model transport stopped")
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        with (patch.object(runner, "cancellable", side_effect=stop),
+              patch.object(runner.control, "call", return_value=absent), self.assertRaises(AccountPause)):
+            runner.build(self.workspace, "Approved prompt", lambda: stopped, account=account,
+                         continuation_deadline=time.time() + 20, capture_interrupted=lambda: True)
+        self.assertEqual((self.workspace / "app.py").read_text(), "partial work")
+        self.assertEqual(list(self.spool.iterdir()), [])
+
     def test_continuation_uses_remaining_time_for_spool_and_runner(self):
         runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
                                 self.live, client_factory=object)

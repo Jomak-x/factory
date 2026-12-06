@@ -1902,10 +1902,12 @@ class Controller:
     def pause_account(self, run, error, *, stage_project=None, recovery_only=False):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
-            if any(current[key] != run[key] for key in STAGE_IDENTITY):
+            takeover = recovery_only and current["state"] == "stopping" and current["stop_action"] == "takeover"
+            expected = {**run, "state": "stopping"} if takeover else run
+            if any(current[key] != expected[key] for key in STAGE_IDENTITY):
                 return
             if stage_project is not None and self.stage_obsolete(
-                db, run, current, stage_project, allow_expired=recovery_only,
+                db, expected, current, stage_project, allow_expired=recovery_only,
             ):
                 return
             # Stop queued siblings at the same project boundary while preserving the current stage.
@@ -1913,10 +1915,11 @@ class Controller:
                                 (run["id"], run["project_id"])).rowcount == 1
             if recovery_only:
                 message = f"The fenced Codex continuation stopped. {error} Choose Take over to recover the saved work."
-                db.execute("UPDATE runs SET state='needs_you',error=?,retry_after=NULL WHERE id=?", (message, run["id"]))
+                if not takeover:
+                    db.execute("UPDATE runs SET state='needs_you',error=?,retry_after=NULL WHERE id=?", (message, run["id"]))
                 self.event(db, run["id"], "error", message, **self.continuation_identity(run), stage="build",
                            workspace_sha=error.workspace_sha, reason=error.reason, project_paused=paused)
-                return True
+                return not takeover
             checks = db.execute("""
                 SELECT data FROM events WHERE run_id=? AND kind='verification'
                 AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
@@ -3566,6 +3569,11 @@ class Controller:
                     saved["workspace_sha"] = checkpoint
             outcome = "candidate" if candidate else "quarantined" if run["worker_fence"] else "operator_review"
             same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
+            project_paused = False
+            if not candidate and same_build and restarted and receipt["dispatched"] and run["state"] in {"build", "stopping"}:
+                # The recovered workspace cannot tell us whether a broker account stop preceded the interruption.
+                project_paused = db.execute("""UPDATE projects SET status='paused',account_pause_owner=?
+                    WHERE id=? AND status='active'""", (run["id"], run["project_id"])).rowcount == 1
             if not candidate and same_build and run["state"] == "build":
                 if restarted and receipt["dispatched"]:
                     error = "Factory could not confirm the continuation outcome after restart."
@@ -3581,7 +3589,8 @@ class Controller:
                            **self.continuation_identity(run), stage="build", workspace_sha=saved["workspace_sha"])
             self.event(db, run["id"], "build_continuation_outcome", "Recorded the fenced Codex continuation outcome",
                        checkpoint_event_id=receipt["idx"], dispatched=bool(receipt["dispatched"]),
-                       outcome=outcome, restarted=restarted, attempt=saved["attempt"], round=saved["round"],
+                       outcome=outcome, restarted=restarted, project_paused=project_paused,
+                       attempt=saved["attempt"], round=saved["round"],
                        workspace_sha=saved["workspace_sha"], base_sha=saved["base_sha"],
                        original_candidate_sha=saved["candidate_sha"],
                        candidate_sha=json.loads(candidate["data"])["candidate_sha"] if candidate else None)
@@ -3798,7 +3807,7 @@ class Controller:
                     if continuation:
                         # Persist the account stop before saving new edits so restart also holds queued siblings.
                         error.workspace_sha = continuation[0]
-                        paused = self.pause_account(run, error, stage_project=stage_project, recovery_only=True)
+                        needs_review = self.pause_account(run, error, stage_project=stage_project, recovery_only=True)
                         try:
                             saved = self.fenced_build_checkpoint(
                                 work, run, paths, "continuation-pause", continuation=continuation,
@@ -3806,9 +3815,9 @@ class Controller:
                         except ValueError:
                             saved = None
                         if saved and saved != continuation[0]:
-                            checkpoint_run = {**run, "state": "needs_you"} if paused else run
+                            checkpoint_run = {**run, "state": "needs_you"} if needs_review else run
                             self.build_continuation_checkpoint(work, checkpoint_run, continuation, saved)
-                        elif not paused:
+                        elif not needs_review:
                             self.capture_takeover(work, run, checkpoint=continuation[0])
                         return
                     if cancel():

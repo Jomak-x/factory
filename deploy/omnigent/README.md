@@ -220,6 +220,14 @@ that setting controlled at a prompt-capable baseline and record whether Goose
 ran as `goose-native` or as the `goose` ACP harness. The offline smoke fixes the
 ACP baseline to `smart_approve` and does not measure live approval events.
 
+In an isolated acceptance run, Factory dispatched a writable Sendoff for each
+setting. The fixture substituted host provisioning and runner transport, then
+passed each job's seeded file and resolved launch settings directly to Codex
+0.172.0 in a pinned rootless Linux image with a loopback model fixture. With
+the option off, the native editor requested one approval for a one-line change
+and received a one-time acceptance. With the option on, it completed the edit
+with zero approval requests. Both turns produced the expected file contents.
+
 ## Check the route before live use
 
 From the checkout, use the Omnigent Python environment, an already pulled pinned Caddy image, and the [deployment build's pinned Python image](../README.md#test-with-no-provider-account).

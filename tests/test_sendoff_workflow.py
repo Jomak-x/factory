@@ -59,7 +59,7 @@ class SendOffWorkflowTests(unittest.TestCase):
             plan = chat.stage({
                 "title": "Order totals", "goal": "Accept missing items and preserve existing totals.",
                 "mode": "pr", "max_rounds": 2,
-                "tasks": [{"key": "orders", "title": "Fix order totals", "description": "Handle missing items.",
+                "tasks": [{"key": "orders", "title": "Fix order totals", "description": "Handle missing items. Private scratch handoff marker.",
                            "depends": [], "write_paths": ["orders.py"]}],
             })
         self.assertFalse(controller.step())
@@ -115,9 +115,15 @@ class SendOffWorkflowTests(unittest.TestCase):
         self.assertEqual([json.loads(line) for line in launches.read_text().splitlines()], expected_launches)
         draft = json.loads(forge.draft.read_text())
         self.assertTrue(draft["draft"])
+        self.assertIn("`orders.py`", draft["body"])
+        self.assertIn("<details><summary>Factory provenance</summary>", draft["body"])
+        self.assertNotIn("Private scratch handoff marker", draft["body"])
+        self.assertNotIn("Trusted order checks passed", draft["body"])
+        self.assertIn(f"<!-- factory-run:{run_id} -->", draft["body"].splitlines())
+        self.assertIn(f"<!-- factory-candidate:{candidate} -->", draft["body"].splitlines())
         self.assertEqual(draft["head"]["sha"], candidate)
         if learning:
-            self.assertIn(note, draft["body"])
+            self.assertNotIn(note, draft["body"])
             self.assertIn("GitHub PR #7", draft["body"])
             self.assertIn("inline:19", draft["body"])
             self.assertNotIn(external, draft["body"])

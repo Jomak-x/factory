@@ -65,7 +65,9 @@ class OwnerPublicationTest(unittest.TestCase):
         self.assertEqual(comparison["candidate_sha"], evidence["candidate_sha"])
         self.assertIn("orders.py", comparison["changed_files"])
         self.assertIn("+    return sum(items or [])", comparison["diff"])
-        return {"verdict": "accept", "finding": "The exact patch preserves the expected behavior"}
+        return {"verdict": "accept", "finding": "The exact patch preserves the expected behavior",
+                "public_summary": {"why": "Empty orders need a valid total.",
+                                   "changes": ["An absent item list now sums to zero."]}}
 
     def publish(self, repo, branch, base, candidate, title, body, run_id, **options):
         self.assertEqual(git(repo, "rev-parse", candidate + "^"), self.base)
@@ -104,6 +106,9 @@ class OwnerPublicationTest(unittest.TestCase):
         self.live.publish.assert_not_called()
         preview = candidate["publish_review"]
         self.assertEqual(preview["login"], "ExampleOwner")
+        self.assertIn("Empty orders need a valid total.", preview["description"])
+        self.assertIn("An absent item list now sums to zero.", preview["description"])
+        self.assertNotIn("The exact patch preserves", preview["description"])
         self.assertEqual(preview["candidate_sha"], candidate["candidate_sha"])
         self.assertEqual(preview["base_sha"], self.base)
         self.assertIn("orders.py", preview["changed_files"])
@@ -121,6 +126,17 @@ class OwnerPublicationTest(unittest.TestCase):
         self.assertEqual(self.current()["state"], "draft")
         self.assertEqual(self.current()["pr"]["ci"], "passed")
         self.assertEqual(self.live.publish.call_count, 1)
+        self.assertEqual(self.live.publish.call_args.args[5], preview["description"])
+
+    def test_private_reviewer_summary_uses_changed_paths_instead(self):
+        self.live.critique.side_effect = lambda *args, **kwargs: {
+            "verdict": "accept", "finding": "Reviewed",
+            "public_summary": {"why": self.plan["tasks"][0]["description"], "changes": ["Fix order totals."]},
+        }
+        _, candidate = self.start()
+        body = candidate["publish_review"]["description"]
+        self.assertIn("`orders.py`", body)
+        self.assertNotIn(self.plan["tasks"][0]["description"], body)
 
     def test_publication_uses_the_selected_account_receipt_and_rejects_drift(self):
         config = configuration()

@@ -39,6 +39,7 @@ def main(log, command, *args):
     elif workspace.endswith(",readonly"):
         instructions = json.loads(prompt.rsplit("\n\n", 1)[1])
         assert "Independently review" in prompt
+        assert all(term in prompt for term in ("AGENTS.md", "CONTRIBUTING", "PR templates", "public_summary"))
         launch = {"role": "reviewer", "candidate": instructions["candidate_sha"],
                   "orders": Path("orders.py").read_text().strip()}
         reply = {"verdict": "accept", "finding": "The missing-order case is handled."}

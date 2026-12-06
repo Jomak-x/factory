@@ -30,7 +30,7 @@ from .required_ci import repeated_failed_check
 from .research import research_receipt
 from .sqlite_snapshot import read_stopped_database
 from .telemetry import Telemetry
-from .worker_evidence import draft_worker_summary, render_worker_brief, review_evidence
+from .worker_evidence import draft_worker_summary, public_pr_summary, render_worker_brief, review_evidence
 
 WORKING = {"queued", "build", "verify", "review", "publish", "stopping"}
 TERMINAL = {"merged", "taken_over", "cancelled"}
@@ -1509,10 +1509,10 @@ class Controller:
                 and ("ui" not in evidence["kinds"] or review.get("ui_review_skill") == self.profiles.ui_review_skill["digest"])
             ))
         ):
-            return verification
+            return {**verification, "public_summary": review.get("public_summary") if pinned_delivery else None}
         return None
 
-    def user_publication_eligible(self, db, run, project):
+    def user_publication_proof(self, db, run, project):
         publisher = self.user_publisher()
         eligible = (
             self.approval_needed_to_publish(project) and run["state"] == "ready_to_publish" and run["candidate_sha"] and run["base_sha"]
@@ -1526,18 +1526,21 @@ class Controller:
             and project["profile_signature"] == self.profiles.signature(project["profile"])
         )
         if not eligible:
-            return False
+            return None
         try:
             delivery = self.publication_delivery(db, run)
         except (RuntimeError, OSError):
-            return False
-        return self.accepted_verification(db, run, evidence=delivery) is not None
+            return None
+        return self.accepted_verification(db, run, evidence=delivery)
 
     def user_publication_preview(self, db, run, project):
-        if not self.user_publication_eligible(db, run, project):
+        proof = self.user_publication_proof(db, run, project)
+        if not proof:
             return None
         try:
-            return {"login": (self.user_publisher() or {}).get("login"), **self.candidate_comparison(run)}
+            comparison = self.candidate_comparison(run)
+            body = self.pr_description(db, run, project, proof, self.verified_delivery(run, proof), comparison)
+            return {"login": (self.user_publisher() or {}).get("login"), **comparison, "description": body}
         except RuntimeError:
             return None
 
@@ -1556,7 +1559,7 @@ class Controller:
                 raise KeyError("Run is not in this chat and plan")
             if (run["candidate_sha"] != candidate_sha or (
                     project["status"] != "active" and not self.mayhem_work_may_finish(project, run)
-                ) or not self.user_publication_eligible(db, run, project)):
+                ) or not self.user_publication_proof(db, run, project)):
                 raise Conflict(self.ready_publication_error(run, project)
                                or "Review the current verified candidate before publishing")
             if time.time() >= deadline(project):
@@ -3829,6 +3832,19 @@ class Controller:
                     options.update(self.worker_continuity(run, account, "reviewer"))
                 finding = self.live.critique(work, task, prompt, lambda: self.interrupted(run), **options)
                 self.record_model_usage(run, account, finding.pop("usage", None), role="reviewer", worker_url=worker_url)
+                summary = finding.pop("public_summary", None)
+                if summary is not None and finding.get("verdict") == "accept" and "delivery_evidence" in receipt:
+                    with self.connect() as db:
+                        answers = [row[0] for row in db.execute(
+                            "SELECT json_extract(data,'$.answer') FROM events WHERE run_id=? AND kind='answer'",
+                            (run["id"],),
+                        ) if isinstance(row[0], str)]
+                    private = [task["description"], project["goal"], finding.get("finding", ""), *answers]
+                    if research:
+                        private.append(json_dump(research))
+                    private.extend(check.get("output", "") for check in (*receipt["base"], *receipt["candidate"]))
+                    if clean := public_pr_summary(summary, private):
+                        finding["public_summary"] = clean
                 if "delivery_evidence" in receipt:
                     finding["reviewed_verification"] = receipt["event_id"]
                 if delivery and not delivery["missing"]:
@@ -3968,6 +3984,39 @@ class Controller:
             db.execute("INSERT INTO demo_drafts VALUES(?,?,?)", (number, run["id"], json_dump(receipt)))
             return receipt
 
+    def pr_description(self, db, run, project, proof, delivery, comparison):
+        summary = public_pr_summary(proof.get("public_summary")) if self.approval_needed_to_publish(project) else None
+        paths = [path for path in comparison["changed_files"] if re.fullmatch(r"[\w./ +()-]{1,200}", path)
+                 and path not in change_evidence.attachment_paths(run["id"]).values()]
+        sections = ["## Summary", summary["why"] if summary else run["title"]]
+        if summary:
+            sections.append("\n".join(f"- {change}" for change in summary["changes"]))
+        elif paths:
+            shown = ", ".join(f"`{path}`" for path in paths[:8])
+            sections.append(f"Changed files include {shown}.")
+        if source := (project.get("chat_snapshot") or {}).get("learning_source"):
+            sections.append(f"Source review: GitHub PR #{source['pr_number']}, feedback {source['feedback_id']}.")
+        checks = []
+        for check in proof["candidate"]:
+            checks.append(f"- {check['name']}")
+            checks.extend(f"  - {line}" for line in check.get("required_output_lines", []))
+        sections.extend(["## Verification", "Required checks passed:\n" + "\n".join(checks),
+                         f"Verified candidate: `{run['candidate_sha']}`"])
+        if delivery:
+            attachments = change_evidence.pr_evidence(delivery, self.live.repository, run["candidate_sha"])
+            if attachments:
+                sections.append(attachments)
+        workers = db.execute("""SELECT kind,data FROM events WHERE run_id=?
+            AND kind IN ('model_usage','session','helper_session')
+            AND json_extract(data,'$.attempt')=? ORDER BY idx""", (run["id"], run["attempt"]))
+        workflow = draft_worker_summary(workers, ui_review=self.profiles.ui_review_skill
+                                        if delivery and "ui" in delivery["kinds"] else None)
+        details = [f"Factory run: `{run['id']}` · Plan revision {project['approved_revision']}"]
+        if workflow:
+            details.append(workflow)
+        sections.append("<details><summary>Factory provenance</summary>\n\n" + "\n\n".join(details) + "\n\n</details>")
+        return "\n\n".join(sections)
+
     def publish(self, run, project, task):
         if self.approval_context_changed(project) or not self.has_publication_approval(run, project):
             raise Conflict("This candidate needs exact publication approval in its originating chat")
@@ -3977,10 +4026,8 @@ class Controller:
             proof = self.accepted_verification(db, run, evidence=delivery, allow_legacy=not scoped_review)
             intent = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='publish_intent'
                 ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
-            workers = (db.execute("""SELECT kind,data FROM events WHERE run_id=?
-                AND kind IN ('model_usage','session','helper_session')
-                AND json_extract(data,'$.attempt')=? ORDER BY idx""",
-                (run["id"], run["attempt"])).fetchall() if self.live and proof is not None else ())
+            if self.live and proof is not None:
+                body = self.pr_description(db, run, project, proof, delivery, self.candidate_comparison(run))
         if proof is None:
             if delivery:
                 raise Conflict("The approved candidate needs valid PR evidence and an accepted review")
@@ -3989,22 +4036,6 @@ class Controller:
             raise Conflict("The candidate needs a passing verification receipt and an accepted review for this publication")
         branch = f"factory/{project['id']}/{task['key']}"
         if self.live:
-            body = f"Factory run: {run['id']}\n\nPlan revision {project['approved_revision']}\n\n"
-            body += f"Verified candidate: `{run['candidate_sha']}`\n\n{task['description']}"
-            checks = proof["candidate"]
-            check_summary = []
-            for check in checks:
-                check_summary.append(f"- {check['name']}")
-                check_summary.extend(f"  - {line}" for line in check.get("required_output_lines", []))
-            body += "\n\nRequired checks passed:\n" + "\n".join(check_summary)
-            workflow = draft_worker_summary(workers, ui_review=self.profiles.ui_review_skill
-                                            if delivery and "ui" in delivery["kinds"] else None)
-            if workflow:
-                body += "\n\n" + workflow
-            if delivery:
-                attachments = change_evidence.pr_evidence(delivery, self.live.repository, run["candidate_sha"])
-                if attachments:
-                    body += "\n\n" + attachments
             prior_intent = json.loads(intent["data"]) if intent else None
 
             def record_intent(intent):

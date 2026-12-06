@@ -113,6 +113,33 @@ def render_worker_brief(task, evidence):
     return f"## Approved task\n{brief}\n\n## Run evidence\n\n{render_worker_evidence(evidence)}"
 
 
+def public_pr_summary(value, private_text=()):
+    if not isinstance(value, dict) or set(value) != {"why", "changes"}:
+        return None
+    why, changes = value["why"], value["changes"]
+    if not isinstance(changes, list) or not 1 <= len(changes) <= 4:
+        return None
+    lines = [why, *changes]
+    if any(not isinstance(line, str) or not 1 <= len(line) <= 240 or not line.strip()
+           or not line.isprintable() or re.search(r"[<>{}\[\]@#`\\]|https?://|(?:^|\s)[~/]|[A-Za-z0-9_-]{32,}", line)
+           or re.search(r"(?i)\b(?:system prompt|operator instructions?|scratch directory|api[_ -]?key|"
+                        r"bearer|password|secret token|private key)\b", line) for line in lines):
+        return None
+    # Short verbatim instructions and longer copied passages both stay in the private receipt.
+    for text in private_text:
+        words = re.findall(r"\w+", text.casefold())
+        if not words:
+            continue
+        private = " " + " ".join(words) + " "
+        for line in lines:
+            tokens = re.findall(r"\w+", line.casefold())
+            size = min(6, len(words), len(tokens))
+            if size and any(" " + " ".join(tokens[i:i + size]) + " " in private
+                            for i in range(len(tokens) - size + 1)):
+                return None
+    return {"why": why.strip(), "changes": [line.strip() for line in changes]}
+
+
 def draft_worker_summary(rows, *, ui_review=None):
     """Summarize observed turns and distinguish started from completed delegates."""
     sessions, usage = {}, []

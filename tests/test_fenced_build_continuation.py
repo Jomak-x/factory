@@ -9,7 +9,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from evidence_fixture import write_fixture_evidence
-from factory import demo
+from factory import demo, repository_writes
 from factory.accounts import AccountPause, Route
 from factory.chat import ChatFactory
 from factory.engine import CONTINUATION_PROJECT_HOLD, Conflict, Controller, deadline
@@ -670,6 +670,38 @@ class ContinuationTests(TestCase):
         workspace = self.takeover()
         self.assertEqual(git(workspace, "rev-parse", "HEAD"), saved["workspace_sha"])
         self.assertIn("sum(items or [])", (workspace / "orders.py").read_text())
+
+    def test_deferred_lookup_without_a_checkpoint_releases_the_original_builder_claim(self):
+        class LostController(BaseException):
+            pass
+
+        with (patch.object(self.controller, "fenced_build_checkpoint", side_effect=LostController),
+              patch.object(repository_writes, "release"), self.assertRaises(LostController)):
+            self.controller.step()
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        with patch.object(self.controller, "checkpoint_at_ref", side_effect=RuntimeError("Fixture ref read unavailable")):
+            self.controller.recover_repository_writer()
+        with self.controller.connect() as db:
+            claim, = self.controller.repository_writers(db)
+        self.assertEqual(claim["run_id"], self.run)
+        self.controller.project_action(self.project, "pause")
+        self.assertFalse(self.controller.step())
+        self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
+        with self.controller.connect() as db:
+            self.assertEqual(self.controller.repository_writers(db), [])
+
+    def test_live_first_checkpoint_receipt_failure_blocks_retry_until_git_is_reconciled(self):
+        with patch.object(self.controller, "record_build_deadline", side_effect=OperationalError("Fixture ledger busy")):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
+        with self.assertRaisesRegex(Conflict, "before retrying"):
+            self.controller.run_action(self.run, "retry")
+        self.assertFalse(self.controller.step())
+        saved, = self.receipts("build_deadline_checkpoint")
+        self.assertEqual(git(self.takeover(), "rev-parse", "HEAD"), saved["workspace_sha"])
+        self.assertEqual(len(self.starts), 1)
 
     def test_crash_between_git_save_and_ledger_reconciles_the_latest_checkpoint(self):
         class LostController(BaseException):

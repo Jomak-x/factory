@@ -2510,8 +2510,11 @@ class Controller:
             fenced = self.worker_fenced(db)
             writers = self.repository_writers(db)
             pending_continuations = self.pending_build_continuations(db)
-            pending_runs = {receipt["run_id"] for receipt in pending_continuations} | self.deferred_deadline_runs.keys()
-            pending_projects = {receipt["project_id"] for receipt in pending_continuations} | set(self.deferred_deadline_runs.values())
+            deferred = self.deferred_deadline_runs.copy()
+            pending_runs = {receipt["run_id"] for receipt in pending_continuations} | deferred.keys()
+            pending_projects = {receipt["project_id"] for receipt in pending_continuations} | {
+                project_id for project_id, _, _ in deferred.values()
+            }
             for row in db.execute("""SELECT runs.* FROM runs JOIN projects ON runs.project_id=projects.id
                 WHERE runs.state IN ('queued','build','verify','review','publish','stopping')
                 ORDER BY (runs.state='stopping') DESC, (runs.state!='queued') DESC, runs.rowid"""):
@@ -2897,7 +2900,11 @@ class Controller:
             return False
         running = self.active_side_stages()
         if self.deferred_deadline_runs:
-            self.recover_unrecorded_build_deadlines(tuple(self.deferred_deadline_runs.items()))
+            busy = {stage.run_id for stage in running}
+            deferred = self.deferred_deadline_runs.copy()
+            self.recover_unrecorded_build_deadlines(
+                (run_id, *identity) for run_id, identity in deferred.items() if run_id not in busy
+            )
         self.reconcile_idle_continuations(running)
         side = running[0] if running and not self.parallel_workers else None
         if self.parallel_workers:
@@ -3025,7 +3032,8 @@ class Controller:
                             WHERE id=? AND state='build'""", ("Mayhem exited before another build", run["id"]))
                 if self.repository_write_reservations and not unconfirmed_cleanup:
                     current = self.row(db, "runs", run["id"])
-                    if not ((keep_claim and current["state"] == "build") or
+                    awaiting_checkpoint = current["id"] in self.deferred_deadline_runs and current["state"] != "cancelled"
+                    if not (awaiting_checkpoint or (keep_claim and current["state"] == "build") or
                             (current["state"] == "stopping" and current["stop_action"] == "takeover")):
                         repository_writes.release(db, run, "builder")
                 db.execute("INSERT INTO stage_samples(stage,elapsed_ms,run_id) VALUES(?,?,?)",
@@ -3513,17 +3521,21 @@ class Controller:
         return None
 
     def recover_unrecorded_build_deadlines(self, runs):
-        for run_id, project_id in runs:
+        for run_id, project_id, attempt, round_number in runs:
             try:
                 with self.connect(True) as db:
                     row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-                    if row and row["state"] in {"build", "stopping", "needs_you"}:
+                    if row and (row["attempt"], row["round"]) == (attempt, round_number):
                         run = decode(row, "pr")
-                        if checkpoint := self.unrecorded_build_deadline(db, run):
+                        checkpoint = (self.unrecorded_build_deadline(db, run)
+                                      if run["state"] in {"build", "stopping", "needs_you"} else None)
+                        if checkpoint:
                             self.event(db, run_id, "build_deadline_checkpoint", "Recovered a fenced deadline checkpoint from Git",
                                        **self.continuation_identity(run), stage="build", workspace_sha=checkpoint, recovered=True)
+                        elif run_id in self.deferred_deadline_runs and not self.pending_build_continuations(db, run_id):
+                            self.release_idle_builder_claim(db, run, attempt, round_number)
             except (OSError, RuntimeError, sqlite3.Error):
-                self.deferred_deadline_runs[run_id] = project_id
+                self.deferred_deadline_runs[run_id] = (project_id, attempt, round_number)
                 LOGGER.debug("Could not look up the initial fenced checkpoint for %s", run_id, exc_info=True)
             else:
                 self.deferred_deadline_runs.pop(run_id, None)
@@ -3628,6 +3640,12 @@ class Controller:
         return (run["state"] == "stopping" and run["stop_action"] == "takeover"
                 and (bool(self.pending_build_continuations(db, run["id"])) or self.unrecorded_deadline_possible(db, run)))
 
+    def release_idle_builder_claim(self, db, run, attempt, round_number):
+        if (self.repository_write_reservations and not run["worker_fence"]
+                and (run["attempt"], run["round"]) == (attempt, round_number)
+                and not (run["state"] == "stopping" and run["stop_action"] == "takeover")):
+            repository_writes.release(db, run, "builder")
+
     def reconcile_idle_continuations(self, running, *, restarted=False):
         busy = {stage.run_id for stage in running}
         with self.connect() as db:
@@ -3638,10 +3656,7 @@ class Controller:
                     self.finish_build_continuations(db, receipt["run_id"], restarted=restarted, uncertain=True)
                     run = self.row(db, "runs", receipt["run_id"])
                     saved = json.loads(receipt["data"])
-                    if (self.repository_write_reservations and not run["worker_fence"]
-                            and (run["attempt"], run["round"]) == (saved["attempt"], saved["round"])
-                            and not (run["state"] == "stopping" and run["stop_action"] == "takeover")):
-                        repository_writes.release(db, run, "builder")
+                    self.release_idle_builder_claim(db, run, saved["attempt"], saved["round"])
             except (OSError, RuntimeError, sqlite3.Error):
                 # The pending receipt still gates its project. Other projects and cancellation may proceed.
                 LOGGER.debug("Could not reconcile fenced continuation %s", receipt["idx"], exc_info=True)
@@ -3998,14 +4013,16 @@ class Controller:
                             checkpoint = self.fenced_build_checkpoint(
                                 work, run, task_paths(project, run), "turn-deadline", ref=self.build_deadline_ref(run),
                             )
+                            receipt = self.record_build_deadline(run, account, checkpoint, error) if checkpoint else None
                         except ValueError as invalid:
                             self.record_edit_claim_rejection(run, invalid, checkpoint, stage_project)
                             return
-                        if checkpoint:
-                            receipt = self.record_build_deadline(run, account, checkpoint, error)
-                            if receipt is not None:
-                                return self.build(run, project, task, account,
-                                                  continuation=(checkpoint, receipt, original_repo))
+                        except (OSError, RuntimeError, sqlite3.Error):
+                            self.deferred_deadline_runs[run["id"]] = (run["project_id"], run["attempt"], run["round"])
+                            raise
+                        if receipt is not None:
+                            return self.build(run, project, task, account,
+                                              continuation=(checkpoint, receipt, original_repo))
                     else:
                         checkpoint = self.save_checkpoint(work, run, "worker-failure")
                     if not checkpoint:
@@ -5360,7 +5377,7 @@ class Controller:
     def recover_repository_writer(self):
         """Run only after startup has confirmed worker cleanup on the original runtime."""
         with self.connect() as db:
-            runs = db.execute("""SELECT id,project_id FROM runs
+            runs = db.execute("""SELECT id,project_id,attempt,round FROM runs
                 WHERE state IN ('build','stopping','needs_you') AND base_sha IS NOT NULL""").fetchall()
         self.recover_unrecorded_build_deadlines(runs)
         self.reconcile_idle_continuations((), restarted=True)

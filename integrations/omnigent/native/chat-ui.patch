@@ -78,10 +78,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..233c697
+index 0000000..059989a
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,271 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -168,6 +168,43 @@ index 0000000..233c697
 +    action: "stage_learning", learning_note: "Check the retry path.", write_paths: ["test/retry.test.ts"],
 +  }));
 +  expect(factoryChatRequest).not.toHaveBeenCalledWith("source", expect.objectContaining({ action: "send" }));
++});
++
++it.each([true, false])("only retries GitHub when the Orbit run has an exact lookup checkpoint (%s)", async (eligible) => {
++  vi.mocked(useIsMobileViewport).mockReturnValue(false);
++  const projectId = "000000000001";
++  const runId = "000000000002";
++  const checkpoint = { attempt: 3, candidate_sha: "a".repeat(40) };
++  const project: ChatProject = {
++    id: projectId, title: "Checkout", goal: "Handle empty orders",
++    mode: "pr", stack: false, max_tasks: 1, max_rounds: 2, max_minutes: 30,
++    profile: "default", revision: 1, approved_revision: 1, status: "active",
++    tasks: [{
++      key: "totals", title: "Fix totals", description: "Preserve totals", depends: [],
++      run: {
++        id: runId, title: "Fix totals", state: "needs_you", round: 0,
++        error: eligible ? "GitHub lookup unavailable" : "Inspect the partial publication on GitHub",
++        ...(eligible ? { retry_publication: checkpoint } : {}),
++      },
++    }],
++  };
++  vi.mocked(factoryChatRequest).mockResolvedValue({ backend: "live", projects: [project] });
++  render(
++    <QueryClientProvider client={new QueryClient()}>
++      <MemoryRouter initialEntries={[`/c/source?project=${projectId}&run=${runId}`]}>
++        <FactoryChatFrame chatId="source" orbit>{null}</FactoryChatFrame>
++      </MemoryRouter>
++    </QueryClientProvider>,
++  );
++  const details = within(await screen.findByRole("list", { name: "Run details" }));
++  if (!eligible) {
++    expect(details.queryByRole("button", { name: "Retry GitHub lookup" })).toBeNull();
++    return;
++  }
++  await userEvent.setup().click(details.getByRole("button", { name: "Retry GitHub lookup" }));
++  expect(factoryChatRequest).toHaveBeenCalledWith("source", {
++    action: "retry_publication", project_id: projectId, run_id: runId, ...checkpoint,
++  });
 +});
 +
 +it("retains the same Learning request when the responsive panel changes during a stage", async () => {
@@ -318,10 +355,10 @@ index 0000000..233c697
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..6b12a30
+index 0000000..be54c65
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1563 @@
+@@ -0,0 +1,1568 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -1245,6 +1282,7 @@ index 0000000..6b12a30
 +
 +  function renderRun(current: ChatProject, run: FactoryRun) {
 +    if (!chatId) return null;
++    const retryPublication = run.retry_publication;
 +    return (
 +      <FactoryChatRun
 +        key={run.id}
@@ -1335,6 +1373,10 @@ index 0000000..6b12a30
 +            candidate_sha: run.candidate_sha,
 +          });
 +        }}
++        onRetryPublication={retryPublication ? () => act({
++          action: "retry_publication", project_id: current.id, run_id: run.id,
++          attempt: retryPublication.attempt, candidate_sha: retryPublication.candidate_sha,
++        }) : undefined}
 +        onReview={() => {
 +          if (mobile && activeRoute.current.route === route) close();
 +        }}
@@ -1887,10 +1929,10 @@ index 0000000..6b12a30
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..a4cbcd1
+index 0000000..f7c122d
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,679 @@
+@@ -0,0 +1,686 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -2216,6 +2258,7 @@ index 0000000..a4cbcd1
 +  onSync,
 +  onReverify,
 +  onRetryClaim,
++  onRetryPublication,
 +  onRelease,
 +  publishDisabled,
 +  onPublish,
@@ -2238,6 +2281,7 @@ index 0000000..a4cbcd1
 +  onSync: () => void;
 +  onReverify: () => void;
 +  onRetryClaim?: () => void;
++  onRetryPublication?: () => void;
 +  onRelease?: () => void;
 +  onReview: () => void;
 +  publishDisabled: boolean;
@@ -2366,6 +2410,11 @@ index 0000000..a4cbcd1
 +      {run.retry_claim && onRetryClaim && (
 +        <Button type="button" variant="outline" size="sm" loading={busy} onClick={onRetryClaim}>
 +          Retry from saved candidate
++        </Button>
++      )}
++      {onRetryPublication && (
++        <Button type="button" variant="outline" size="sm" loading={busy} onClick={onRetryPublication}>
++          Retry GitHub lookup
 +        </Button>
 +      )}
 +      {route && <p className="text-sm text-muted-foreground">Model route · {route.label}{model ? ` · ${model}` : ""}</p>}
@@ -5610,10 +5659,10 @@ index 0000000..64fcf68
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..335e6ee
+index 0000000..950090c
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,458 @@
+@@ -0,0 +1,459 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -5766,6 +5815,7 @@ index 0000000..335e6ee
 +  repository_blocker_run_ids?: (string | null)[];
 +  repository_reserved?: boolean;
 +  retry_claim?: boolean;
++  retry_publication?: { attempt: number; candidate_sha: string };
 +  session_url?: string | null;
 +  review_session_id?: string | null;
 +  publish_review?: PublishReview | null;
@@ -5927,7 +5977,7 @@ index 0000000..335e6ee
 +  | { action: "intake"; project_id: string; intake: TaskIntake }
 +  | { action: "pause" | "resume" | "stop" | "cancel_queue"; project_id: string }
 +  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
-+  | { action: "retry_claim"; project_id: string; run_id: string; attempt: number; candidate_sha: string }
++  | { action: "retry_claim" | "retry_publication"; project_id: string; run_id: string; attempt: number; candidate_sha: string }
 +  | { action: "release"; project_id: string; run_id: string; attempt: number }
 +  | { action: "publish_as_user" | "approve_merge"; project_id: string; run_id: string; candidate_sha: string }
 +  | { action: "renew"; project_id: string; minutes: number; only_if_expired?: boolean }

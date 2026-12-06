@@ -435,7 +435,9 @@ class ChatFactory:
             action in {"queue", "send"} and project["mode"] == "mayhem"
         ):
             raise Conflict("Use the approval action for this plan's mode")
-        if action in {"queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim"}:
+        if action in {
+            "queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim", "retry_publication",
+        }:
             bound_scope = project.get("policy_scope") or ""
             if self.policy_scope != bound_scope:
                 if bound_scope.startswith("native:"):
@@ -466,6 +468,8 @@ class ChatFactory:
             self.svc.run_action(run_id, action, attempt=options["attempt"])
         elif action == "retry_claim":
             self.svc.run_action(run_id, action, attempt=options["attempt"], candidate_sha=options["candidate_sha"])
+        elif action == "retry_publication":
+            self.svc.retry_publication_lookup(run_id, attempt=options["attempt"], candidate_sha=options["candidate_sha"])
         elif action == "approve_merge":
             self.svc.merge_with_policy(run_id, candidate=options["candidate_sha"], chat_id=self.chat_id)
         elif action in {"takeover", "sync", "reverify"}:
@@ -476,6 +480,8 @@ class ChatFactory:
         output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
         if project["status"] == "active" and not run["worker_fence"] and self.svc.rejected_claim(db, run):
             output["retry_claim"] = True
+        if self.svc.publication_lookup_checkpoint(db, run, project):
+            output["retry_publication"] = {"attempt": run["attempt"], "candidate_sha": run["candidate_sha"]}
         checkpoint = self.account_checkpoint(db, run, project)
         if checkpoint:
             output["account_pause"] = checkpoint

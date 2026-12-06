@@ -4021,6 +4021,8 @@ class Controller:
             recovered = {"recovered_after_approval_change": True}
         elif recovery == "retry":
             message = "Recovered the existing draft after the operator retried its GitHub lookup"
+        elif recovery == "evidence":
+            message = "Recovered the existing draft after evidence requirements changed"
         recorded = self.update(run, "draft", message, fields={"state": state, "pr": json_dump(receipt), "error": None},
                                stage_project=project if recovery == "retry" else None,
                                **receipt, **recovered)
@@ -4079,7 +4081,7 @@ class Controller:
             if time.time() >= deadline(project):
                 return False
             return self.block_publication_recovery(run, expected["branch"], reason="lookup_unavailable")
-        if receipt is None or (recovery == "evidence" and "pending_branch" in receipt):
+        if receipt is None:
             return False
         if recovery != "retry":
             return self.apply_publication_recovery(run, project, expected, receipt, recovery)

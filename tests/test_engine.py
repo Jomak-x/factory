@@ -282,32 +282,50 @@ class EngineTests(unittest.TestCase):
         self.assertEqual((detail["run"]["state"], detail["run"]["pr"]), ("draft", receipt))
         self.assertTrue(detail["events"][-1]["data"]["recovered_after_budget"])
 
-    def test_resumed_publish_reconciles_exact_draft_after_evidence_policy_change(self):
+    def resume_publication_after_evidence_change(self):
         pid, run, intent = self.prepare_expired_publication()
         intent["description_pinned"] = True
         self.engine.update(run, "publish_intent", "Pinned the draft description", **intent)
         self.engine.project_action(pid, "renew", minutes=5)
         self.engine.project_action(pid, "pause")
         self.engine.project_action(pid, "resume")
+        self.enterContext(patch("factory.engine.change_evidence.inspect_evidence",
+                               return_value={"missing": ["after.png"], "kinds": ["ui"]}))
+        self.engine.live = SimpleNamespace(recover_published_draft=Mock(), publish=Mock())
+        return run, intent
+
+    def test_resumed_publish_reconciles_exact_draft_after_evidence_policy_change(self):
+        run, intent = self.resume_publication_after_evidence_change()
         receipt = {"number": 1, "state": "open", "commit": run["candidate_sha"], "base": run["base_branch"],
                    "base_sha": run["base_sha"], "head": intent["branch"], "ci": "unknown"}
-        pending = {"pending_branch": intent["branch"], "candidate_sha": run["candidate_sha"]}
-        recover = Mock(side_effect=[None, pending, receipt])
-        publisher = Mock()
-        self.engine.live = SimpleNamespace(recover_published_draft=recover, publish=publisher)
-        with self.engine.connect() as db:
-            project = self.engine.row(db, "projects", pid)
-        task = next(task for task in project["tasks"] if task["key"] == run["task_key"])
-        with patch("factory.engine.change_evidence.inspect_evidence",
-                   return_value={"missing": ["after.png"], "kinds": ["ui"]}):
-            for observation in ("missing", "branch only"):
-                with self.subTest(observation=observation), self.assertRaisesRegex(Conflict, "needs valid PR evidence"):
-                    self.engine.publish(run, project, task)
-            self.assertTrue(self.engine.step())
-        self.assertEqual(self.engine.detail(run["id"])["run"]["pr"], receipt)
-        self.assertEqual(recover.call_count, 3)
-        recover.assert_called_with(intent, run["id"])
-        publisher.assert_not_called()
+        self.engine.live.recover_published_draft.return_value = receipt
+        self.assertTrue(self.engine.step())
+        detail = self.engine.detail(run["id"])
+        self.assertEqual(detail["run"]["pr"], receipt)
+        self.assertIn("evidence requirements changed", detail["events"][-1]["message"])
+        self.engine.live.recover_published_draft.assert_called_once_with(intent, run["id"])
+        self.engine.live.publish.assert_not_called()
+
+    def test_resumed_publish_keeps_branch_only_checkpoint_after_evidence_policy_change(self):
+        run, intent = self.resume_publication_after_evidence_change()
+        self.engine.live.recover_published_draft.return_value = {
+            "pending_branch": intent["branch"], "candidate_sha": run["candidate_sha"]}
+        self.assertTrue(self.engine.step())
+        detail = self.engine.detail(run["id"])
+        self.assertEqual((detail["run"]["state"], detail["run"]["pr"]), ("needs_you", None))
+        checkpoint = detail["events"][-1]
+        self.assertEqual((checkpoint["kind"], checkpoint["data"]["reason"]), ("publication_recovery_blocked", "branch_only"))
+        self.assertEqual(checkpoint["data"]["candidate_sha"], run["candidate_sha"])
+        self.engine.live.publish.assert_not_called()
+
+    def test_resumed_publish_requires_current_evidence_when_draft_is_absent(self):
+        run, _ = self.resume_publication_after_evidence_change()
+        self.engine.live.recover_published_draft.return_value = None
+        self.assertTrue(self.engine.step())
+        current = self.engine.detail(run["id"])["run"]
+        self.assertEqual((current["state"], current["pr"]), ("needs_you", None))
+        self.assertIn("needs valid PR evidence", current["error"])
+        self.engine.live.publish.assert_not_called()
 
     def test_expired_publication_stays_paused_when_no_draft_exists(self):
         pid, run, _ = self.prepare_expired_publication()

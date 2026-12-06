@@ -1123,9 +1123,9 @@ class RequiredCILifecycleTests(TestCase):
         self.check_edited_first_draft(moved_base=True)
 
     def test_current_approval_retries_an_edited_first_draft_without_losing_handoff(self):
-        self.check_edited_first_draft(moved_base=False, expired=False)
+        self.check_edited_first_draft(moved_base=False, expired=False, unavailable_head=True)
 
-    def check_edited_first_draft(self, *, moved_base, expired=True):
+    def check_edited_first_draft(self, *, moved_base, expired=True, unavailable_head=False):
         profiles, project, candidate = self.stage_legacy_publication()
         with patch.object(self.controller, "record_draft", side_effect=SystemExit), self.assertRaises(SystemExit):
             self.controller.step()
@@ -1142,7 +1142,20 @@ class RequiredCILifecycleTests(TestCase):
         elif expired:
             with self.controller.connect(True) as db:
                 db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
-        self.assertTrue(self.controller.step())
+        if unavailable_head:
+            self.controller = Controller(self.root / "runtime", self.live, profiles=self.controller.profiles)
+            request = self.forge.request
+
+            def read(method, url, *args, **kwargs):
+                if method == "GET" and url.endswith(f"/git/ref/heads/{draft['head']}"):
+                    raise GitHubError(method, url, 403)
+                return request(method, url, *args, **kwargs)
+
+            with patch.object(self.forge, "request", side_effect=read):
+                self.assertTrue(self.controller.step())
+        else:
+            self.assertTrue(self.controller.step())
+
         stopped = self.run_row()
         self.assertEqual((stopped["state"], stopped["pr"]), ("needs_you", None))
         event = self.controller.detail(candidate["id"])["events"][-1]

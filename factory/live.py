@@ -1105,7 +1105,7 @@ class FactoryLive:
             known_repair = (strict_previous and previous_number == draft.get("number") and previous_sha not in (None, candidate_sha)
                             and not any(line.startswith("<!-- factory-candidate:") for line in lines))
             if matches_draft(draft, candidate_sha) and (
-                repair or (first_create or known_repair) and self.branch_sha(branch, token) == candidate_sha
+                repair or first_create or known_repair and self.branch_sha(branch, token) == candidate_sha
             ):
                 raise PublishedDraftEdited(branch, draft["number"])
             raise RuntimeError(message)
@@ -1276,14 +1276,14 @@ class FactoryLive:
                 repo = ref.get("repo")
                 if not isinstance(repo, dict) or str(repo.get("full_name")).casefold() != self.repository.casefold():
                     return None
-            if self.branch_sha(branch, token) != candidate:
-                return None
             marks_candidate = f"<!-- factory-candidate:{candidate} -->" in body_lines
             pending = {"pending_branch": branch, "pending_pull_number": actual_number, "candidate_sha": candidate}
             actual_digest = hashlib.sha256(body.encode()).hexdigest()
             if (marks_candidate and intent.get("description_sha256")
                     and intent.get("recorded_candidate_pr") != actual_number and actual_digest != intent["description_sha256"]):
                 pending["description_conflict"] = True
+            elif self.branch_sha(branch, token) != candidate:
+                return None
             elif intent.get("description_pinned") is True and not marks_candidate:
                 previous_heads = (intent.get("previous_pr_commit"), intent.get("observed_head"))
                 if number is not None and any(

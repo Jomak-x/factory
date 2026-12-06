@@ -451,8 +451,9 @@ class LivePublishTest(TestCase):
                    "candidate_sha": self.candidate, "description_conflict": True}
         self.assertEqual(self.live.recover_published_draft(intent, "run-1"), pending)
         for failure in (GitHubError("GET", "/base", 404), GitHubError("GET", "/base", 429)):
-            with self.subTest(failure=failure), patch.object(self.live, "branch_sha", side_effect=[self.candidate, failure]):
+            with self.subTest(failure=failure), patch.object(self.live, "branch_sha", side_effect=failure) as lookup:
                 self.assertEqual(self.live.recover_published_draft(intent, "run-1"), pending)
+                lookup.assert_called_once_with(intent["base"], "test-placeholder")
         self.remote.base = "a" * 40
         self.assertEqual(self.live.recover_published_draft(intent, "run-1"), {**pending, "observed_base_sha": self.remote.base})
         with self.assertRaises(DraftBaseMoved):

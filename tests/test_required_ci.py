@@ -2553,6 +2553,41 @@ class RequiredCILifecycleTests(TestCase):
             self.controller.worker_checkout_prompt(checkout, "é" * (remaining // 2) + "x" * (remaining % 2),
                                                    task, "builder", account)
 
+    def test_split_planner_researcher_and_helper_keep_the_full_required_prompt(self):
+        runner, _ = self.use_split_codex()
+        from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
+
+        account = self.controller.account_binding({})
+        task = {"title": "Test", "description": "Scope", "mode": "pr", "stack": False, "goal": "Check"}
+        checkout = self.controller.checkout_brief("main", self.base, self.base)
+        runner.public_research = runner.subscription_split = True
+        account.route.broker = SimpleNamespace(allow_prepaid_credits=False)
+        account.policy = SimpleNamespace(low_percent=90)
+        runner._build.return_value = {"reply": {"tasks": []}}
+
+        for role, public in (("planner", False), ("researcher", False), ("researcher", True), ("helper", False)):
+            def deliver(brief):
+                if role == "planner":
+                    self.live.plan(self.root, task, brief, lambda: False, account=account)
+                elif role == "researcher":
+                    self.live.research(self.root, task, brief, lambda: False, account=account, public=public)
+                else:
+                    self.live.read_only_model(self.root, brief, lambda: False, account, role)
+                return runner._build.call_args.args[2]
+
+            with self.subTest(role=role, public=public):
+                baseline = deliver("")
+                room = MAX_PROMPT - len(baseline.encode())
+                required = "é" * (room // 2) + "x" * (room % 2)
+                expected = deliver(required)
+                self.assertEqual(len(expected.encode()), MAX_PROMPT)
+                fit = self.controller.worker_checkout_prompt(checkout, required, task, role, account, public=public)
+                self.assertEqual(deliver(fit), expected)
+                short = self.controller.worker_checkout_prompt(checkout, "skill", task, role, account, public=public)
+                self.assertEqual(deliver(short), deliver(checkout + "\n\nskill"))
+                with self.assertRaises(SplitPromptTooLarge):
+                    self.controller.worker_checkout_prompt(checkout, required + "x", task, role, account, public=public)
+
     def test_ordinary_split_workers_deliver_the_pre_checkout_prompt_and_record_the_checkout(self):
         self.controller.project_action(self.project_id, "approve", 1)
         self.advance("build")

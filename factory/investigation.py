@@ -99,6 +99,7 @@ def pinned_review_guidance(repo, commit, changed_paths):
     scopes = sorted(directories, key=lambda path: (path.count("/"), path))[:24]
     names = [f"{directory}/{name}" if directory else name for directory in scopes for name in REVIEW_DOCUMENTS]
     names.append(".github/CONTRIBUTING.md")
+    requested = {os.fsencode(name): name for name in names}
     deadline = time.monotonic() + 2
     guidance = []
     remaining = 10_000
@@ -106,6 +107,8 @@ def pinned_review_guidance(repo, commit, changed_paths):
         tree = read_object(repo, ["ls-tree", "-rlz", "--full-tree", commit, "--", *names], deadline, MAX_TREE)
         for record in tree.split(b"\0")[:-1]:
             metadata, path = record.split(b"\t", 1)
+            if path not in requested:
+                continue
             mode, kind, digest, size = metadata.split()
             if kind != b"blob" or mode not in {b"100644", b"100755"} or int(size) > min(5_000, remaining):
                 continue
@@ -115,7 +118,7 @@ def pinned_review_guidance(repo, commit, changed_paths):
             except UnicodeDecodeError:
                 continue
             if text.strip() and "\0" not in text:
-                guidance.append({"path": path.decode("utf-8"), "text": text})
+                guidance.append({"path": requested[path], "text": text})
                 remaining -= len(content)
     except (OSError, SnapshotError):
         # Repository guidance is advisory. The approved checks still control verification.

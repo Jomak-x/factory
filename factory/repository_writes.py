@@ -40,11 +40,13 @@ def protected_publication_scope(tasks, protected):
         for path in scope:
             if path == ".":
                 continue
+            key = path_key(path)
             for prefix in protected:
-                if contains(prefix.casefold(), path.casefold()):
-                    matches.setdefault(path.casefold(), path)
-                elif contains(path.casefold(), prefix.casefold()):
-                    matches.setdefault(prefix.casefold(), prefix)
+                prefix_key = path_key(prefix)
+                if contains(prefix_key, key):
+                    matches.setdefault(key, path)
+                elif contains(key, prefix_key):
+                    matches.setdefault(prefix_key, prefix)
     unknown = any(scope == ALL_PATHS for scope in scopes)
     return {"paths": list(matches.values()), "unknown": unknown} if matches or unknown else None
 

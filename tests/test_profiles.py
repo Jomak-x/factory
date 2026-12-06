@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from evidence_fixture import write_fixture_evidence
 
-from factory import demo
+from factory import demo, repository_writes
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, git
@@ -119,6 +119,17 @@ class TrustedProfileTest(TestCase):
                 self.assertIsNone(draft["approved_revision"])
                 self.assertIsNone(draft["tasks"][0]["run"])
                 self.assertEqual(draft.get("protected_publication"), expected)
+
+    def test_protected_publication_scope_matches_and_deduplicates_normalized_paths(self):
+        tasks = [{"write_paths": ["re\u0301lease/config.py"]}, {"write_paths": ["rélease/CONFIG.py"]}]
+        protected = ["RÉLEASE", "RE\u0301LEASE"]
+        with self.subTest("deduplicate equivalent descendants"):
+            self.assertEqual(repository_writes.protected_publication_scope(tasks, protected),
+                             {"paths": ["re\u0301lease/config.py"], "unknown": False})
+        with self.subTest("detect a protected descendant of a broader scope"):
+            self.assertEqual(repository_writes.protected_publication_scope(
+                [{"write_paths": ["re\u0301lease"]}], ["RÉLEASE/config.py"],
+            ), {"paths": ["RÉLEASE/config.py"], "unknown": False})
 
     def test_scoped_duplicate_check_names_keep_the_baseline_definition(self):
         config = deepcopy(self.config)

@@ -30,7 +30,7 @@ from .required_ci import repeated_failed_check
 from .research import research_receipt
 from .sqlite_snapshot import read_stopped_database
 from .telemetry import Telemetry
-from .worker_evidence import draft_worker_summary, render_worker_brief, review_evidence
+from .worker_evidence import draft_worker_summary, recorded_operator_answers, render_worker_brief, review_evidence
 
 WORKING = {"queued", "build", "verify", "review", "publish", "stopping"}
 TERMINAL = {"merged", "taken_over", "cancelled"}
@@ -3455,10 +3455,8 @@ class Controller:
             if narrowed:
                 saved.append((narrowed["idx"], json.loads(narrowed["data"])["workspace_sha"]))
             if questions and questions[-1]["kind"] == "answer":
-                asked, answer = questions[-2:]
+                asked = questions[-2]
                 saved.append((asked["idx"], asked["data"]["workspace_sha"]))
-            else:
-                asked = answer = None
             helper_request = helper.get("helper_requested", {})
             active_helper = (helper_request.get("attempt") == run["attempt"]
                              and helper_request.get("round") == run["round"]
@@ -3479,7 +3477,7 @@ class Controller:
                     feedback = [item for item in feedback if item.get("attempt") == run["attempt"]
                                 and item.get("candidate_sha") == run["candidate_sha"]
                                 and item.get("round") == run["round"] - 1]
-                instructions = {}
+                instructions = recorded_operator_answers(events, run)
                 if feedback:
                     instructions["feedback"] = feedback[-5:]
                 if project["mode"] == "mayhem":
@@ -3506,10 +3504,6 @@ class Controller:
                     instructions["resume_from"] = {
                         "workspace_commit": checkpoint,
                         "next_action": "Inspect the retained edits, finish the approved task, and report an outcome.",
-                    }
-                if answer:
-                    instructions["operator_decision"] = {
-                        "question": asked["data"]["question"], "answer": answer["data"]["answer"],
                     }
                 if self.repository_write_reservations:
                     instructions["write_paths"] = paths or repository_writes.ALL_PATHS
@@ -3779,7 +3773,7 @@ class Controller:
                            round=run["round"], attempt=run["attempt"]):
             raise Interrupted()
 
-    def review_finding(self, run, project, task, account, events, receipt, delivery):
+    def review_finding(self, run, project, task, account, events, receipt, delivery, operator_answers):
         if self.live:
             with TemporaryDirectory(dir=self.root) as scratch:
                 work = Path(scratch) / "reviewer"
@@ -3791,7 +3785,7 @@ class Controller:
                 comparison = self.candidate_comparison(run)
                 evidence = {**({"rebuttal": rebuttal} if rebuttal else {}),
                             **({"prior_challenges": prior} if prior else {}), **receipt,
-                            "controller_comparison": comparison}
+                            "controller_comparison": comparison, **operator_answers}
                 evidence.pop("delivery_evidence", None)
                 research = self.retained_research(run)
                 if research:
@@ -3842,6 +3836,7 @@ class Controller:
 
     def review(self, run, project, task, account=None):
         events = self.run_record(run["id"])["events"]
+        operator_answers = recorded_operator_answers(events, run)
         if project["routing"]:
             events = [e for e in events if e["data"].get("attempt") == run["attempt"]
                       and e["data"].get("candidate_sha") == run["candidate_sha"]
@@ -3874,7 +3869,7 @@ class Controller:
             with slot("model") if slot else nullcontext():
                 self.capacity_ready(run, project)
                 finding = self.review_finding(run, project, task, account or self.account_binding(run),
-                                              events, receipt, delivery)
+                                              events, receipt, delivery, operator_answers)
         else:
             finding = pending
         if checks_failed and finding["verdict"] == "accept":

@@ -2770,6 +2770,40 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(len(dispatches), 2)
         self.assertEqual(len({event["reservation_id"] for event in dispatches}), 1)
 
+    def test_recorded_answer_reaches_review_and_repair_of_its_candidate(self):
+        self.configure_independent_subscriptions(pin_roles=True)
+        chat = ChatFactory(self.controller, "conv_answer_provenance")
+        chat.stage({"title": "Fix orders", "goal": "Preserve totals", "mode": "pr", "max_rounds": 1,
+                    "tasks": demo.TASKS[:1]})
+        project, = chat.state()["projects"]
+        chat.action("send", project["id"], project["revision"])
+        build = self.live.build
+        prompts = []
+
+        def respond(work, task, prompt, interrupted, **options):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return {"reply": {"question": "Which fixture source did the owner approve?"}}
+            if len(prompts) == 3:
+                return {"rebuttal": "The implementation already meets the requested behavior."}
+            return build(work, task, prompt, interrupted, **options)
+
+        self.live.critique.side_effect = [{"verdict": "challenge", "finding": "Confirm the fixture source."},
+                                         {"verdict": "accept", "finding": "Checked."}]
+        with patch.object(self.live, "build", side_effect=respond):
+            self.advance("needs_you")
+            run = self.run_row()
+            question = next(event["data"] for event in self.controller.detail(run["id"])["events"] if event["kind"] == "question")
+            answer = "Use the maintained order fixture from the approved source."
+            chat.action("answer", project["id"], run_id=run["id"], question_id=question["question_id"], answer=answer)
+            self.advance("awaiting_ci")
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(self.live.critique.call_count, 2)
+        for prompt in (prompts[2], *(call.args[2] for call in self.live.critique.call_args_list)):
+            self.assertIn(question["question_id"], prompt)
+            self.assertIn(question["question"], prompt)
+            self.assertIn(answer, prompt)
+
     def test_explicit_quota_resume_and_answer_continue_the_same_dispatched_round(self):
         self.configure_independent_subscriptions(pin_roles=True)
         self.controller.accounts.role_routes["repair"] = {"route": "codex-primary", "model": "test-repair"}

@@ -1,10 +1,29 @@
 import json
 import unittest
 
-from factory.worker_evidence import render_worker_brief, render_worker_evidence
+from factory.worker_evidence import recorded_operator_answers, render_worker_brief, render_worker_evidence
 
 
 class WorkerEvidenceTests(unittest.TestCase):
+    def test_operator_answer_requires_the_matching_question_and_candidate_history(self):
+        run = {"id": "run", "attempt": 2, "round": 1, "base_sha": "base", "candidate_sha": "result"}
+        question = {"event_id": 1, "kind": "question", "data": {"question_id": "q", "question": "Which license?",
+                    "attempt": 2, "round": 0, "workspace_sha": "checkpoint"}}
+        answer = {"event_id": 2, "kind": "answer", "data": {"question_id": "q", "answer": "Use the listed license.",
+                  "base_sha": "base", "candidate_sha": None, "attempt": 2, "round": 0}}
+        candidate = {"event_id": 3, "kind": "candidate", "data": {"attempt": 2, "round": 0, "candidate_sha": "result"}}
+        evidence = recorded_operator_answers([question, answer, candidate], run)["recorded_operator_answers"]
+        exchange, = evidence["exchanges"]
+        self.assertEqual((exchange["question_event_id"], exchange["answer_event_id"], exchange["workspace_sha"]),
+                         (1, 2, "checkpoint"))
+        for changed in ({"attempt": 1}, {"round": 1}, {"base_sha": "old"}, {"candidate_sha": "other"},
+                        {"question_id": "stale"}, {"answer": "x" * 2501}):
+            other = {**answer, "data": {**answer["data"], **changed}}
+            with self.subTest(changed=list(changed)):
+                self.assertEqual(recorded_operator_answers([question, other, candidate], run), {})
+        self.assertEqual(recorded_operator_answers([question, candidate, answer], run), {})
+        self.assertEqual(recorded_operator_answers([question, answer, candidate], {**run, "candidate_sha": "other"}), {})
+
     def test_brief_renders_the_task_once_as_text_and_keeps_the_structured_evidence(self):
         task = {"title": "Fix the order table", "description": "Preserve rows.\n\nCheck empty state."}
         result = render_worker_brief(task, {"write_paths": ["orders.py"]})

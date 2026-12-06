@@ -540,25 +540,28 @@ class AccountRoutes:
         account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
         return replace(account, model=choice["model"])
 
-    def bind_approved_role(self, receipt, role, *, project_id, revision, run_id):
-        return self.bind_choice(receipt, receipt["roles"][role], project_id=project_id, revision=revision, run_id=run_id)
+    def bind_approved_role(self, receipt, role, *, project_id, revision, run_id, require_raised=False):
+        return self.bind_choice(receipt, receipt["roles"][role], project_id=project_id, revision=revision, run_id=run_id,
+                                require_raised=require_raised)
 
-    def bind_choice(self, receipt, choice, *, project_id, revision, run_id, included_only=False):
+    def bind_choice(self, receipt, choice, *, project_id, revision, run_id, included_only=False, require_raised=False):
         route = self.routes[choice["route"]]
         if included_only and route.kind != "subscription":
             raise ValueError("Choose an included subscription")
         if route.provider == "neon":
             budget_scope = f"{project_id}:{revision}"
             snapshot = self.snapshot(route)
-            if not self.neon_budget or not self.neon_budget.ready():
+            if snapshot["status"] != "connected":
                 raise AccountPause("neon_gateway", snapshot)
-            grant = {}
-            if "original_neon_cap_cents" in receipt:
-                grant["original_cap_cents"] = receipt["original_neon_cap_cents"]
-            if not self.neon_budget.affords(budget_scope, choice["model"], receipt["neon_cap_cents"], **grant):
+            budget = self.neon_budget
+            cap, original = receipt["neon_cap_cents"], receipt.get("original_neon_cap_cents")
+            if original is not None and not budget.supports_cap_extension():
+                if require_raised or not budget.affords(budget_scope, choice["model"], original):
+                    raise AccountPause("neon_gateway", snapshot)
+                cap, original = original, None
+            elif not budget.affords(budget_scope, choice["model"], cap, original_cap_cents=original):
                 raise AccountPause("paid_cap", snapshot)
-            return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, receipt["neon_cap_cents"],
-                                receipt.get("original_neon_cap_cents"))
+            return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, cap, original)
         account = self.bind(route.id, run_id=run_id, require_recovered=True, included_only=included_only)
         return replace(account, model=choice["model"])
 
@@ -603,7 +606,10 @@ class AccountRoutes:
                 return self.bind_choice(receipt, choice, **scope), tier
             except AccountPause as pause:
                 first_pause = first_pause or pause
-                if pause.reason != "paid_cap":
+                # A healthy old gateway may fund another approved model under the original cap.
+                legacy_model_limit = (pause.reason == "neon_gateway" and pause.snapshot["status"] == "connected"
+                                      and not scope.get("require_raised"))
+                if pause.reason != "paid_cap" and not legacy_model_limit:
                     unavailable.add(choice["route"])
         if first_pause is not None:
             raise first_pause

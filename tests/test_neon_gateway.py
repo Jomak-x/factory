@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, call, patch
 from fastapi.testclient import TestClient
 import httpx
 
-from factory.accounts import AccountPause
+from factory.accounts import AccountPause, AccountRoutes
 from factory.neon_budget import BudgetDenied, Lease, NeonBudget, NeonGatewayUnavailable
 from factory.neon_gateway import create_gateway
 from factory.omnigent_runner import OmnigentRunner
@@ -126,6 +126,54 @@ class NeonGatewayTests(unittest.TestCase):
                 with budget.write() as db:
                     self.assertEqual(db.execute("SELECT cap, reserved FROM budget").fetchall(), [(10_000, 6_272)])
                     self.assertEqual(db.execute("SELECT approved_cap FROM leases").fetchall(), [(10_000,)])
+
+    def test_legacy_gateway_binds_original_affordable_sibling_and_recovers_the_raised_receipt(self):
+        models = CONFIG["models"]
+        budget = NeonBudget(self.budget.path.parent, {
+            **CONFIG, "socket_path": "/private/tmp/neon-test.sock", "models": {
+                **models, "costly": {**models["fixture"], "input_microdollars_per_million": 12_000_000},
+            },
+        })
+        accounts = AccountRoutes({"routes": [
+            {"id": "codex", "label": "Included", "kind": "subscription", "agent_id": "codex",
+             "codex_socket": "/private/tmp/test-codex.sock"},
+            {"id": "neon", "label": "Paid", "kind": "paid", "agent_id": "pi", "provider": "neon"},
+        ]})
+        accounts.neon_budget = budget
+        fixture = {"route": "neon", "model": "neon/fixture"}
+        costly = {"route": "neon", "model": "neon/costly"}
+        receipt = {"neon_cap_cents": 2, "original_neon_cap_cents": 1, "roles": {"builder": fixture},
+                   "model_tiers": {"neon/costly": "routine"}, "candidates": {"builder": [costly, fixture]}}
+        context = {"project_id": "plan", "revision": 1, "run_id": "sibling"}
+        wire = f"HTTP/1.0 204 No Content\r\nx-factory-neon-config: {budget.config_digest}\r\n".encode()
+        with patch("factory.neon_budget.socket.socket") as sock:
+            response = wire + b"\r\n"
+            sock.return_value.__enter__.return_value.makefile.side_effect = lambda *_: BytesIO(response)
+            with self.assertRaises(AccountPause) as explicit:
+                accounts.bind_approved_role(receipt, "builder", require_raised=True, **context)
+            self.assertEqual(explicit.exception.reason, "neon_gateway")
+            fallback, _ = accounts.bind_smart_role(receipt, "builder", {"title": "Fix the label"}, **context)
+            self.assertEqual((fallback.model, fallback.budget_scope, fallback.neon_cap_cents,
+                              fallback.original_neon_cap_cents), ("neon/fixture", "plan:1", 1, None))
+            with budget.lease(fallback.budget_scope, fallback.model, fallback.neon_cap_cents, time.time() + 30) as lease:
+                budget.reserve(lease.key, "fixture", 128)
+                with self.assertRaises(AccountPause) as exhausted:
+                    accounts.bind_approved_role(receipt, "builder", **context)
+                self.assertEqual(exhausted.exception.reason, "neon_gateway")
+                with budget.write() as db:
+                    self.assertEqual(db.execute("SELECT cap, reserved FROM budget").fetchall(), [(10_000, 6_272)])
+                    self.assertEqual(db.execute("SELECT approved_cap FROM leases").fetchall(), [(10_000,)])
+                response = wire + b"x-factory-neon-cap-extension: per-lease-v1\r\n\r\n"
+                raised = accounts.bind_approved_role(receipt, "builder", **context)
+                self.assertEqual((raised.budget_scope, raised.neon_cap_cents, raised.original_neon_cap_cents),
+                                 (fallback.budget_scope, 2, 1))
+                self.assertEqual(budget.remaining(raised.budget_scope, 2), 20_000 - 6_272)
+                with budget.lease(raised.budget_scope, raised.model, raised.neon_cap_cents, time.time() + 30,
+                                  **OmnigentRunner.neon_grant(raised)) as approved:
+                    budget.reserve(approved.key, "fixture", 128)
+                    with self.assertRaises(BudgetDenied):
+                        budget.reserve(lease.key, "fixture", 128)
+            self.assertEqual(budget.remaining(raised.budget_scope, 2), 20_000 - 2 * 6_272)
 
     def test_parallel_requests_and_restart_share_one_plan_cap(self):
         restarted = NeonBudget(self.budget.path.parent, CONFIG)

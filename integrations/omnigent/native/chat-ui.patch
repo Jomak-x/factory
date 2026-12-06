@@ -78,10 +78,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..ee750e4
+index 0000000..971ce61
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,428 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -267,6 +267,34 @@ index 0000000..ee750e4
 +  expect(receipt).toHaveTextContent("Approved Neon cap increase from $10 to $30. Model neon/fixture.");
 +  expect(screen.getByText("Neon spend cap reached")).toBeVisible();
 +  expect(screen.queryByRole("button", { name: "Resume saved stage" })).toBeNull();
++});
++
++it("keeps the approved checkpoint while funds are unavailable and resumes it after refresh", async () => {
++  const run: FactoryRun = { ...reviewRun, account_pause: {
++    ...reviewRun.account_pause!, action: "wait_for_neon_funds", neon_cap_cents: 3000, neon_extension: undefined,
++  } };
++  const project = { ...pausedReviewProject(run), neon_effective_cap_cents: 3000, neon_remaining_cents: 0 };
++  let current = project;
++  vi.mocked(factoryChatRequest).mockImplementation(async () => ({ backend: "live", projects: [current] }));
++  renderPausedReview(project);
++
++  expect(await screen.findByText("Waiting for shared Neon funds")).toBeVisible();
++  expect(screen.getByText(/If funds become available, refresh/)).toBeVisible();
++  expect(screen.getByRole("button", { name: "Review with Codex subscription" })).toBeVisible();
++  expect(screen.queryByText(/Approve a new Send off plan/)).toBeNull();
++  expect(screen.queryByRole("button", { name: /Resume saved stage|Resume checkpoint|Retry approved accounts|Approve .* more/ })).toBeNull();
++  expect(factoryChatRequest).not.toHaveBeenCalledWith("source", expect.objectContaining({ action: "account_resume" }));
++
++  current = { ...project, neon_remaining_cents: 1000, tasks: [{ ...project.tasks[0], run: {
++    ...run, account_pause: { ...run.account_pause!, action: "resume_funded_neon", neon_remaining_cents: 1000,
++      neon_resume: { ...neonOffer, active_cap_cents: 3000, previous_cap_cents: 3000, increase_cents: 0 },
++    },
++  } }] };
++  await userEvent.setup().click(await screen.findByRole("button", { name: "Resume saved stage" }, { timeout: 6500 }));
++  await waitFor(() => expect(factoryChatRequest).toHaveBeenCalledWith("source", {
++    action: "account_resume", project_id: project.id, run_id: run.id, route_id: "neon", model: neonOffer.model,
++    checkpoint_event_id: 46, revision: 3,
++  }));
 +});
 +
 +it("shows and submits the exact offered increase above twenty dollars", async () => {
@@ -4630,10 +4658,10 @@ index 0000000..ad73027
 +}
 diff --git a/web/src/components/factory/FactoryRunAttention.tsx b/web/src/components/factory/FactoryRunAttention.tsx
 new file mode 100644
-index 0000000..0d73638
+index 0000000..e5b66c4
 --- /dev/null
 +++ b/web/src/components/factory/FactoryRunAttention.tsx
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,276 @@
 +import { useId, type FormEvent } from "react";
 +
 +import { Button } from "@/components/ui/button";
@@ -4750,6 +4778,7 @@ index 0000000..0d73638
 +const CHECKPOINT_ACTIONS: Record<string, string> = {
 +  approve_neon_extension: "Refresh the checkpoint to see the budget approval.",
 +  resume_funded_neon: "Refresh the checkpoint to resume the saved stage.",
++  wait_for_neon_funds: "If funds become available, refresh and choose Resume saved stage when it appears.",
 +  approve_new_plan: "Approve a new Send off plan to run with the current account policy.",
 +  renew_time_window: "Renew the time window, then resume this checkpoint.",
 +  confirm_worker_stopped: "Confirm the prior worker has stopped before resuming.",
@@ -4787,6 +4816,7 @@ index 0000000..0d73638
 +  const reason = accountPause?.reason ?? event.data?.reason;
 +  const reset = accounts.find(({ id: routeId }) => routeId === previous)?.resets_at ?? pauseAccount?.resets_at;
 +  const action = accountPause?.action;
++  const waiting = action === "wait_for_neon_funds";
 +  const approveCap = route?.kind === "paid" && !pinned;
 +  const funded = action === "resume_funded_neon";
 +  const candidate = funded ? accountPause?.neon_resume
@@ -4807,12 +4837,13 @@ index 0000000..0d73638
 +  return (
 +    <form className="space-y-2 rounded-lg border border-border p-2" onSubmit={resume}>
 +      <p className="break-words text-sm font-medium">
-+        {funded && neonCheckpoint ? "Neon checkpoint ready" : (reason && PAUSE_REASONS[reason]) || event.message}
++        {waiting ? "Waiting for shared Neon funds"
++          : funded && neonCheckpoint ? "Neon checkpoint ready" : (reason && PAUSE_REASONS[reason]) || event.message}
 +      </p>
 +      {pauseAccount && <p className="text-sm text-muted-foreground">{pauseAccount.label}</p>}
 +      {accountPause?.neon_remaining_cents !== undefined && (
 +        <p className="text-sm text-muted-foreground">
-+          {formatCents(accountPause.neon_remaining_cents)} remaining {funded ? "on this Neon route" : "in this Send off's Neon cap"}
++          {formatCents(accountPause.neon_remaining_cents)} remaining {funded || waiting ? "on this Neon route" : "in this Send off's Neon cap"}
 +        </p>
 +      )}
 +      <Checkpoint event={event} />

@@ -278,7 +278,9 @@ class ChatFactory:
             action = "renew_time_window"
         elif budget and (offer := self.svc.neon_checkpoint_offer(db, project, run, pause)) is not None:
             active_cap = offer["active_cap_cents"]
-            if offer["increase_cents"]:
+            if offer.get("waiting_for_funds"):
+                action = "wait_for_neon_funds"
+            elif offer["increase_cents"]:
                 action = "approve_neon_extension"
                 additional["neon_extension"] = offer
             else:

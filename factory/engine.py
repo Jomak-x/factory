@@ -2516,7 +2516,7 @@ class Controller:
             if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="approval"):
                 return
             kind, message, error = change
-            if stage == "publish" and expired:
+            if stage == "publish" and time.time() >= deadline(project):
                 self.update(run, kind, message, require_expired=True, fields={
                     "state": "needs_you", "error": STALE_PUBLICATION_RENEW_ERROR, "budget_stage": stage,
                 }, stage=stage, candidate_sha=run["candidate_sha"], base_sha=run["base_sha"], attempt=run["attempt"])
@@ -3584,6 +3584,8 @@ class Controller:
                             fields={"infra_retries": retries + 1, "retry_after": time.time() + delay},
                             retry=retries + 1, stage=run["state"])
                 return True
+            if time.time() >= deadline(project):
+                return False
             return self.block_publication_recovery(run, expected["branch"], reason="lookup_unavailable")
         if receipt is None:
             return False

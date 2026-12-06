@@ -353,16 +353,28 @@ class RequiredCILifecycleTests(TestCase):
         with patch.object(self.controller, "update", side_effect=stop_after_intent):
             with self.assertRaises(SystemExit):
                 self.controller.step()
+        started = time.time()
         with self.controller.connect(True) as db:
             db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?",
-                       (time.time() - 120, self.project_id))
+                       (started, self.project_id))
         checks = self.live.verify_checks
         self.live.verify_checks = [{**check, "command": [sys.executable, "-c", "pass"]} for check in checks]
         self.controller = Controller(self.root / "runtime", self.live)
 
+        now = started
+        request = self.forge.request
+
+        def expire_during_lookup(method, path, *args):
+            nonlocal now
+            if method == "GET" and "/pulls?" in path:
+                now = started + 61
+            return request(method, path, *args)
+
+        self.enterContext(patch("factory.engine.time.time", side_effect=lambda: now))
         with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
             self.controller.project_action(self.project_id, "renew", minutes=5)
-        with patch.object(self.live, "publish", wraps=self.live.publish) as publish:
+        with (patch.object(self.live, "publish", wraps=self.live.publish) as publish,
+              patch.object(self.forge, "request", side_effect=expire_during_lookup)):
             self.assertTrue(self.controller.step())
         publish.assert_not_called()
         paused = self.run_row()
@@ -448,7 +460,7 @@ class RequiredCILifecycleTests(TestCase):
             self.controller.run_action(run["id"], "retry")
         self.assertEqual(self.forge.writes, ["POST"])
 
-    def test_long_github_retry_hint_pauses_without_another_lookup(self):
+    def test_long_github_retry_hint_preserves_the_expired_checkpoint(self):
         profiles, project, run = self.stage_legacy_publication()
         with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
             with self.assertRaises(SystemExit):
@@ -465,9 +477,42 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(read.call_count, 1)
         blocked = self.run_row()
         self.assertEqual((blocked["state"], blocked["retry_after"], blocked["pr"]), ("needs_you", None, None))
-        self.assertIsNone(blocked["budget_stage"])
+        self.assertEqual(blocked["budget_stage"], "publish")
         self.assertEqual(blocked["candidate_sha"], run["candidate_sha"])
         self.assertEqual(self.forge.writes, ["POST"])
+
+    def test_exhausted_github_lookup_allows_exact_expired_publication_to_renew(self):
+        profiles, project, run = self.stage_legacy_publication()
+        approved_profiles = self.controller.profiles
+        with patch.object(self.controller, "record_draft", side_effect=SystemExit()):
+            with self.assertRaises(SystemExit):
+                self.controller.step()
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
+            db.execute("UPDATE runs SET infra_retries=2 WHERE id=?", (run["id"],))
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+
+        with patch.object(self.forge, "request", side_effect=GitHubError("GET", "/pulls", 503)) as read:
+            self.assertTrue(self.controller.step())
+            self.assertFalse(self.controller.step())
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(read.call_args.args[0], "GET")
+        paused = self.run_row()
+        self.assertEqual((paused["state"], paused["budget_stage"], paused["pr"]), ("needs_you", "publish", None))
+        self.assertEqual(self.forge.writes, ["POST"])
+        with self.assertRaisesRegex(Conflict, "Restore the approved Sendoff configuration"):
+            self.controller.project_action(project["id"], "renew", minutes=5)
+
+        self.controller.profiles = approved_profiles
+        self.assertFalse(self.controller.step())
+        self.controller.project_action(project["id"], "renew", minutes=5)
+        self.assertTrue(self.controller.step())
+        resumed = self.run_row()
+        self.assertEqual((resumed["state"], resumed["pr"]["commit"]), ("awaiting_ci", run["candidate_sha"]))
+        for field in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(resumed[field], run[field])
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertEqual(len(self.build_prompts), 1)
 
     def test_restored_research_never_creates_a_draft_from_a_stale_intent(self):
         profiles, project, run = self.stage_legacy_publication(ask=True)
@@ -513,7 +558,7 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.forge.writes, [])
 
     def test_stale_repair_approval_reports_the_exact_partially_updated_draft(self):
-        profiles, _, _ = self.stage_legacy_publication()
+        profiles, project, _ = self.stage_legacy_publication()
         self.advance("awaiting_ci")
         previous = self.run_row()["pr"]
         self.fail_ci()
@@ -540,6 +585,8 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.forge.ref(branch), candidate["candidate_sha"])
         self.assertIn(f"<!-- factory-candidate:{previous['commit']} -->", self.forge.pull["body"].splitlines())
         git(self.forge.bare, "update-ref", f"refs/heads/{previous['base']}", previous["commit"])
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET max_minutes=1,approved_at=? WHERE id=?", (time.time() - 120, project["id"]))
 
         self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
         self.assertTrue(self.controller.step())

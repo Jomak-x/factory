@@ -172,6 +172,20 @@ while True:
     if scenario == "account_rolling_before_ack":
         rolling_limit(limitId="codex", primary={"usedPercent": 69})
     result(turn, {"turn": {"id": turn_id}})
+    if scenario in ("long_turn", "long_turn_no_terminal"):
+        for number in range(129):
+            for phase, status in (("started", "inProgress"), ("completed", "completed")):
+                event("item/" + phase, turnId=turn_id, item={
+                    "type": "commandExecution", "id": f"command-{number}", "status": status,
+                })
+        event("item/completed", turnId=turn_id, item={"type": "webSearch", "id": "search"})
+        event("item/completed", turnId=turn_id, item={
+            "type": "agentMessage", "id": "message", "phase": "final_answer", "text": "Final result",
+        })
+        if scenario == "long_turn_no_terminal":
+            sys.exit(0)
+        event("turn/completed", turn={"id": turn_id, "status": "completed"})
+        continue
     if scenario == "cancel_turn":
         time.sleep(30)
     if scenario == "disconnect":
@@ -279,6 +293,30 @@ while True:
 
 
 class CodexSplitAppServerTests(unittest.TestCase):
+    def test_long_turn_streams_all_tools_and_attests_search_outside_diagnostic_sample(self):
+        events = []
+        with CodexSplitAppServer(self.start_process("long_turn"), "fixture-worker", timeout=5) as client:
+            client.start()
+            result = client.turn("prompt 1", on_event=events.append)
+        self.assertEqual(len(events), 259)
+        self.assertEqual(result.tool_events, tuple(events[:256]))
+        self.assertEqual(result.omitted_tool_events, 3)
+        self.assertTrue(result.public_search_used)
+        self.assertEqual(result.text, "Final result")
+
+    def test_long_turn_still_needs_the_matching_terminal_status(self):
+        with CodexSplitAppServer(self.start_process("long_turn_no_terminal"), "fixture-worker", timeout=5) as client:
+            client.start()
+            with self.assertRaisesRegex(CodexProtocolError, "exited before finishing"):
+                client.turn("prompt 1")
+
+    def test_long_turn_stops_at_separate_event_volume_limit(self):
+        with patch("omnigent_factory_extension.codex_split_appserver.MAX_TOOL_EVENTS_PER_TURN", 258):
+            with CodexSplitAppServer(self.start_process("long_turn"), "fixture-worker", timeout=5) as client:
+                client.start()
+                with self.assertRaisesRegex(CodexProtocolError, "exceeded 258 tool activity events"):
+                    client.turn("prompt 1")
+
     def start_process(self, scenario):
         process = subprocess.Popen(
             [sys.executable, "-u", "-c", SERVER, scenario],

@@ -19,7 +19,8 @@ if RequestError:
     )
     from omnigent_factory_extension.codex_split_acp import Binding, FactoryCodexAgent
     from omnigent_factory_extension.codex_split_appserver import (
-        CodexAccountExpectation, CodexAccountPreflightFailed, CodexToolEvent, CodexTurnFailed, CodexTurnResult, _tool_event,
+        CodexAccountExpectation, CodexAccountPreflightFailed, CodexToolEvent, CodexToolEventLimit, CodexTurnFailed,
+        CodexTurnResult, _tool_event,
     )
     from omnigent_factory_extension.codex_split_pause import read_account_pause, read_public_search
 
@@ -130,6 +131,12 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             await self.agent.prompt(self.session, self.text(self.prompt))
         self.process.assert_not_called()
 
+    async def test_turn_event_volume_limit_identifies_the_refusal(self):
+        self.client.turn.side_effect = CodexToolEventLimit()
+        with self.assertRaisesRegex(RequestError, "exceeded 4096 tool activity events"):
+            await self.agent.prompt(self.session, self.text(self.prompt))
+        self.connection.session_update.assert_not_awaited()
+
     async def test_public_research_attests_only_the_completed_search_tool(self):
         self.agent.binding = Binding("d" * 32, self.digest, 90, None,
                                      CodexAccountExpectation("workspace", "user", 90))
@@ -137,8 +144,8 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(search=search), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
                 self.agent.consumed = False
-                events = (SimpleNamespace(kind="webSearch", event="completed", status=None),) if search else ()
-                result = CodexTurnResult("thread", "turn", '{"approach":"reuse","public_search_used":true}', {}, events)
+                result = CodexTurnResult("thread", "turn", '{"approach":"reuse","public_search_used":true}', {}, (),
+                                         public_search_used=search)
                 with patch.object(self.agent, "_run", return_value=result), patch(
                     "omnigent_factory_extension.codex_split_acp.CONTROL", directory,
                 ):

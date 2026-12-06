@@ -26,7 +26,7 @@ from .codex_credentials import (
 from .codex_continuity import record_context, validate_context
 from .codex_split_appserver import (
     CodexAccountExpectation, CodexAccountPreflightFailed, CodexCancelled, CodexProtocolError,
-    CodexSplitAppServer, CodexTurnFailed,
+    CodexSplitAppServer, CodexToolEventLimit, CodexTurnFailed,
 )
 from .codex_split_pause import record_account_pause, record_public_search, record_worker_activity
 from .worker_control import validate_split_subscription
@@ -307,12 +307,11 @@ class FactoryCodexAgent:
                 record_account_pause(CONTROL, self.binding.job_id, reason)
             raise RequestError(-32010, "Factory Codex did not complete the turn",
                                {"reason": error.code or "unknown"}) from None
+        except CodexToolEventLimit as error:
+            raise RequestError(-32010, str(error)) from None
         except (CodexCancelled, CodexProtocolError, TimeoutError, OSError, ValueError):
             raise RequestError(-32010, "The approved Factory Codex turn did not finish") from None
-        if self.binding.account and any(
-            event.kind == "webSearch" and event.event == "completed" and event.status in {None, "completed"}
-            for event in result.tool_events
-        ):
+        if self.binding.account and result.public_search_used:
             record_public_search(CONTROL, self.binding.job_id)
         await self.connection.session_update(self.session_id, AgentMessageChunk(
             session_update="agent_message_chunk", content=TextContentBlock(type="text", text=result.text),

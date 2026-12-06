@@ -539,6 +539,14 @@ class RouterTests(unittest.TestCase):
         def agent(**body):
             return self.client.post(path, headers=headers, json=body)
 
+        unsupported = agent(plan=plan, **{secret: "private fixture value"})
+        self.assertEqual(unsupported.status_code, 422)
+        self.assertIn("Remove unsupported top-level fields.", unsupported.json()["detail"])
+        self.assertIn("Use plan with title, goal and tasks.", unsupported.json()["detail"])
+        self.assertNotIn(secret, unsupported.text)
+        self.assertNotIn("private fixture value", unsupported.text)
+        self.assertEqual(agent().json(), {"drafts": []})
+
         for body, hint in (
             ({**plan, secret: "unknown property"}, "title, goal and tasks"),
             ({**plan, "title": {"url": secret}}, "nonempty text of up to 100 characters for plan.title"),

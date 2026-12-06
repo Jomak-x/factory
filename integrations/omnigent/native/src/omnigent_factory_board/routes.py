@@ -83,6 +83,8 @@ def orbit_plan_error(status, detail):
                 return PLAN_FIELDS.get(field, "Use title, goal and tasks in the plan object.")
             case ["body", "plan", *_]:
                 return "Use only title, goal and tasks in the plan object."
+            case ["body", str()] if extra:
+                return "Remove unsupported top-level fields. " + ORBIT_PLAN_SHAPE
             case ["body", str() as field, *_] if not extra:
                 return ORBIT_PLAN_FIELDS.get(field, ORBIT_PLAN_SHAPE)
             case ["body", *_]:

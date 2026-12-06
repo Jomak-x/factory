@@ -12,6 +12,9 @@ Choose **Start workspace chat**, keep the session in Orbit without a project, an
 
 In the new-session composer, including the one inside a project, choose **Orbit** from the **Chat** menu. Ask your agent to write or revise the plan as you discuss the work. The agent has a session-scoped plan tool in Orbit and each save creates a new draft revision. Open **Review plan**, inspect the tasks and repository, and select **Send off** to approve that revision. **Chat** starts an ordinary session.
 
+In Control, ask why an existing Sendoff is waiting. Orbit reports the approved attempt, saved checkpoint, verification, and review finding. When an edit claim overlaps, Factory keeps the same attempt and continues after the holder releases it. If a builder failed with saved changes, ask Orbit to recover that workspace. Review and reverify the edits from the run, or release editing access when finished. Releasing keeps the checkout on disk.
+
+
 Orbit's model tools are limited to drafting and status. Approved Sendoffs dispatch research, implementation, and review in separate workers with the tools for their assigned role.
 
 Open **Send offs** for task status, worker links, questions, and approval to publish. When the draft points to the verified commit and its required GitHub checks pass, Orbit shows a **Ready to review** handback above the composer. Managed workers inherit the originating Omnigent project's membership when the Factory service account can read the source. In the sidebar and project conversations, expand the source chat and then a Sendoff to find its workers. Sendoffs waiting for their first worker are listed in **Send offs** and Factory Board. Worker token usage and context appear when the native session reports them.

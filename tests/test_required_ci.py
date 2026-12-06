@@ -267,7 +267,7 @@ class RequiredCILifecycleTests(TestCase):
         blocked = [event for event in self.controller.detail(run["id"])["events"]
                    if event["kind"] == "merge_evidence_blocked"]
         self.assertEqual(len(blocked), 1)
-        self.assertEqual(blocked[0]["data"]["candidate_sha"], run["candidate_sha"])
+        self.assertEqual(blocked[0]["data"], {key: run[key] for key in ("base_sha", "candidate_sha", "attempt", "round")})
         self.assertIn("after.png", blocked[0]["message"])
         self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("draft", "passed"))
         merge.assert_not_called()
@@ -1040,6 +1040,12 @@ class RequiredCILifecycleTests(TestCase):
             visible = chat.state()["projects"][0]["tasks"][0]["run"]
             self.assertIn("could not inspect", visible["error"])
             self.assertEqual(inspect.call_count, 1)
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET round=round+1 WHERE id=?", (run["id"],))
+        renewed = chat.state()["projects"][0]["tasks"][0]["run"]
+        self.assertNotIn("error", renewed)
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET round=? WHERE id=?", (run["round"], run["id"]))
         self.assertEqual(visible["merge_approval"], {"candidate_sha": run["candidate_sha"]})
 
         self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))

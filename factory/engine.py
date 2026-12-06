@@ -4466,11 +4466,11 @@ class Controller:
                     (run_id, run["candidate_sha"])).fetchone():
                     return {"id": run_id}
                 if self.live and (error := self.merge_evidence_error(db, run)):
-                    previous = db.execute("""SELECT message FROM events WHERE run_id=? AND kind='merge_evidence_blocked'
-                        AND json_extract(data,'$.candidate_sha')=? ORDER BY idx DESC LIMIT 1""",
-                        (run_id, run["candidate_sha"])).fetchone()
-                    if not previous or previous["message"] != error:
-                        self.event(db, run_id, "merge_evidence_blocked", error, candidate_sha=run["candidate_sha"])
+                    binding = {key: run[key] for key in ("base_sha", "candidate_sha", "attempt", "round")}
+                    previous = db.execute("""SELECT message,data FROM events WHERE run_id=? AND kind='merge_evidence_blocked'
+                        ORDER BY idx DESC LIMIT 1""", (run_id,)).fetchone()
+                    if not previous or previous["message"] != error or json.loads(previous["data"]) != binding:
+                        self.event(db, run_id, "merge_evidence_blocked", error, **binding)
             if error:
                 raise Conflict(error)
             def still_authorized(*, record_intent=False):

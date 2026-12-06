@@ -579,8 +579,9 @@ class ChatFactory:
         if run["state"] == "awaiting_ci" and error == STALE_CI_REPAIR_ERROR:
             output["error"] = error
         if run["state"] == "draft":
+            binding = {key: run[key] for key in ("base_sha", "candidate_sha", "attempt", "round")}
             for event in reversed(output["events"]):
-                if event["kind"] == "merge_evidence_blocked" and event["data"].get("candidate_sha") == run["candidate_sha"]:
+                if event["kind"] == "merge_evidence_blocked" and event["data"] == binding:
                     output["error"] = event["message"]
                     break
         if run["state"] == "draft" and not self.svc.policy_merge_error(db, run, project, candidate=run["candidate_sha"]):

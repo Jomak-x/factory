@@ -78,10 +78,10 @@ index 0000000..7b9bf4f
 +}
 diff --git a/web/src/components/factory/FactoryChatFrame.test.tsx b/web/src/components/factory/FactoryChatFrame.test.tsx
 new file mode 100644
-index 0000000..442c94a
+index 0000000..145c605
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,558 @@
+@@ -0,0 +1,591 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -132,11 +132,11 @@ index 0000000..442c94a
 +  };
 +}
 +
-+function renderPausedReview(project: ChatProject, mobile = false) {
++function renderPausedReview(project: ChatProject, mobile = false, runId?: string) {
 +  vi.mocked(useIsMobileViewport).mockReturnValue(mobile);
 +  render(
 +    <QueryClientProvider client={new QueryClient()}>
-+      <MemoryRouter initialEntries={[`/c/source?project=${project.id}`]}>
++      <MemoryRouter initialEntries={[`/c/source?project=${project.id}${runId ? `&run=${runId}` : ""}`]}>
 +        <FactoryChatFrame chatId="source" orbit>{null}</FactoryChatFrame>
 +      </MemoryRouter>
 +    </QueryClientProvider>,
@@ -265,6 +265,39 @@ index 0000000..442c94a
 +  expect(factoryChatRequest).not.toHaveBeenCalledWith("source", { action: "resume", project_id: project.id });
 +  await user.click(screen.getByRole("button", { name: "Resume queue" }));
 +  await waitFor(() => expect(screen.queryByText(/The saved stage is queued/)).toBeNull());
++});
++
++it("points a recovered reviewer to the sibling checkpoint that still holds the queue", async () => {
++  const sibling: FactoryRun = {
++    id: "000000000003", title: "Build payments", state: "needs_you", round: 0, attempt: 1,
++    events: [{ kind: "account_pause", message: "Codex quota exhausted", data: {
++      reason: "quota", route_pinned: true, route_id: "codex", stage: "build",
++    } }],
++    account_pause: { reason: "quota", action: "resume_checkpoint", routing_pinned: true, project_paused: true },
++  };
++  const original = pausedReviewProject();
++  const project: ChatProject = { ...original, account_pause_owner: sibling.id, tasks: [
++    ...original.tasks, { key: "payments", title: "Payments", description: "Build payments", depends: [], run: sibling },
++  ] };
++  let current = project;
++  vi.mocked(factoryChatRequest).mockImplementation(async (_chat, action) => {
++    if (action.action === "account_resume_review") {
++      current = { ...project, tasks: [{ ...project.tasks[0], run: {
++        ...reviewRun, state: "review", account_pause: undefined,
++        events: [...reviewRun.events!, { kind: "account_resume", message: "Operator selected an included reviewer" }],
++      } }, project.tasks[1]] };
++    }
++    return { backend: "live", projects: [current] };
++  });
++  renderPausedReview(project, false, reviewRun.id);
++
++  const user = userEvent.setup();
++  await user.click(await screen.findByRole("button", { name: "Review with Codex subscription" }));
++  expect(await screen.findByText(/Review is queued until/)).toBeVisible();
++  expect(screen.queryByRole("button", { name: "Resume queue" })).toBeNull();
++  await user.click(screen.getByRole("button", { name: "Open Build payments checkpoint" }));
++  expect(await screen.findByText("Waiting on Codex quota")).toBeVisible();
++  expect(factoryChatRequest).not.toHaveBeenCalledWith("source", { action: "resume", project_id: project.id });
 +});
 +
 +it("offers ordinary account recovery when the gateway has no verified budget offer", async () => {
@@ -642,10 +675,10 @@ index 0000000..442c94a
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..cc4b42f
+index 0000000..bb0d475
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1589 @@
+@@ -0,0 +1,1593 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -1241,10 +1274,9 @@ index 0000000..cc4b42f
 +      : latest;
 +  const runs = project?.tasks.flatMap((task) => (task.run ? [task.run] : [])) ?? [];
 +  const run = runId !== undefined ? runs.find((entry) => entry.id === runId) : latestRun(project);
-+  const queueOwner = project?.account_pause_owner;
-+  const accountHeldQueue = project?.status === "paused" && runs.some(
-+    (run) => run.id === queueOwner && run.state === "needs_you" && run.account_pause != null,
-+  );
++  const accountQueueOwner = project?.status === "paused" ? runs.find(
++    (run) => run.id === project.account_pause_owner && run.state === "needs_you" && run.account_pause != null,
++  ) : undefined;
 +  const unavailable = selected !== undefined && !project ? "Selected project unavailable" :
 +    runId !== undefined && !run ? "Selected run unavailable" : undefined;
 +  const draft = project?.approved_revision === null;
@@ -1574,6 +1606,7 @@ index 0000000..cc4b42f
 +  function renderRun(current: ChatProject, run: FactoryRun) {
 +    if (!chatId) return null;
 +    const retryPublication = run.retry_publication;
++    const otherOwner = accountQueueOwner?.id === run.id ? undefined : accountQueueOwner;
 +    return (
 +      <FactoryChatRun
 +        key={run.id}
@@ -1590,7 +1623,11 @@ index 0000000..cc4b42f
 +        }) : undefined}
 +        accounts={supported?.accounts}
 +        cockpit={orbit}
-+        queuePaused={current.status === "paused" && !accountHeldQueue}
++        queuePaused={current.status === "paused" && !accountQueueOwner}
++        queueCheckpoint={otherOwner && { title: otherOwner.title, open: () => {
++          if (orbit) inspectOrbit(current.id, otherOwner.id);
++          else chooseProject(current.id, otherOwner.id);
++        } }}
 +        answerDraft={answerDrafts[run.id]}
 +        onAnswerDraftChange={(questionId, answer) =>
 +          setAnswerDrafts((current) => ({ ...current, [run.id]: { questionId, answer } }))
@@ -1992,7 +2029,7 @@ index 0000000..cc4b42f
 +                project && (
 +                  <>
 +                    {((project.status === "active" && runs.some(isActiveRun)) ||
-+                      (project.status === "paused" && !accountHeldQueue)) && (
++                      (project.status === "paused" && !accountQueueOwner)) && (
 +                      <Button
 +                        type="button"
 +                        size="lg"
@@ -2119,7 +2156,7 @@ index 0000000..cc4b42f
 +                        act({ action: "cancel_queue", project_id: orbitDetail.id });
 +                      }}>Cancel queued Send off</Button>
 +                  </>
-+                ) : (["active", "paused"].includes(orbitDetail.status) && !accountHeldQueue && (
++                ) : (["active", "paused"].includes(orbitDetail.status) && !accountQueueOwner && (
 +                  <Button type="button" size="sm" variant="outline" loading={command.isPending}
 +                    onClick={() => act({ action: orbitDetail.status === "paused" ? "resume" : "pause", project_id: orbitDetail.id })}>
 +                    {orbitDetail.status === "paused" ? "Resume queue" : "Pause"}
@@ -2237,10 +2274,10 @@ index 0000000..cc4b42f
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..fc96a12
+index 0000000..28e4140
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
-@@ -0,0 +1,705 @@
+@@ -0,0 +1,716 @@
 +import { FactoryWorkers, processingDuration } from "./FactoryWorkers";
 +import { type QueryClient, hashKey, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 +import { useLayoutEffect, useRef, useState } from "react";
@@ -2576,6 +2613,7 @@ index 0000000..fc96a12
 +  onPublish,
 +  cockpit = false,
 +  queuePaused = false,
++  queueCheckpoint,
 +  onApproveMerge,
 +}: {
 +  run: FactoryRun;
@@ -2602,6 +2640,7 @@ index 0000000..fc96a12
 +  onPublish: () => void;
 +  cockpit?: boolean;
 +  queuePaused?: boolean;
++  queueCheckpoint?: { title: string; open: () => void };
 +  onApproveMerge?: () => void;
 +}) {
 +  const [confirmTakeover, setConfirmTakeover] = useState(false);
@@ -2726,6 +2765,15 @@ index 0000000..fc96a12
 +      )}
 +      {queuePaused && run.events?.at(-1)?.kind === "account_resume" && (
 +        <p className="text-sm text-muted-foreground">The saved stage is queued. Choose Resume queue to start it.</p>
++      )}
++      {queueCheckpoint && run.state === "review" && run.events?.at(-1)?.kind === "account_resume" && (
++        <p className="break-words text-sm text-muted-foreground">
++          Review is queued until you resolve the account checkpoint for{" "}
++          <button type="button" className="font-medium text-foreground underline underline-offset-2"
++            aria-label={`Open ${queueCheckpoint.title} checkpoint`} onClick={queueCheckpoint.open}>
++            {queueCheckpoint.title}
++          </button>.
++        </p>
 +      )}
 +      {grant?.previous_cap_cents != null && grant.approved_cap_cents != null && (
 +        <p className="break-words text-sm text-muted-foreground">

@@ -285,10 +285,10 @@ class LivePublishTest(TestCase):
                 with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "parallel_workers"):
                     FactoryLive({**config, "parallel_workers": limit}, self.root / "parallel-mirror")
 
-    def publish(self, candidate=None, base="main", previous_sha=None, **options):
+    def publish(self, candidate=None, base="main", previous_sha=None, body="Demo body", **options):
         return self.live.publish(
             self.repo, "factory/project/item", base, candidate or self.candidate,
-            "Sample draft", "Demo body", "run-1", base_sha=self.base, previous_sha=previous_sha, **options,
+            "Sample draft", body, "run-1", base_sha=self.base, previous_sha=previous_sha, **options,
         )
 
     def use_owner_publisher(self):
@@ -461,10 +461,9 @@ class LivePublishTest(TestCase):
         self.remote.base = self.base
         with self.assertRaises(PublishedDraftEdited):
             self.publish(prior_intent=intent)
-        receipt = self.publish(previous_sha=self.candidate, prior_intent=intent)
-        self.assertEqual(receipt["number"], recorded["number"])
-        self.assertEqual(self.live.recover_published_draft({**intent, "recorded_candidate_pr": recorded["number"]},
-                                                         "run-1")["number"], recorded["number"])
+        with self.assertRaises(PublishedDraftEdited):
+            self.publish(previous_sha=self.candidate, prior_intent=intent)
+        self.assertEqual(self.live.recover_published_draft(intent, "run-1"), pending)
         self.assertEqual(self.remote.entries[0]["body"], "Human edit\n" + original)
         self.source.write_text("print(3)\n")
         repair = self.commit("repair")
@@ -472,6 +471,34 @@ class LivePublishTest(TestCase):
             self.publish(repair, previous_sha=self.candidate, prior_intent=intent)
         self.assertEqual(self.remote.head, self.candidate)
         self.assertEqual(self.remote.entries[0]["body"], "Human edit\n" + original)
+
+    def test_same_head_republication_requires_exact_wire_body_and_matching_intent(self):
+        self.use_owner_publisher()
+        intents = []
+        options = {"on_intent": intents.append, "before_write": lambda: None}
+        exact = self.publish(**options)
+        intent, = intents
+        self.assertEqual(self.publish(previous_sha=self.candidate, prior_intent=intent, **options), exact)
+        for body, digest in (("Newly approved prose", intent["description_sha256"]), ("Demo body", "b" * 64)):
+            with self.subTest(body=body), self.assertRaises(PublishedDraftEdited):
+                self.publish(previous_sha=self.candidate, prior_intent={**intent, "description_sha256": digest},
+                             body=body, **options)
+        original = deepcopy(self.remote.entries[0])
+        for mismatch in ("candidate marker", "run marker", "author", "head"):
+            entry = deepcopy(original)
+            if mismatch == "candidate marker":
+                entry["body"] = entry["body"].replace(self.candidate, "a" * 40)
+            elif mismatch == "run marker":
+                entry["body"] = entry["body"].replace("factory-run:run-1", "factory-run:other")
+            elif mismatch == "author":
+                entry["user"]["id"] += 1
+            else:
+                entry["head"]["sha"] = "a" * 40
+            self.remote.entries[:] = [entry]
+            with self.subTest(mismatch=mismatch), self.assertRaises(RuntimeError) as error:
+                self.publish(previous_sha=self.candidate, prior_intent=intent, **options)
+            self.assertNotIsInstance(error.exception, PublishedDraftEdited)
+        self.assertEqual((self.remote.created, self.remote.patched), (1, 0))
 
     def test_reconcile_when_github_saves_before_losing_response(self):
         self.remote.lose_response = True

@@ -4142,9 +4142,6 @@ class Controller:
                 and previous.get("base") == expected["base"]):
             # Retries can observe the new head while GitHub still displays the last saved receipt's description.
             intent = {**intent, "previous_pr_commit": previous.get("commit")}
-        if (previous.get("commit") == run["candidate_sha"] and previous.get("head") == expected["branch"]
-                and previous.get("base") == expected["base"]):
-            intent = {**intent, "recorded_candidate_pr": previous.get("number")}
         try:
             if recovery == "retry":
                 with self.github_read_slots:

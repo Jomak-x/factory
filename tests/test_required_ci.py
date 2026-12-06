@@ -1047,6 +1047,9 @@ class RequiredCILifecycleTests(TestCase):
             if (method == "GET" and url == f"{self.forge.repo_api}/pulls/{previous['number']}"
                     and self.forge.ref(previous["head"]) == candidate["candidate_sha"]):
                 self.forge.pull["body"] = edited
+            if (method == "GET" and url.endswith(f"/git/ref/heads/{previous['head']}")
+                    and self.forge.pull["body"] == edited):
+                raise GitHubError(method, url, 403)
             return request(method, url, token, data)
 
         with patch.object(self.forge, "request", side_effect=edit_after_push):
@@ -1064,7 +1067,8 @@ class RequiredCILifecycleTests(TestCase):
         intent = next(e["data"] for e in reversed(self.controller.detail(candidate["id"])["events"])
                       if e["kind"] == "publish_intent")
         intent = {**intent, "previous_pr_commit": previous["commit"]}
-        self.assertTrue(self.live.recover_published_draft(intent, candidate["id"])["description_conflict"])
+        with patch.object(self.forge, "request", side_effect=edit_after_push):
+            self.assertTrue(self.live.recover_published_draft(intent, candidate["id"])["description_conflict"])
         for body in ("Human edit only", edited + "\n<!-- factory-candidate:" + "a" * 40 + " -->"):
             self.forge.pull["body"] = body
             self.assertIsNone(self.live.recover_published_draft(intent, candidate["id"]))

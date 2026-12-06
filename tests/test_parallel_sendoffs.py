@@ -84,7 +84,10 @@ class ParallelSendoffTest(TestCase):
     def test_completed_review_with_unavailable_context_keeps_its_current_verification(self):
         self.check_operator_reverification("resumed", retention_unavailable=True)
 
-    def check_operator_reverification(self, context_status, *, retention_unavailable=False):
+    def test_unretired_snapshot_is_not_reused_after_failed_reviewer_retention(self):
+        self.check_operator_reverification("fresh", stale_snapshot_remains=True)
+
+    def check_operator_reverification(self, context_status, *, retention_unavailable=False, stale_snapshot_remains=False):
         retained = context_status == "resumed"
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -111,15 +114,15 @@ class ParallelSendoffTest(TestCase):
             original = live.critique
 
             def critique(work, task, prompt, interrupted, **options):
-                if seen and not retained:
+                if seen and not retained and not stale_snapshot_remains:
                     # The broker has no rollout to resume. The independent review still runs.
                     live.sessions.pop((task["key"], "reviewer"), None)
                 seen.append((work, git(work, "rev-parse", "HEAD"), prompt, options["account"]))
-                if len(seen) == 2 and not retained:
+                if len(seen) == 2 and not retained and not stale_snapshot_remains:
                     live.open_worker(task, options["account"], options["on_session"], options)
                     return {"verdict": "accept", "finding": "The corrected candidate passes."}
                 result = original(work, task, prompt, interrupted, **options)
-                if len(seen) == 2 and retention_unavailable:
+                if (len(seen) == 1 and stale_snapshot_remains) or (len(seen) == 2 and retention_unavailable):
                     options["on_context_unavailable"]()
                 return result
 
@@ -169,6 +172,14 @@ class ParallelSendoffTest(TestCase):
             skills = [e["data"]["skills"] for e in events if e["kind"] == "session" and e["data"]["role"] == "reviewer"][-1]
             identity = controller.reviewer_context_scope(final, approved, account, skills)
             self.assertEqual(identity, review["data"]["reviewer_scope"])
+            if stale_snapshot_remains:
+                self.assertEqual(challenge["data"]["reviewer_retention"], "unavailable")
+                earlier, later = live.sessions[(task["key"], "reviewer")]
+                self.assertNotEqual(earlier[0], later[0])
+                self.assertEqual(earlier[1:], later[1:])
+                self.assertEqual(controller.worker_continuity(
+                    final, account, "reviewer", review_context={"reviewer_scope": identity},
+                )["worker_context"], later[0])
             for field, value in (("source_session", "other-chat"), ("approved_revision", 12), ("policy_snapshot", {"merge": "manual"})):
                 self.assertNotEqual(identity, controller.reviewer_context_scope(final, {**approved, field: value}, account, skills))
             self.assertNotEqual(identity, controller.reviewer_context_scope({**final, "base_sha": "a" * 40}, approved, account, skills))

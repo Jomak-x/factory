@@ -3227,6 +3227,17 @@ class Controller:
     def retains_split_context(self, route):
         return self.keeps_worker_context() and route is not None and route.kind == "subscription" and route.provider == "codex"
 
+    def reviewer_context_generation(self, run_id, scope):
+        with self.connect() as db:
+            unavailable = db.execute("""SELECT MAX(idx) FROM events WHERE run_id=? AND (
+                (kind IN ('review','challenge') AND json_extract(data,'$.reviewer_scope')=?
+                    AND json_extract(data,'$.reviewer_retention')='unavailable')
+                OR (kind='check_reproduction_started' AND json_extract(data,'$.review_finding.reviewer_scope')=?
+                    AND json_extract(data,'$.review_finding.reviewer_retention')='unavailable')
+            )""", (run_id, scope, scope)).fetchone()[0]
+        # Start a different rollout after a failed retention, even if the old file still exists.
+        return hashlib.sha256(f"{scope}:{unavailable}".encode()).hexdigest() if unavailable is not None else scope
+
     def worker_continuity(self, run, account, role, *, ci_repair=False, review_context=None):
         if (not account or not self.retains_split_context(account.route)
                 or getattr(account, "options", {}).get("included_only")):
@@ -3242,7 +3253,8 @@ class Controller:
                                        **({"candidate_sha": run["candidate_sha"], "base_sha": run["base_sha"]}
                                           if review_context else {}))
 
-        generation = review_context["reviewer_scope"] if review_context else run["attempt"]
+        generation = (self.reviewer_context_generation(run["id"], review_context["reviewer_scope"])
+                      if review_context else run["attempt"])
         return {"worker_context": (run["id"], generation, run["base_sha"], context_role),
                 "on_context_resume": on_resume,
                 **({"on_context_unavailable": lambda: review_context.update(reviewer_retention="unavailable")}

@@ -674,7 +674,8 @@ class OmnigentRunner:
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
-              public_research=False, on_activity=None, sendoff_labels=None, worker_context=None, on_context_resume=None):
+              public_research=False, on_activity=None, sendoff_labels=None, worker_context=None, on_context_resume=None,
+              on_context_unavailable=None):
         if interrupted():
             raise Interrupted()
         binding = {}
@@ -715,6 +716,8 @@ class OmnigentRunner:
                              on_activity=on_activity, sendoff_labels=sendoff_labels, context=context)
         if on_context_resume and result.get("context_resumed"):
             on_context_resume(result["session_url"])
+        if on_context_unavailable and result.get("context_unavailable"):
+            on_context_unavailable()
         return result
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
@@ -772,9 +775,20 @@ class OmnigentRunner:
 
         def completed(result):
             if context is not None:
-                from omnigent_factory_extension.codex_continuity import retain_context
+                from omnigent_factory_extension.codex_continuity import JOB_HISTORY, RolloutTooLarge, retain_context
 
-                retained = retain_context(job, context)
+                try:
+                    retained = retain_context(job, context)
+                except RolloutTooLarge:
+                    if not (read_only and role == "reviewer"):
+                        raise
+                    # The completed turn is valid. Retire only the exact rollout seeded for this job.
+                    if resuming:
+                        with suppress(FileNotFoundError):
+                            if os.path.samestat(context.lstat(), (job / JOB_HISTORY).lstat()):
+                                context.unlink()
+                    result["context_unavailable"] = True
+                    return result
                 if resuming and not retained:
                     raise RuntimeError("The broker did not confirm the retained Codex conversation")
                 if resuming:

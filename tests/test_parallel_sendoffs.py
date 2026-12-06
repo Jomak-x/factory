@@ -76,12 +76,16 @@ class HandoffFixture(OfflineLive):
 
 class ParallelSendoffTest(TestCase):
     def test_reverified_operator_candidate_resumes_only_the_approved_reviewer(self):
-        self.check_operator_reverification(retained=True)
+        self.check_operator_reverification("resumed")
 
     def test_reverified_operator_candidate_without_rollout_receives_only_the_prior_finding(self):
-        self.check_operator_reverification(retained=False)
+        self.check_operator_reverification("fresh")
 
-    def check_operator_reverification(self, *, retained):
+    def test_completed_review_with_unavailable_context_keeps_its_current_verification(self):
+        self.check_operator_reverification("unavailable")
+
+    def check_operator_reverification(self, context_status):
+        retained = context_status == "resumed"
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             seed = Controller(root)
@@ -113,6 +117,8 @@ class ParallelSendoffTest(TestCase):
                 seen.append((work, git(work, "rev-parse", "HEAD"), prompt, options["account"]))
                 if len(seen) == 2 and not retained:
                     live.open_worker(task, options["account"], options["on_session"], options)
+                    if context_status == "unavailable":
+                        options["on_context_unavailable"]()
                     return {"verdict": "accept", "finding": "The corrected candidate passes."}
                 return original(work, task, prompt, interrupted, **options)
 
@@ -145,7 +151,7 @@ class ParallelSendoffTest(TestCase):
             self.assertEqual([row[1] for row in seen], [first["candidate_sha"], final["candidate_sha"]])
             events = controller.detail(first["id"])["events"]
             challenge, review = [e for e in events if e["kind"] in ("challenge", "review")]
-            self.assertEqual((challenge["data"]["reviewer_context"], review["data"]["reviewer_context"]), ("fresh", "resumed" if retained else "fresh"))
+            self.assertEqual((challenge["data"]["reviewer_context"], review["data"]["reviewer_context"]), ("fresh", context_status))
             self.assertEqual(sum(e["kind"] == "worker_context_resumed" and e["data"]["role"] == "reviewer" for e in events), int(retained))
             self.assertEqual(review["data"]["prior_finding_event"], challenge["event_id"])
             owner_receipt = chat.control_run(project["id"], first["id"], review["event_id"] - 1)["events"][0]["data"]

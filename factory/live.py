@@ -1005,7 +1005,7 @@ class FactoryLive:
 
     def critique(self, workspace: Path, task: dict, prompt: str, interrupted, *, account=None,
                  on_session=None, source_chat=None, sendoff_labels=None, on_activity=None,
-                 worker_context=None, on_context_resume=None):
+                 worker_context=None, on_context_resume=None, on_context_unavailable=None):
         instructions = self.reviewer_instructions(task, prompt, account)
         placement = {"source_chat": source_chat, "task_title": task["title"]} if source_chat else {}
         if sendoff_labels:
@@ -1014,6 +1014,8 @@ class FactoryLive:
             placement["on_activity"] = on_activity
         if worker_context:
             placement.update(worker_context=worker_context, on_context_resume=on_context_resume)
+        if on_context_unavailable:
+            placement["on_context_unavailable"] = on_context_unavailable
         value, usage = self.read_only_model(workspace, instructions, interrupted, account,
                                             "reviewer", on_session=on_session, **placement)
         if (value.get("verdict") not in ("accept", "challenge")

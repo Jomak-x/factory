@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import AsyncMock, Mock, patch
 
 from factory.omnigent_runner import OmnigentRunner
 from omnigent_factory_extension.codex_continuity import (
@@ -66,3 +67,34 @@ class CodexContinuityTest(TestCase):
         account.model = "model"
         self.route.user_id = "different"
         self.assertNotEqual(self.runner.worker_context_path(self.scope, account), self.context)
+
+    def test_completed_read_only_review_survives_an_oversized_rollout(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        first, home = self.job("a" * 32)
+        rollout = home / self.relative
+        rollout.parent.mkdir(parents=True)
+        rollout.write_bytes(b"previous turn")
+        rollout.chmod(0o600)
+        record_context(first / "account", self.thread, str(rollout), {})
+        self.assertTrue(retain_context(first, self.context))
+
+        job, home = self.job("b" * 32)
+        rollout = home / self.relative
+        rollout.parent.mkdir(parents=True)
+        rollout.write_bytes(b"x" * 101)
+        rollout.chmod(0o600)
+        record_context(job / "account", self.thread, str(rollout), {})
+        self.runner.timeout = 5
+        self.runner.control = Mock()
+        self.runner.control.create.return_value = job
+        self.runner.control.state.return_value = {"state": "fenced"}
+        self.runner.fence = Mock()
+        verdict = {"verdict": "challenge", "finding": "Current candidate misses the required case."}
+        self.runner.cancellable = AsyncMock(return_value={"reply": verdict})
+        with patch("omnigent_factory_extension.codex_continuity.MAX_ROLLOUT", 100):
+            result = self.runner._build(job.name, workspace, "Current verification", lambda: False, None, None,
+                                        "reviewer", True, None, {}, None, None, context=self.context)
+        self.assertEqual(result, {"reply": verdict, "context_unavailable": True})
+        self.assertFalse(self.context.exists())
+        self.runner.fence.assert_called_once_with(job.name)

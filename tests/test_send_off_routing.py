@@ -493,7 +493,7 @@ class RoutingTests(unittest.TestCase):
         with self.assertRaisesRegex(Conflict, "within its spend cap"):
             self.engine.resume_account(run["id"])
 
-    def stage_neon_review_checkpoint(self):
+    def stage_neon_review_checkpoint(self, *, sibling=False):
         self.configure_account_pool()
         budget = self.engine.accounts.neon_budget
         self.config["routes"][2]["codex_broker"]["allow_prepaid_credits"] = True
@@ -504,8 +504,9 @@ class RoutingTests(unittest.TestCase):
         self.configure()
         self.engine.accounts.neon_budget = budget
         chat = ChatFactory(self.engine, "conv_included_review")
-        draft = chat.stage({"title": "Fix initials", "goal": "Preserve valid initials", "mode": "pr",
-                            "send_off_account_pool": ["codex", "paid", "alternate"], "tasks": [demo.TASKS[1]]})
+        draft = chat.stage({"title": "Fix initials", "goal": "Preserve valid initials", "mode": "auto" if sibling else "pr",
+                            "send_off_account_pool": ["codex", "paid", "alternate"],
+                            "tasks": [demo.TASKS[1], demo.TASKS[0]] if sibling else [demo.TASKS[1]]})
         chat.action("send", draft["id"], draft["revision"])
         run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
         for state in ("build", "verify", "review"):
@@ -563,6 +564,7 @@ class RoutingTests(unittest.TestCase):
         chat.action("pause", draft["id"])
         chat.action(**request)
         self.assertEqual(chat.project(draft["id"])["status"], "paused")
+        self.assertFalse(self.engine.step())
         chat.action("resume", draft["id"])
 
         self.engine = Controller(self.root)
@@ -585,6 +587,54 @@ class RoutingTests(unittest.TestCase):
                          ("alternate", "fixture-reviewer", checkpoint))
         self.assertEqual(sum(event["kind"] == "verification" for event in final["events"]), 1)
         self.assertEqual(verification_id, resumed["verification_event_id"])
+
+    def test_neon_review_can_run_while_its_paid_sibling_remains_at_the_checkpoint(self):
+        chat, draft, run_id, budget = self.stage_neon_review_checkpoint(sibling=True)
+        original = self.engine.run_record(run_id)["run"]
+        with self.engine.connect(True) as db:
+            sibling_id, = db.execute("SELECT id FROM runs WHERE project_id=? AND id!=?", (draft["id"], run_id)).fetchone()
+            db.execute("UPDATE runs SET state='build',base_sha=?,base_branch=? WHERE id=?",
+                       (original["base_sha"], original["base_branch"], sibling_id))
+            sibling = self.engine.row(db, "runs", sibling_id)
+        paid_pause = AccountPause("paid_cap", self.engine.accounts.snapshot(self.engine.accounts.routes["paid"]))
+
+        def sibling_pauses_before_reviewer(*args, **kwargs):
+            self.engine.pause_account(sibling, paid_pause)
+            raise paid_pause
+
+        with patch.object(self.engine, "review_finding", side_effect=sibling_pauses_before_reviewer):
+            self.assertTrue(self.engine.step())
+        self.assert_state(run_id, "needs_you")
+        self.assert_state(sibling_id, "needs_you")
+        project = chat.project(draft["id"])
+        self.assertEqual(project["account_pause_owner"], sibling_id)
+        with self.engine.connect(True) as db:
+            pause = self.engine.account_history(db, original)["account_pause"]
+            sibling_event = self.engine.account_history(db, sibling)["account_pause"]["event_id"]
+            db.execute("SAVEPOINT unrelated_hold")
+            db.execute("UPDATE events SET data=json_set(data,'$.reason','quota','$.route_id','codex') WHERE idx=?",
+                       (sibling_event,))
+            self.engine.resume_checkpoint_project(db, original, project, pause, allow_paid_sibling=True)
+            self.assertEqual(self.engine.row(db, "projects", draft["id"])["status"], "paused")
+            db.execute("ROLLBACK TO unrelated_hold")
+            db.execute("RELEASE unrelated_hold")
+        budget_scope = f"{draft['id']}:{draft['revision']}"
+        cap = project["routing"]["neon_cap_cents"]
+        balance = budget.remaining(budget_scope, cap)
+
+        chat.action("account_resume_review", draft["id"], draft["revision"], run_id,
+                    checkpoint_event_id=pause["event_id"], route_id="alternate", model="fixture-reviewer")
+        with patch.object(self.engine, "review_finding", wraps=self.engine.review_finding) as review:
+            self.assertTrue(self.engine.step())
+        self.assertEqual((review.call_args.args[3].route.id, review.call_args.args[3].model),
+                         ("alternate", "fixture-reviewer"))
+        self.assertIsNone(review.call_args.args[3].neon_cap_cents)
+        self.assertEqual(budget.remaining(budget_scope, cap), balance)
+        current = self.engine.run_record(run_id)["run"]
+        for key in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(current[key], original[key])
+        self.assertEqual(current["state"], "publish")
+        self.assert_state(sibling_id, "needs_you")
 
     def test_neon_review_can_select_an_included_reviewer_after_a_prebind_pause(self):
         chat, draft, run_id, budget = self.stage_neon_review_checkpoint()

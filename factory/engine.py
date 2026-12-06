@@ -1830,18 +1830,24 @@ class Controller:
                        checks_passed=json.loads(checks["data"])["passed"] if checks else None,
                        worker_session_url=current["session_url"], next_action="resume_same_stage")
 
-    @staticmethod
-    def resume_checkpoint_project(db, run, project, pause, *, allow_paid_sibling=False):
+    def resume_checkpoint_project(self, db, run, project, pause, *, allow_paid_sibling=False):
         if project["status"] != "paused":
             return
         owner = project["account_pause_owner"]
         # A legacy NULL owner also covers manually held projects.
         owned = owner == run["id"]
-        if not owned and owner and owner != "operator" and allow_paid_sibling:
-            last = db.execute("""SELECT kind,json_extract(data,'$.reason') FROM events WHERE run_id=?
-                                 AND kind IN ('account_pause','account_resume') ORDER BY idx DESC LIMIT 1""",
-                              (owner,)).fetchone()
-            owned = last is not None and tuple(last) == ("account_pause", "paid_cap")
+        if not owned and owner and allow_paid_sibling:
+            last = db.execute("""SELECT e.kind,e.message,e.data,r.error,r.attempt,r.round,r.base_sha,r.candidate_sha
+                FROM runs r JOIN events e ON e.run_id=r.id WHERE r.id=? AND r.project_id=?
+                AND r.state='needs_you' AND r.worker_fence IS NULL AND e.kind IN ('account_pause','account_resume')
+                ORDER BY e.idx DESC LIMIT 1""", (owner, project["id"])).fetchone()
+            if last is not None and last["kind"] == "account_pause":
+                sibling_pause = json.loads(last["data"])
+                route = self.accounts.routes.get(sibling_pause.get("route_id"))
+                owned = (last["message"] == last["error"] and sibling_pause.get("project_paused") is True
+                         and sibling_pause.get("reason") == "paid_cap" and route and route.provider == "neon"
+                         and all(sibling_pause.get(key) == last[key]
+                                 for key in ("attempt", "round", "base_sha", "candidate_sha")))
         if owned:
             db.execute("UPDATE projects SET status='active',account_pause_owner=NULL WHERE id=?", (project["id"],))
 
@@ -1954,7 +1960,7 @@ class Controller:
                 raise Conflict("The chat project's Send off policy changed. Save the plan again.")
             db.execute("""UPDATE runs SET state='review',error=NULL,infra_retries=0,retry_after=NULL,capacity_wait=0
                 WHERE id=?""", (run_id,))
-            self.resume_checkpoint_project(db, run, latest, pause)
+            self.resume_checkpoint_project(db, run, latest, pause, allow_paid_sibling=True)
             self.event(db, run_id, "account_resume", "Operator selected an included reviewer for the verified candidate",
                        route_id=route_id, snapshot=account.snapshot, role="reviewer", model=model, stage="review",
                        reviewer_fallback=True, checkpoint_event_id=checkpoint_event_id, plan_revision=revision,

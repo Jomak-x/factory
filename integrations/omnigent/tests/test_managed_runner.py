@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 from threading import Barrier
 import time
@@ -676,20 +677,30 @@ class RunnerTests(unittest.TestCase):
             raise failure
 
         absent = SimpleNamespace(returncode=1, stderr="No such object")
-        for failure, reject_snapshot, takeover in (
-            (RuntimeError("Model transport stopped"), False, True), (Interrupted(), False, True),
-            (Interrupted(), True, True), (RuntimeError("Model transport stopped"), True, False),
+        for failure, reject_snapshot, takeover, fail_cleanup in (
+            (RuntimeError("Model transport stopped"), False, True, False), (Interrupted(), False, True, False),
+            (Interrupted(), True, True, False), (RuntimeError("Model transport stopped"), True, False, False),
+            (RuntimeError("Model transport stopped"), True, False, True),
         ):
             stopped = False
             (self.workspace / "app.py").write_text("retained checkpoint")
-            with (self.subTest(failure=type(failure).__name__, reject_snapshot=reject_snapshot, takeover=takeover),
+            remove_tree = shutil.rmtree
+
+            def remove(path):
+                if fail_cleanup and Path(path).parent == self.spool:
+                    raise OSError("Fixture cleanup failed")
+                remove_tree(path)
+
+            with (self.subTest(failure=type(failure).__name__, reject_snapshot=reject_snapshot,
+                               takeover=takeover, fail_cleanup=fail_cleanup),
                   patch.object(runner, "cancellable", side_effect=stop),
-                  patch.object(runner.control, "call", return_value=absent), self.assertRaises(AccountPause)):
+                  patch.object(runner.control, "call", return_value=absent),
+                  patch("factory.omnigent_runner.shutil.rmtree", side_effect=remove), self.assertRaises(AccountPause)):
                 runner.build(self.workspace, "Approved prompt", lambda: stopped, account=account,
                              continuation_deadline=time.time() + 20, capture_interrupted=lambda: True)
             self.assertEqual((self.workspace / "app.py").read_text(),
                              "retained checkpoint" if reject_snapshot else "partial work")
-            self.assertEqual(list(self.spool.iterdir()), [])
+            self.assertEqual(len(list(self.spool.iterdir())), int(fail_cleanup))
 
     def test_continuation_uses_remaining_time_for_spool_and_runner(self):
         runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},

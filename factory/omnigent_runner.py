@@ -3,6 +3,7 @@ import asyncio
 from contextlib import aclosing, suppress
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,7 @@ from .gitops import Interrupted, WorkerFenceError
 from .neon_budget import BudgetDenied, NeonGatewayUnavailable
 
 
+LOGGER = logging.getLogger(__name__)
 # Account for AppServer termination before the broker publishes the receipt.
 CODEX_TURN_RECEIPT_MARGIN_SECONDS = 8
 
@@ -795,6 +797,7 @@ class OmnigentRunner:
 
         monitor = bool(on_activity and (lease or binding.get("split_route")))
         pause = None
+        continuation_pause = None
         failure = None
         stopped = False
         seeded = False
@@ -863,7 +866,6 @@ class OmnigentRunner:
             finally:
                 self.fence(host_id)
             fenced = self.control.state(job).get("state") == "fenced"
-            continuation_pause = None
             if fenced and continuation_deadline is not None:
                 if not pause and (stopped or failure):
                     pause = split_account_pause()
@@ -929,8 +931,13 @@ class OmnigentRunner:
                 raise FencedBuildFailure(str(failure)) from None
             return completed(result)
         finally:
-            if self.control.state(job).get("state") == "fenced":
-                shutil.rmtree(job)
+            try:
+                if self.control.state(job).get("state") == "fenced":
+                    shutil.rmtree(job)
+            except OSError:
+                if not continuation_pause:
+                    raise
+                LOGGER.warning("Could not clean up a fenced continuation after a confirmed account stop")
 
     def attach_pr(self, pr_url):
         """Attach an already-published draft to the configured online review chat."""

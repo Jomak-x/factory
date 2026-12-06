@@ -385,6 +385,23 @@ class ContinuationTests(TestCase):
         self.assertEqual(git(workspace, "rev-parse", "HEAD"), outcome["workspace_sha"])
         self.assertIn("# saved to Git before the ledger write", (workspace / "orders.py").read_text())
 
+    def test_quarantined_stop_race_keeps_siblings_paused_after_fence_recovery(self):
+        def cannot_stop(_):
+            self.controller.run_action(self.run, "takeover")
+            raise WorkerFenceError("unconfirmed fixture stop")
+
+        self.continue_result = cannot_stop
+        with patch.object(self.controller, "side_executor", object()):
+            self.assertTrue(self.controller.step())
+        record = self.current()
+        self.assertEqual(record["run"]["state"], "stopping")
+        self.assertEqual(record["run"]["worker_fence"], "docker")
+        self.assertEqual(record["project"]["status"], "paused")
+        self.controller.recover_fences(("docker",))
+        self.controller.recover_repository_writer()
+        self.advance("taken_over")
+        self.assertEqual(self.current()["project"]["status"], "paused")
+
     def test_failed_stop_keeps_writer_quarantined(self):
         def no_fence(_):
             raise WorkerFenceError("unconfirmed fixture stop")

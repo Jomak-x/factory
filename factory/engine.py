@@ -3569,9 +3569,10 @@ class Controller:
                     saved["workspace_sha"] = checkpoint
             outcome = "candidate" if candidate else "quarantined" if run["worker_fence"] else "operator_review"
             same_build = all(run[key] == saved[key] for key in self.continuation_identity(run))
+            unknown_dispatch = restarted and receipt["dispatched"] and run["state"] in {"build", "stopping"}
             project_paused = False
-            if not candidate and same_build and restarted and receipt["dispatched"] and run["state"] in {"build", "stopping"}:
-                # The recovered workspace cannot tell us whether a broker account stop preceded the interruption.
+            if not candidate and same_build and (unknown_dispatch or run["worker_fence"]):
+                # An uncertain dispatch or stop cannot rule out an earlier broker account stop.
                 project_paused = db.execute("""UPDATE projects SET status='paused',account_pause_owner=?
                     WHERE id=? AND status='active'""", (run["id"], run["project_id"])).rowcount == 1
             if not candidate and same_build and run["state"] == "build":

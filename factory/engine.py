@@ -1729,8 +1729,10 @@ class Controller:
             except AccountPause as exc:
                 if exc.reason != "paid_cap":
                     return None
-                if (not restore_only and exc.required_after_pending_cents is not None and exc.required_after_pending_cents <= limit
+                if (exc.required_after_pending_cents is not None and exc.required_after_pending_cents <= limit
                         and (not draining or exc.model == admitted_model)):
+                    if restore_only:
+                        return {**fields, "restore_neon_gateway": True}
                     return {**fields, "waiting_for_funds": True, "model": exc.model,
                             **({"wait_requires_increase": True} if exc.required_after_pending_cents > active else {})}
                 continue

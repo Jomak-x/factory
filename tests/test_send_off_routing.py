@@ -1268,6 +1268,19 @@ class RoutingTests(unittest.TestCase):
                 with patch.object(type(budget.config.models["fixture"]), "price", return_value=100_000_000):
                     self.assertEqual(chat.control_run(project["id"], sibling["id"], 0)["account_pause"]["action"],
                                      "approve_new_plan")
+            price_without_hold = budget.remaining(scope, 2_001)
+            with budget.lease(scope, funded["model"], 2_001, time.time() + 30, original_cap_cents=1) as in_flight:
+                _, charge, maximum = budget.reserve(in_flight.key, "fixture", 128)
+                with (patch.object(budget, "gateway_health", return_value=(True, False, False)),
+                      patch.object(type(budget.config.models["fixture"]), "price", return_value=price_without_hold)):
+                    checkpoint = chat.control_run(project["id"], sibling["id"], 0)["account_pause"]
+                    self.assertEqual(checkpoint["action"], "restore_neon_gateway")
+                    self.assertNotIn("neon_resume", checkpoint)
+                    self.assertNotIn("neon_extension", checkpoint)
+                budget.settle(scope, charge, "fixture", maximum, {"prompt_tokens": 1, "completion_tokens": 1},
+                              lease_key=in_flight.key)
+            remaining -= budget.config.models["fixture"].price(1, 1)
+            self.assertEqual(budget.remaining(scope, 1), remaining)
             self.engine.resume_account(other["id"], "paid", model=funded["model"], policy_scope="native:owner", chat_id=owner, revision=1,
                                        checkpoint_event_id=other_pause["event_id"])
             with self.engine.connect() as db:

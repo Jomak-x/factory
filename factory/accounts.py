@@ -543,8 +543,10 @@ class AccountRoutes:
     def bind_approved_role(self, receipt, role, *, project_id, revision, run_id):
         return self.bind_choice(receipt, receipt["roles"][role], project_id=project_id, revision=revision, run_id=run_id)
 
-    def bind_choice(self, receipt, choice, *, project_id, revision, run_id):
+    def bind_choice(self, receipt, choice, *, project_id, revision, run_id, included_only=False):
         route = self.routes[choice["route"]]
+        if included_only and route.kind != "subscription":
+            raise ValueError("Choose an included subscription")
         if route.provider == "neon":
             budget_scope = f"{project_id}:{revision}"
             snapshot = self.snapshot(route)
@@ -557,7 +559,7 @@ class AccountRoutes:
                 raise AccountPause("paid_cap", snapshot)
             return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, receipt["neon_cap_cents"],
                                 receipt.get("original_neon_cap_cents"))
-        account = self.bind(route.id, run_id=run_id, require_recovered=True)
+        account = self.bind(route.id, run_id=run_id, require_recovered=True, included_only=included_only)
         return replace(account, model=choice["model"])
 
     def bind_smart_role(self, receipt, role, task, *, pinned=None, builder_route=None, builder_model=None,
@@ -749,8 +751,8 @@ class AccountRoutes:
     def snapshot_key(route):
         return route.id, bool(route.broker and route.broker.allow_prepaid_credits)
 
-    def credit_route(self, route):
-        if route.broker and route.broker.allow_prepaid_credits and not self.credit_preference():
+    def credit_route(self, route, *, included_only=False):
+        if route.broker and route.broker.allow_prepaid_credits and (included_only or not self.credit_preference()):
             return replace(route, broker=replace(route.broker, allow_prepaid_credits=False))
         return route
 
@@ -790,11 +792,11 @@ class AccountRoutes:
         return {"selected_route": route_id or self.default, "neon": dict(self.neon),
                 "accounts": snapshots}
 
-    def select(self, route_id=None, *, run_id=None, approved_cap_cents=None, require_recovered=False):
+    def select(self, route_id=None, *, run_id=None, approved_cap_cents=None, require_recovered=False, included_only=False):
         route = self.routes.get(route_id or self.default)
         if route is None:
             raise ValueError("Unknown model route")
-        route = self.credit_route(route)
+        route = self.credit_route(route, included_only=included_only)
         snapshot = self.cache_snapshot(route)
         if route.kind == "paid":
             if (

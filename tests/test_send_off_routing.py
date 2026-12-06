@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from factory import demo
 from factory.accounts import AccountPause, AccountRoutes
-from factory.app import ChatPlan, Project, make_app
+from factory.app import ChatAction, ChatPlan, Project, make_app
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import git
@@ -492,6 +492,81 @@ class RoutingTests(unittest.TestCase):
             ChatFactory(self.engine, "conv_unrelated").control_run(project["id"], run["id"], 0)
         with self.assertRaisesRegex(Conflict, "within its spend cap"):
             self.engine.resume_account(run["id"])
+
+    def test_neon_review_resumes_on_an_exact_approved_included_reviewer(self):
+        self.configure_account_pool()
+        budget = self.engine.accounts.neon_budget
+        self.config["routes"][2]["codex_broker"]["allow_prepaid_credits"] = True
+        self.config["send_off_model_choices"]["reviewer"].extend([
+            {"route": "paid", "model": "neon/fixture"}, {"route": "alternate", "model": "fixture-builder"},
+        ])
+        self.config["send_off_model_tiers"]["neon/fixture"] = "routine"
+        self.configure()
+        self.engine.accounts.neon_budget = budget
+        chat = ChatFactory(self.engine, "conv_included_review")
+        draft = chat.stage({"title": "Fix initials", "goal": "Preserve valid initials", "mode": "pr",
+                            "send_off_account_pool": ["codex", "paid", "alternate"], "tasks": [demo.TASKS[1]]})
+        chat.action("send", draft["id"], draft["revision"])
+        run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
+        for state in ("build", "verify", "review"):
+            self.assertTrue(self.engine.step())
+            self.assert_state(run_id, state)
+        with patch.object(self.engine, "review_finding", side_effect=AccountPause("paid_cap", {"id": "paid"})):
+            self.assertTrue(self.engine.step())
+        original = self.engine.run_record(run_id)["run"]
+        with self.engine.connect() as db:
+            project = self.engine.row(db, "projects", draft["id"])
+            history = self.engine.account_history(db, original)
+            checkpoint = history["account_pause"]["event_id"]
+            verification_id = self.engine.review_checkpoint_verification(db, original)
+            self.assertEqual(history["account_route"]["route_id"], "paid")
+            self.assertEqual(history["account_route"]["role"], "reviewer")
+            choices = self.engine.reviewer_checkpoint_fallbacks(db, original, project, history)
+            self.assertIn({"route_id": "alternate", "label": "Fixture subscription", "model": "fixture-reviewer"}, choices)
+            self.assertNotIn("fixture-builder", {item["model"] for item in choices})
+            for changed in ({"candidate_sha": "0" * 40}, {"worker_fence": "old"}, {"round": original["round"] + 1}):
+                self.assertFalse(self.engine.reviewer_checkpoint_fallbacks(db, {**original, **changed}, project, history))
+            mayhem = {**project, "mode": "mayhem"}
+            self.assertFalse(self.engine.reviewer_checkpoint_fallbacks(db, original, mayhem, history))
+            self.engine.set_mayhem(chat.chat_id, True)
+            self.assertEqual(self.engine.reviewer_checkpoint_fallbacks(db, original, mayhem, history), choices)
+            self.assertFalse(self.engine.reviewer_checkpoint_fallbacks(db, original, {**mayhem, "mayhem_exited": True}, history))
+
+        request = {"action": "account_resume_review", "project_id": draft["id"], "run_id": run_id,
+                   "revision": draft["revision"], "checkpoint_event_id": checkpoint,
+                   "route_id": "alternate", "model": "fixture-reviewer"}
+        ChatAction.model_validate(request)
+        for wrong in ({"checkpoint_event_id": checkpoint - 1}, {"revision": draft["revision"] + 1},
+                      {"model": "fixture-builder"}, {"route_id": "paid", "model": "neon/fixture"}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(Conflict, "approved included reviewer"):
+                chat.action(**(request | wrong))
+        self.assert_state(run_id, "needs_you")
+        chat.action("resume", draft["id"])
+        chat.action("pause", draft["id"])
+        chat.action(**request)
+        self.assertEqual(chat.project(draft["id"])["status"], "paused")
+        chat.action("resume", draft["id"])
+
+        self.engine = Controller(self.root)
+        self.engine.demo_delay = 0
+        self.configure()
+        self.engine.accounts.neon_budget = budget
+        with patch.object(self.engine, "review_finding", wraps=self.engine.review_finding) as review:
+            self.assertTrue(self.engine.step())
+        bound = review.call_args.args[3]
+        self.assertEqual((bound.route.id, bound.model), ("alternate", "fixture-reviewer"))
+        self.assertFalse(bound.route.broker.allow_prepaid_credits)
+        self.assertIsNone(bound.neon_cap_cents)
+        final = self.engine.run_record(run_id)
+        self.assertEqual(final["project"]["routing"], project["routing"])
+        for key in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(final["run"][key], original[key])
+        self.assertEqual(final["run"]["state"], "publish")
+        resumed, = [event["data"] for event in final["events"] if event["kind"] == "account_resume"]
+        self.assertEqual((resumed["route_id"], resumed["model"], resumed["checkpoint_event_id"]),
+                         ("alternate", "fixture-reviewer", checkpoint))
+        self.assertEqual(sum(event["kind"] == "verification" for event in final["events"]), 1)
+        self.assertEqual(verification_id, resumed["verification_event_id"])
 
     def test_checkpoint_extension_preserves_revision_and_reservations_across_siblings(self):
         self.configure_account_pool(maximum=2_001)

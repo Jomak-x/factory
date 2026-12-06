@@ -330,8 +330,9 @@ class ChatFactory:
             raise Conflict("Use the approval action for this plan's mode")
         extends_route_budget = (action == "account_resume" and project["routing"]
                                 and options.get("approved_cap_cents") is not None)
-        if (extends_route_budget
-                or action in {"queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim"}):
+        if extends_route_budget or action in {
+            "queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim", "account_resume_review",
+        }:
             bound_scope = project.get("policy_scope") or ""
             if self.policy_scope != bound_scope:
                 if bound_scope.startswith("native:"):
@@ -356,6 +357,11 @@ class ChatFactory:
             self.svc.resume_account(
                 run_id, options["route_id"], options["approved_cap_cents"],
                 chat_id=self.chat_id, revision=revision, checkpoint_event_id=options.get("checkpoint_event_id"),
+            )
+        elif action == "account_resume_review":
+            self.svc.resume_review_on_included_route(
+                self.chat_id, project_id, run_id, revision,
+                options["checkpoint_event_id"], options["route_id"], options["model"],
             )
         elif action == "answer":
             self.svc.answer_question(run_id, options["question_id"], options["answer"])

@@ -1632,16 +1632,21 @@ class Controller:
                 (kind='account_resume' AND json_extract(data,'$.budget_revision') IS NOT NULL))
                 AND json_extract(data,'$.attempt')=? ORDER BY idx DESC
             """, (run["id"], run["attempt"]))]
+            fallback = self.reviewer_fallback_pin(db, run) if role == "reviewer" else None
         same_round = [choice for choice in choices if choice.get("round") == run["round"]]
-        prior = next((choice for choice in same_round if choice.get("role") == role), None)
+        prior = next((choice for choice in same_round
+                      if choice.get("role") == role and not choice.get("included_only")), None)
         retained_role = "builder" if role == "repair" and not ci_repair else role
-        retained = next((choice for choice in choices if choice.get("role") == retained_role), None)
+        retained = next((choice for choice in choices
+                         if choice.get("role") == retained_role and not choice.get("included_only")), None)
         if (retained_role != "repair" and retained
                 and self.retains_split_context(self.accounts.routes.get(retained["route_id"]))
                 and (not prior or all(prior[key] == retained[key] for key in ("route_id", "model")))):
             approved_role = retained_role
             prior = retained
         pinned = {"route": prior["route_id"], "model": prior["model"]} if prior else None
+        if fallback:
+            pinned = {"route": fallback["route_id"], "model": fallback["model"]}
         builder = next((choice for choice in same_round if choice.get("role") in {"builder", "repair"}), {})
         repair_exclude = next((choice["model"] for choice in choices if choice.get("role") == "builder"), None)
         if required_route:
@@ -1651,9 +1656,11 @@ class Controller:
         account, workload = self.accounts.bind_smart_role(
             receipt, approved_role, task, pinned=pinned, builder_route=builder.get("route_id") if role == "reviewer" else None,
             builder_model=builder.get("model") if role == "reviewer" else None,
-            repair_exclude=repair_exclude if approved_role == "repair" else None, **scope,
+            repair_exclude=repair_exclude if approved_role == "repair" else None,
+            **({"included_only": True} if fallback else {}), **scope,
         )
         return account, {**detail, "model": account.model, "workload": workload,
+                         **({"included_only": True} if fallback else {}),
                          "model_tier": receipt["model_tiers"].get(account.model)}
 
     def record_model_usage(self, run, account, usage, *, role=None, worker_url=None):
@@ -1736,6 +1743,107 @@ class Controller:
             owned = last is not None and tuple(last) == ("account_pause", "paid_cap")
         if owned:
             db.execute("UPDATE projects SET status='active',account_pause_owner=NULL WHERE id=?", (project["id"],))
+
+    @staticmethod
+    def review_checkpoint_verification(db, run):
+        check = db.execute("""SELECT kind,data,idx FROM events WHERE run_id=? AND kind IN (
+            'candidate','verification_started','verification','review','challenge','check_reproduction_started'
+            ) ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+        if not check or check["kind"] != "verification":
+            return None
+        verification = json.loads(check["data"])
+        if (verification.get("passed") is True and verification.get("candidate")
+                and all(item.get("code") == 0 for item in verification["candidate"])
+                and all(verification.get(key) == run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))):
+            return check["idx"]
+        return None
+
+    def reviewer_fallback_pin(self, db, run):
+        row = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='account_resume'
+            AND json_extract(data,'$.reviewer_fallback')=1
+            AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
+            AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha')=?
+            ORDER BY idx DESC LIMIT 1""", (
+            run["id"], run["attempt"], run["round"], run["base_sha"], run["candidate_sha"],
+        )).fetchone()
+        if row:
+            fallback = json.loads(row["data"])
+            if fallback["verification_event_id"] == self.review_checkpoint_verification(db, run):
+                return fallback
+        return None
+
+    def reviewer_checkpoint_fallbacks(self, db, run, project, history):
+        pause = history.get("account_pause") or {}
+        reviewer = history.get("account_route") or {}
+        routing = project["routing"] or {}
+        paused_route = self.accounts.routes.get(pause.get("route_id"))
+        if (run["state"] != "needs_you" or not pause or run["error"] != pause["message"]
+                or history.get("account_resume", {}).get("event_id", 0) >= pause["event_id"]
+                or pause.get("stage") != "review" or pause.get("reason") not in {"paid_cap", "neon_gateway"}
+                or not paused_route or paused_route.provider != "neon"
+                or reviewer.get("role") != "reviewer" or reviewer.get("route_id") != paused_route.id
+                or reviewer.get("round") != run["round"] or reviewer["event_id"] >= pause["event_id"]
+                or any(pause.get(key) != run[key] for key in ("attempt", "round", "base_sha", "candidate_sha"))
+                or not run["base_sha"] or not run["candidate_sha"] or not routing.get("smart")
+                or project["status"] not in {"active", "paused"} or project["approved_revision"] != project["revision"]
+                or not project["chat_snapshot"] or project["worker_cleanup_started_at"]
+                or (project["mode"] == "mayhem" and (project["mayhem_exited"]
+                    or not self.mayhem_enabled(db, project["source_session"])))
+                or run["worker_fence"] or self.halt.is_set() or self.worker_fenced(db) or time.time() >= deadline(project)
+                or not self.routing_is_current(project) or self.approval_context_changed(project)):
+            return []
+        verification_id = self.review_checkpoint_verification(db, run)
+        if verification_id is None or verification_id >= reviewer["event_id"]:
+            return []
+        builder = db.execute("""SELECT json_extract(data,'$.model') FROM events WHERE run_id=? AND kind='account_route'
+            AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=? AND idx<?
+            AND json_extract(data,'$.role') IN ('builder','repair') ORDER BY idx DESC LIMIT 1""", (
+            run["id"], run["attempt"], run["round"], verification_id,
+        )).fetchone()
+        if not builder or not builder[0]:
+            return []
+        choices = routing["candidates"]["reviewer"]
+        if {"route": paused_route.id, "model": reviewer.get("model")} not in choices:
+            return []
+        return [{"route_id": route.id, "label": route.label, "model": choice["model"]}
+                for choice in choices if choice["model"] != builder[0]
+                and (route := self.accounts.routes.get(choice["route"])) and route.kind == "subscription"]
+
+    def resume_review_on_included_route(self, chat_id, project_id, run_id, revision, checkpoint_event_id, route_id, model):
+        def eligible(db):
+            run = self.row(db, "runs", run_id)
+            project = self.row(db, "projects", project_id)
+            if project["source_session"] != chat_id or run["project_id"] != project_id:
+                raise KeyError("Run is not in this chat and plan")
+            history = self.account_history(db, run)
+            pause = history.get("account_pause") or {}
+            if revision != project["revision"] or checkpoint_event_id != pause.get("event_id") or not any(
+                (choice["route_id"], choice["model"]) == (route_id, model)
+                for choice in self.reviewer_checkpoint_fallbacks(db, run, project, history)
+            ):
+                raise Conflict("Refresh the paused review and choose an approved included reviewer")
+            return run, project, pause
+
+        with self.connect() as db:
+            _, project, _ = eligible(db)
+        try:
+            account = self.accounts.bind_choice(project["routing"], {"route": route_id, "model": model},
+                project_id=project_id, revision=revision, run_id=run_id, included_only=True)
+        except AccountPause as error:
+            raise Conflict(str(error)) from None
+        with self.publish_guard, self.connect(True) as db:
+            run, project, pause = eligible(db)
+            db.execute("""UPDATE runs SET state='review',error=NULL,infra_retries=0,retry_after=NULL,capacity_wait=0
+                WHERE id=?""", (run_id,))
+            self.resume_checkpoint_project(db, run, project, pause)
+            self.event(db, run_id, "account_resume", "Operator selected an included reviewer for the verified candidate",
+                       route_id=route_id, snapshot=account.snapshot, role="reviewer", model=model, stage="review",
+                       reviewer_fallback=True, checkpoint_event_id=checkpoint_event_id, plan_revision=revision,
+                       verification_event_id=self.review_checkpoint_verification(db, run),
+                       workspace_sha=run["candidate_sha"], base_sha=run["base_sha"], candidate_sha=run["candidate_sha"],
+                       attempt=run["attempt"], round=run["round"])
+        self.wakeup.set()
+        return {"id": run_id, "route_id": route_id}
 
     def resume_account(self, run_id, route_id=None, approved_cap_cents=None, *, chat_id=None,
                        revision=None, checkpoint_event_id=None):
@@ -2676,7 +2784,8 @@ class Controller:
         return self.keeps_worker_context() and route is not None and route.kind == "subscription" and route.provider == "codex"
 
     def worker_continuity(self, run, account, role, *, ci_repair=False):
-        if not account or not self.retains_split_context(account.route):
+        if (not account or not self.retains_split_context(account.route)
+                or getattr(account, "options", {}).get("included_only")):
             return {}
         context_role = "ci-repair" if ci_repair else "reviewer" if role == "reviewer" else "builder"
 

@@ -703,6 +703,18 @@ class ContinuationTests(TestCase):
         self.assertEqual(git(self.takeover(), "rev-parse", "HEAD"), saved["workspace_sha"])
         self.assertEqual(len(self.starts), 1)
 
+    def test_discarding_a_stale_deferred_attempt_releases_its_builder_claim(self):
+        self.request_takeover_before_the_first_checkpoint_receipt()
+        original = self.current()["run"]
+        with self.controller.connect(True) as db:
+            self.assertTrue(repository_writes.reserve(db, original, "builder", ["orders.py"]))
+            db.execute("UPDATE runs SET attempt=attempt+1,state='queued',stop_action=NULL WHERE id=?", (self.run,))
+        self.controller.deferred_deadline_runs[self.run] = (self.project, original["attempt"], original["round"])
+        self.controller.project_action(self.project, "pause")
+        self.assertFalse(self.controller.step())
+        with self.controller.connect() as db:
+            self.assertEqual(self.controller.repository_writers(db), [])
+
     def test_crash_between_git_save_and_ledger_reconciles_the_latest_checkpoint(self):
         class LostController(BaseException):
             pass
@@ -880,6 +892,28 @@ class ContinuationTests(TestCase):
             self.advance("cancelled")
         self.assertEqual(self.receipts("taken_over"), [])
         self.assertEqual(len(self.starts), 2)
+
+    def test_takeover_waits_when_the_initial_checkpoint_has_only_reached_git(self):
+        self.request_takeover_before_the_first_checkpoint_receipt()
+        with patch.object(self.controller, "checkpoint_at_ref", side_effect=RuntimeError("Fixture first ref unavailable")):
+            self.assertFalse(self.controller.step())
+            self.assertEqual(self.current()["run"]["state"], "stopping")
+        self.advance("taken_over")
+        receipt, = self.receipts("taken_over")
+        self.assertIn("sum(items or [])", (Path(receipt["workspace"]) / "orders.py").read_text())
+
+    def test_selected_sibling_rechecks_for_a_checkpoint_receipt_before_starting(self):
+        with self.controller.connect(True) as db:
+            project = self.controller.row(db, "projects", self.project)
+            task = {**demo.TASKS[1], "depends": [], "write_paths": ["other.py"]}
+            db.execute("UPDATE projects SET tasks=? WHERE id=?", (dumps([*project["tasks"], task]), self.project))
+            sibling = self.controller.queue(db, self.project, task)
+        selected = self.controller.next_run(running=(SimpleNamespace(run_id=self.run, state="build"),))
+        self.assertEqual(selected[0]["id"], sibling)
+        self.leave_continuation_pending()
+        with patch.object(self.controller, "advance") as advance:
+            self.controller.run_stage(selected)
+        advance.assert_not_called()
 
     def test_project_stop_can_supersede_takeover_waiting_for_reconciliation(self):
         self.leave_continuation_pending()

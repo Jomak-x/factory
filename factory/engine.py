@@ -1137,7 +1137,7 @@ class Controller:
                     db.execute("UPDATE runs SET state='cancelled' WHERE id=?", (entry["id"],))
                     self.event(db, entry["id"], "cancelled", "Operator stopped the project")
                 elif (entry["state"] in (WORKING - {"stopping"}) | {"needs_you"}
-                      or self.pending_continuation_takeover(db, entry)):
+                      or self.can_cancel_continuation_takeover(db, entry)):
                     db.execute("UPDATE runs SET state='stopping',stop_action='cancel' WHERE id=?", (entry["id"],))
                     self.event(db, entry["id"], "stop", "Operator stopped the project")
             db.execute("""DELETE FROM repository_reservations WHERE run_id IN (
@@ -2320,7 +2320,7 @@ class Controller:
                     infra_retries=0, attempt=attempt+1 WHERE id=?""", (run_id,))
                 self.event(db, run_id, "retry", "Retry requested")
             else:
-                supersedes_takeover = action == "cancel" and self.pending_continuation_takeover(db, run)
+                supersedes_takeover = action == "cancel" and self.can_cancel_continuation_takeover(db, run)
                 if (state not in (WORKING - {"stopping", "publish"}) | {"needs_you", "ready_to_publish"}
                         and not supersedes_takeover):
                     raise Conflict("This run has no active work to stop")
@@ -2782,7 +2782,11 @@ class Controller:
                         AND json_extract(data,'$.candidate_sha') IS ?))
                     ORDER BY idx DESC LIMIT 1""", (run["id"], run["attempt"], run["round"],
                                                   run["base_sha"], run["candidate_sha"])).fetchone()
-                unrecorded = self.unrecorded_build_deadline(db, run)
+                try:
+                    unrecorded = self.unrecorded_build_deadline(db, run)
+                except (OSError, RuntimeError, sqlite3.Error):
+                    self.defer_build_deadline_recovery(run)
+                    return
             saved = [(pause.get("event_id", 0), self.build_checkpoint(run, pause))]
             saved.extend((item["idx"], item["data"]["workspace_sha"]) for item in questions
                          if item["kind"] == "question")
@@ -2950,10 +2954,29 @@ class Controller:
             current = self.row(db, "runs", run["id"])
             return (not self.worker_fenced(db)
                     and all(current[key] == run[key] for key in (*STAGE_IDENTITY, "stop_action"))
+                    and not self.continuation_blocks_stage(db, current, project)
                     and repository_writes.reserve(db, run, "builder", task_paths(project, run)))
+
+    def continuation_blocks_stage(self, db, run, project):
+        if run["state"] == "stopping":
+            return run["stop_action"] == "takeover" and (
+                run["id"] in self.deferred_deadline_runs or bool(self.pending_build_continuations(db, run["id"]))
+            )
+        current = self.row(db, "projects", project["id"])
+        if current["mayhem_exited"] and run["state"] in MAYHEM_DRAIN_STAGES:
+            return False
+        return (current["account_pause_owner"] == CONTINUATION_PROJECT_HOLD
+                or any(identity[0] == project["id"] for identity in self.deferred_deadline_runs.copy().values())
+                or bool(self.pending_build_continuations(db, project_id=project["id"])))
 
     def run_stage(self, item, *, writer_reserved=False):
         run, project, task, dep = item
+        with self.connect(True) as db:
+            if self.continuation_blocks_stage(db, run, project):
+                if writer_reserved:
+                    current = self.row(db, "runs", run["id"])
+                    self.release_idle_builder_claim(db, current, run["attempt"], run["round"])
+                return
         reserve_writer = writer_reserved or self.repository_write_reservations and (
             (run["state"] == "build" and time.time() < deadline(project))
             or (run["state"] == "stopping" and run["stop_action"] == "takeover")
@@ -3503,9 +3526,9 @@ class Controller:
             raise RuntimeError("Git did not return the expected checkpoint reference")
         return git(self.repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
 
-    def unrecorded_deadline_possible(self, db, run):
+    def recorded_deadline_recovery(self, db, run):
         if not run["base_sha"]:
-            return False
+            return None
         recovery = db.execute("""SELECT kind FROM events WHERE run_id=:id
             AND kind IN ('build_deadline_eligible','build_deadline_checkpoint')
             AND json_extract(data,'$.attempt')=:attempt AND json_extract(data,'$.round')=:round
@@ -3513,19 +3536,25 @@ class Controller:
             AND json_extract(data,'$.candidate_sha') IS :candidate_sha ORDER BY idx DESC LIMIT 1""",
             {"id": run["id"], **self.continuation_identity(run)},
         ).fetchone()
-        return recovery is not None and recovery["kind"] == "build_deadline_eligible"
+        return recovery["kind"] if recovery else None
 
     def unrecorded_build_deadline(self, db, run):
-        if self.unrecorded_deadline_possible(db, run):
+        if self.recorded_deadline_recovery(db, run) == "build_deadline_eligible":
             return self.checkpoint_at_ref(self.build_deadline_ref(run))
         return None
+
+    def defer_build_deadline_recovery(self, run):
+        self.deferred_deadline_runs[run["id"]] = (run["project_id"], run["attempt"], run["round"])
+        self.wakeup.set()
 
     def recover_unrecorded_build_deadlines(self, runs):
         for run_id, project_id, attempt, round_number in runs:
             try:
                 with self.connect(True) as db:
                     row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-                    if row and (row["attempt"], row["round"]) == (attempt, round_number):
+                    if row and row["attempt"] != attempt and not row["worker_fence"]:
+                        repository_writes.release(db, {"id": run_id, "attempt": attempt}, "builder")
+                    elif row and (row["attempt"], row["round"]) == (attempt, round_number):
                         run = decode(row, "pr")
                         checkpoint = (self.unrecorded_build_deadline(db, run)
                                       if run["state"] in {"build", "stopping", "needs_you"} else None)
@@ -3619,7 +3648,7 @@ class Controller:
         return False
 
     @staticmethod
-    def pending_build_continuations(db, run_id=None):
+    def pending_build_continuations(db, run_id=None, *, project_id=None):
         return db.execute("""SELECT checkpoint.idx, checkpoint.run_id, owner.project_id, checkpoint.data,
             EXISTS (SELECT 1 FROM events AS preflight WHERE preflight.run_id=checkpoint.run_id
                 AND preflight.kind='build_continuation_preflight'
@@ -3632,13 +3661,15 @@ class Controller:
             AND NOT EXISTS (SELECT 1 FROM events AS outcome WHERE outcome.run_id=checkpoint.run_id
                 AND outcome.kind='build_continuation_outcome'
                 AND json_extract(outcome.data,'$.checkpoint_event_id')=checkpoint.idx)"""
-            + (" AND checkpoint.run_id=?" if run_id is not None else ""),
-            (run_id,) if run_id is not None else (),
+            + (" AND checkpoint.run_id=?" if run_id is not None else "")
+            + (" AND owner.project_id=?" if project_id is not None else ""),
+            tuple(value for value in (run_id, project_id) if value is not None),
         ).fetchall()
 
-    def pending_continuation_takeover(self, db, run):
+    def can_cancel_continuation_takeover(self, db, run):
         return (run["state"] == "stopping" and run["stop_action"] == "takeover"
-                and (bool(self.pending_build_continuations(db, run["id"])) or self.unrecorded_deadline_possible(db, run)))
+                and (bool(self.pending_build_continuations(db, run["id"]))
+                     or self.recorded_deadline_recovery(db, run) is not None))
 
     def release_idle_builder_claim(self, db, run, attempt, round_number):
         if (self.repository_write_reservations and not run["worker_fence"]
@@ -4018,11 +4049,13 @@ class Controller:
                             self.record_edit_claim_rejection(run, invalid, checkpoint, stage_project)
                             return
                         except (OSError, RuntimeError, sqlite3.Error):
-                            self.deferred_deadline_runs[run["id"]] = (run["project_id"], run["attempt"], run["round"])
+                            self.defer_build_deadline_recovery(run)
                             raise
                         if receipt is not None:
                             return self.build(run, project, task, account,
                                               continuation=(checkpoint, receipt, original_repo))
+                        if checkpoint:
+                            self.defer_build_deadline_recovery(run)
                     else:
                         checkpoint = self.save_checkpoint(work, run, "worker-failure")
                     if not checkpoint:

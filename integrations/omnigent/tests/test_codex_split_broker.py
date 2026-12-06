@@ -3,9 +3,11 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -45,6 +47,18 @@ class CodexSplitBrokerTests(unittest.TestCase):
             ThreadPoolExecutor(max_workers=1) as pool,
         ):
             serving = pool.submit(broker.serve, self.directory, JOB, timeout=2)
+            socket_path = self.directory / broker.SOCKET_NAME
+            deadline = time.monotonic() + 2
+            # This fixture calls serve directly, before the CLI can set its private umask.
+            while True:
+                try:
+                    mode = socket_path.lstat().st_mode
+                except FileNotFoundError:
+                    mode = 0
+                if stat.S_ISSOCK(mode) and stat.S_IMODE(mode) == 0o600:
+                    break
+                self.assertLess(time.monotonic(), deadline, "The broker did not create its private socket")
+                time.sleep(0.01)
             with broker.connect_to_broker(self.directory, JOB, timeout=2) as client:
                 client.settimeout(2)
                 with client.makefile("rwb") as stream:
@@ -52,7 +66,7 @@ class CodexSplitBrokerTests(unittest.TestCase):
                         stream.write(json.dumps(request).encode() + b"\n")
                         stream.flush()
                         self.assertEqual(json.loads(stream.readline()), request)
-                self.assertFalse((self.directory / broker.SOCKET_NAME).exists())
+                self.assertFalse(socket_path.exists())
                 with self.assertRaisesRegex(SplitExecutorError, "did not accept"):
                     with broker.connect_to_broker(self.directory, JOB, timeout=0):
                         self.fail("A second connection reached the same broker")

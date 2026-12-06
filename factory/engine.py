@@ -1129,18 +1129,17 @@ class Controller:
             if project["status"] not in {"queued", "queue_blocked", "active", "paused", "complete"}:
                 raise Conflict("Only queued, active or paused projects may be stopped")
             db.execute("UPDATE projects SET status='complete',queue_error=NULL WHERE id=?", (project_id,))
-            for entry in db.execute("SELECT id,state,worker_fence FROM runs WHERE project_id=?", (project_id,)):
-                if entry["worker_fence"]:
+            for entry in db.execute("SELECT id,state,worker_fence,attempt,candidate_sha FROM runs WHERE project_id=?", (project_id,)):
+                if entry["worker_fence"] or self.owns_private_takeover(db, entry):
                     continue
-                if entry["state"] in {"queued", "ready_to_publish"}:
-                    db.execute("UPDATE runs SET state='cancelled' WHERE id=?", (entry["id"],))
-                    self.event(db, entry["id"], "cancelled", "Operator stopped the project")
+                if entry["state"] in {"queued", "ready_to_publish", "cancelled"}:
+                    if entry["state"] != "cancelled":
+                        db.execute("UPDATE runs SET state='cancelled' WHERE id=?", (entry["id"],))
+                        self.event(db, entry["id"], "cancelled", "Operator stopped the project")
+                    db.execute("DELETE FROM repository_reservations WHERE run_id=?", (entry["id"],))
                 elif entry["state"] in (WORKING - {"stopping"}) | {"needs_you"}:
                     db.execute("UPDATE runs SET state='stopping',stop_action='cancel' WHERE id=?", (entry["id"],))
                     self.event(db, entry["id"], "stop", "Operator stopped the project")
-            db.execute("""DELETE FROM repository_reservations WHERE run_id IN (
-                SELECT id FROM runs WHERE project_id=? AND state='cancelled' AND worker_fence IS NULL
-            )""", (project_id,))
         self.wakeup.set()
         return {"id": project_id}
 
@@ -2300,6 +2299,8 @@ class Controller:
             else:
                 if state not in (WORKING - {"stopping", "publish"}) | {"needs_you", "ready_to_publish"}:
                     raise Conflict("This run has no active work to stop")
+                if action == "cancel" and self.owns_private_takeover(db, run):
+                    raise Conflict("Release the private repair workspace before cancelling this run.")
                 if action == "takeover" and self.owns_takeover(db, run):
                     raise Conflict("Release the handed-back workspace before requesting another takeover.")
                 if action == "takeover" and not run["base_sha"]:
@@ -2774,14 +2775,19 @@ class Controller:
         return path
 
     @staticmethod
-    def owns_takeover(db, run):
-        return db.execute("""SELECT 1 FROM repository_reservations
-            WHERE run_id=? AND attempt=? AND kind='takeover'
-            UNION ALL SELECT 1 FROM events grant_event WHERE run_id=? AND kind='ci_repair_takeover'
+    def owns_private_takeover(db, run):
+        if run["candidate_sha"] is None:
+            return False
+        return db.execute("""SELECT 1 FROM events grant_event WHERE run_id=? AND kind='ci_repair_takeover'
               AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.candidate_sha')=?
               AND NOT EXISTS (SELECT 1 FROM events closed WHERE closed.run_id=grant_event.run_id
                               AND closed.kind='repository_released' AND closed.idx>grant_event.idx)
-            LIMIT 1""", (run["id"], run["attempt"], run["id"], run["attempt"], run["candidate_sha"])).fetchone() is not None
+            LIMIT 1""", (run["id"], run["attempt"], run["candidate_sha"])).fetchone() is not None
+
+    def owns_takeover(self, db, run):
+        reserved = db.execute("""SELECT 1 FROM repository_reservations
+            WHERE run_id=? AND attempt=? AND kind='takeover'""", (run["id"], run["attempt"])).fetchone()
+        return reserved is not None or self.owns_private_takeover(db, run)
 
     @staticmethod
     def check_private_handback_promotion():

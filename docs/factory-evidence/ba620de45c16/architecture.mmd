@@ -1,0 +1,15 @@
+flowchart TD
+    Create["Authenticated fresh session create"] --> Eligible{"Opt-in, approved owner and<br/>no explicit or restricted mode?"}
+    Eligible -->|No| Baseline["Existing launch and role policy"]
+    Eligible -->|Yes| Placement{"Placement"}
+    Placement -->|Ordinary chat| Host{"Live host owned by caller<br/>and listed as isolated?"}
+    Placement -->|Sendoff| Worker{"Configured Factory Docker launcher<br/>and exact prepared writable job?"}
+    Host -->|No| Baseline
+    Worker -->|No| Baseline
+    Host -->|Yes| Grant["Server records session, owner, host, agent and harness"]
+    Worker -->|Yes| Grant
+    Grant --> Scope{"Enabled, current owner and host eligible, launch binding matches and no newer explicit choice?"}
+    Scope -->|No| Baseline
+    Scope -->|Yes| CLI["Per-session Codex, Claude or Goose launch"]
+    CLI --> Fence["Deployment process and workspace fences"]
+    Fence --> Publish["Separate Factory human publication approval"]

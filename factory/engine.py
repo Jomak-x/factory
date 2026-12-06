@@ -3959,6 +3959,8 @@ class Controller:
                 (run["id"], run["attempt"])).fetchall() if self.live and proof is not None else ())
         if proof is None:
             if delivery:
+                if intent and self.recover_publication(run, project, task, recovery="evidence"):
+                    return
                 raise Conflict("The approved candidate needs valid PR evidence and an accepted review")
             if scoped_review:
                 raise Conflict("The approved candidate needs complete acceptance checks and an accepted review")
@@ -4040,6 +4042,8 @@ class Controller:
         if row is None or self.halt.is_set():
             return False
         intent = json.loads(row["data"])
+        if recovery == "evidence" and intent.get("description_pinned") is not True:
+            return False
         expected = {"branch": f"factory/{project['id']}/{task['key']}", "candidate_sha": run["candidate_sha"],
                     "base": run["base_branch"], "base_sha": run["base_sha"]}
         if any(intent.get(key) != value for key, value in expected.items()):
@@ -4075,7 +4079,7 @@ class Controller:
             if time.time() >= deadline(project):
                 return False
             return self.block_publication_recovery(run, expected["branch"], reason="lookup_unavailable")
-        if receipt is None:
+        if receipt is None or (recovery == "evidence" and "pending_branch" in receipt):
             return False
         if recovery != "retry":
             return self.apply_publication_recovery(run, project, expected, receipt, recovery)

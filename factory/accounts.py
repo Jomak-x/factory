@@ -290,6 +290,12 @@ class AccountRoutes:
                                                or not 0 < self.neon_cap_cents * 10_000 < 2**63):
             raise ValueError("Set a positive, whole-cent Send off Neon cap")
         self.neon_default_cap_cents = min(1_000, self.neon_cap_cents) if self.neon_cap_cents is not None else None
+        if "send_off_neon_default_cap_cents" in config:
+            default_cap = config["send_off_neon_default_cap_cents"]
+            if (type(default_cap) is not int or self.neon_cap_cents is None
+                    or not 1 <= default_cap <= self.neon_cap_cents):
+                raise ValueError("Set a positive, whole-cent default Neon cap within the Send off ceiling")
+            self.neon_default_cap_cents = default_cap
         allowed = config.get("send_off_model_choices", {})
         if not isinstance(allowed, dict) or (allowed and not self.role_routes):
             raise ValueError("Send off model choices require named role defaults")

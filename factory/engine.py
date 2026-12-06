@@ -19,7 +19,7 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from . import change_evidence, demo, repository_writes
-from .accounts import AccountPause, AccountRoutes, Route, reported_usage
+from .accounts import AccountPause, AccountRoutes, BoundAccount, Route, reported_usage
 from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
 from .investigation import pinned_review_guidance
@@ -3897,7 +3897,7 @@ class Controller:
 
     def reviewer_context_scope(self, run, project, account, skills):
         if (not project.get("routing") or project.get("approved_revision") is None
-                or not account or not self.retains_split_context(account.route)
+                or not isinstance(account, BoundAccount) or not self.retains_split_context(account.route)
                 or account.options.get("included_only")):
             return None
         authority = [run["id"], project["id"], project["source_session"], run["base_branch"], run["base_sha"],

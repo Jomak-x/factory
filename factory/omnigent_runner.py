@@ -885,7 +885,9 @@ class OmnigentRunner:
                              if key in ("input_tokens", "output_tokens", "total_tokens")):
                         result["usage"] = reported_usage(final_activity)
             stopped = stopped or interrupted()
-            if stopped and (not seeded or read_only or not capture_interrupted or not capture_interrupted()):
+            if stopped and (not seeded or read_only or (
+                not continuation_pause and (not capture_interrupted or not capture_interrupted())
+            )):
                 raise continuation_pause or Interrupted()
             if failure is not None and not stopped and (
                 read_only or role not in {"builder", "repair"} or not seeded or not fenced

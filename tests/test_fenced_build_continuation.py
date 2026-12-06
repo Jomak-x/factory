@@ -10,7 +10,7 @@ from evidence_fixture import write_fixture_evidence
 from factory import demo
 from factory.accounts import AccountPause, Route
 from factory.chat import ChatFactory
-from factory.engine import Conflict, Controller, deadline
+from factory.engine import CONTINUATION_PROJECT_HOLD, Conflict, Controller, deadline
 from factory.gitops import WorkerFenceError, git
 from factory.live import FactoryLive
 from factory.omnigent_runner import CODEX_TURN_RECEIPT_MARGIN_SECONDS, FencedBuildFailure, FencedTurnDeadline
@@ -225,12 +225,34 @@ class ContinuationTests(TestCase):
         self.continue_result = stop
         self.advance("needs_you")
         project = self.current()["project"]
-        self.assertEqual((project["status"], project["account_pause_owner"]), ("paused", self.run))
+        self.assertEqual((project["status"], project["account_pause_owner"]), ("paused", CONTINUATION_PROJECT_HOLD))
         self.assertTrue(any(entry.get("reason") == "quota" for entry in self.receipts("error")))
         self.assertEqual(self.receipts("account_pause"), [])
         self.controller.project_action(self.project, "resume")
         self.assertEqual(self.current()["run"]["state"], "needs_you")
         self.assertFalse(self.controller.step())
+
+    def test_sibling_account_resume_cannot_release_a_confirmed_continuation_hold(self):
+        with self.controller.connect(True) as db:
+            sibling_id = self.controller.queue(db, self.project, demo.TASKS[1])
+
+        def stop(_):
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET status='paused',account_pause_owner=? WHERE id=?",
+                           (sibling_id, self.project))
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("needs_you")
+        with self.controller.connect(True) as db:
+            sibling = self.controller.row(db, "runs", sibling_id)
+            project = self.controller.row(db, "projects", self.project)
+            self.controller.resume_checkpoint_project(db, sibling, project, {})
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertFalse(self.controller.step())
+        self.controller.project_action(self.project, "resume")
+        self.assertEqual(self.current()["project"]["status"], "active")
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
 
     def test_account_stop_is_recorded_while_a_different_project_is_fenced(self):
         other = self.controller.create({"title": "Other fixture", "goal": "Hold an unrelated writer", "mode": "pr",

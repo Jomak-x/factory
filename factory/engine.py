@@ -59,6 +59,7 @@ NEON_CHECKPOINT_INCREASE_CENTS = 2_000
 STAGE_IDENTITY = ("state", "attempt", "round", "base_branch", "base_sha", "candidate_sha")
 STAGE_APPROVAL = ("approved_revision", "profile", "profile_signature", "approved_checks_sha256",
                   "routing", "chat_snapshot", "required_ci", "policy_snapshot")
+CONTINUATION_PROJECT_HOLD = "codex_continuation"
 MAYHEM_DRAIN_STAGES = {"verify", "review", "publish"}
 _UNCHECKED_RUNTIME = object()
 
@@ -1899,6 +1900,13 @@ class Controller:
             getattr(managed, "split_codex", False) or account.route.provider == "neon"
         )
 
+    @staticmethod
+    def hold_continuation_project(db, project_id):
+        # This hold belongs to the project. Resuming a different account must not release it.
+        return db.execute("""UPDATE projects SET status='paused',account_pause_owner=? WHERE id=?
+            AND (status='active' OR (status='paused' AND account_pause_owner IS NOT ?))""",
+            (CONTINUATION_PROJECT_HOLD, project_id, CONTINUATION_PROJECT_HOLD)).rowcount == 1
+
     def pause_account(self, run, error, *, stage_project=None, recovery_only=False):
         with self.connect(True) as db:
             current = self.row(db, "runs", run["id"])
@@ -1913,10 +1921,7 @@ class Controller:
                         or project["revision"] != stage_project["approved_revision"]
                         or any(project[key] != stage_project[key] for key in STAGE_APPROVAL)):
                     return
-                paused = db.execute("""UPDATE projects SET status='paused',account_pause_owner=? WHERE id=?
-                    AND (status='active' OR (status='paused' AND
-                        (account_pause_owner IS NULL OR account_pause_owner='operator')))""",
-                    (run["id"], run["project_id"])).rowcount == 1
+                paused = self.hold_continuation_project(db, run["project_id"])
                 message = f"The fenced Codex continuation stopped. {error} Choose Take over to recover the saved work."
                 if not stopping:
                     db.execute("UPDATE runs SET state='needs_you',error=?,retry_after=NULL WHERE id=?", (message, run["id"]))
@@ -1958,9 +1963,9 @@ class Controller:
                        worker_session_url=current["session_url"], next_action="resume_same_stage")
 
     def resume_checkpoint_project(self, db, run, project, pause, *, allow_paid_sibling=False):
-        if project["status"] != "paused":
-            return
         owner = project["account_pause_owner"]
+        if project["status"] != "paused" or owner == CONTINUATION_PROJECT_HOLD:
+            return
         # A legacy NULL owner also covers manually held projects.
         owned = owner == run["id"]
         if not owned and owner and allow_paid_sibling:
@@ -2502,7 +2507,7 @@ class Controller:
                     )):
                         continue
                     return run, project, None, None
-                if fenced:
+                if fenced or project["account_pause_owner"] == CONTINUATION_PROJECT_HOLD:
                     continue
                 if project["status"] != "active" and not self.mayhem_work_may_finish(project, run) and (
                     project["status"] != "paused" or run["state"] == "queued" or project["chat_snapshot"]
@@ -3581,8 +3586,7 @@ class Controller:
             project_paused = False
             if not candidate and same_build and (unknown_dispatch or run["worker_fence"]):
                 # An uncertain dispatch or stop cannot rule out an earlier broker account stop.
-                project_paused = db.execute("""UPDATE projects SET status='paused',account_pause_owner=?
-                    WHERE id=? AND status='active'""", (run["id"], run["project_id"])).rowcount == 1
+                project_paused = self.hold_continuation_project(db, run["project_id"])
             if not candidate and same_build and run["state"] == "build":
                 if restarted and receipt["dispatched"]:
                     error = "Factory could not confirm the continuation outcome after restart."

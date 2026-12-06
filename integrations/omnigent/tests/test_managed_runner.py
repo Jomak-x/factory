@@ -677,10 +677,12 @@ class RunnerTests(unittest.TestCase):
             raise failure
 
         absent = SimpleNamespace(returncode=1, stderr="No such object")
-        for failure, reject_snapshot, takeover, fail_cleanup in (
-            (RuntimeError("Model transport stopped"), False, True, False), (Interrupted(), False, True, False),
-            (Interrupted(), True, True, False), (RuntimeError("Model transport stopped"), True, False, False),
-            (RuntimeError("Model transport stopped"), True, False, True),
+        for failure, reject_snapshot, takeover, fail_cleanup, capture in (
+            (RuntimeError("Model transport stopped"), False, True, False, True),
+            (Interrupted(), False, True, False, True), (Interrupted(), True, True, False, True),
+            (RuntimeError("Model transport stopped"), True, False, False, True),
+            (Interrupted(), False, True, False, False),
+            (RuntimeError("Model transport stopped"), True, False, True, True),
         ):
             stopped = False
             (self.workspace / "app.py").write_text("retained checkpoint")
@@ -692,12 +694,12 @@ class RunnerTests(unittest.TestCase):
                 remove_tree(path)
 
             with (self.subTest(failure=type(failure).__name__, reject_snapshot=reject_snapshot,
-                               takeover=takeover, fail_cleanup=fail_cleanup),
+                               takeover=takeover, fail_cleanup=fail_cleanup, capture=capture),
                   patch.object(runner, "cancellable", side_effect=stop),
                   patch.object(runner.control, "call", return_value=absent),
                   patch("factory.omnigent_runner.shutil.rmtree", side_effect=remove), self.assertRaises(AccountPause)):
                 runner.build(self.workspace, "Approved prompt", lambda: stopped, account=account,
-                             continuation_deadline=time.time() + 20, capture_interrupted=lambda: True)
+                             continuation_deadline=time.time() + 20, capture_interrupted=lambda: capture)
             self.assertEqual((self.workspace / "app.py").read_text(),
                              "retained checkpoint" if reject_snapshot else "partial work")
             self.assertEqual(len(list(self.spool.iterdir())), int(fail_cleanup))

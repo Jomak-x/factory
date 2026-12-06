@@ -42,6 +42,7 @@ CAPACITY_RETRY_SECONDS = 15
 STALE_BASE_ERROR = "Draft base no longer matches the verified commit"
 STALE_PUBLICATION_ERROR = "The approved Sendoff configuration changed. Stop this Sendoff and approve a new plan."
 PUBLICATION_RECOVERY_GUIDANCE = "Review the branch and any pull request on GitHub, then stop this Sendoff and approve a new plan."
+PUBLICATION_RECOVERY_MAX_DELAY = 60
 SEND_OFF_OPTIONS = ("send_off_account", "send_off_account_pool", "send_off_models", "neon_cap_cents")
 GITHUB_SYNC_INTERVAL = 60
 DIFF_PREVIEW_LIMIT = 12000
@@ -1979,7 +1980,10 @@ class Controller:
                 now = time.time()
                 retry_pending = run["retry_after"] is not None and now < run["retry_after"]
                 if now >= deadline(project):
-                    if run["state"] == "publish" and retry_pending:
+                    # A renewable budget pause takes precedence over ordinary publication backoff.
+                    if (run["state"] == "publish" and retry_pending
+                            and run["retry_after"] - now <= PUBLICATION_RECOVERY_MAX_DELAY
+                            and self.stage_approval_change(project)):
                         continue
                     return run, project, task, None
                 if (pool_full and run["state"] in {"queued", "build", "verify", "review"}
@@ -2468,18 +2472,20 @@ class Controller:
         stage = run["state"]
         if stage == "stopping":
             self.stop_run(run)
-        elif self.side_executor is not None and self.model_work_interrupted():
+            return
+        if self.side_executor is not None and self.model_work_interrupted():
             raise Interrupted()
-        elif time.time() >= deadline(project):
-            if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="budget"):
-                return
-            self.update(run, "budget", BUDGET_ERROR, require_expired=True, fields={
-                "state": "needs_you", "error": BUDGET_ERROR, "budget_stage": stage})
-        elif change := self.stage_approval_change(project):
+        expired = time.time() >= deadline(project)
+        if (stage == "publish" or not expired) and (change := self.stage_approval_change(project)):
             if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="approval"):
                 return
             kind, message, error = change
             self.update(run, kind, message, fields={"state": "needs_you", "error": error})
+        elif expired:
+            if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="budget"):
+                return
+            self.update(run, "budget", BUDGET_ERROR, require_expired=True, fields={
+                "state": "needs_you", "error": BUDGET_ERROR, "budget_stage": stage})
         elif stage == "queued":
             branch, pinned, merged_commits = dep
             with self.git_guard:
@@ -3518,11 +3524,13 @@ class Controller:
         try:
             receipt = self.live.recover_published_draft(intent, run["id"])
         except (RuntimeError, ValueError) as error:
+            if recovery == "budget":
+                return False
             retries = run["infra_retries"]
             hint = getattr(error, "retry_after", 0)
             if not isinstance(hint, (int, float)):
                 hint = 0
-            if getattr(error, "retryable", False) and retries < 2 and hint <= 60:
+            if getattr(error, "retryable", False) and retries < 2 and hint <= PUBLICATION_RECOVERY_MAX_DELAY:
                 delay = max((8, 25)[retries], hint)
                 self.update(run, "infra_retry", "GitHub was unavailable. Retrying the read-only draft lookup.",
                             fields={"infra_retries": retries + 1, "retry_after": time.time() + delay},
@@ -3532,6 +3540,8 @@ class Controller:
         if receipt is None:
             return False
         if receipt.get("pending_branch") == expected["branch"] and receipt.get("candidate_sha") == run["candidate_sha"]:
+            if recovery == "budget":
+                return False
             return self.block_publication_recovery(run, expected["branch"], reason="branch_only")
         return self.record_draft(run, project, receipt, recovery=recovery)
 

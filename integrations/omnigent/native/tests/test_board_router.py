@@ -198,9 +198,17 @@ class RouterTests(unittest.TestCase):
         def stage(**fields):
             return self.client.post(draft_path, headers=tool_headers, json={"mayhem": True, "plan": plan, **fields})
 
-        self.assertEqual(stage().status_code, 409)
+        creation_blocked = stage()
+        self.assertEqual(creation_blocked.status_code, 409)
+        self.assertEqual(creation_blocked.json(), {"detail": "Select Mayhem mode in this chat and save the plan again."})
+        self.assertEqual(action("state").json()["projects"], [])
         self.assertTrue(action("orbit_mode", mode="mayhem").json()["mayhem_enabled"])
         draft = stage().json()
+        self.assertFalse(action("orbit_mode", mode="control").json()["mayhem_enabled"])
+        revision_blocked = stage(project_id=draft["id"], revision=draft["revision"])
+        self.assertEqual(revision_blocked.status_code, 409)
+        self.assertEqual(revision_blocked.json(), {"detail": "Select Mayhem mode in this chat and retry the revision."})
+        self.assertTrue(action("orbit_mode", mode="mayhem").json()["mayhem_enabled"])
         updated = stage(project_id=draft["id"], revision=draft["revision"]).json()
         start = {"project_id": draft["id"], "revision": updated["revision"]}
         self.assertEqual(action("start_mayhem", **{**start, "revision": draft["revision"]}).status_code, 409)
@@ -601,13 +609,16 @@ class RouterTests(unittest.TestCase):
         path = "/v1/extensions/factory-orbit/conv_first/draft"
         headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
         secret = "https://private.example/upstream-secret"
+        similar_rejection = "Stage Mayhem milestones in an owned chat with Mayhem selected " + secret
         for status, expected in (
             (409, "Factory API rejected this request"),
             (422, "Factory API rejected this request"),
             (500, "Factory API could not process this operation"),
         ):
             with self.subTest(status=status):
-                client = self.bridge_client(httpx.MockTransport(lambda _: httpx.Response(status, json={"detail": secret})))
+                client = self.bridge_client(httpx.MockTransport(
+                    lambda _: httpx.Response(status, json={"detail": similar_rejection if status == 409 else secret})
+                ))
                 client.cookies.set("actor", OWNER)
                 rejected = client.post(path, headers=headers, json={"plan": {}})
                 self.assertEqual(rejected.status_code, 502 if status == 500 else status)
@@ -713,6 +724,12 @@ class RouterTests(unittest.TestCase):
             return self.client.post(orbit, headers=headers, json=body)
 
         plain = agent(plan=plan).json()["id"]
+        conversion = agent(plan=plan, project_id=plain, revision=1, mayhem=True)
+        self.assertEqual(conversion.status_code, 409)
+        self.assertEqual(conversion.json(), {"detail": "Create a separate Mayhem milestone plan."})
+        unsupported = agent(plan={**plan, "tasks": [{**tasks[0], "key": "unsupported"}]})
+        self.assertEqual(unsupported.status_code, 422)
+        self.assertEqual(unsupported.json(), {"detail": "For the demo, use only the totals, names or tags task keys."})
         stacked_plan = {**plan, "tasks": tasks}
         self.assertEqual(agent(plan=stacked_plan).status_code, 422)
         stacked = agent(plan=stacked_plan, stack=True)

@@ -52,6 +52,8 @@ ORBIT_PLAN_REJECTIONS = {
         "Use unique task keys and list each dependency before its child task.",
     (422, "Use a single task or enable stacked PRs"):
         "Use one task or create a draft with stack enabled.",
+    (422, "The demo supports the totals, names, and tags tasks"):
+        "For the demo, use only the totals, names or tags task keys.",
     (409, "The draft changed. Reload it before saving your revision."):
         "Reload the current draft and retry with its current revision.",
     (409, "The Send off policy changed. Save the plan again."):
@@ -62,6 +64,12 @@ ORBIT_PLAN_REJECTIONS = {
         "Reload the draft or use a fresh request_id to create a new draft.",
     (409, "This request belonged to a deleted plan. Start a new draft."):
         "Create a new draft with a fresh request_id.",
+    (409, "Stage Mayhem milestones in an owned chat with Mayhem selected"):
+        "Select Mayhem mode in this chat and save the plan again.",
+    (409, "Revise Mayhem milestones from Mayhem mode"):
+        "Select Mayhem mode in this chat and retry the revision.",
+    (409, "Create a separate Mayhem milestone plan"):
+        "Create a separate Mayhem milestone plan.",
 }
 
 

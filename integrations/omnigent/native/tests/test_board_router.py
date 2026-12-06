@@ -669,6 +669,37 @@ class RouterTests(unittest.TestCase):
         self.assertEqual((after["status"], after["deadline_at"]), ("queue_blocked", None))
         self.assertIn("policy changed", after["queue_error"])
 
+    def test_orbit_plan_can_retry_when_policy_changes_during_save(self):
+        path = "/v1/extensions/factory-orbit/conv_first/draft"
+        headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        plan = {"title": "Fix totals", "goal": "Preserve totals", "tasks": [
+            {"key": "totals", "title": "Check totals", "description": "Cover empty orders."}
+        ]}
+
+        def agent(**body):
+            return self.client.post(path, headers=headers, json=body)
+
+        saved = agent(plan=plan)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        project_id = saved.json()["id"]
+        before = agent(project_id=project_id).json()
+        edit = {"project_id": project_id, "revision": 1, "plan": {**plan, "goal": "Cover missing totals"}}
+
+        svc = self.factory.state.service
+        plan_receipt = svc.plan_receipt
+
+        def change_policy_after_snapshot(plan):
+            snapshot = plan_receipt(plan)
+            svc.save_policy("global", 0, {"max_minutes": 19})
+            return snapshot
+
+        with patch.object(svc, "plan_receipt", side_effect=change_policy_after_snapshot):
+            rejected = agent(**edit)
+        self.assertEqual(rejected.status_code, 409)
+        self.assertEqual(rejected.json(), {"detail": "The Send off policy changed. Save the plan again."})
+        self.assertEqual(agent(project_id=project_id).json(), before)
+        self.assertEqual(agent(**edit).json(), {"id": project_id, "revision": 2, "state": "planning"})
+
     def test_orbit_tool_defaults_to_one_pr_and_uses_deliberate_stacks(self):
         orbit = "/v1/extensions/factory-orbit/conv_first/draft"
         headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}

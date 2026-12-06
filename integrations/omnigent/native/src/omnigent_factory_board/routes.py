@@ -54,6 +54,8 @@ ORBIT_PLAN_REJECTIONS = {
         "Use one task or create a draft with stack enabled.",
     (409, "The draft changed. Reload it before saving your revision."):
         "Reload the current draft and retry with its current revision.",
+    (409, "The Send off policy changed. Save the plan again."):
+        "The Send off policy changed. Save the plan again.",
     (409, "This plan was sent. Start a follow-up to revise it."):
         "This plan was sent. Start a follow-up to revise it.",
     (409, "This request ID already belongs to an existing plan. Reload or start a new draft."):

@@ -1198,7 +1198,8 @@ class FactoryLive:
                 raise
             result = observed[0]
             if result.get("body") != wire_body:
-                if candidate_marker in (result.get("body") or "").splitlines() and self.branch_sha(branch, token) == candidate_sha:
+                # The exact PR readback already identifies the edited candidate. This only blocks publication.
+                if candidate_marker in (result.get("body") or "").splitlines():
                     raise PublishedDraftEdited(branch, result["number"])
                 raise
         if result["head"]["sha"] != candidate_sha or result["base"]["ref"] != base_branch:

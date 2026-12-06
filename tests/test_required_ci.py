@@ -959,10 +959,15 @@ class RequiredCILifecycleTests(TestCase):
         else:
             _, _, _, candidate = self.prepare_draft_repair()
         request = self.forge.request
+        response_lost = False
 
         def lose_saved_response(verb, url, token, data=None):
+            nonlocal response_lost
+            if response_lost and verb == "GET" and "/git/ref/heads/" in url:
+                raise GitHubError(verb, url, 404 if method == "POST" else 503)
             result = request(verb, url, token, data)
             if verb == method:
+                response_lost = True
                 self.forge.pull["body"] += "\nOperator edit"
                 raise RuntimeError("Connection lost after saving")
             return result

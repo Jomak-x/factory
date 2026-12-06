@@ -2,6 +2,7 @@ from copy import deepcopy
 import hashlib
 import json
 import sys
+import time
 from pathlib import Path
 from shutil import copytree
 from tempfile import TemporaryDirectory
@@ -904,8 +905,12 @@ class TrustedProfileTest(TestCase):
         policy = self.service.policy_state()
         skill_id, = (key for key, skill in policy["skills"].items() if skill["name"] == "docs-sync-audit")
         self.service.save_policy("global", policy["global"]["revision"], {"skills": [skill_id]})
+        action = "send"
+        if plan.get("mode") == "mayhem":
+            self.service.set_mayhem(self.chat.chat_id, True)
+            action = "start_mayhem"
         draft = self.chat.stage({**self.plan("default"), **plan})
-        self.chat.action("send", draft["id"], draft["revision"])
+        self.chat.action(action, draft["id"], draft["revision"])
         return draft["id"], skills / "docs-sync-audit" / "SKILL.md"
 
     def test_reviewer_skill_retry_preserves_pending_check_reproduction(self):
@@ -940,6 +945,74 @@ class TrustedProfileTest(TestCase):
         events = self.service.detail(initial["id"])["events"]
         challenged, = (event for event in events if event["kind"] == "challenge")
         self.assertEqual(challenged["data"]["candidate_sha"], initial["candidate_sha"])
+        self.live.critique.assert_called_once()
+        self.live.build.assert_called_once()
+        self.assertEqual(self.live.reproduce_check.call_count, 2)
+
+    def test_mayhem_exit_can_renew_and_resume_only_the_held_review(self):
+        project_id, document = self.selected_audit_draft(mode="mayhem", tasks=[demo.TASKS[0], demo.TASKS[2]])
+        approved = document.read_bytes()
+        self.live.critique = Mock(return_value={"verdict": "challenge", "finding": "Recheck the totals", "check": 0})
+        self.live.reproduce_check = Mock(side_effect=Interrupted)
+        for expected in ("build", "verify", "review", "review"):
+            self.assertTrue(self.service.step())
+            self.assertEqual(self.run_for(project_id)["state"], expected)
+        initial = self.run_for(project_id)
+        events = self.service.run_record(initial["id"])["events"]
+        verification, = (event for event in events if event["kind"] == "verification")
+        reproduction, = (event for event in events if event["kind"] == "check_reproduction_started")
+        self.service.set_mayhem(self.chat.chat_id, False)
+        document.unlink()
+        self.assertTrue(self.service.step())
+        held = self.run_for(project_id)
+        self.assertEqual(held["state"], "needs_you")
+        self.assertIn("Restore the pinned reviewer skill", held["error"])
+
+        def project_state():
+            return self.chat.state()["projects"][0]
+
+        project = project_state()
+        child = project["tasks"][1]["run"]
+        self.assertEqual((project["status"], child["state"]), ("complete", "cancelled"))
+        self.assertTrue(project["mayhem_draining"])
+        self.assertFalse(project["can_delete_sendoff"])
+        with self.assertRaisesRegex(Conflict, "restart a completed project"):
+            self.service.run_action(child["id"], "retry")
+        with self.assertRaises(Conflict):
+            self.chat.action("renew", project_id, minutes=5)
+        with self.service.connect(True) as db:
+            db.execute("UPDATE projects SET budget_renewed_at=? WHERE id=?", (time.time() - 86401, project_id))
+        with patch.object(self.service, "review_checkpoint_verification", return_value=None):
+            self.assertFalse(project_state()["mayhem_draining"])
+            with self.assertRaises(Conflict):
+                self.chat.action("renew", project_id, minutes=5, only_if_expired=True)
+        document.write_bytes(approved)
+        with self.assertRaisesRegex(Conflict, "Renew the project time window"):
+            self.service.run_action(held["id"], "retry")
+        self.chat.action("renew", project_id, minutes=5, only_if_expired=True)
+        self.assertEqual(self.run_for(project_id)["state"], "needs_you")
+        document.write_bytes(b"different skill bytes\n")
+        with self.assertRaisesRegex(Conflict, "Restore the pinned reviewer skill"):
+            self.service.run_action(held["id"], "retry")
+        document.write_bytes(approved)
+        self.service.run_action(held["id"], "retry")
+        resumed = self.run_for(project_id)
+        self.assertEqual(resumed["state"], "review")
+        for key in ("attempt", "round", "base_sha", "candidate_sha"):
+            self.assertEqual(resumed[key], initial[key])
+        self.live.reproduce_check.side_effect = None
+        self.live.reproduce_check.return_value = verification["data"]["candidate"][0]
+        self.assertTrue(self.service.step())
+        events = self.service.run_record(held["id"])["events"]
+        restored, = (event for event in events if event["kind"] == "review_skill_restored")
+        challenged, = (event for event in events if event["kind"] == "challenge")
+        self.assertEqual(restored["data"]["verification_event_id"], verification["event_id"])
+        self.assertEqual(restored["data"]["reproduction_event_id"], reproduction["event_id"])
+        self.assertEqual(challenged["data"]["candidate_sha"], initial["candidate_sha"])
+        self.assertEqual(self.run_for(project_id)["error"], "Mayhem exited before the requested repair")
+        self.assertEqual(project_state()["status"], "complete")
+        self.assertFalse(project_state()["mayhem_draining"])
+        self.assertFalse(self.service.step())
         self.live.critique.assert_called_once()
         self.live.build.assert_called_once()
         self.assertEqual(self.live.reproduce_check.call_count, 2)

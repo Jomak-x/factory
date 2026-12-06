@@ -1002,10 +1002,18 @@ class Controller:
                 and history.get("account_resume", {}).get("event_id", 0) < pause["event_id"]
                 and all(pause.get(key) == run[key] for key in ("attempt", "round", "base_sha", "candidate_sha")))
 
+    @staticmethod
+    def mayhem_review_skill_hold(project, run):
+        return (project["mayhem_exited"] and project["status"] == "complete"
+                and project["approved_revision"] == project["revision"]
+                and run["state"] == "needs_you" and run["error"] == REVIEW_SKILL_RETRY_ERROR
+                and not run["worker_fence"] and run["budget_stage"] is None)
+
     def mayhem_has_drain(self, db, project, runs):
         return bool(project["mayhem_exited"]) and any(
             self.mayhem_work_may_finish(project, run) or self.mayhem_waiting_for_time(project, run)
             or (run["state"] == "needs_you" and self.mayhem_account_may_resume(project, run, self.account_history(db, run)))
+            or (self.mayhem_review_skill_hold(project, run) and self.saved_review_skill_checkpoint(db, run, project))
             for run in runs
         )
 
@@ -2265,7 +2273,7 @@ class Controller:
                 if (state == "needs_you" and pause
                         and history.get("account_resume", {}).get("event_id", 0) < pause["event_id"]):
                     raise Conflict("Resume this paused model route to preserve its checkpoint")
-                if project["status"] == "complete":
+                if project["status"] == "complete" and not self.mayhem_review_skill_hold(project, run):
                     raise Conflict("Create a new plan to restart a completed project")
                 if run["pr"] and project["required_ci"] and run["candidate_sha"] == run["pr"]["commit"]:
                     reservation = self.ci_repair_reservation(db, run, project)
@@ -2326,8 +2334,21 @@ class Controller:
                     require_unexpired=True, stage="review", plan_revision=project["approved_revision"],
                     **checkpoint, **{key: run[key] for key in STAGE_IDENTITY if key != "state"})
 
+    def saved_review_skill_checkpoint(self, db, run, project):
+        hold = db.execute("SELECT data FROM events WHERE run_id=? AND kind='review_skill_unavailable' ORDER BY idx DESC LIMIT 1",
+                          (run["id"],)).fetchone()
+        saved = json.loads(hold["data"]) if hold else {}
+        checkpoint = self.review_skill_checkpoint(db, run)
+        identity = {key: run[key] for key in STAGE_IDENTITY if key != "state"}
+        if (not checkpoint or any(saved.get(key) != value for key, value in checkpoint.items())
+                or saved.get("plan_revision") != project["approved_revision"]
+                or any(saved.get(key) != value for key, value in identity.items())):
+            return None
+        return checkpoint
+
     def retry_review_skill(self, db, run, project, task):
-        if (project["status"] != "active" or project["approved_revision"] != project["revision"]
+        if ((project["status"] != "active" and not self.mayhem_review_skill_hold(project, run))
+                or project["approved_revision"] != project["revision"]
                 or self.halt.is_set() or self.worker_fenced(db)):
             raise Conflict("Resume the active approved Sendoff before retrying the review")
         if time.time() >= deadline(project):
@@ -2342,15 +2363,10 @@ class Controller:
             if (branch != run["base_branch"] or (pinned_base and pinned_base != run["base_sha"])
                     or not self.base_contains_merges(run["base_sha"], merged_commits)):
                 raise Conflict("A prerequisite changed. Approve a follow-up plan to review a current candidate.")
-        hold = db.execute("SELECT data FROM events WHERE run_id=? AND kind='review_skill_unavailable' ORDER BY idx DESC LIMIT 1",
-                          (run["id"],)).fetchone()
-        saved = json.loads(hold["data"]) if hold else {}
-        checkpoint = self.review_skill_checkpoint(db, run)
-        identity = {key: run[key] for key in STAGE_IDENTITY if key != "state"}
-        if (not checkpoint or any(saved.get(key) != value for key, value in checkpoint.items())
-                or saved.get("plan_revision") != project["approved_revision"]
-                or any(saved.get(key) != value for key, value in identity.items())):
+        checkpoint = self.saved_review_skill_checkpoint(db, run, project)
+        if checkpoint is None:
             raise Conflict("The saved verification no longer matches this review. Approve a follow-up plan.")
+        identity = {key: run[key] for key in STAGE_IDENTITY if key != "state"}
         db.execute("""UPDATE runs SET state='review',error=NULL,infra_retries=0,retry_after=NULL,capacity_wait=0
             WHERE id=?""", (run["id"],))
         self.event(db, run["id"], "review_skill_restored", "Retrying review of the saved verified candidate",

@@ -61,6 +61,7 @@ class AccountPause(RuntimeError):
         self.snapshot = snapshot
         self.workspace_sha = None
         self.ci_repair_dispatch = None
+        self.required_after_pending_cents = None
 
 
 class CodexRpc:
@@ -490,12 +491,13 @@ class AccountRoutes:
         return list(dict.fromkeys(choice["route"] for role, choice in self.roles_for(builder).items()
                                   if role != "planner"))
 
-    def public_account_pool(self):
+    def public_account_pool(self, *, neon_ready=None):
         candidates = self.smart_candidates(self.role_routes)
         ids = {item["route"] for choices in candidates.values() for item in choices}
         if not ids:
             return None
-        neon_ready = self.neon_budget and self.neon_budget.ready()
+        if neon_ready is None:
+            neon_ready = self.neon_budget and self.neon_budget.ready()
         return {"routes": [route.id for route in self.routes.values() if route.id in ids],
                 "default_accounts": self.default_account_pool(),
                 "unavailable": [route.id for route in self.routes.values() if route.id in ids and
@@ -540,20 +542,41 @@ class AccountRoutes:
         account = self.bind(choice["route"], run_id=run_id, require_recovered=True)
         return replace(account, model=choice["model"])
 
-    def bind_approved_role(self, receipt, role, *, project_id, revision, run_id):
-        return self.bind_choice(receipt, receipt["roles"][role], project_id=project_id, revision=revision, run_id=run_id)
+    def bind_approved_role(self, receipt, role, *, project_id, revision, run_id, require_raised=False,
+                           quote_balance=None, quote_ready=None):
+        return self.bind_choice(receipt, receipt["roles"][role], project_id=project_id, revision=revision, run_id=run_id,
+                                require_raised=require_raised, quote_balance=quote_balance, quote_ready=quote_ready)
 
-    def bind_choice(self, receipt, choice, *, project_id, revision, run_id):
+    def bind_choice(self, receipt, choice, *, project_id, revision, run_id, included_only=False, require_raised=False,
+                    quote_balance=None, quote_ready=None):
         route = self.routes[choice["route"]]
+        if included_only and route.kind != "subscription":
+            raise ValueError("Choose an included subscription")
         if route.provider == "neon":
             budget_scope = f"{project_id}:{revision}"
-            snapshot = self.snapshot(route)
-            if not self.neon_budget or not self.neon_budget.ready():
+            ready, _, raised = self.neon_health() if quote_balance is None else (quote_ready, False, False)
+            snapshot = self.snapshot(route, neon_ready=ready)
+            if snapshot["status"] != "connected":
                 raise AccountPause("neon_gateway", snapshot)
-            if not self.neon_budget.affords(budget_scope, choice["model"], receipt["neon_cap_cents"]):
+            budget = self.neon_budget
+            cap, original = receipt["neon_cap_cents"], receipt.get("original_neon_cap_cents")
+            if quote_balance is not None:
+                # Read-only pricing can describe a saved cap even while gateway support is unavailable.
+                required, after_pending = quote_balance.cap_requirements(budget.config.models[choice["model"][5:]])
+                if required > cap:
+                    blocked = AccountPause("paid_cap", snapshot)
+                    blocked.model = choice["model"]
+                    blocked.required_after_pending_cents = after_pending
+                    raise blocked
+                return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, cap, original, required, after_pending)
+            if original is not None and not raised:
+                if require_raised or not budget.affords(budget_scope, choice["model"], original):
+                    raise AccountPause("neon_gateway", snapshot)
+                cap, original = original, None
+            elif not budget.affords(budget_scope, choice["model"], cap, original_cap_cents=original):
                 raise AccountPause("paid_cap", snapshot)
-            return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, receipt["neon_cap_cents"])
-        account = self.bind(route.id, run_id=run_id, require_recovered=True)
+            return BoundAccount(self, route, snapshot, {}, choice["model"], budget_scope, cap, original)
+        account = self.bind(route.id, run_id=run_id, require_recovered=True, included_only=included_only)
         return replace(account, model=choice["model"])
 
     def bind_smart_role(self, receipt, role, task, *, pinned=None, builder_route=None, builder_model=None,
@@ -589,6 +612,7 @@ class AccountRoutes:
                 raise ValueError("The retained worker route no longer matches the approved Send off")
             return self.bind_choice(receipt, pinned, **scope), tier
         first_pause = None
+        waitable = None
         unavailable = set()
         for choice in sorted(candidates, key=priority):
             if choice["route"] in unavailable:
@@ -597,8 +621,16 @@ class AccountRoutes:
                 return self.bind_choice(receipt, choice, **scope), tier
             except AccountPause as pause:
                 first_pause = first_pause or pause
-                if pause.reason != "paid_cap":
+                if (scope.get("quote_balance") is not None and waitable is None and pause.required_after_pending_cents is not None
+                        and pause.required_after_pending_cents <= receipt["neon_cap_cents"]):
+                    waitable = pause
+                # A healthy old gateway may fund another approved model under the original cap.
+                legacy_model_limit = (pause.reason == "neon_gateway" and pause.snapshot["status"] == "connected"
+                                      and not scope.get("require_raised"))
+                if pause.reason != "paid_cap" and not legacy_model_limit:
                     unavailable.add(choice["route"])
+        if waitable is not None:
+            raise waitable
         if first_pause is not None:
             raise first_pause
         raise ValueError("No eligible model for this Send off stage")
@@ -671,13 +703,17 @@ class AccountRoutes:
         result["resets_at"] = max((window["resets_at"] for window in low if window["resets_at"]), default=None)
         return result
 
-    def snapshot(self, route):
+    def neon_health(self):
+        return self.neon_budget.gateway_health() if self.neon_budget else (False, False, False)
+
+    def snapshot(self, route, *, neon_ready=None):
         result = self.unknown_snapshot(route)
         if route.broker:
             return self.broker_snapshot(route, result)
         if route.kind != "subscription":
             if route.provider == "neon":
-                result.update(status="connected" if self.neon_budget and self.neon_budget.ready() else "unavailable",
+                ready = self.neon_budget and self.neon_budget.ready() if neon_ready is None else neon_ready
+                result.update(status="connected" if ready else "unavailable",
                               limit_status="not_applicable")
             else:
                 result["status"] = "approval_required"
@@ -745,8 +781,8 @@ class AccountRoutes:
     def snapshot_key(route):
         return route.id, bool(route.broker and route.broker.allow_prepaid_credits)
 
-    def credit_route(self, route):
-        if route.broker and route.broker.allow_prepaid_credits and not self.credit_preference():
+    def credit_route(self, route, *, included_only=False):
+        if route.broker and route.broker.allow_prepaid_credits and (included_only or not self.credit_preference()):
             return replace(route, broker=replace(route.broker, allow_prepaid_credits=False))
         return route
 
@@ -772,25 +808,26 @@ class AccountRoutes:
         for job in jobs:
             job.join()
 
-    def catalog(self, route_id=None):
+    def catalog(self, route_id=None, *, neon_ready=None):
         if self.fixture:
             return {**FIXTURE, "neon": dict(self.neon)}
         if self.broker_probe:
-            snapshots = [self.broker_catalog_snapshot(route) if route.broker else self.snapshot(route)
+            snapshots = [self.broker_catalog_snapshot(route) if route.broker else self.snapshot(route, neon_ready=neon_ready)
                          for route in self.routes.values()]
         else:
             with ThreadPoolExecutor(max_workers=len(self.routes)) as pool:
                 snapshots = list(pool.map(
-                    lambda route: self.cache_snapshot(route, allow_cache=True), self.routes.values(),
+                    lambda route: self.snapshot(route, neon_ready=neon_ready) if route.provider == "neon" and neon_ready is not None
+                    else self.cache_snapshot(route, allow_cache=True), self.routes.values(),
                 ))
         return {"selected_route": route_id or self.default, "neon": dict(self.neon),
                 "accounts": snapshots}
 
-    def select(self, route_id=None, *, run_id=None, approved_cap_cents=None, require_recovered=False):
+    def select(self, route_id=None, *, run_id=None, approved_cap_cents=None, require_recovered=False, included_only=False):
         route = self.routes.get(route_id or self.default)
         if route is None:
             raise ValueError("Unknown model route")
-        route = self.credit_route(route)
+        route = self.credit_route(route, included_only=included_only)
         snapshot = self.cache_snapshot(route)
         if route.kind == "paid":
             if (
@@ -826,6 +863,9 @@ class BoundAccount:
     model: str | None = None
     budget_scope: str | None = None
     neon_cap_cents: int | None = None
+    original_neon_cap_cents: int | None = None
+    required_cap_cents: int | None = None
+    required_after_pending_cents: int | None = None
 
     def check(self):
         """Recheck the same route while its worker is active."""

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from deploy.manage import backup, restore
+from factory.accounts import AccountPause
 from factory.chat import ChatFactory
 from factory.engine import Conflict, Controller
 from factory.gitops import Interrupted, TransientFailure, WorkerFenceError, git
@@ -118,6 +119,28 @@ class OperationsTest(unittest.TestCase):
         workspace = self.controller.takeover_path(run_id)
         self.assertIn("sum(items or [])", (workspace / "orders.py").read_text())
         self.assertNotEqual(git(workspace, "rev-parse", "HEAD"), base)
+
+    def test_takeover_releases_account_pause_ownership_after_handing_back_the_candidate(self):
+        project_id = self.start()
+        self.advance_to_verification()
+        self.assertTrue(self.controller.step())
+        run_id = self.current()["id"]
+        with self.controller.connect() as db:
+            run = self.controller.row(db, "runs", run_id)
+        self.assertEqual(run["state"], "review")
+        self.controller.pause_account(run, AccountPause("paid_cap", {"id": "fixture-neon"}))
+        with self.controller.connect() as db:
+            project = self.controller.row(db, "projects", project_id)
+        self.assertEqual((project["status"], project["account_pause_owner"]), ("paused", run_id))
+        self.controller.run_action(run_id, "takeover")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["state"], "taken_over")
+        self.assertEqual(git(self.controller.takeover_path(run_id), "rev-parse", "HEAD"), run["candidate_sha"])
+        with self.controller.connect() as db:
+            project = self.controller.row(db, "projects", project_id)
+        self.assertEqual((project["status"], project["account_pause_owner"]), ("paused", None))
+        self.controller.project_action(project_id, "resume")
+        self.assertEqual(self.controller.state()["projects"][0]["status"], "active")
 
     def test_failed_managed_build_recovers_after_restart_and_requires_fresh_verification(self):
         project = self.controller.create({
@@ -527,6 +550,9 @@ class OperationsTest(unittest.TestCase):
             self.controller.run_action(run_id, "retry")
         self.controller.recover_fences(("docker",))
         self.assertIsNone(self.controller.detail(run_id)["run"]["worker_fence"])
+        with self.controller.connect() as db:
+            project = self.controller.row(db, "projects", detail["run"]["project_id"])
+        self.assertEqual((project["status"], project["account_pause_owner"]), ("paused", None))
 
     def test_transient_retry_is_durable_and_keeps_the_same_candidate(self):
         self.start()

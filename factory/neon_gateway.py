@@ -1,20 +1,23 @@
 """Private, job-scoped chat completions gateway for Factory's Pi workers."""
 import argparse
-from asyncio import FIRST_COMPLETED, create_task, gather, sleep, timeout, wait
+from asyncio import FIRST_COMPLETED, create_task, gather, shield, sleep, timeout, to_thread, wait
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 import json
+import logging
 import os
 from pathlib import Path
 import re
+from sqlite3 import Error as SQLiteError
 import time
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
-from .neon_budget import BudgetDenied, NeonBudget
+from .neon_budget import CAP_EXTENSION_HEADER, CAP_EXTENSION_VERSION, BudgetDenied, NeonBudget
 
+LOGGER = logging.getLogger(__name__)
 MAX_BODY = 2 * 1024 * 1024
 RATE_LIMIT_BACKOFF = (1, 2)
 RATE_LIMIT_WINDOW = 8
@@ -181,6 +184,18 @@ async def send_with_rate_limit(upstream, budget, lease_key, token, payload, disc
     return response
 
 
+class NeonStream(StreamingResponse):
+    def __init__(self, content, close):
+        super().__init__(content, media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+        self.close = close
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.close()
+
+
 def create_gateway(budget, token, *, transport=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     if not token or not re.fullmatch(r"[A-Za-z0-9._~-]{12,8192}", token):
@@ -189,7 +204,8 @@ def create_gateway(budget, token, *, transport=None):
     @app.get("/healthz", status_code=204)
     async def health():
         return Response(status_code=204, headers={"X-Factory-Neon-Config": budget.config_digest,
-                                                  "X-Factory-Neon-Retry": "pre-stream-429-v1"})
+                                                  "X-Factory-Neon-Retry": "pre-stream-429-v1",
+                                                  CAP_EXTENSION_HEADER: CAP_EXTENSION_VERSION})
 
     @app.post("/v1/chat/completions")
     async def completions(request: Request):
@@ -206,46 +222,65 @@ def create_gateway(budget, token, *, transport=None):
         payload["max_tokens"] = maximum
         payload["stream_options"] = {"include_usage": True}
 
-        upstream = httpx.AsyncClient(transport=transport, timeout=45, trust_env=False)
-        try:
-            response = await send_neon_request(upstream, budget, request, match[1], token, payload)
-        except BaseException as error:
-            await upstream.aclose()
-            if isinstance(error, httpx.HTTPError):
-                raise HTTPException(502, "Neon could not be reached") from None
-            raise
-        if response is None:
-            await upstream.aclose()
-            return Response(status_code=499)
-        if response.status_code != 200 or "text/event-stream" not in response.headers.get("content-type", ""):
-            await response.aclose()
-            await upstream.aclose()
-            if response.status_code == 429:
-                raise HTTPException(429, RATE_LIMIT_MESSAGE, headers=NO_RETRY_HEADERS)
-            raise HTTPException(502, "Neon rejected the capped request")
+        settlement = None
+        upstream = response = outgoing = None
+
+        async def record_settlement(usage):
+            try:
+                await to_thread(budget.settle, scope, charge, model, maximum, usage, lease_key=match[1])
+            except SQLiteError:
+                LOGGER.warning("Could not record Neon request settlement")
+
+        async def settle(usage):
+            nonlocal settlement
+            if settlement is None:
+                settlement = create_task(record_settlement(usage))
+            await shield(settlement)
+
+        async def close():
+            try:
+                await settle(None)
+            finally:
+                try:
+                    if response is not None:
+                        await response.aclose()
+                finally:
+                    if upstream is not None:
+                        await upstream.aclose()
 
         async def stream():
             usage = None
-            try:
-                async for line in response.aiter_lines():
-                    if line.startswith("data:"):
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            budget.settle(scope, charge, model, maximum, usage, lease_key=match[1])
-                            yield "data: [DONE]\n\n"
-                            return
-                        try:
-                            event = json.loads(data)
-                        except (ValueError, RecursionError):
-                            event = None
-                        if isinstance(event, dict) and isinstance(event.get("usage"), dict):
-                            usage = event["usage"]
-                        yield line + "\n\n"
-            finally:
-                await response.aclose()
-                await upstream.aclose()
+            async for line in response.aiter_lines():
+                if line.startswith("data:"):
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        await settle(usage)
+                        yield "data: [DONE]\n\n"
+                        return
+                    try:
+                        event = json.loads(data)
+                    except (ValueError, RecursionError):
+                        event = None
+                    if isinstance(event, dict) and isinstance(event.get("usage"), dict):
+                        usage = event["usage"]
+                    yield line + "\n\n"
 
-        return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+        try:
+            upstream = httpx.AsyncClient(transport=transport, timeout=45, trust_env=False)
+            response = await send_neon_request(upstream, budget, request, match[1], token, payload)
+            if response is None:
+                return Response(status_code=499)
+            if response.status_code == 429:
+                raise HTTPException(429, RATE_LIMIT_MESSAGE, headers=NO_RETRY_HEADERS)
+            if response.status_code != 200 or "text/event-stream" not in response.headers.get("content-type", ""):
+                raise HTTPException(502, "Neon rejected the capped request")
+            outgoing = NeonStream(stream(), close)
+            return outgoing
+        except httpx.HTTPError:
+            raise HTTPException(502, "Neon could not be reached") from None
+        finally:
+            if outgoing is None:
+                await close()
 
     return app
 

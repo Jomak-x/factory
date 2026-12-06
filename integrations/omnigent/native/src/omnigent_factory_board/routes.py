@@ -260,7 +260,7 @@ def create_board_router(settings, auth_provider, *, transport=None, owns_chat=No
             raise HTTPException(404, "This session is not an owned Orbit chat")
         suffix = "/board" if board else ""
         timeout = 45 if action in ("stage", "follow_up", "stage_task", "collect_learning", "stage_learning", "save_learning") else 12
-        if body.get("action") == "account_resume":
+        if action in ("account_resume", "account_resume_review"):
             timeout = 150
         if action in ("approve_merge", "retry_publication"):
             timeout = 120

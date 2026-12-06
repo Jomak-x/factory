@@ -1,14 +1,16 @@
 """Chat-scoped plan editing and structured run updates."""
+from functools import cache
 from hashlib import sha256
 import json
 import time
 
 from . import repository_writes
 from .accounts import reported_usage
-from .engine import (PUBLICATION_LOOKUP_RETRY_GUIDANCE, PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS,
-                     STALE_CI_REPAIR_ERROR, STALE_PUBLICATION_ERROR,
-                     STALE_PUBLICATION_RENEW_ERROR, Conflict, deadline, decode, hide_worker_chat_links,
-                     sendoff_can_delete, task_paths)
+from .engine import (
+    PUBLICATION_LOOKUP_RETRY_GUIDANCE, PUBLICATION_RECOVERY_GUIDANCE, SEND_OFF_OPTIONS, STALE_CI_REPAIR_ERROR,
+    STALE_PUBLICATION_ERROR, STALE_PUBLICATION_RENEW_ERROR, Conflict, deadline, decode, hide_worker_chat_links,
+    sendoff_can_delete, task_paths,
+)
 from .gitops import TransientFailure
 from .live import GitHubError
 from .policies import SkillRegistration, effective_policy, policy_settings
@@ -39,7 +41,7 @@ PROJECT_FIELDS = (
     "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
     "max_rounds", "max_minutes", "issue_intake", "profile", "source_session", "created_at",
     "parent_project_id", "chat_snapshot", "routing", "model_account", "model_accounts", "queued_at", "queue_error", "policy_snapshot",
-    "worker_cleanup_started_at",
+    "worker_cleanup_started_at", "account_pause_owner",
 )
 
 
@@ -74,6 +76,9 @@ def event_receipt(event):
         public["reproduction"] = check_receipt(data["reproduction"])
     if event["kind"] in {"account_pause", "account_resume", "account_route"}:
         public["account"] = account_receipt(data.get("snapshot"))
+    if event["kind"] == "account_budget_grant":
+        public.update({key: data[key] for key in ("previous_cap_cents", "approved_cap_cents")
+                       if type(data.get(key)) is int})
     event["data"] = {key: value[:500] if isinstance(value, str) else value for key, value in public.items()}
     return event
 
@@ -254,7 +259,7 @@ class ChatFactory:
             raise KeyError("Editable draft not found in this chat")
         return drafts
 
-    def account_checkpoint(self, db, run, project):
+    def account_checkpoint(self, db, run, project, *, neon_health=None):
         if run["state"] != "needs_you":
             return None
         history = self.svc.account_history(db, run)
@@ -263,32 +268,55 @@ class ChatFactory:
                 or history.get("account_resume", {}).get("event_id", 0) > pause["event_id"]):
             return None
         routing = project["routing"] or {}
-        stage = pause["stage"]
-        role = "reviewer" if stage == "review" else "builder"
-        if stage == "build" and run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"]:
-            role = "repair"
-        cap = routing.get("neon_cap_cents")
-        budget = self.svc.accounts.neon_budget if cap and pause["reason"] == "paid_cap" else None
+        reason = pause["reason"]
+        cap = self.svc.effective_neon_cap(db, project) if reason in {"paid_cap", "neon_gateway"} else None
+        budget = self.svc.accounts.neon_budget if cap else None
+        neon_health = neon_health or cache(self.svc.accounts.neon_health)
+        offer = None
         additional = {}
-        if budget:
-            scope = f"{project['id']}:{project['approved_revision']}"
-            additional = {"neon_cap_cents": cap, "neon_remaining_cents": budget.remaining(scope, cap) // 10_000}
-        choice = history.get("account_route", {})
-        same_stage = choice.get("role") == role and choice.get("round") == pause.get("round")
-        alternatives = routing.get("candidates", {}).get(role, [])
         if run["worker_fence"]:
             action = "confirm_worker_stopped"
         elif project["status"] == "complete" and not self.svc.mayhem_account_may_resume(project, run, history):
             action = "approve_new_plan"
         elif not self.svc.routing_is_current(project):
             action = "approve_new_plan"
-        elif budget and (same_stage or len(alternatives) <= 1):
-            action = "approve_new_plan"
         elif (expires := deadline(project)) is not None and expires <= time.time():
             action = "renew_time_window"
+        elif budget and (offer := self.svc.neon_checkpoint_offer(db, project, run, pause, display_health=neon_health)) is not None:
+            if offer.get("restore_neon_gateway"):
+                action = "restore_neon_gateway"
+            elif offer.get("waiting_for_funds"):
+                action = "wait_for_neon_funds"
+                additional.update(pick(offer, ("wait_requires_increase",)))
+            elif offer["increase_cents"]:
+                action = "approve_neon_extension"
+                additional["neon_extension"] = offer
+            else:
+                action = "resume_funded_neon"
+                additional["neon_resume"] = offer
+        elif routing and reason in {"paid_cap", "neon_gateway"}:
+            if reason == "paid_cap" and budget and not neon_health()[0]:
+                action = "restore_neon_gateway"
+            elif self.svc.can_retry_undispatched_builder(db, project, run, pause):
+                action = "retry_approved_pool"
+            elif reason == "paid_cap" or (budget and neon_health()[0]):
+                action = "approve_new_plan"
+            else:
+                action = "resume_checkpoint"
         else:
             action = "resume_checkpoint"
-        return {**pick(pause, ("reason", "message", "route_id", "stage", "round", "attempt",
+        if action in {"restore_neon_gateway", "wait_for_neon_funds"} and self.svc.can_retry_undispatched_builder(
+            db, project, run, pause,
+        ):
+            additional["retry_approved_pool"] = True
+        if budget and (reason == "paid_cap" or offer):
+            active_cap = offer["active_cap_cents"] if offer and not offer.get("restore_neon_gateway") else cap
+            scope = f"{project['id']}:{project['approved_revision']}"
+            additional.update(neon_cap_cents=cap, neon_remaining_cents=budget.remaining(scope, active_cap) // 10_000)
+        fallbacks = self.svc.reviewer_checkpoint_fallbacks(db, run, project, history)
+        if fallbacks:
+            additional.update(reviewer_fallbacks=fallbacks, checkpoint_event_id=pause["event_id"])
+        return {**pick(pause, ("reason", "message", "route_id", "stage", "round", "attempt", "project_paused",
                               "workspace_sha", "checks_passed")),
                 **(pick(pause, ("worker_session_url",)) if not project["worker_cleanup_started_at"] else {}),
                 "account": account_receipt(pause.get("snapshot")), "action": action,
@@ -318,6 +346,7 @@ class ChatFactory:
             }
 
     def control_status(self, project_id=None):
+        neon_health = cache(self.svc.accounts.neon_health)
         with self.svc.connect() as db:
             db.execute("BEGIN")
             drafts = [dict(row) for row in db.execute("""SELECT id,title,revision,substr(goal,1,240) AS goal,
@@ -368,7 +397,10 @@ class ChatFactory:
                     elif run["candidate_sha"] and run["base_sha"]:
                         run.update(self.control_evidence(db, run))
                     if run["state"] == "needs_you":
-                        checkpoint = self.account_checkpoint(db, run, self.svc.row(db, "projects", project["id"]))
+                        checkpoint = self.account_checkpoint(
+                            db, self.svc.row(db, "runs", run["id"]), self.svc.row(db, "projects", project["id"]),
+                            neon_health=neon_health,
+                        )
                         if checkpoint:
                             run["account_pause"] = checkpoint
                         question = db.execute("""SELECT kind,data FROM events
@@ -435,8 +467,13 @@ class ChatFactory:
             action in {"queue", "send"} and project["mode"] == "mayhem"
         ):
             raise Conflict("Use the approval action for this plan's mode")
-        if action in {
+        resumes_pinned_checkpoint = (
+            action == "account_resume" and project["routing"]
+            and (options.get("approved_cap_cents") is not None or options.get("checkpoint_event_id") is not None)
+        )
+        if resumes_pinned_checkpoint or action in {
             "queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim", "retry_publication",
+            "account_resume_review",
         }:
             bound_scope = project.get("policy_scope") or ""
             if self.policy_scope != bound_scope:
@@ -459,7 +496,18 @@ class ChatFactory:
             self.svc.project_action(project_id, action, minutes=options["minutes"],
                                     only_if_expired=options.get("only_if_expired", False))
         elif action == "account_resume":
-            self.svc.resume_account(run_id, options["route_id"], options["approved_cap_cents"])
+            self.svc.resume_account(
+                run_id, options["route_id"], options["approved_cap_cents"],
+                chat_id=self.chat_id, revision=revision, checkpoint_event_id=options.get("checkpoint_event_id"),
+                previous_cap_cents=options.get("previous_cap_cents"), model=options.get("model"),
+                policy_scope=self.policy_scope,
+            )
+        elif action == "account_resume_review":
+            self.svc.resume_review_on_included_route(
+                self.chat_id, project_id, run_id, revision,
+                options["checkpoint_event_id"], options["route_id"], options["model"],
+                policy_scope=self.policy_scope,
+            )
         elif action == "answer":
             self.svc.answer_question(run_id, options["question_id"], options["answer"])
         elif action == "publish_as_user":
@@ -475,14 +523,14 @@ class ChatFactory:
         elif action in {"takeover", "sync", "reverify"}:
             self.svc.run_action(run_id, action)
 
-    def run_receipt(self, db, row, project, writers):
+    def run_receipt(self, db, row, project, writers, *, neon_health):
         run = self.svc.run_with_duration(db, row)
         output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
         if project["status"] == "active" and not run["worker_fence"] and self.svc.rejected_claim(db, run):
             output["retry_claim"] = True
         if checkpoint := self.svc.publication_lookup_checkpoint(db, run, project):
             output["retry_publication"] = checkpoint
-        checkpoint = self.account_checkpoint(db, run, project)
+        checkpoint = self.account_checkpoint(db, run, project, neon_health=neon_health)
         if checkpoint:
             output["account_pause"] = checkpoint
         output["pr"] = pick(run["pr"], PR_FIELDS) if run["pr"] else None
@@ -494,7 +542,7 @@ class ChatFactory:
             SELECT idx FROM events WHERE run_id=? AND kind!='queued' ORDER BY idx DESC LIMIT 8
         ) OR idx IN (
             SELECT MAX(idx) FROM events WHERE run_id=? AND kind IN (
-                'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume',
+                'challenge', 'verification', 'question', 'answer', 'account_pause', 'account_resume', 'account_budget_grant',
                 'repository_narrowed', 'repository_expanded', 'repository_retained',
                 'verification_started', 'check_reproduction_started',
                 'budget_checkpoint', 'delivery_evidence'
@@ -536,6 +584,7 @@ class ChatFactory:
 
     def state(self):
         projects = []
+        neon_health = cache(self.svc.accounts.neon_health)
         now = time.time()
         with self.svc.connect() as db:
             db.execute("BEGIN")
@@ -547,8 +596,9 @@ class ChatFactory:
                 project = decode(row, "tasks", "chat_snapshot", "required_ci", "routing", "model_accounts")
                 expires = deadline(project)
                 run_rows = db.execute("SELECT * FROM runs WHERE project_id=?", (project["id"],)).fetchall()
-                runs = {run["task_key"]: self.run_receipt(db, run, project, writers) for run in run_rows}
+                runs = {run["task_key"]: self.run_receipt(db, run, project, writers, neon_health=neon_health) for run in run_rows}
                 mayhem_draining = self.svc.mayhem_has_drain(db, project, run_rows)
+                cap = self.svc.effective_neon_cap(db, project)
                 project = {
                     **pick(project, PROJECT_FIELDS), "tasks": project["tasks"],
                     "approved_profile": approved_profile_receipt(project),
@@ -559,9 +609,10 @@ class ChatFactory:
                 snapshot = project["chat_snapshot"] or {}
                 project.update({key: snapshot[key] for key in SEND_OFF_OPTIONS if key in snapshot})
                 budget = self.svc.accounts.neon_budget
-                cap = (project["routing"] or {}).get("neon_cap_cents")
                 if budget and cap:
-                    scope = f"{project['id']}:{project['revision']}"
+                    revision = project["approved_revision"] or project["revision"]
+                    scope = f"{project['id']}:{revision}"
+                    project["neon_effective_cap_cents"] = cap
                     project["neon_remaining_cents"] = budget.remaining(scope, cap) // 10_000
                 for task in project["tasks"]:
                     task["run"] = runs.get(task["key"])
@@ -570,11 +621,12 @@ class ChatFactory:
                               if task["run"] and task["run"]["state"] in {
                                   "build", "review", "verify", "ready_to_publish", "publish", "needs_you", "draft",
                               }), None)
+        catalog_options = {"neon_ready": neon_health()[0]} if self.svc.accounts.neon_budget else {}
         return {
             "backend": "live" if self.svc.live else "demo", "projects": projects,
             "mayhem_enabled": mayhem_enabled,
             "repository": self.svc.repository_receipt(), "profiles": self.svc.public_profiles(),
-            "accounts": self.svc.account_catalog(active_run_id),
+            "accounts": self.svc.account_catalog(active_run_id, **catalog_options),
             "model_accounts": self.svc.accounts.selectable_model_accounts(),
             "send_off_accounts": {
                 "default_route": self.svc.accounts.default,
@@ -582,7 +634,7 @@ class ChatFactory:
                 "routes": [route.id for route in self.svc.accounts.routes.values()
                            if route.kind == "subscription" and (not self.svc.accounts.role_routes or route.broker)],
             },
-            "send_off_account_pool": self.svc.accounts.public_account_pool(),
+            "send_off_account_pool": self.svc.accounts.public_account_pool(**catalog_options),
             "send_off_neon_cap_cents": self.svc.accounts.neon_cap_cents,
             "send_off_neon_default_cap_cents": self.svc.accounts.neon_default_cap_cents,
             "send_off_model_choices": self.svc.accounts.public_model_choices(),

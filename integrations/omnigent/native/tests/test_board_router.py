@@ -63,6 +63,19 @@ class RouterTests(unittest.TestCase):
             json={"action": action, **fields},
         )
 
+    def test_included_review_resume_uses_the_account_readiness_timeout(self):
+        def response(request):
+            self.assertEqual(request.extensions["timeout"]["read"], 150)
+            self.assertEqual(request.url.path, "/api/factory-chat/conv_first")
+            return httpx.Response(200, json={"projects": []})
+
+        client = self.bridge_client(httpx.MockTransport(response))
+        client.cookies.set("actor", OWNER)
+        response = client.post("/v1/extensions/factory-chat/conv_first",
+                               headers={"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"},
+                               json={"action": "account_resume_review"})
+        self.assertEqual(response.status_code, 200)
+
     def test_learning_requires_an_owned_orbit_and_draft_tool_cannot_save_lessons(self):
         path = "/v1/extensions/factory-chat/conv_first"
         browser = {"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"}

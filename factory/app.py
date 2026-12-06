@@ -185,8 +185,9 @@ class ChatAction(BaseModel):
 
     action: Literal["state", "stage", "delete_draft", "delete_sendoff", "queue", "send", "follow_up", "pause", "resume",
                     "takeover", "sync", "reverify", "release", "stop", "cancel_queue", "renew",
-                    "account_resume", "answer", "intake", "publish_as_user", "approve_merge", "start_mayhem", "orbit_mode",
-                    "retry_claim", "retry_publication", "collect_learning", "stage_learning", "save_learning"]
+                    "account_resume", "account_resume_review", "answer", "intake", "publish_as_user", "approve_merge",
+                    "start_mayhem", "orbit_mode", "retry_claim", "retry_publication", "collect_learning", "stage_learning",
+                    "save_learning"]
     mode: Literal["plan", "control", "mayhem"] | None = None
     plan: ChatPlan | None = None
     intake: Intake | None = None
@@ -196,7 +197,10 @@ class ChatAction(BaseModel):
     attempt: int | None = Field(None, ge=0, strict=True)
     request_id: RequestId | None = None
     route_id: Key | None = None
-    approved_cap_cents: int | None = Field(None, gt=0)
+    previous_cap_cents: int | None = Field(None, gt=0, strict=True)
+    approved_cap_cents: int | None = Field(None, gt=0, strict=True)
+    checkpoint_event_id: int | None = Field(None, gt=0, strict=True)
+    model: str | None = Field(None, min_length=1, max_length=124)
     minutes: int | None = Field(None, ge=1, le=1440)
     only_if_expired: bool = False
     question_id: RecordId | None = None
@@ -234,6 +238,7 @@ class ChatAction(BaseModel):
             "retry_publication": {"project_id", "run_id", "attempt", "candidate_sha"},
             "release": {"project_id", "run_id", "attempt"},
             "account_resume": {"project_id", "run_id"},
+            "account_resume_review": {"project_id", "run_id", "revision", "route_id", "model", "checkpoint_event_id"},
             "answer": {"project_id", "run_id", "question_id", "answer"},
             "publish_as_user": {"project_id", "run_id", "candidate_sha"},
             "approve_merge": {"project_id", "run_id", "candidate_sha"},
@@ -244,7 +249,9 @@ class ChatAction(BaseModel):
         optional = {
             "stage": {"request_id"} if not self.project_id else set(),
             "follow_up": {"request_id"},
-            "account_resume": {"route_id", "approved_cap_cents"},
+            "account_resume": {
+                "route_id", "model", "previous_cap_cents", "approved_cap_cents", "revision", "checkpoint_event_id",
+            },
             "renew": {"only_if_expired"},
             "collect_learning": {"retrospective"},
             "stage_learning": {"learning_source"},
@@ -522,7 +529,9 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
             return {**chat.state(), "intake_receipt": receipt}
         elif body.action != "state":
             chat.action(body.action, body.project_id, body.revision, body.run_id,
-                        route_id=body.route_id, approved_cap_cents=body.approved_cap_cents,
+                        route_id=body.route_id, previous_cap_cents=body.previous_cap_cents,
+                        approved_cap_cents=body.approved_cap_cents, model=body.model,
+                        checkpoint_event_id=body.checkpoint_event_id,
                         minutes=body.minutes, only_if_expired=body.only_if_expired, question_id=body.question_id, answer=body.answer,
                         candidate_sha=body.candidate_sha, attempt=body.attempt)
         return chat.state()

@@ -17,7 +17,7 @@ import uuid
 
 from .accounts import AccountPause, CODEX_QUOTA_ERROR, reported_usage
 from .gitops import Interrupted, WorkerFenceError
-from .neon_budget import BudgetDenied
+from .neon_budget import BudgetDenied, NeonGatewayUnavailable
 
 
 class OmnigentFenceError(WorkerFenceError):
@@ -463,6 +463,11 @@ class OmnigentRunner:
         return bool(self.split_codex and account and account.route.kind == "subscription")
 
     @staticmethod
+    def neon_grant(account):
+        original_cap = getattr(account, "original_neon_cap_cents", None)
+        return {"original_cap_cents": original_cap} if original_cap is not None else {}
+
+    @staticmethod
     def uses_neon(account):
         return account is not None and getattr(account.route, "provider", None) == "neon"
 
@@ -682,13 +687,14 @@ class OmnigentRunner:
             budget = account.policy.neon_budget
             try:
                 with budget.lease(account.budget_scope, account.model, account.neon_cap_cents,
-                                  time.time() + self.timeout) as lease:
+                                  time.time() + self.timeout, **self.neon_grant(account)) as lease:
                     return self._build(host_id, workspace, instructions, interrupted, on_session, account,
                                        role, read_only, capture_interrupted, binding, source_chat, task_title,
                                        lease=lease, on_activity=on_activity, sendoff_labels=sendoff_labels)
+            except NeonGatewayUnavailable:
+                raise AccountPause("neon_gateway", account.snapshot) from None
             except BudgetDenied:
-                reason = "paid_cap" if budget.ready() else "neon_gateway"
-                raise AccountPause(reason, account.snapshot) from None
+                raise AccountPause("paid_cap", account.snapshot) from None
         result = self._build(host_id, workspace, instructions, interrupted, on_session, account,
                              role, read_only, capture_interrupted, binding, source_chat, task_title,
                              on_activity=on_activity, sendoff_labels=sendoff_labels, context=context)
@@ -792,10 +798,14 @@ class OmnigentRunner:
                     from omnigent_factory_extension.codex_split_pause import read_account_pause
 
                     reason = read_account_pause(job / "account", host_id)
-                if lease and not account.policy.neon_budget.ready():
+                gateway_ready = True
+                if lease:
+                    budget = account.policy.neon_budget
+                    gateway_ready = budget.supports_cap_extension() if self.neon_grant(account) else budget.ready()
+                if not gateway_ready:
                     pause = AccountPause("neon_gateway", account.snapshot)
                 elif lease and not account.policy.neon_budget.affords(account.budget_scope, account.model,
-                                                                     account.neon_cap_cents):
+                                                                     account.neon_cap_cents, **self.neon_grant(account)):
                     pause = AccountPause("paid_cap", account.snapshot)
                 elif reason:
                     changes = {"authorization": {"status": "unexpected_account"},

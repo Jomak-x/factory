@@ -21,7 +21,7 @@ from weakref import WeakValueDictionary
 from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .capacity import CapacityWait
-from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
+from .gitops import DraftBaseMoved, Interrupted, PublishedDraftEdited, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
@@ -2943,6 +2943,9 @@ class Controller:
                     unconfirmed_cleanup = True
                     outcome = "quarantined"
                     self.quarantine_worker(run, exc)
+                except PublishedDraftEdited as exc:
+                    outcome = "needs_you"
+                    self.block_publication_recovery(run, exc.branch, reason="draft_description", pull_number=exc.number)
                 except DraftBaseMoved as exc:
                     outcome = "needs_you"
                     fields = {"state": "needs_you", "error": STALE_BASE_ERROR}

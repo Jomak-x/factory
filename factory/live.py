@@ -37,7 +37,7 @@ import uuid
 
 from .capacity import Capacity, CapacityWait
 from .change_evidence import UI_DIRS, classify
-from .gitops import (DraftBaseMoved, Interrupted, RequiredOutputLines, TransientFailure, WorkerFenceError,
+from .gitops import (DraftBaseMoved, Interrupted, PublishedDraftEdited, RequiredOutputLines, TransientFailure, WorkerFenceError,
                      execute, git, git_prefix, safe_ref)
 from .profiles import check_applies, check_identity, select_checks
 from .remote_verifier import RemoteVerifier
@@ -1083,6 +1083,24 @@ class FactoryLive:
         if len(found) > 1:
             raise RuntimeError("Factory branch matches multiple pull requests")
         self.require_publish_base(base_branch, verified_base, token)
+
+        def matches_repair(draft, expected_head):
+            return (draft.get("draft") is True and draft["state"] == "open"
+                    and (not owner_publish or self.github.matches_pr(draft))
+                    and draft.get("number") == found[0]["number"]
+                    and marker in (draft.get("body") or "").splitlines()
+                    and draft["base"]["ref"] == base_branch and draft["head"]["ref"] == branch
+                    and draft["head"]["sha"] == expected_head
+                    and all((draft[key].get("repo") or {}).get("full_name", "").lower() == self.repository.lower()
+                            for key in ("head", "base")))
+
+        def refuse_body_change(draft, message):
+            lines = (draft.get("body") or "").splitlines()
+            if (strict_previous and matches_repair(draft, candidate_sha)
+                    and (candidate_marker in lines or f"<!-- factory-candidate:{previous_sha} -->" in lines)):
+                raise PublishedDraftEdited(branch, draft["number"])
+            raise RuntimeError(message)
+
         if found:
             entry = found[0]
             if owner_publish and (not self.github.matches_pr(entry) or entry["head"].get("ref") != branch):
@@ -1107,7 +1125,7 @@ class FactoryLive:
                     if previous_digest and actual_digest != previous_digest:
                         raise RuntimeError("The previous draft description was edited on GitHub. Inspect it before replacing it.")
                 if old_head == candidate_sha == intended and actual_digest not in (expected_digest, prior_intent.get("previous_body_sha256")):
-                    raise RuntimeError("The unconfirmed draft description changed on GitHub. Inspect it before retrying.")
+                    refuse_body_change(entry, "The unconfirmed draft description changed on GitHub. Inspect it before retrying.")
             if (old_head == candidate_sha and entry["base"]["ref"] == base_branch
                     and candidate_marker in (entry.get("body") or "").splitlines()):
                 return {**self.github.pr(entry), "base_sha": verified_base}
@@ -1137,14 +1155,10 @@ class FactoryLive:
         def authorize_write(expected_head):
             if strict_previous:
                 current = self.github.request("GET", f"{endpoint}/{entry['number']}", token)
-                if (current.get("draft") is not True or current["state"] != "open"
-                        or (owner_publish and not self.github.matches_pr(current))
-                        or current.get("body") != entry.get("body") or marker not in (current.get("body") or "").splitlines()
-                        or current["base"]["ref"] != base_branch or current["head"]["ref"] != branch
-                        or current["head"]["sha"] != expected_head
-                        or any((current[key].get("repo") or {}).get("full_name", "").lower() != self.repository.lower()
-                               for key in ("head", "base"))):
+                if not matches_repair(current, expected_head):
                     raise RuntimeError("CI repair draft changed before publication")
+                if current.get("body") != entry.get("body"):
+                    refuse_body_change(current, "CI repair draft changed before publication")
             if strict_previous or owner_publish:
                 self.require_publish_base(base_branch, verified_base, token)
             if before_write:
@@ -1259,24 +1273,29 @@ class FactoryLive:
             actual_digest = hashlib.sha256(body.encode()).hexdigest()
             if (marks_candidate and intent.get("description_sha256")
                     and intent.get("recorded_candidate_pr") != actual_number and actual_digest != intent["description_sha256"]):
-                if number is None:
-                    observed_base = self.branch_sha(base_branch, token)
-                    if observed_base != verified_base:
-                        pending["observed_base_sha"] = observed_base
-                return {**pending, "description_conflict": True}
-            if intent.get("description_pinned") is True and not marks_candidate:
+                pending["description_conflict"] = True
+            elif intent.get("description_pinned") is True and not marks_candidate:
                 previous_heads = (intent.get("previous_pr_commit"), intent.get("observed_head"))
                 if number is not None and any(
                     isinstance(previous, str) and SHA.fullmatch(previous)
                     and f"<!-- factory-candidate:{previous} -->" in body_lines for previous in previous_heads
                 ):
-                    if intent.get("previous_body_sha256") and actual_digest != intent["previous_body_sha256"]:
-                        return {**pending, "description_conflict": True}
+                    if not intent.get("previous_body_sha256") or actual_digest == intent["previous_body_sha256"]:
+                        return pending
+                    pending["description_conflict"] = True
+                else:
+                    return None
+            try:
+                observed_base = self.branch_sha(base_branch, token)
+            except (GitHubError, TransientFailure, KeyError, TypeError, ValueError):
+                # The draft and edited description were already confirmed on the candidate.
+                if pending.get("description_conflict"):
                     return pending
-                return None
-            observed_base = self.branch_sha(base_branch, token)
+                raise
             if observed_base != verified_base:
-                return {**pending, "observed_base_sha": observed_base} if marks_candidate else None
+                return {**pending, "observed_base_sha": observed_base} if marks_candidate or pending.get("description_conflict") else None
+            if pending.get("description_conflict"):
+                return pending
         except GitHubError as error:
             if error.status != 404:
                 raise

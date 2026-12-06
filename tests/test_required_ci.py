@@ -974,6 +974,31 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.forge.pull["body"], edited)
         self.assertEqual(self.forge.writes, ["POST"])
 
+    def test_edit_between_repair_push_and_metadata_blocks_ordinary_retry(self):
+        _, _, previous, candidate = self.prepare_draft_repair()
+        request = self.forge.request
+        edited = self.forge.pull["body"] + "\nOperator edit"
+
+        def edit_after_push(method, url, token, data=None):
+            if (method == "GET" and url == f"{self.forge.repo_api}/pulls/{previous['number']}"
+                    and self.forge.ref(previous["head"]) == candidate["candidate_sha"]):
+                self.forge.pull["body"] = edited
+            return request(method, url, token, data)
+
+        with patch.object(self.forge, "request", side_effect=edit_after_push):
+            self.assertTrue(self.controller.step())
+        stopped = self.run_row()
+        self.assertEqual((stopped["state"], stopped["pr"]["commit"]), ("needs_you", previous["commit"]))
+        event = self.controller.detail(candidate["id"])["events"][-1]
+        self.assertEqual(event["kind"], "publication_recovery_blocked")
+        self.assertEqual(event["data"], {"reason": "draft_description", "branch": previous["head"],
+                                        "pull_number": previous["number"], "candidate_sha": candidate["candidate_sha"]})
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(candidate["id"], "retry")
+        self.assertEqual(self.run_row()["candidate_sha"], self.forge.ref(previous["head"]))
+        self.assertEqual(self.forge.pull["body"], edited)
+        self.assertEqual(self.forge.writes, ["POST"])
+
     def check_repair_description_conflict(self, *, expired):
         profiles, project, previous, candidate = self.prepare_draft_repair()
         request = self.forge.request

@@ -442,9 +442,18 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(visible["error"], blocked["error"])
         event = next(event for event in visible["events"] if event["kind"] == "publication_recovery_blocked")
         self.assertEqual(event["data"], {"branch": branch, "candidate_sha": run["candidate_sha"], "reason": "branch_only"})
-        self.assertIn(f"on {branch} with no pull request", blocked["error"])
+        with self.subTest("the branch observation leaves the PR outcome unconfirmed"):
+            self.assertIn(f"on {branch}. Factory could not confirm a pull request", blocked["error"])
         with self.assertRaisesRegex(Conflict, "approve a new plan"):
             self.controller.run_action(run["id"], "retry")
+        self.controller.run_action(run["id"], "stop")
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.run_row()["state"], "cancelled")
+        self.controller = Controller(self.root / "runtime", self.live, profiles=Profiles(profiles))
+        with self.assertRaisesRegex(Conflict, "approve a new plan"):
+            self.controller.run_action(run["id"], "retry")
+        self.assertEqual(self.run_row()["candidate_sha"], run["candidate_sha"])
+        self.assertIsNone(self.run_row()["pr"])
         self.assertEqual(self.forge.writes, [])
 
     def test_stale_repair_approval_reports_the_exact_partially_updated_draft(self):

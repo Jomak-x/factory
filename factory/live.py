@@ -16,7 +16,7 @@ import base64
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 import json
 from math import ceil
 import os
@@ -224,7 +224,7 @@ class GitHubRepository:
             if delay is not None:
                 raise GitHubRateLimited(method, path, error.code, delay) from None
             raise GitHubError(method, path, error.code) from None
-        except (URLError, TimeoutError):
+        except (URLError, TimeoutError, IncompleteRead):
             raise TransientFailure("GitHub API connection failed") from None
 
     def note_rate_limit(self, error):

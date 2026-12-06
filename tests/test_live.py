@@ -2,6 +2,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import errno
+from http.client import IncompleteRead
 from io import BytesIO
 import json
 import os
@@ -14,7 +15,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from factory.gitops import DraftBaseMoved, Interrupted, git
+from factory.gitops import DraftBaseMoved, Interrupted, TransientFailure, git
 from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited, GitHubUser, copy_tree
 
 
@@ -704,6 +705,16 @@ class LivePublishTest(TestCase):
                     self.assertEqual(send.call_count, 1)
                     now += 1
                     self.assertEqual(client.request("GET", path, "read-token"), {"resumed": True})
+
+    def test_incomplete_github_read_is_retryable_without_exposing_its_body(self):
+        client = GitHubApp(self.live.repository, self.live.config)
+        path = "/repos/test-org/sample/pulls/1"
+        response = BytesIO()
+        with (patch.object(client.http, "open", return_value=response),
+              patch.object(response, "read", side_effect=IncompleteRead(b"fixture private content", expected=15))):
+            with self.assertRaisesRegex(TransientFailure, "^GitHub API connection failed$") as failure:
+                client.request("GET", path, "read-token")
+        self.assertTrue(failure.exception.retryable)
 
     def test_github_permission_failure_preserves_other_requests(self):
         client = GitHubApp(self.live.repository, self.live.config)

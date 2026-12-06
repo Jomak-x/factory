@@ -1801,8 +1801,11 @@ class Controller:
             elif action == "retry":
                 if state not in {"needs_you", "taken_over", "cancelled"}:
                     raise Conflict("Only a stopped run can be retried")
-                if state == "needs_you" and (run["error"] or "").endswith(PUBLICATION_RECOVERY_GUIDANCE):
-                    raise Conflict(run["error"])
+                recovery = db.execute("""SELECT message FROM events WHERE run_id=? AND kind='publication_recovery_blocked'
+                    AND json_extract(data,'$.candidate_sha')=? ORDER BY idx DESC LIMIT 1""",
+                    (run_id, run["candidate_sha"])).fetchone()
+                if recovery is not None:
+                    raise Conflict(recovery["message"])
                 if repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db)).get("repository_reserved"):
                     raise Conflict("Release or submit the handed-back workspace before retrying the run")
                 if state == "needs_you" and run["budget_stage"]:
@@ -2503,7 +2506,9 @@ class Controller:
             if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="approval"):
                 return
             kind, message, error = change
-            self.update(run, kind, message, fields={"state": "needs_you", "error": error})
+            self.update(run, kind, message,
+                        fields={"state": "needs_you", "error": STALE_PUBLICATION_ERROR if stage == "publish" else error},
+                        stage=stage)
         elif expired:
             if stage == "publish" and self.live and self.recover_publication(run, project, task, recovery="budget"):
                 return
@@ -3587,7 +3592,8 @@ class Controller:
         if pull_number is not None:
             details["pull_number"] = pull_number
         if reason == "branch_only":
-            message = f"GitHub has the verified commit {run['candidate_sha']} on {branch} with no pull request."
+            message = (f"GitHub has the verified commit {run['candidate_sha']} on {branch}. "
+                       "Factory could not confirm a pull request for that branch.")
         elif reason == "draft_metadata":
             message = (f"Draft #{pull_number} has the verified commit {run['candidate_sha']} on {branch}. "
                        "Its description still records the previous commit.")

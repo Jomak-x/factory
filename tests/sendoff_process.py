@@ -31,13 +31,19 @@ def main(log, command, *args):
     assert executable == "goose" and argv[0] == "run"
     instruction_mount = next(mount for mount in mounts if ",dst=/factory-instructions.md," in mount)
     prompt = Path(instruction_mount.split("src=", 1)[1].split(",dst=", 1)[0]).read_text()
-    instructions = json.loads(prompt.rsplit("\n\n", 1)[1])
-    if workspace.endswith(",readonly"):
+    if prompt.startswith("Investigate the approved task before any implementation."):
+        assert workspace.endswith(",readonly")
+        launch = {"role": "researcher"}
+        reply = {"approach": "adapt", "summary": "Retain the existing sum and handle missing input.",
+                 "paths": ["orders.py"], "sources": []}
+    elif workspace.endswith(",readonly"):
+        instructions = json.loads(prompt.rsplit("\n\n", 1)[1])
         assert "Independently review" in prompt
         launch = {"role": "reviewer", "candidate": instructions["candidate_sha"],
                   "orders": Path("orders.py").read_text().strip()}
         reply = {"verdict": "accept", "finding": "The missing-order case is handled."}
     else:
+        instructions = json.loads(prompt.rsplit("\n\n", 1)[1])
         assert "Implement the approved task" in prompt
         repaired = any(entry.get("finding") for entry in instructions.get("feedback", []))
         expression = "sum(items or [])" if repaired else "len(items or [])"

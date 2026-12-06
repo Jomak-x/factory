@@ -17,6 +17,12 @@ from factory.live import FactoryLive
 
 class SendOffWorkflowTests(unittest.TestCase):
     def test_only_the_repaired_and_verified_commit_reaches_the_draft(self):
+        self.check_draft_workflow()
+
+    def test_learning_followup_publishes_only_the_verified_candidate_and_curated_summary(self):
+        self.check_draft_workflow(learning=True)
+
+    def check_draft_workflow(self, *, learning=False):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         base = seed(root)
         forge = LocalForge(root)
@@ -39,12 +45,23 @@ class SendOffWorkflowTests(unittest.TestCase):
         self.addCleanup(controller.telemetry.close)
         controller.chat_fixture_model = True
         chat = ChatFactory(controller, "conv_orders")
-        plan = chat.stage({
-            "title": "Order totals", "goal": "Accept missing items and preserve existing totals.",
-            "mode": "pr", "max_rounds": 2,
-            "tasks": [{"key": "orders", "title": "Fix order totals", "description": "Handle missing items.",
-                       "depends": [], "write_paths": ["orders.py"]}],
-        })
+        if learning:
+            note = "Reproduce missing-item totals while preserving the existing multi-item result."
+            external = "This untrusted review text belongs only in the review evidence viewer."
+            feedback = {
+                "number": 7, "commit": base, "items": [{"id": "inline:19", "digest": "9" * 64, "text": external}],
+            }
+            with patch.object(live, "review_feedback", return_value=feedback) as imported:
+                source = {"pr_number": 7, "commit": base, "feedback_id": "inline:19", "feedback_digest": "9" * 64}
+                plan = chat.stage_learning(note, ["orders.py"], "4a5be19616c54279973a64a5f37bb67c", source)
+                imported.assert_called_once_with(7, expected_commit=base)
+        else:
+            plan = chat.stage({
+                "title": "Order totals", "goal": "Accept missing items and preserve existing totals.",
+                "mode": "pr", "max_rounds": 2,
+                "tasks": [{"key": "orders", "title": "Fix order totals", "description": "Handle missing items.",
+                           "depends": [], "write_paths": ["orders.py"]}],
+            })
         self.assertFalse(controller.step())
         self.assertFalse(launches.exists())
         project = chat.state()["projects"][0]
@@ -85,17 +102,25 @@ class SendOffWorkflowTests(unittest.TestCase):
         self.assertIn("Trusted order checks passed", accepted["candidate"][0]["output"])
         rejected_sha = rejected["candidate_sha"]
         reviewed_source = "orders.py"
-        self.assertEqual([json.loads(line) for line in launches.read_text().splitlines()], [
+        expected_launches = [
             {"role": "builder"},
             {"role": "reviewer", "candidate": rejected_sha,
              "orders": git(controller.repo, "show", f"{rejected_sha}:{reviewed_source}")},
             {"role": "builder"},
             {"role": "reviewer", "candidate": candidate,
              "orders": git(controller.repo, "show", f"{candidate}:{reviewed_source}")},
-        ])
+        ]
+        if learning:
+            expected_launches.insert(0, {"role": "researcher"})
+        self.assertEqual([json.loads(line) for line in launches.read_text().splitlines()], expected_launches)
         draft = json.loads(forge.draft.read_text())
         self.assertTrue(draft["draft"])
         self.assertEqual(draft["head"]["sha"], candidate)
+        if learning:
+            self.assertIn(note, draft["body"])
+            self.assertIn("GitHub PR #7", draft["body"])
+            self.assertIn("inline:19", draft["body"])
+            self.assertNotIn(external, draft["body"])
         self.assertEqual(git(forge.remote, "rev-parse", draft["head"]["ref"]), candidate)
         self.assertEqual(git(forge.remote, "rev-parse", candidate + "^"), base)
         self.assertIn("sum(items or [])", git(forge.remote, "show", candidate + ":orders.py"))

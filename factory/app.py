@@ -33,6 +33,9 @@ NATIVE_CHAT_PATTERN = r"(?:[0-9a-f]{32}|conv_[a-zA-Z0-9_-]{1,175})"
 ChatId = Annotated[str, StringConstraints(pattern=rf"^{NATIVE_CHAT_PATTERN}$")]
 RecordId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{12}$")]
 RequestId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f-]{16,48}$")]
+LearningNote = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1200)]
+LearningPaths = Annotated[list[str], Field(min_length=1, max_length=16)]
+PullNumber = Annotated[int, Field(ge=1, le=2**53 - 1, strict=True)]
 
 
 class Task(BaseModel):
@@ -71,6 +74,23 @@ class StagedProject(Project):
     expected_base: str | None = Field(None, pattern=r"^[0-9a-f]{40}$")
 
 
+class LearningSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pr_number: PullNumber
+    commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+    feedback_id: str = Field(pattern=r"^(?:review|inline):[1-9][0-9]{0,19}$")
+    feedback_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    retrospective: StrictBool = False
+
+
+class OrbitLearningDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note: LearningNote
+    write_paths: LearningPaths
+
+
 class OrbitDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -83,9 +103,14 @@ class OrbitDraft(BaseModel):
     revision: int | None = Field(None, ge=1)
     request_id: RequestId | None = None
     stack: bool = False
+    learning: OrbitLearningDraft | None = None
 
     @model_validator(mode="after")
     def edit_target(self):
+        if "learning" in self.model_fields_set:
+            if self.learning is None or not self.request_id or self.model_fields_set - {"learning", "request_id"}:
+                raise ValueError("Create a learning draft with its feedback, edit paths and request ID")
+            return self
         if self.view == "control" and self.model_fields_set - {"view", "project_id", "run_id", "after_event"}:
             raise ValueError("Control only reads Send off status")
         if self.model_fields_set & {"run_id", "after_event"} and not (
@@ -156,7 +181,8 @@ class ChatAction(BaseModel):
 
     action: Literal["state", "stage", "delete_draft", "delete_sendoff", "queue", "send", "follow_up", "pause", "resume",
                     "takeover", "sync", "reverify", "release", "stop", "cancel_queue", "renew",
-                    "account_resume", "answer", "intake", "publish_as_user", "approve_merge", "start_mayhem", "orbit_mode", "retry_claim"]
+                    "account_resume", "answer", "intake", "publish_as_user", "approve_merge", "start_mayhem", "orbit_mode",
+                    "retry_claim", "collect_learning", "stage_learning", "save_learning"]
     mode: Literal["plan", "control", "mayhem"] | None = None
     plan: ChatPlan | None = None
     intake: Intake | None = None
@@ -172,6 +198,12 @@ class ChatAction(BaseModel):
     question_id: RecordId | None = None
     answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2500)] | None = None
     candidate_sha: str | None = Field(None, pattern=r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+    pr_number: PullNumber | None = None
+    retrospective: StrictBool = False
+    learning_note: LearningNote | None = None
+    learning_source: LearningSource | None = None
+    write_paths: LearningPaths | None = None
+    lesson_name: str | None = Field(None, pattern=r"^[a-z][a-z0-9-]{0,63}$")
 
     @model_validator(mode="after")
     def shape(self):
@@ -200,12 +232,18 @@ class ChatAction(BaseModel):
             "answer": {"project_id", "run_id", "question_id", "answer"},
             "publish_as_user": {"project_id", "run_id", "candidate_sha"},
             "approve_merge": {"project_id", "run_id", "candidate_sha"},
+            "collect_learning": {"pr_number"},
+            "stage_learning": {"learning_note", "write_paths", "request_id"},
+            "save_learning": {"learning_note", "lesson_name"},
         }[self.action]
         optional = {
             "stage": {"request_id"} if not self.project_id else set(),
             "follow_up": {"request_id"},
             "account_resume": {"route_id", "approved_cap_cents"},
             "renew": {"only_if_expired"},
+            "collect_learning": {"retrospective"},
+            "stage_learning": {"learning_source"},
+            "save_learning": {"learning_source"},
         }.get(self.action, set())
         supplied = self.model_fields_set - {"action"}
         if not required <= supplied <= required | optional or any(
@@ -453,6 +491,16 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         if policy_scope is not None and not policy_scope.startswith("native:"):
             raise ValueError("Invalid chat project policy scope")
         chat = ChatFactory(svc, chat_id, policy_scope)
+        if body.action == "collect_learning":
+            feedback = chat.collect_learning(body.pr_number, retrospective=body.retrospective)
+            return {**chat.state(), "learning_feedback": feedback}
+        if body.action in {"stage_learning", "save_learning"}:
+            source = body.learning_source.model_dump() if body.learning_source else None
+            if body.action == "stage_learning":
+                receipt = chat.stage_learning(body.learning_note, body.write_paths, body.request_id, source)
+                return {**chat.state(), "draft_receipt": {"id": receipt["id"], "revision": receipt["revision"]}}
+            lesson = chat.save_learning(body.lesson_name, body.learning_note, source)
+            return {**chat.state(), "lesson_receipt": {"id": lesson["id"], "name": lesson["name"]}}
         if body.action == "orbit_mode":
             svc.set_mayhem(chat_id, body.mode == "mayhem")
             return chat.state()
@@ -480,6 +528,10 @@ def make_app(root=None, config=None, worker=True, *, fixture_model=False):
         if policy_scope is not None and not policy_scope.startswith("native:"):
             raise ValueError("Invalid chat project policy scope")
         chat = ChatFactory(svc, chat_id, policy_scope)
+        if body.learning:
+            lesson = body.learning
+            receipt = chat.stage_learning(lesson.note, lesson.write_paths, body.request_id)
+            return {"id": receipt["id"], "revision": receipt["revision"], "state": chat.project(receipt["id"])["status"]}
         if body.view == "control":
             if body.run_id:
                 return chat.control_run(body.project_id, body.run_id, body.after_event)

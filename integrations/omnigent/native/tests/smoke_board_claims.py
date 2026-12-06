@@ -20,6 +20,8 @@ def check_board_claims(context, origin, factory_root, output):
     archive_path = "tests/" + "order_archive_export_" * 11 + ".py"
     wanted = ["orders.py", "Src/Orders/line.py", archive_path, "src/quality.py"]
     all_claims = BOARD + "?view=claims"
+    stale_url = "/factory?view=claims&tag=one&blank=&tag=two&project=stale&run=stale&chat=stale#claims"
+    stale_query = stale_url.split("?", 1)[1].removesuffix("#claims")
 
     def post(path, data, *, board=False):
         header = "X-Omnigent-Factory-Board" if board else "X-Omnigent-Factory-Chat"
@@ -61,6 +63,99 @@ def check_board_claims(context, origin, factory_root, output):
     def row(page, project, run):
         return claims(page).locator(f'section > ul > li:has(> div > a[href="{run_link(project, run)}"])')
 
+    def check_project_history(page, *, touch=False, released=False):
+        region = claims(page)
+        picker = region.get_by_role("combobox", name="Filter claims by project")
+        clear = region.get_by_role("button", name="Clear project filter", exact=True)
+        summary = region.get_by_text(re.compile(r"^Recent releases"))
+        surface = page.get_by_test_id("factory-board-surface")
+
+        def activate(control):
+            if touch:
+                control.tap()
+            else:
+                control.press("Enter")
+
+        def choose(title):
+            current = picker.inner_text()
+            activate(picker)
+            option = page.get_by_role("option", name=title, exact=True)
+            if touch:
+                option.tap()
+            else:
+                expect(page.get_by_role("option", name=current, exact=True)).to_be_focused()
+                page.keyboard.press("Home")
+                for item in page.get_by_role("option").all():
+                    expect(item).to_be_focused()
+                    if item.inner_text() == title:
+                        break
+                    page.keyboard.press("ArrowDown")
+                expect(option).to_be_focused()
+                page.keyboard.press("Enter")
+            expect(picker).to_be_focused()
+
+        def state(title, scope, counts, visible, history=()):
+            suffix = f"&claimsProject={scope}" if scope else ""
+            expect(page).to_have_url(f"{origin}{BOARD}?{stale_query}{suffix}#claims")
+            expect(picker).to_have_text(title)
+            expect(clear).to_have_count(int(bool(scope)))
+            expect(region.get_by_role("status")).to_have_text(counts)
+            for claim_row, is_visible in zip(active_rows, visible, strict=True):
+                expect(claim_row).to_have_count(int(is_visible))
+                if is_visible:
+                    expect(claim_row).to_be_visible()
+            if history:
+                expect(summary).to_have_text(f"Recent releases {len(history)}")
+                if not summary.evaluate("node => node.parentElement.open"):
+                    activate(summary)
+                for release_title in (owner_title, archive_title):
+                    expect(region.get_by_role("link", name=release_title, exact=True)).to_have_count(
+                        int(release_title in history))
+            else:
+                expect(summary).to_have_count(0)
+            picker.scroll_into_view_if_needed()
+            assert picker.bounding_box() == picker_box, (scope, picker.bounding_box(), picker_box)
+            assert surface.evaluate("node => node.scrollWidth <= node.clientWidth"), page.viewport_size
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), page.viewport_size
+
+        def all_projects():
+            state("All projects", None, "0 held · 0 waiting" if released else "2 held · 1 waiting",
+                  (False, False, False) if released else (True, True, True),
+                  (owner_title, archive_title) if released else ())
+
+        def fulfillment():
+            state("Fulfillment", native_id, "0 held · 1 waiting", (False, False, True))
+
+        def archive_project():
+            state("Archive", archive_id, "0 held · 0 waiting" if released else "1 held · 0 waiting",
+                  (False, not released, False), (archive_title,) if released else ())
+
+        page.goto(stale_url)
+        expect(picker).to_have_text("All projects")
+        picker_box = picker.bounding_box()
+        active_rows = (row(page, holder, owner), row(page, archive, archived), row(page, project, waiting))
+        all_projects()
+        if not released:
+            choose("Fulfillment")
+            fulfillment()
+        choose("Archive")
+        archive_project()
+        page.go_back()
+        (all_projects if released else fulfillment)()
+        page.go_forward()
+        archive_project()
+        activate(clear)
+        expect(picker).to_be_focused()
+        all_projects()
+        page.go_back()
+        archive_project()
+        page.go_forward()
+        all_projects()
+        choose("Archive")
+        archive_project()
+        choose("All projects")
+        all_projects()
+
     page = context.new_page()
     page.set_default_timeout(12_000)
     try:
@@ -70,7 +165,7 @@ def check_board_claims(context, origin, factory_root, output):
         owner = holder["tasks"][0]["run"]
         take_over(owner, lambda: board("runAction", id=owner["id"], body={"action": "takeover"}))
 
-        _, archive_source, archive = start_chat_plan("Archive", archive_title, "tags", [archive_path])
+        archive_id, archive_source, archive = start_chat_plan("Archive", archive_title, "tags", [archive_path])
         archived = archive["tasks"][0]["run"]
         archive_url = f"/v1/extensions/factory-chat/{archive_source}"
         take_over(archived, lambda: post(archive_url, {"action": "takeover", "project_id": archive["id"],
@@ -95,6 +190,12 @@ def check_board_claims(context, origin, factory_root, output):
         expect(first_blocker).to_have_attribute("href", run_link(holder, owner))
         expect(second_blocker).to_have_attribute("href", run_link(archive, archived))
 
+        history_page = context.new_page()
+        try:
+            check_project_history(history_page)
+        finally:
+            history_page.close()
+
         picker = claims(page).get_by_role("combobox", name="Filter claims by project")
         picker.press("Enter")
         page.get_by_role("option", name="Fulfillment", exact=True).press("Enter")
@@ -110,6 +211,8 @@ def check_board_claims(context, origin, factory_root, output):
             with context.browser.new_context(base_url=origin, storage_state=context.storage_state(),
                     viewport={"width": width, "height": 844}, is_mobile=True, has_touch=True) as mobile:
                 phone = mobile.new_page()
+                if width == 320:
+                    check_project_history(phone, touch=True)
                 phone.goto(all_claims)
                 phone_picker = claims(phone).get_by_role("combobox", name="Filter claims by project")
                 phone_picker.tap()
@@ -145,6 +248,12 @@ def check_board_claims(context, origin, factory_root, output):
         expect(waiting_row).to_have_count(0)
         page.get_by_text(re.compile(r"^Recent releases")).press("Enter")
         expect(claims(page).get_by_text("Released editing access", exact=True)).to_have_count(2)
+        check_project_history(page, released=True)
+        with context.browser.new_context(base_url=origin, storage_state=context.storage_state(),
+                viewport={"width": 320, "height": 844}, is_mobile=True, has_touch=True) as mobile:
+            check_project_history(mobile.new_page(), touch=True, released=True)
+        print("Verified Claims selection, Clear, All projects and Back/Forward at 1540px keyboard and 320px touch.")
+
 
         # Hold the actual build stage after it acquires the lease, then let it complete normally.
         assert controller.step()

@@ -464,8 +464,13 @@ class RequiredCILifecycleTests(TestCase):
             return request(method, path, *args)
 
         with patch.object(self.forge, "request", side_effect=lose_controller_before_patch):
-            with self.assertRaises(SystemExit):
-                self.controller.step()
+            for _ in range(2):
+                with self.assertRaises(SystemExit):
+                    self.controller.step()
+        intents = [event["data"] for event in self.controller.detail(candidate["id"])["events"]
+                   if event["kind"] == "publish_intent"]
+        self.assertEqual([intent["observed_head"] for intent in intents[-2:]],
+                         [previous["commit"], candidate["candidate_sha"]])
         branch = previous["head"]
         self.assertEqual(self.forge.ref(branch), candidate["candidate_sha"])
         self.assertIn(f"<!-- factory-candidate:{previous['commit']} -->", self.forge.pull["body"].splitlines())

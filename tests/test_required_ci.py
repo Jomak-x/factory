@@ -25,7 +25,7 @@ from factory.engine import Conflict, Controller, STALE_BASE_ERROR
 from factory.worker_evidence import render_worker_brief
 from factory.gitops import DraftBaseMoved, Interrupted, execute, git
 from factory.live import FactoryLive, GitHubApp, GitHubError, GitHubRateLimited
-from factory.omnigent_runner import OmnigentRunner
+from factory.omnigent_runner import OmnigentRunner, SplitPromptTooLarge
 from factory.profiles import Profiles
 from factory.required_ci import check_receipt, combined_state, repeated_failed_check, required_checks
 
@@ -2513,9 +2513,12 @@ class RequiredCILifecycleTests(TestCase):
         if routed:
             self.forge.report = lambda commit: [check_run(commit, id=43, conclusion="failure")]
             self.assertTrue(self.controller.step())
-        repair = self.run_row()
+        runner, builder = self.use_split_codex()
+        return self.run_row(), runner, builder
+
+    def use_split_codex(self):
         builder = self.live.build
-        del self.live.build  # Exercise the real Live prompt wrapper for the repair.
+        del self.live.build  # Exercise the real Live prompt wrapper.
         runner = OmnigentRunner.__new__(OmnigentRunner)
         runner.split_codex = True
         runner.subscription_split = False
@@ -2528,7 +2531,66 @@ class RequiredCILifecycleTests(TestCase):
         sources = Path(__file__).resolve().parents[1] / "integrations" / "omnigent" / "src"
         self.enterContext(patch.object(sys, "path", [str(sources), *sys.path]))
         self.enterContext(patch.object(self.controller, "account_binding", return_value=account))
-        return repair, runner, builder
+        return runner, builder
+
+    def test_split_checkout_brief_preserves_fitting_text_and_rejects_a_real_overflow(self):
+        self.use_split_codex()
+        from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
+        account = self.controller.account_binding({})
+        checkout = self.controller.checkout_brief("main", self.base, self.base)
+        def wrap(brief):
+            return "Approved: " + brief
+
+        for spare in (0, 1):
+            remaining = MAX_PROMPT - len(wrap(checkout + "\n\n").encode()) - spare
+            brief = "é" * (remaining // 2) + "x" * (remaining % 2)
+            self.assertEqual(self.controller.worker_checkout_prompt(checkout, brief, account, wrap),
+                             checkout + "\n\n" + brief)
+        remaining = MAX_PROMPT + 1 - len(wrap("").encode())
+        with self.assertRaises(SplitPromptTooLarge):
+            self.controller.worker_checkout_prompt(checkout, "é" * (remaining // 2) + "x" * (remaining % 2),
+                                                   account, wrap)
+
+    def test_ordinary_split_workers_deliver_the_pre_checkout_prompt_and_record_the_checkout(self):
+        self.controller.project_action(self.project_id, "approve", 1)
+        self.advance("build")
+        runner, builder = self.use_split_codex()
+        del self.live.critique
+        from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
+        delivered = {}
+        expected = {}
+
+        def pad_to_limit(role, original):
+            def wrapped(task, prompt, *args):
+                approved = prompt.split("\n\n", 1)[1] if prompt.startswith("Factory pinned base_branch") else prompt
+                original_body = original(task, approved, *args)
+                remaining = MAX_PROMPT - len(original_body.encode())
+                padding = "é" * (remaining // 2) + "x" * (remaining % 2)
+                expected[role] = padding + original_body
+                return padding + original(task, prompt, *args)
+            return wrapped
+
+        def launch(host_id, work, instructions, interrupted, on_session, account, role, *args, **options):
+            delivered[role] = instructions
+            on_session("https://fixture.test/session/" + role)
+            if role == "reviewer":
+                return {"reply": {"verdict": "accept", "finding": "verified"}}
+            return builder(work, {}, instructions, interrupted)
+
+        runner._build.side_effect = launch
+        with patch.object(self.live, "builder_instructions",
+                          side_effect=pad_to_limit("builder", self.live.builder_instructions)), patch.object(
+            self.live, "reviewer_instructions", side_effect=pad_to_limit("reviewer", self.live.reviewer_instructions),
+        ):
+            self.advance("publish")
+        self.assertEqual(set(delivered), {"builder", "reviewer"})
+        self.assertEqual(delivered, expected)
+        self.assertTrue(all(len(prompt.encode()) == MAX_PROMPT for prompt in delivered.values()))
+        run = self.run_row()
+        sessions = {e["data"]["role"]: e["data"]["checkout"] for e in self.controller.detail(run["id"])["events"]
+                    if e["kind"] == "session"}
+        self.assertEqual(sessions["builder"], self.controller.checkout_brief("main", self.base, self.base))
+        self.assertEqual(sessions["reviewer"], self.controller.checkout_brief("main", self.base, run["candidate_sha"]))
 
     def test_split_ci_repair_preserves_an_exact_limit_approved_brief(self):
         repair, runner, builder = self.stage_split_codex_repair(routed=True)

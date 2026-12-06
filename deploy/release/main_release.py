@@ -243,7 +243,21 @@ def current_release(config):
     return release
 
 
+def ensure_private_workspaces_released(factory_data):
+    database = factory_data / "factory.sqlite3"
+    if not database.exists():
+        return
+    with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1) as db:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='repository_reservations'").fetchone():
+            return
+        claim = db.execute("""SELECT 1 FROM repository_reservations c JOIN runs r ON r.id=c.run_id
+            WHERE c.kind='takeover' AND c.attempt=r.attempt AND r.state!='taken_over' LIMIT 1""").fetchone()
+    require(claim is None, "Release editing access to the private repair workspace on its current controller "
+            "before switching or restoring releases")
+
+
 def ensure_idle(factory_data):
+    ensure_private_workspaces_released(factory_data)
     database = factory_data / "factory.sqlite3"
     if not database.exists():
         return
@@ -344,6 +358,8 @@ def activate(config, services, release, github):
         services.healthy()
     except BaseException:
         services.stop()
+        # The candidate may have handed back a checkout after the stopped snapshot.
+        ensure_private_workspaces_released(config["factory_data"])
         restore(config, backup)
         if previous:
             switch(current, previous)

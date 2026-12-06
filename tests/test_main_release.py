@@ -151,6 +151,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
         self.assertEqual([call[0] for call in services.mock_calls], ["stop", "start", "healthy"])
 
     def test_rolls_runtime_and_both_state_directories_back_on_failed_health(self):
+        database, edits = self.private_workspace("taken_over")
         services = Mock()
         release.stage(self.bundle(), self.directory, MAIN, DIGEST, installer=Mock())
 
@@ -158,6 +159,9 @@ class ReleaseLifecycleTests(unittest.TestCase):
             if self.pin.resolve() == self.directory:
                 for path in self.config["state"]:
                     (path / "old").write_text("changed by candidate")
+                with sqlite3.connect(database) as db:
+                    db.execute("DELETE FROM repository_reservations")
+                edits.write_text("candidate edit")
                 raise RuntimeError("failed health")
 
         services.healthy.side_effect = health
@@ -166,10 +170,64 @@ class ReleaseLifecycleTests(unittest.TestCase):
         self.assertEqual(self.pin.resolve(), self.previous)
         for path in self.config["state"]:
             self.assertEqual((path / "old").read_text(), path.name)
+        with sqlite3.connect(database) as db:
+            self.assertEqual(db.execute("SELECT run_id,attempt,kind FROM repository_reservations").fetchone(),
+                             ("repair", 1, "takeover"))
+        self.assertEqual(edits.read_text(), "operator edits")
         self.assertEqual(len(list(self.path.glob(".factory-rollback-*/attempt/old"))), 2)
         self.assertFalse((self.root / "promotion.json").exists())
         self.assertEqual(services.stop.call_count, 2)
         self.assertEqual(services.start.call_count, 2)
+
+    def private_workspace(self, state):
+        database = self.factory / "factory.sqlite3"
+        with sqlite3.connect(database) as db:
+            db.executescript("""
+                CREATE TABLE projects (id TEXT, status TEXT, issue_intake INTEGER);
+                CREATE TABLE runs (id TEXT, project_id TEXT, state TEXT, attempt INTEGER);
+                CREATE TABLE repository_reservations (run_id TEXT, attempt INTEGER, kind TEXT);
+                INSERT INTO projects VALUES ('project','paused',0);
+                INSERT INTO repository_reservations VALUES ('repair',1,'takeover');
+            """)
+            db.execute("INSERT INTO runs VALUES ('repair','project',?,1)", (state,))
+        checkout = self.factory / "workspaces" / "repair-1"
+        checkout.mkdir(parents=True)
+        edits = checkout / "orders.py"
+        edits.write_text("operator edits")
+        return database, edits
+
+    def test_private_workspace_must_be_released_before_switching_releases(self):
+        database, edits = self.private_workspace("draft")
+        release.stage(self.bundle(), self.directory, MAIN, DIGEST, installer=Mock())
+        services = Mock()
+        with self.assertRaisesRegex(ValueError, "private repair workspace"):
+            release.activate(self.config, services, self.directory, self.github)
+        services.stop.assert_not_called()
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE runs SET state='taken_over'")
+        release.ensure_idle(self.factory)
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE runs SET state='draft'")
+            db.execute("DELETE FROM repository_reservations")
+        release.ensure_idle(self.factory)
+        self.assertEqual(edits.read_text(), "operator edits")
+
+    def test_failed_candidate_keeps_new_private_claim_and_checkout_for_recovery(self):
+        services = Mock()
+        release.stage(self.bundle(), self.directory, MAIN, DIGEST, installer=Mock())
+        def fail_with_private_checkout():
+            self.private_workspace("awaiting_ci")
+            raise RuntimeError("candidate failed health")
+        services.healthy.side_effect = fail_with_private_checkout
+        with self.assertRaisesRegex(ValueError, "private repair workspace"):
+            release.activate(self.config, services, self.directory, self.github)
+        self.assertEqual(self.pin.resolve(), self.directory)
+        self.assertEqual([call[0] for call in services.mock_calls], ["stop", "start", "healthy", "stop"])
+        journal = json.loads((self.root / "promotion.json").read_text())
+        self.assertTrue(Path(journal["backup"]).is_dir())
+        with sqlite3.connect(self.factory / "factory.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT kind FROM repository_reservations").fetchone(), ("takeover",))
+        self.assertEqual((self.factory / "workspaces/repair-1/orders.py").read_text(), "operator edits")
 
     def test_main_advancing_before_promotion_restarts_previous(self):
         services = Mock()

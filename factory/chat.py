@@ -6,7 +6,7 @@ import time
 from . import repository_writes
 from .accounts import reported_usage
 from .engine import (
-    NEON_CHECKPOINT_INCREASE_CENTS, SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links,
+    SEND_OFF_OPTIONS, Conflict, deadline, decode, hide_worker_chat_links,
     sendoff_can_delete, task_paths,
 )
 from .gitops import TransientFailure
@@ -39,7 +39,7 @@ PROJECT_FIELDS = (
     "id", "title", "goal", "mode", "stack", "status", "revision", "approved_revision", "max_tasks",
     "max_rounds", "max_minutes", "issue_intake", "profile", "source_session", "created_at",
     "parent_project_id", "chat_snapshot", "routing", "model_account", "model_accounts", "queued_at", "queue_error", "policy_snapshot",
-    "worker_cleanup_started_at",
+    "worker_cleanup_started_at", "account_pause_owner",
 )
 
 
@@ -261,19 +261,12 @@ class ChatFactory:
                 or history.get("account_resume", {}).get("event_id", 0) > pause["event_id"]):
             return None
         routing = project["routing"] or {}
-        stage = pause["stage"]
-        role = "reviewer" if stage == "review" else "builder"
-        if stage == "build" and run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"]:
-            role = "repair"
         cap = self.svc.effective_neon_cap(db, project) if pause["reason"] == "paid_cap" else None
         budget = self.svc.accounts.neon_budget if cap and pause["reason"] == "paid_cap" else None
         additional = {}
         if budget:
             scope = f"{project['id']}:{project['approved_revision']}"
             additional = {"neon_cap_cents": cap, "neon_remaining_cents": budget.remaining(scope, cap) // 10_000}
-        choice = history.get("account_route", {})
-        same_stage = choice.get("role") == role and choice.get("round") == pause.get("round")
-        alternatives = routing.get("candidates", {}).get(role, [])
         if run["worker_fence"]:
             action = "confirm_worker_stopped"
         elif project["status"] == "complete" and not self.svc.mayhem_account_may_resume(project, run, history):
@@ -282,18 +275,14 @@ class ChatFactory:
             action = "approve_new_plan"
         elif (expires := deadline(project)) is not None and expires <= time.time():
             action = "renew_time_window"
-        elif (budget and self.svc.accounts.neon_cap_cents is not None
-              and cap + NEON_CHECKPOINT_INCREASE_CENTS <= self.svc.accounts.neon_cap_cents
-              and self.svc.can_extend_neon_cap(db, project, run, pause)):
-            action = "approve_neon_extension"
-            additional["neon_extension"] = {
-                "route_id": pause["route_id"],
-                "checkpoint_event_id": pause["event_id"],
-                "revision": project["approved_revision"],
-                "approved_cap_cents": cap + NEON_CHECKPOINT_INCREASE_CENTS,
-                "increase_cents": NEON_CHECKPOINT_INCREASE_CENTS,
-            }
-        elif budget and (same_stage or len(alternatives) <= 1):
+        elif budget and (offer := self.svc.neon_checkpoint_offer(db, project, run, pause)) is not None:
+            if offer["increase_cents"]:
+                action = "approve_neon_extension"
+                additional["neon_extension"] = offer
+            else:
+                action = "resume_funded_neon"
+                additional["neon_resume"] = offer
+        elif pause["reason"] == "paid_cap" and routing:
             action = "approve_new_plan"
         else:
             action = "resume_checkpoint"
@@ -449,9 +438,11 @@ class ChatFactory:
             action in {"queue", "send"} and project["mode"] == "mayhem"
         ):
             raise Conflict("Use the approval action for this plan's mode")
-        extends_route_budget = (action == "account_resume" and project["routing"]
-                                and options.get("approved_cap_cents") is not None)
-        if extends_route_budget or action in {
+        resumes_pinned_checkpoint = (
+            action == "account_resume" and project["routing"]
+            and (options.get("approved_cap_cents") is not None or options.get("checkpoint_event_id") is not None)
+        )
+        if resumes_pinned_checkpoint or action in {
             "queue", "send", "start_mayhem", "publish_as_user", "approve_merge", "retry_claim", "account_resume_review",
         }:
             bound_scope = project.get("policy_scope") or ""
@@ -478,6 +469,7 @@ class ChatFactory:
             self.svc.resume_account(
                 run_id, options["route_id"], options["approved_cap_cents"],
                 chat_id=self.chat_id, revision=revision, checkpoint_event_id=options.get("checkpoint_event_id"),
+                previous_cap_cents=options.get("previous_cap_cents"),
             )
         elif action == "account_resume_review":
             self.svc.resume_review_on_included_route(

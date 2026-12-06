@@ -3230,7 +3230,7 @@ class Controller:
     def reviewer_context_generation(self, run_id, scope):
         with self.connect() as db:
             unavailable = db.execute("""SELECT MAX(idx) FROM events WHERE run_id=? AND (
-                (kind IN ('review','challenge') AND json_extract(data,'$.reviewer_scope')=?
+                (kind IN ('review','challenge','reviewer_context_unavailable') AND json_extract(data,'$.reviewer_scope')=?
                     AND json_extract(data,'$.reviewer_retention')='unavailable')
                 OR (kind='check_reproduction_started' AND json_extract(data,'$.review_finding.reviewer_scope')=?
                     AND json_extract(data,'$.review_finding.reviewer_retention')='unavailable')
@@ -3253,12 +3253,20 @@ class Controller:
                                        **({"candidate_sha": run["candidate_sha"], "base_sha": run["base_sha"]}
                                           if review_context else {}))
 
+        def on_unavailable():
+            review_context["reviewer_retention"] = "unavailable"
+            # Take over can prevent the finding from being saved after the broker finishes.
+            with self.connect(True) as db:
+                self.event(db, run["id"], "reviewer_context_unavailable", "Reviewer history could not be retained",
+                           reviewer_scope=review_context["reviewer_scope"], reviewer_retention="unavailable",
+                           attempt=run["attempt"], round=run["round"], base_sha=run["base_sha"],
+                           candidate_sha=run["candidate_sha"])
+
         generation = (self.reviewer_context_generation(run["id"], review_context["reviewer_scope"])
                       if review_context else run["attempt"])
         return {"worker_context": (run["id"], generation, run["base_sha"], context_role),
                 "on_context_resume": on_resume,
-                **({"on_context_unavailable": lambda: review_context.update(reviewer_retention="unavailable")}
-                   if review_context else {})}
+                **({"on_context_unavailable": on_unavailable} if review_context else {})}
 
     def run_helper(self, work, run, project, task, request, cancel, stage_project, checkout):
         kind = request["helper_kind"]

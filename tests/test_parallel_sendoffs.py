@@ -87,7 +87,11 @@ class ParallelSendoffTest(TestCase):
     def test_unretired_snapshot_is_not_reused_after_failed_reviewer_retention(self):
         self.check_operator_reverification("fresh", stale_snapshot_remains=True)
 
-    def check_operator_reverification(self, context_status, *, retention_unavailable=False, stale_snapshot_remains=False):
+    def test_unretired_snapshot_is_not_reused_when_takeover_preempts_the_finding(self):
+        self.check_operator_reverification("fresh", stale_snapshot_remains=True, takeover_during_review=True)
+
+    def check_operator_reverification(self, context_status, *, retention_unavailable=False, stale_snapshot_remains=False,
+                                      takeover_during_review=False):
         retained = context_status == "resumed"
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -122,6 +126,8 @@ class ParallelSendoffTest(TestCase):
                     live.open_worker(task, options["account"], options["on_session"], options)
                     return {"verdict": "accept", "finding": "The corrected candidate passes."}
                 result = original(work, task, prompt, interrupted, **options)
+                if len(seen) == 1 and takeover_during_review:
+                    chat.action("takeover", project["id"], run_id=run()["id"])
                 if (len(seen) == 1 and stale_snapshot_remains) or (len(seen) == 2 and retention_unavailable):
                     options["on_context_unavailable"]()
                 return result
@@ -131,14 +137,16 @@ class ParallelSendoffTest(TestCase):
             def run():
                 return chat.state()["projects"][0]["tasks"][0]["run"]
 
+            first_state = "taken_over" if takeover_during_review else "needs_you"
             for _ in range(8):
-                if run() and run()["state"] == "needs_you":
+                if run() and run()["state"] == first_state:
                     break
                 controller.step()
             first = run()
-            self.assertEqual(first["state"], "needs_you", first)
-            chat.action("takeover", project["id"], run_id=first["id"])
-            controller.step()
+            self.assertEqual(first["state"], first_state, first)
+            if not takeover_during_review:
+                chat.action("takeover", project["id"], run_id=first["id"])
+                controller.step()
             work = controller.takeover_path(first["id"], first["attempt"])
             file = work / "orders.py"
             file.write_text(file.read_text().replace("return 0 if not items else 1", "return sum(items or [])"))
@@ -154,6 +162,16 @@ class ParallelSendoffTest(TestCase):
             self.assertFalse(any(work.exists() for work, _, _, _ in seen))
             self.assertEqual([row[1] for row in seen], [first["candidate_sha"], final["candidate_sha"]])
             events = controller.detail(first["id"])["events"]
+            if takeover_during_review:
+                self.assertFalse(any(e["kind"] in {"challenge", "check_reproduction_started"} for e in events))
+                review, = (e for e in events if e["kind"] == "review")
+                self.assertEqual(review["data"]["reviewer_context"], "fresh")
+                earlier, later = live.sessions[(task["key"], "reviewer")]
+                self.assertNotEqual(earlier[0], later[0])
+                self.assertEqual(earlier[1:], later[1:])
+                self.assertEqual(review["data"]["reviewed_verification"],
+                                 [e["event_id"] for e in events if e["kind"] == "verification"][-1])
+                return
             challenge, review = [e for e in events if e["kind"] in ("challenge", "review")]
             self.assertEqual((challenge["data"]["reviewer_context"], review["data"]["reviewer_context"]), ("fresh", context_status))
             self.assertEqual(sum(e["kind"] == "worker_context_resumed" and e["data"]["role"] == "reviewer" for e in events), int(retained))

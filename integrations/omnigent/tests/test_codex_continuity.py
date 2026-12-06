@@ -73,7 +73,9 @@ class CodexContinuityTest(TestCase):
         self.check_review_retention(cleanup_denied=False)
 
     def test_completed_review_survives_denied_retirement_of_its_seed(self):
-        self.check_review_retention(cleanup_denied=True)
+        with self.assertLogs("factory.omnigent_runner", level="WARNING") as messages:
+            self.check_review_retention(cleanup_denied=True)
+        self.assertIn(f"errno {errno.EACCES}", messages.output[0])
 
     def test_completed_read_only_review_survives_a_full_context_volume(self):
         self.check_review_retention(cleanup_denied=False, write_denied=True)
@@ -130,7 +132,7 @@ class CodexContinuityTest(TestCase):
 
         def retire(path, *args, **kwargs):
             if cleanup_denied and path == self.context:
-                raise PermissionError("Retirement unavailable")
+                raise PermissionError(errno.EACCES, "Retirement unavailable")
             return unlink(path, *args, **kwargs)
 
         limit = 200 if write_denied else 100

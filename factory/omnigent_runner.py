@@ -3,6 +3,7 @@ import asyncio
 from contextlib import aclosing, suppress
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -714,10 +715,10 @@ class OmnigentRunner:
         result = self._build(host_id, workspace, instructions, interrupted, on_session, account,
                              role, read_only, capture_interrupted, binding, source_chat, task_title,
                              on_activity=on_activity, sendoff_labels=sendoff_labels, context=context)
-        if on_context_resume and result.get("context_resumed"):
-            on_context_resume(result["session_url"])
         if on_context_unavailable and result.get("context_unavailable"):
             on_context_unavailable()
+        if on_context_resume and result.get("context_resumed"):
+            on_context_resume(result["session_url"])
         return result
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
@@ -787,9 +788,12 @@ class OmnigentRunner:
                     # The receipt matched the seeded thread before retention failed.
                     if resuming:
                         result["context_resumed"] = True
-                        with suppress(OSError):
+                        try:
                             if os.path.samestat(context.lstat(), (job / JOB_HISTORY).lstat()):
                                 context.unlink()
+                        except OSError as error:
+                            logging.getLogger(__name__).warning(
+                                "Could not retire the previous reviewer rollout from disk (errno %s).", error.errno)
                     result["context_unavailable"] = True
                     return result
                 if resuming and not retained:

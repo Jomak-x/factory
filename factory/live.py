@@ -37,7 +37,7 @@ import uuid
 
 from .capacity import Capacity, CapacityWait
 from .change_evidence import UI_DIRS, classify
-from .gitops import (DraftBaseMoved, Interrupted, RequiredOutputLines, TransientFailure, WorkerFenceError,
+from .gitops import (DraftBaseMoved, Interrupted, LocalVerifierDeadline, RequiredOutputLines, TransientFailure, WorkerFenceError,
                      execute, git, git_prefix, safe_ref)
 from .profiles import check_applies, check_identity, select_checks
 from .remote_verifier import RemoteVerifier
@@ -977,7 +977,7 @@ class FactoryLive:
                         interrupted=interrupted, **container_options, **output_options,
                     )
                 except ContainerDeadline:
-                    raise TransientFailure(f"Verifier reached the local runner time limit for {check['name']}") from None
+                    raise LocalVerifierDeadline(f"Verifier reached the local runner time limit for {check['name']}") from None
         if code in (124, 125, 126, 127):
             raise RuntimeError(f"Verifier could not complete {check['name']}: {output[:500]}")
         evidence = {}

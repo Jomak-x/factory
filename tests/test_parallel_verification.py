@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import time
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from evidence_fixture import write_fixture_evidence
 
@@ -219,12 +219,18 @@ class ParallelVerificationTests(TestCase):
         verifier = object.__new__(FactoryLive)
         verifier.config = {"runner_cpus": 2, "runner_memory": "2048m", "verifier_pids_limit": 256}
         verifier.timeout = 300
-        verifier.verifier_image = f"fixture/orders@sha256:{'b' * 64}"
+        verifier.verifier_image = self.live.verifier_image = f"fixture/orders@sha256:{'b' * 64}"
         verifier.verifier_pids_limit = 256
         verifier.verify_checks = self.live.verify_checks = [check]
+        available = [2000]
+        verifier.capacity = self.live.capacity = Capacity({"headroom_mib": 400, "pool_mib": 1000,
+                                                           "model_mib": 700, "verifier_mib": 500}, lambda: available[0])
+        remote = verifier.remote_verifier = self.live.remote_verifier = Mock(check_names={check["name"]})
+        remote.receipt.return_value = {"image": "fixture/oracle"}
         verifier.repo_path = self.root / "fixture-mirror"
         verifier.docker, verifier.container_label, verifier.container_user = ["fixture-docker"], "fixture", "1000:1000"
         self.live.verify = verifier.verify
+        self.live.verification_slot = verifier.verification_slot
         self.live.verifier_checks_for = verifier.verifier_checks_for
         self.live.baseline_check_ids = verifier.baseline_check_ids
         run_id, = self.send(demo.TASKS[0])
@@ -265,13 +271,22 @@ class ParallelVerificationTests(TestCase):
             self.controller.chat_fixture_model = True
             with patch("factory.engine.time.time", return_value=waiting["retry_after"] - 1):
                 self.assertFalse(self.controller.step())
+            available[0] = 700
             with patch("factory.engine.time.time", return_value=waiting["retry_after"]):
+                self.assertTrue(self.controller.step())
+            remote.check.assert_not_called()
+            blocked = self.row(run_id)
+            self.assertEqual((blocked["state"], blocked["capacity_wait"], blocked["infra_retries"]), ("verify", 1, 1))
+            self.assertEqual(heads, expected_heads[:2])
+            available[0] = 2000
+            with patch("factory.engine.time.time", return_value=blocked["retry_after"]):
                 self.assertTrue(self.controller.step())
             self.assertEqual(self.row(run_id)["state"], "review")
             self.assertEqual(self.live.published, [])
             draft = self.advance(run_id, "draft")
 
         self.assertEqual(heads, expected_heads)
+        remote.check.assert_not_called()
         self.assertEqual(len(set(stops)), 4)
         for cmd in launches:
             self.assertEqual((cmd[cmd.index("--cpus") + 1], cmd[cmd.index("--memory") + 1],

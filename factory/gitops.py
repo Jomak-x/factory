@@ -16,6 +16,10 @@ class TransientFailure(RuntimeError):
     retryable = True
 
 
+class LocalVerifierDeadline(TransientFailure):
+    """A local verifier reached its runner deadline and was fenced."""
+
+
 class DraftBaseMoved(RuntimeError):
     message = "GitHub base moved after verification. A fresh candidate and checks are required."
 

@@ -21,7 +21,7 @@ from weakref import WeakValueDictionary
 from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .capacity import CapacityWait
-from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
+from .gitops import DraftBaseMoved, Interrupted, LocalVerifierDeadline, WorkerFenceError, execute, git, git_prefix
 from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
@@ -2934,11 +2934,15 @@ class Controller:
                         delay = (8, 25)[count - 1]
                         if isinstance(hint := getattr(exc, "retry_after", None), (int, float)):
                             delay = max(delay, hint)
+                        placement = {}
+                        if run["state"] == "verify" and isinstance(exc, LocalVerifierDeadline):
+                            placement = {key: run[key] for key in ("attempt", "round", "base_sha", "candidate_sha")}
+                            placement["worker"] = "local"
                         outcome = "retry"
                         self.update(run, "infra_retry", f"Temporary service failure. Retrying in {delay} seconds",
                                     fields={"infra_retries": count, "retry_after": time.time() + delay},
                                     stage_project=stage_project,
-                                    reason=str(exc)[:500], retry=count, stage=run["state"])
+                                    reason=str(exc)[:500], retry=count, stage=run["state"], **placement)
                     else:
                         outcome = "needs_you"
                         self.update(run, "error", "Stage stopped for operator review",
@@ -3730,7 +3734,16 @@ class Controller:
     def verify(self, run, project, task):
         slot = getattr(self.live, "verification_slot", None) if getattr(self.live, "capacity", None) else None
         selection = self.profiles.require(project["profile"])["checks"]
-        placement = slot(task, selection) if slot else nullcontext()
+        preferred = {}
+        if slot and run["infra_retries"]:
+            with self.connect() as db:
+                if db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='infra_retry'
+                    AND json_extract(data,'$.stage')='verify' AND json_extract(data,'$.worker')='local'
+                    AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.round')=?
+                    AND json_extract(data,'$.base_sha')=? AND json_extract(data,'$.candidate_sha')=? LIMIT 1""",
+                    (run["id"], run["attempt"], run["round"], run["base_sha"], run["candidate_sha"])).fetchone():
+                    preferred["preferred"] = "local"
+        placement = slot(task, selection, **preferred) if slot else nullcontext()
         started = time.monotonic()
         with placement as worker, TemporaryDirectory(dir=self.root) as scratch:
             check = self.verification_for(project["profile"], worker)

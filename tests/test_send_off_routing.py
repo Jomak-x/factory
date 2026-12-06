@@ -528,12 +528,6 @@ class RoutingTests(unittest.TestCase):
             choices = self.engine.reviewer_checkpoint_fallbacks(db, original, project, history)
             self.assertIn({"route_id": "alternate", "label": "Fixture subscription", "model": "fixture-reviewer"}, choices)
             self.assertNotIn("fixture-builder", {item["model"] for item in choices})
-            route_event = history["account_route"]
-            db.execute("UPDATE events SET data=json_set(data,'$.model','neon/unapproved') WHERE idx=?",
-                       (route_event["event_id"],))
-            self.assertFalse(self.engine.reviewer_checkpoint_fallbacks(db, original, project, history))
-            db.execute("UPDATE events SET data=json_set(data,'$.model',?) WHERE idx=?",
-                       (route_event["model"], route_event["event_id"]))
             for changed in ({"candidate_sha": "0" * 40}, {"worker_fence": "old"}, {"round": original["round"] + 1}):
                 self.assertFalse(self.engine.reviewer_checkpoint_fallbacks(db, {**original, **changed}, project, history))
             mayhem = {**project, "mode": "mayhem"}
@@ -541,6 +535,13 @@ class RoutingTests(unittest.TestCase):
             self.engine.set_mayhem(chat.chat_id, True)
             self.assertEqual(self.engine.reviewer_checkpoint_fallbacks(db, original, mayhem, history), choices)
             self.assertFalse(self.engine.reviewer_checkpoint_fallbacks(db, original, {**mayhem, "mayhem_exited": True}, history))
+        with self.engine.connect(True) as db:
+            route_event = history["account_route"]
+            db.execute("UPDATE events SET data=json_set(data,'$.model','neon/unapproved') WHERE idx=?",
+                       (route_event["event_id"],))
+            self.assertFalse(self.engine.reviewer_checkpoint_fallbacks(db, original, project, history))
+            db.execute("UPDATE events SET data=json_set(data,'$.model',?) WHERE idx=?",
+                       (route_event["model"], route_event["event_id"]))
 
         request = {"action": "account_resume_review", "project_id": draft["id"], "run_id": run_id,
                    "revision": draft["revision"], "checkpoint_event_id": checkpoint,

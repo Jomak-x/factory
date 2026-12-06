@@ -1270,6 +1270,8 @@ class Controller:
                 }
                 project["mayhem_draining"] = self.mayhem_has_drain(db, project, runs.values())
                 for run in runs.values():
+                    if self.can_recheck_ready_pr(run, project):
+                        run["can_recheck_ready_pr"] = True
                     if checkpoint := self.publication_lookup_checkpoint(db, run, project):
                         run["retry_publication"] = checkpoint
                     if run["state"] == "ready_to_publish":
@@ -1405,6 +1407,8 @@ class Controller:
             project = self.row(db, "projects", run["project_id"])
             run.update(repository_writes.run_status(run, task_paths(project, run), self.repository_writers(db),
                                                     include_blockers=True))
+            if self.can_recheck_ready_pr(run, project):
+                run["can_recheck_ready_pr"] = True
             if checkpoint := self.publication_lookup_checkpoint(db, run, project):
                 run["retry_publication"] = checkpoint
             run.pop("edit_paths", None)
@@ -4281,13 +4285,13 @@ class Controller:
             reservation = self.ci_repair_reservation(db, current, project)
             if reservation is None or not reservation["reservation_only"] or reservation["idx"] != reservation_id:
                 raise Interrupted()
-            if ((current["repair_round"], current["repair_attempt"]) == (run["round"], run["attempt"])
-                    and self.last_ci_repair_dispatch(db, current, reservation_id) is None):
+            undispatched = self.last_ci_repair_dispatch(db, current, reservation_id) is None
+            if undispatched and (current["repair_round"], current["repair_attempt"]) == (run["round"], run["attempt"]):
                 db.execute("UPDATE runs SET repair_round=NULL,repair_attempt=NULL WHERE id=?", (run["id"],))
             watch_draft = error.endswith(SPLIT_ANSWER_GUIDANCE)
             state = "awaiting_ci" if watch_draft else "needs_you"
             db.execute("""UPDATE runs SET state=?,round=?,error=?,infra_retries=0,retry_after=NULL,capacity_wait=0
-                WHERE id=?""", (state, run["round"] - 1 if watch_draft else run["round"], error, run["id"]))
+                WHERE id=?""", (state, run["round"] - 1 if watch_draft and undispatched else run["round"], error, run["id"]))
             message = ("Repair stopped. Watching required checks on the published draft." if watch_draft
                        else "Stage stopped for operator review")
             self.event(db, run["id"], "error", message)

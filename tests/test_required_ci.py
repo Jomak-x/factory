@@ -2437,6 +2437,8 @@ class RequiredCILifecycleTests(TestCase):
 
     def test_manual_sync_can_recover_a_ready_pr_marked_stale_by_the_old_reader(self):
         run = self.mark_ready_pr_stale_with_old_reader()
+        self.assertIs(self.run_row().get("can_recheck_ready_pr"), True)
+        self.assertIs(self.controller.run_record(run["id"])["run"].get("can_recheck_ready_pr"), True)
         self.controller.merge_or_sync(run["id"], "sync", active_only=True)
         self.assertEqual(self.run_row()["state"], "needs_you")
         self.forge.pull["draft"] = True
@@ -2451,6 +2453,8 @@ class RequiredCILifecycleTests(TestCase):
         self.forge.pull["body"] = body
         self.sync()
         self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("draft", "passed"))
+        self.assertNotIn("can_recheck_ready_pr", self.run_row())
+        self.assertNotIn("can_recheck_ready_pr", self.controller.run_record(run["id"])["run"])
         self.assertEqual(self.forge.writes, ["POST"])
 
     def test_manual_sync_records_external_merge_of_a_previously_stale_ready_pr(self):
@@ -2641,6 +2645,37 @@ class RequiredCILifecycleTests(TestCase):
             self.assertTrue(self.controller.step())
         runner._build.assert_not_called()
         return repair
+
+    def test_takeover_keeps_partial_dispatched_repair_after_answer_exceeds_limit(self):
+        repair, runner, _ = self.stage_split_codex_repair(routed=True)
+        partial = "# Partial work retained before the operator question.\n"
+
+        def ask(work, *args, **kwargs):
+            orders = work / "orders.py"
+            orders.write_text(orders.read_text() + partial)
+            return {"reply": {"question": "Which fixture is approved?"}}
+
+        with patch.object(self.live, "build", side_effect=ask):
+            self.advance("needs_you")
+        question, = [event["data"] for event in self.controller.detail(repair["id"])["events"] if event["kind"] == "question"]
+        self.controller.answer_question(repair["id"], question["question_id"], "🦉" * 2500)
+        self.forge.report = lambda commit: [check_run(commit, id=44, conclusion="failure")]
+        wrapper = self.live.builder_instructions
+        with patch.object(self.live, "builder_instructions", side_effect=lambda *args: "a" * 127000 + wrapper(*args)):
+            self.advance("awaiting_ci")
+        runner._build.assert_not_called()
+        self.assertIn("latest complete operator answer", self.run_row()["error"])
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET approved_at=0 WHERE id=?", (repair["project_id"],))
+        self.sync()
+        self.assertEqual(self.run_row()["state"], "needs_you")
+        self.controller.run_action(repair["id"], "takeover")
+        self.advance("taken_over")
+        workspace = self.controller.takeover_path(repair["id"], repair["attempt"])
+        self.assertIn(partial, (workspace / "orders.py").read_text())
+        self.assertEqual(self.run_row()["round"], repair["round"])
+        events = self.controller.detail(repair["id"])["events"]
+        self.assertEqual(sum(event["kind"] == "ci_repair_dispatched" for event in events), 1)
 
     def test_split_ci_repair_stops_before_dispatch_when_latest_answer_cannot_fit(self):
         repair = self.refuse_split_answer_repair()

@@ -22,6 +22,7 @@ from . import change_evidence, demo, repository_writes
 from .accounts import AccountPause, AccountRoutes, Route, reported_usage
 from .capacity import CapacityWait
 from .gitops import DraftBaseMoved, Interrupted, WorkerFenceError, execute, git, git_prefix
+from .live import GitHubRateLimited
 from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
@@ -39,6 +40,8 @@ KEY = re.compile(r"[a-z][a-z0-9-]{0,31}")
 BUDGET_ERROR = "Project time budget exhausted"
 SPLIT_ANSWER_GUIDANCE = ("The latest complete operator answer and required instructions exceed the split Codex prompt limit. "
                          "Start a new Send off with a shorter task or skill set, and answer concisely if asked again.")
+REVIEW_REPAIR_EXHAUSTED = "CodeRabbit findings remain. This candidate needs operator review."
+MAYHEM_REVIEW_HOLD = "CodeRabbit findings remain after Mayhem exited"
 QUESTION_ERROR = "The worker is waiting for your answer"
 CAPACITY_ERROR = "Out of compute capacity. Queued until a worker is available."
 CAPACITY_RETRY_SECONDS = 15
@@ -4275,7 +4278,12 @@ class Controller:
             return self.live.required_status(run["pr"], project["required_ci"], run["id"])
         except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, IndexError, OSError):
             # An incomplete observation cannot authorize work or preserve a previous green result.
-            return {**run["pr"], "ci": "infra", "ci_checks": [], "ci_required": True}
+            return self.unavailable_ci(run["pr"])
+
+    @staticmethod
+    def unavailable_ci(pr):
+        return {**pr, "ci": "infra", "ci_checks": [], "ci_required": True,
+                **({"external_review": {"state": "unknown"}} if "external_review" in pr else {})}
 
     def ci_repair_reservation(self, db, run, project):
         row = db.execute("""SELECT reserved.idx, reserved.data FROM events AS reserved
@@ -4414,7 +4422,9 @@ class Controller:
             return source == "check"
         rule = {**CODERABBIT_RULE, "repair_findings": True}
         paths = task_paths(project, run)
-        if (not self.repository_write_reservations or not paths or rule not in (project["required_ci"] or [])
+        approved = next(task.get("write_paths") for task in project["tasks"] if task["key"] == run["task_key"])
+        if (not approved or repository_writes.outside_paths(paths, approved)
+                or not self.repository_write_reservations or not paths or rule not in (project["required_ci"] or [])
                 or rule not in getattr(self.live, "required_ci_checks", [])):
             return False
         findings = receipt["external_review"]["inline_findings"]
@@ -4521,7 +4531,7 @@ class Controller:
             elif repairable and project["mayhem_exited"]:
                 state, kind, message = "draft", "ci_blocked", "Required CI failed after Mayhem exited"
                 if repair_source(receipt) == "review":
-                    state, message = "needs_you", "CodeRabbit findings remain after Mayhem exited"
+                    state, message = "needs_you", MAYHEM_REVIEW_HOLD
                 error = message
             elif repairable and self.stage_approval_change(project):
                 kind, message, error = "ci_approval_changed", STALE_CI_REPAIR_ERROR, STALE_CI_REPAIR_ERROR
@@ -4539,7 +4549,7 @@ class Controller:
                 if (attempted or operator or run["round"] >= project["max_rounds"]
                         or (project["routing"] and run["repair_round"] is not None)):
                     state, kind = "needs_you", "ci_blocked"
-                    message = ("CodeRabbit findings remain. This candidate needs operator review."
+                    message = (REVIEW_REPAIR_EXHAUSTED
                                if repair_source(receipt) == "review" else
                                "Required CI failed. This candidate needs operator review.")
                     error = message
@@ -4556,12 +4566,14 @@ class Controller:
                 return
             # A read hold preserves pinned work even if the budget separately pauses the parent.
             was_ready = run["state"] == "draft" or (run["state"] == "awaiting_ci" and awaiting_review_read(previous))
-            read_hold = awaiting_review_read(receipt)
+            read_hold = awaiting_review_read(receipt) or receipt["ci"] == "infra"
             failed = receipt["ci"] == "failed" or (
                 receipt["ci"] == "blocked" and (receipt.get("external_review") or {}).get("state") == "findings"
             )
             if failed or kind == "stale" or (was_ready and state != "draft" and not read_hold):
                 self.invalidate_children(db, project, run["task_key"], failed=failed)
+            if run["budget_stage"] == "awaiting_ci" and state != "needs_you":
+                changes["budget_stage"] = None
             changes.update(state=state, error=error, pr=json_dump(receipt))
             db.execute("UPDATE runs SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=?",
                        (*changes.values(), run["id"]))
@@ -4679,6 +4691,9 @@ class Controller:
                 self.sync_required_ci(run, project, error.receipt, active_only=automatic)
                 raise Conflict(str(error)) from None
             except (RuntimeError, ValueError) as error:
+                if isinstance(error, GitHubRateLimited) and error.method == "GET":
+                    self.sync_required_ci(run, project, self.unavailable_ci(run["pr"]), active_only=automatic)
+                    raise Conflict(str(error)) from None
                 self.update(run, "merge_blocked", str(error), candidate_sha=run["candidate_sha"])
                 raise Conflict(str(error)) from None
             if merged:
@@ -4696,6 +4711,17 @@ class Controller:
             self.merge_with_policy(run_id, automatic=True)
         except (Conflict, KeyError):
             pass
+
+    @staticmethod
+    def review_sync_checkpoint(run, project):
+        pr = run["pr"] or {}
+        return (run["state"] == "needs_you" and not run["worker_fence"]
+                and (run["error"] in (REVIEW_REPAIR_EXHAUSTED, MAYHEM_REVIEW_HOLD)
+                     or run["budget_stage"] == "awaiting_ci" and run["error"] == BUDGET_ERROR)
+                and any(all(rule.get(key) == value for key, value in CODERABBIT_RULE.items())
+                        for rule in (project["required_ci"] or []))
+                and pr.get("ci") != "stale" and pr.get("state") == "open"
+                and pr.get("commit") == run["candidate_sha"] and pr.get("base_sha") == run["base_sha"])
 
     def can_recheck_ready_pr(self, run, project):
         pr = run["pr"] or {}
@@ -4729,7 +4755,7 @@ class Controller:
                         raise
                 if active_only and project["status"] != "active" and not project["mayhem_exited"]:
                     return {"id": run_id}
-                if run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]:
+                if (run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]) and not self.review_sync_checkpoint(run, project):
                     if active_only:
                         return {"id": run_id}
                     if not self.can_recheck_ready_pr(run, project):
@@ -4756,7 +4782,9 @@ class Controller:
                     run, project, receipt = observation
                     if self.observed_draft_project(db, run, project, active_only=active_only) is None:
                         return {"id": run_id}
-            if run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]:
+            if (run["state"] not in {"draft", "awaiting_ci"} or not run["pr"]) and not (
+                observation is not None and self.review_sync_checkpoint(run, project)
+            ):
                 if active_only or observation is None or not self.can_recheck_ready_pr(run, project):
                     raise Conflict("This task has no draft to review")
                 if (receipt.get("ci") == "stale" or receipt.get("commit") != run["candidate_sha"]
@@ -4871,9 +4899,7 @@ class Controller:
             row = db.execute("SELECT * FROM runs WHERE project_id=? AND task_key=?",
                              (project["id"], task["key"])).fetchone()
             if row and (row["state"] not in TERMINAL | {"queued", "stopping", "needs_you"}
-                        or row["state"] == "needs_you" and (self.owns_takeover(db, row) or (
-                            failed and row["budget_stage"] and row["base_sha"]
-                        ))
+                        or row["state"] == "needs_you" and (self.owns_takeover(db, row) or row["base_sha"])
                         or row["error"] == STALE_BASE_ERROR and row["base_branch"] != (
                             self.live.base_branch if self.live else f"demo/{project['id']}"
                         )):
@@ -5100,13 +5126,22 @@ class Controller:
                         with self.connect() as db:
                             drafts = db.execute("""SELECT runs.id,runs.project_id FROM runs
                                 JOIN projects ON projects.id=runs.project_id
-                                WHERE runs.state IN ('draft','awaiting_ci') AND (projects.status='active'
-                                    OR (projects.mayhem_exited=1 AND (runs.state='awaiting_ci' OR EXISTS (
+                                WHERE (runs.state IN ('draft','awaiting_ci') OR (
+                                    runs.state='needs_you' AND runs.worker_fence IS NULL AND runs.pr IS NOT NULL
+                                    AND (runs.error IN (?,?) OR (runs.budget_stage='awaiting_ci' AND runs.error=?))
+                                    AND EXISTS (SELECT 1 FROM json_each(projects.required_ci)
+                                        WHERE json_extract(value,'$.name')=? AND json_extract(value,'$.app_id')=?)
+                                    AND json_extract(runs.pr,'$.ci')!='stale'
+                                )) AND (projects.status='active'
+                                    OR (projects.mayhem_exited=1 AND (runs.state IN ('awaiting_ci','needs_you') OR EXISTS (
                                         SELECT 1 FROM events WHERE events.run_id=runs.id AND kind='mayhem_merge_intent'
                                         AND json_extract(data,'$.candidate_sha')=runs.candidate_sha
                                         AND json_extract(data,'$.attempt')=runs.attempt
                                     ))))
-                                ORDER BY (runs.state='awaiting_ci') DESC, runs.rowid""").fetchall()
+                                ORDER BY (runs.state='awaiting_ci') DESC, runs.rowid""", (
+                                    REVIEW_REPAIR_EXHAUSTED, MAYHEM_REVIEW_HOLD, BUDGET_ERROR,
+                                    CODERABBIT_RULE["name"], CODERABBIT_RULE["app_id"],
+                                )).fetchall()
                         with self.github_requests_guard:
                             requests, self.github_requests = self.github_requests, set()
                         now = time.monotonic()

@@ -76,6 +76,9 @@ class ReviewFeedbackTest(TestCase):
             ("inline only", [current], [anchor], threads(False), "findings"),
             ("45 architecture", [{**current, "body": layout + architecture}], [], None, "findings"),
             ("resolved", [current], [anchor], threads(True), "clear"),
+            ("confirmed inline with unknown body", [{**current, "body": "Unknown current layout"}], [anchor], threads(False), "findings"),
+            ("resolved inline with unknown body", [{**current, "body": "Unknown current layout"}], [anchor], threads(True), "unknown"),
+            ("oversized change request", [{**current, "state": "CHANGES_REQUESTED", "body": "x" * 65537}], [], None, "findings"),
             ("resolved with metadata", [{**current, "body": layout + row + checkbox + footer}], [anchor], threads(True), "clear"),
             ("unknown inside control", [{**current, "body": layout + row + checkbox.replace("Ask CodeRabbit", "Inspect")}],
              [anchor], threads(True), "unknown"),
@@ -111,6 +114,7 @@ class ReviewFeedbackTest(TestCase):
             ("PRRC_11", True, False, body, "clear"),
             ("other", True, False, body, "unknown"),
             ("PRRC_11", True, False, body + "Unsupported review content", "unknown"),
+            ("PRRC_11", False, True, "Unknown review format", "findings"),
             ("PRRC_11", False, False, body, "findings"),
             ("PRRC_11", False, True, body, "findings"),
         ):
@@ -124,7 +128,7 @@ class ReviewFeedbackTest(TestCase):
                     result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha, login_pattern=GITHUB_LOGIN,
                                            gate_token="read", repair_findings=repair)
                     self.assertEqual(result["state"], state)
-                    self.assertEqual(result.get("inline_findings"), [repair_anchor(root)] if repair and page_complete else None)
+                    self.assertEqual(result.get("inline_findings"), [repair_anchor(root)] if repair and page_complete and review_body == body else None)
 
     def test_only_later_trusted_same_head_approval_supersedes_change_request(self):
         requested = review(10, user=RABBIT, state="CHANGES_REQUESTED", body="")

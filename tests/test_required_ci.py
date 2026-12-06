@@ -303,6 +303,8 @@ class RequiredCILifecycleTests(TestCase):
             if "/check-runs?" in url:
                 entry = {**check_run(self.run_row()["candidate_sha"]), "name": "CodeRabbit",
                          "app": {"id": 347564}, "output": report, "pull_requests": [linked]}
+                if linked.get("pending"):
+                    entry.update(status="in_progress", conclusion=None, id=entry["id"] + 1)
                 return {"total_count": 1, "check_runs": [entry]}
             return original(method, url, token, data)
         with patch.object(self.forge, "request", side_effect=request), patch("factory.live.read_feedback") as read:
@@ -331,6 +333,12 @@ class RequiredCILifecycleTests(TestCase):
             self.sync()
             self.assertEqual(self.run_row()["state"], "draft")
             self.assertEqual(len(self.build_prompts), 1)
+            def rerun_during_review(*args, **kwargs):
+                linked["pending"] = True
+                return {"state": "clear"}
+            read.side_effect = rerun_during_review
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["pr"]["ci"]), ("awaiting_ci", "pending"))
 
     def test_scoped_inline_finding_repairs_same_green_draft(self):
         rule = {"name": "CodeRabbit", "app_id": 347564, "repair_findings": True}
@@ -394,6 +402,14 @@ class RequiredCILifecycleTests(TestCase):
             self.sync()
             self.assertEqual((self.run_row()["state"], self.run_row()["round"]), ("awaiting_ci", 0))
             self.live.required_ci_checks = [rule, RULE]
+            with self.controller.connect() as db:
+                record = self.controller.row(db, "runs", first["id"])
+                approved = self.controller.row(db, "projects", project["id"])
+            finding = record["pr"]
+            for declared, claimed in (([], ["orders.py"]), (["other.py"], ["orders.py"]), (["orders.py"], ["."])):
+                with self.subTest(declared=declared, claimed=claimed):
+                    self.assertFalse(self.controller.repairable_observation({**record, "edit_paths": json.dumps(claimed)},
+                        {**approved, "tasks": [{**task, "write_paths": declared}]}, finding))
             self.sync()
             self.assertEqual(self.run_row()["state"], "build")
             self.assertEqual([check["state"] for check in self.run_row()["pr"]["ci_checks"]], ["passed", "passed"])
@@ -413,6 +429,37 @@ class RequiredCILifecycleTests(TestCase):
             self.assertNotIn("SENTINEL_PRIVATE_EMBEDDED_PROMPT", self.build_prompts[-1])
             self.assertNotIn("required_ci_failure", self.build_prompts[-1])
             self.assertEqual(self.live.critique.call_count, 2)
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET max_rounds=? WHERE id=?", (current["round"], project["id"]))
+            self.sync()
+            self.assertEqual(self.run_row()["state"], "needs_you")
+            self.controller.merge_or_sync(current["id"], "sync", active_only=True)
+            self.assertEqual(self.run_row()["state"], "needs_you")
+            stage = "clear"
+            # Discover the checkpoint through the actual background poll query.
+            with ThreadPoolExecutor(1) as pool:
+                worker = pool.submit(self.controller.github_loop)
+                try:
+                    timeout = time.monotonic() + 5
+                    while self.run_row()["state"] != "draft" and time.monotonic() < timeout:
+                        time.sleep(0.02)
+                    self.assertEqual(self.run_row()["state"], "draft")
+                finally:
+                    self.controller.halt.set()
+                    self.controller.github_wakeup.set()
+                    worker.result(timeout=3)
+                    self.controller.halt.clear()
+            self.assertEqual(len(self.build_prompts), 2)
+            stage = "finding"
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET approved_at=?,max_minutes=1 WHERE id=?", (time.time() - 120, project["id"]))
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["budget_stage"]), ("needs_you", "awaiting_ci"))
+            stage = "clear"
+            self.sync()
+            self.assertEqual((self.run_row()["state"], self.run_row()["budget_stage"]), ("draft", None))
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET approved_at=? WHERE id=?", (time.time(), project["id"]))
             stage = "unknown"
             self.sync()
             self.assertEqual(self.run_row()["state"], "awaiting_ci")
@@ -434,7 +481,13 @@ class RequiredCILifecycleTests(TestCase):
     def test_skipped_review_then_finding_invalidates_renewed_pinned_child(self):
         self.check_review_hold_then_failure("skipped", renew=True)
 
-    def check_review_hold_then_failure(self, intermediate, *, renew):
+    def test_confirmed_finding_invalidates_child_waiting_for_an_answer(self):
+        self.check_review_hold_then_failure("unknown", renew=False, paused_reason="question")
+
+    def test_advanced_base_invalidates_budget_paused_child(self):
+        self.check_review_hold_then_failure("unknown", renew=False, moved=True)
+
+    def check_review_hold_then_failure(self, intermediate, *, renew, paused_reason=None, moved=False):
         chat, project_id = self.send_chat_stack("conv_stack_review")
         parent, child = [task["run"]["id"] for task in chat.state()["projects"][0]["tasks"]]
 
@@ -455,7 +508,11 @@ class RequiredCILifecycleTests(TestCase):
         review = {"state": "unknown"}
 
         def observe_with_review(*args, **kwargs):
+            if review["state"] == "backoff":
+                raise GitHubRateLimited("GET", "/pulls", 429, 30)
             receipt = observe(*args, **kwargs)
+            if review["state"] == "moved":
+                return {**receipt, "ci": "stale", "base_sha": "b" * 40}
             self.assertEqual(receipt["ci"], "passed")
             if review["state"] == "pending":
                 return {**receipt, "ci": "pending", "ci_checks": [{"name": "CodeRabbit", "app_id": 347564,
@@ -464,7 +521,7 @@ class RequiredCILifecycleTests(TestCase):
                     "external_review": dict(review)}
 
         with patch.object(self.live, "verified_draft_status", side_effect=observe_with_review):
-            for state in ("unknown", "clear", "skipped", "pending", "unknown"):
+            for state in ("backoff", "unknown", "clear", "skipped", "pending", "unknown"):
                 review["state"] = state
                 chat.action("sync", project_id, run_id=parent)
                 self.assertEqual(run(parent)["state"], "draft" if state == "clear" else "awaiting_ci")
@@ -497,13 +554,19 @@ class RequiredCILifecycleTests(TestCase):
                 self.assertEqual(run(child), paused)
                 chat.action("renew", project_id, minutes=5, only_if_expired=True)
                 self.assertEqual((run(child)["state"], run(child)["base_sha"]), ("build", pinned["base_sha"]))
-            review.update(state="findings", review_id=10)
+            if paused_reason == "question":
+                with self.controller.connect(True) as db:
+                    db.execute("UPDATE runs SET budget_stage=NULL,error=? WHERE id=?", ("The worker is waiting for your answer", child))
+            review.update(state="moved" if moved else "findings", review_id=10)
             chat.action("sync", project_id, run_id=parent)
             stale = run(child)
             with self.subTest("invalidation"):
                 self.assertEqual((stale["state"], stale["attempt"], stale["base_sha"], stale["budget_stage"]),
                                  ("queued", pinned["attempt"] + 1, None, None))
-                self.assertIn("prerequisite failed", self.controller.detail(child)["events"][-1]["message"])
+                if not moved:
+                    self.assertIn("prerequisite failed", self.controller.detail(child)["events"][-1]["message"])
+            if moved:
+                return
             if not renew:
                 chat.action("renew", project_id, minutes=5, only_if_expired=True)
             chat.action("sync", project_id, run_id=parent)
@@ -513,6 +576,12 @@ class RequiredCILifecycleTests(TestCase):
                 self.assertIsNone(self.controller.next_run())
 
     def test_auto_merge_rechecks_prewrite_review_failure_but_never_repeats_uncertain_write(self):
+        self.check_prewrite_retry(rate_limited=False)
+
+    def test_auto_merge_defers_prewrite_backoff_and_preserves_the_uncertain_write_fence(self):
+        self.check_prewrite_retry(rate_limited=True)
+
+    def check_prewrite_retry(self, *, rate_limited):
         rabbit = {"name": "CodeRabbit", "app_id": 347564}
         self.live.required_ci_checks = [rabbit]
         _, _, run = self.stage_legacy_publication(merge="auto")
@@ -521,7 +590,12 @@ class RequiredCILifecycleTests(TestCase):
         reads, writes = [], []
         original = self.forge.request
 
+        backoff = False
         def request(method, url, token, data=None):
+            nonlocal backoff
+            if backoff:
+                backoff = False
+                raise GitHubRateLimited(method, url, 429, 30)
             if "/check-runs?" in url:
                 return {"total_count": 1, "check_runs": [{**check_run(commit), "name": rabbit["name"],
                     "app": {"id": rabbit["app_id"]}, "pull_requests": [{"number": 1, "head": {"sha": commit},
@@ -538,9 +612,13 @@ class RequiredCILifecycleTests(TestCase):
             return original(method, url, token, data)
 
         def feedback(*args, expected_commit, **kwargs):
+            nonlocal backoff
             self.assertEqual(expected_commit, commit)
             reads.append(expected_commit)
             if len(reads) == 2:
+                if rate_limited:
+                    backoff = True
+                    raise GitHubRateLimited("GET", "/reviews", 429, 30)
                 raise OSError("review evidence temporarily unavailable")
             if len(reads) == 3:
                 return {"state": "findings", "review_id": 9}

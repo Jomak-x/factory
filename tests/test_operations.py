@@ -157,6 +157,13 @@ class OperationsTest(unittest.TestCase):
         challenge = next(event for event in self.controller.detail(run["id"])["events"] if event["kind"] == "challenge")
         self.assertEqual(receipt["review"]["finding"], challenge["data"]["finding"])
         self.assertNotIn("request_handback", receipt["recovery"])
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET pr=? WHERE id=?", ('{"ci":"stale"}', run["id"]))
+        stale = chat.control_run(plan["id"], run["id"], 0)["run"]
+        self.assertIsNone(stale["candidate_sha"])
+        self.assertNotIn("verification", stale)
+        self.assertEqual(stale["recovery"]["cause"], "stale_publication")
+        self.assertEqual(stale["recovery"]["last_verification"]["candidate_sha"], run["candidate_sha"])
 
     def test_failed_managed_build_recovers_after_restart_and_requires_fresh_verification(self):
         project = self.controller.create({

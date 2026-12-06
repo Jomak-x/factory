@@ -418,6 +418,9 @@ class ChatFactory:
             cause = "operator_workspace"
             step = "Open this run to reverify your edits. When finished editing, release access to let overlapping work proceed."
             receipt["repository_reserved"] = bool(claim.get("repository_reserved"))
+        elif state == "needs_you" and (run["pr"] or {}).get("ci") == "stale":
+            cause = "stale_publication"
+            step = "Check the current PR head and base. Factory needs fresh evidence before it can act on the changed PR."
         elif state == "needs_you" and run["budget_stage"]:
             cause = "time_expired"
             step = "Review the saved stage and approve more time in this Sendoff to continue."
@@ -450,7 +453,9 @@ class ChatFactory:
                 WHERE run_id=? AND idx>? ORDER BY idx LIMIT 26""", (run_id, after_event)).fetchall()
             output = pick(run, RUN_FIELDS)
             output.update(self.control_recovery(db, project, run, self.svc.repository_writers(db), self.svc.worker_fenced(db)))
-            if run["candidate_sha"] and run["base_sha"]:
+            if run["state"] == "stale" or (run["pr"] or {}).get("ci") == "stale":
+                output["candidate_sha"] = None
+            elif run["candidate_sha"] and run["base_sha"]:
                 output.update(self.control_evidence(db, run, detailed=True))
             fields = PR_FIELDS if self.svc.live else ("number", "state", "ci")
             output["pr"] = pick(run["pr"], fields) if run["pr"] else None

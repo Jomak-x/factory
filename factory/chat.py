@@ -285,14 +285,16 @@ class ChatFactory:
             elif offer.get("waiting_for_funds"):
                 action = "wait_for_neon_funds"
                 additional.update(pick(offer, ("wait_requires_increase",)))
-                if self.svc.can_retry_undispatched_builder(db, project, run, pause):
-                    additional["retry_approved_pool"] = True
             elif offer["increase_cents"]:
                 action = "approve_neon_extension"
                 additional["neon_extension"] = offer
             else:
                 action = "resume_funded_neon"
                 additional["neon_resume"] = offer
+            if action in {"restore_neon_gateway", "wait_for_neon_funds"} and self.svc.can_retry_undispatched_builder(
+                db, project, run, pause,
+            ):
+                additional["retry_approved_pool"] = True
         elif routing and reason in {"paid_cap", "neon_gateway"}:
             if self.svc.can_retry_undispatched_builder(db, project, run, pause):
                 action = "retry_approved_pool"

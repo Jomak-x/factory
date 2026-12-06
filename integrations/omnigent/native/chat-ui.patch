@@ -81,7 +81,7 @@ new file mode 100644
 index 0000000..2224ea9
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.test.tsx
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,490 @@
 +import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 +import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 +import userEvent from "@testing-library/user-event";
@@ -289,6 +289,7 @@ index 0000000..2224ea9
 +it.each([
 +  { reason: "paid_cap", action: "wait_for_neon_funds", retry_approved_pool: true, wait_requires_increase: true },
 +  { reason: "neon_gateway", action: "retry_approved_pool" },
++  { reason: "neon_gateway", action: "restore_neon_gateway", retry_approved_pool: true },
 +])("retries approved accounts for an eligible fresh builder during $reason", async (recovery) => {
 +  const run: FactoryRun = { ...reviewRun, attempt: 1, round: 0, events: [{ ...reviewRun.events![0],
 +    data: { ...reviewRun.events![0].data, stage: "build", reason: recovery.reason } }], account_pause: {
@@ -302,6 +303,8 @@ index 0000000..2224ea9
 +  if (recovery.reason === "paid_cap") {
 +    expect(screen.getByText("Waiting for shared Neon funds")).toBeVisible();
 +    expect(screen.getByText(/see if a higher cap is available for approval/)).toBeVisible();
++  } else if (recovery.action === "restore_neon_gateway") {
++    expect(screen.getByText("Neon cap support unavailable")).toBeVisible();
 +  } else {
 +    expect(screen.getByText("Managed Neon gateway unavailable")).toBeVisible();
 +  }
@@ -4885,7 +4888,7 @@ index 0000000..f578c8d
 +  const reset = accounts.find(({ id: routeId }) => routeId === previous)?.resets_at ?? pauseAccount?.resets_at;
 +  const action = accountPause?.action;
 +  const waiting = action === "wait_for_neon_funds";
-+  const retryPool = action === "retry_approved_pool" || (waiting && accountPause?.retry_approved_pool);
++  const retryPool = action === "retry_approved_pool" || ((waiting || action === "restore_neon_gateway") && accountPause?.retry_approved_pool);
 +  const approveCap = route?.kind === "paid" && !pinned;
 +  const funded = action === "resume_funded_neon";
 +  const candidate = funded ? accountPause?.neon_resume

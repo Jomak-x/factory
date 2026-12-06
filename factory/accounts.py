@@ -497,7 +497,7 @@ class AccountRoutes:
         if not ids:
             return None
         if neon_ready is None:
-            neon_ready = self.neon_health()[0]
+            neon_ready = self.neon_budget and self.neon_budget.ready()
         return {"routes": [route.id for route in self.routes.values() if route.id in ids],
                 "default_accounts": self.default_account_pool(),
                 "unavailable": [route.id for route in self.routes.values() if route.id in ids and
@@ -711,7 +711,7 @@ class AccountRoutes:
             return self.broker_snapshot(route, result)
         if route.kind != "subscription":
             if route.provider == "neon":
-                ready = self.neon_health()[0] if neon_ready is None else neon_ready
+                ready = self.neon_budget and self.neon_budget.ready() if neon_ready is None else neon_ready
                 result.update(status="connected" if ready else "unavailable",
                               limit_status="not_applicable")
             else:

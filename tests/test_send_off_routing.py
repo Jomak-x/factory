@@ -1045,7 +1045,7 @@ class RoutingTests(unittest.TestCase):
             self.assert_state(run_id, "build")
 
     def test_unqualified_resume_retries_the_unstarted_smart_builder(self):
-        self.configure_account_pool(maximum=1)
+        self.configure_account_pool(maximum=2_001)
         budget = self.engine.accounts.neon_budget
         chat = ChatFactory(self.engine, "conv_prebind_builder")
         draft = chat.stage({"title": "Migrate the orders schema", "goal": "Migrate the schema", "mode": "auto",
@@ -1084,6 +1084,14 @@ class RoutingTests(unittest.TestCase):
             self.assertFalse(self.engine.can_retry_undispatched_builder(db, project, run, pause))
             db.execute("ROLLBACK TO retained")
         self.assertEqual(chat.control_run(draft["id"], run_id, 0)["account_pause"]["action"], "retry_approved_pool")
+        with self.engine.connect(True) as db:
+            self.engine.event(db, owner["id"], "account_budget_grant", "Saved shared increase",
+                              route_id="paid", model="neon/fixture", role="builder", attempt=owner["attempt"],
+                              round=owner["round"], budget_revision=1, routing_sha256=project["routing"]["sha256"],
+                              previous_cap_cents=1, approved_cap_cents=2_001)
+        checkpoint = chat.control_run(draft["id"], run_id, 0)["account_pause"]
+        self.assertEqual(checkpoint["action"], "restore_neon_gateway")
+        self.assertTrue(checkpoint["retry_approved_pool"])
         chat.action("account_resume", draft["id"], run_id=run_id, route_id=None, approved_cap_cents=None)
         self.assert_state(run_id, "build")
         self.assertEqual(chat.project(draft["id"])["status"], "active")

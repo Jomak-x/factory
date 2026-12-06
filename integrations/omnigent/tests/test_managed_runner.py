@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 from threading import Barrier
 import time
@@ -18,10 +19,10 @@ import httpx
 
 from deploy.smoke import fixture_container_user
 from factory.gitops import Interrupted, WorkerFenceError
-from factory.omnigent_runner import FencedBuildFailure, OmnigentRunner, response_json
+from factory.omnigent_runner import FencedBuildFailure, FencedTurnDeadline, OmnigentRunner, response_json
 from factory.accounts import AccountPause
 from omnigent_factory_extension.codex_split_appserver import MAX_PROMPT
-from omnigent_factory_extension.codex_split_pause import record_account_pause
+from omnigent_factory_extension.codex_split_pause import record_account_pause, record_turn_deadline
 from omnigent_factory_extension.worker_control import WorkerControl
 
 HOST = "0" * 32
@@ -623,6 +624,179 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((self.workspace / "app.py").read_text(), "partial candidate\n")
         self.assertTrue((self.workspace / ".git").is_dir())
         self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_only_exact_broker_deadline_claims_a_fenced_builder_continuation(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription"}, self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98),
+        )
+
+        async def fail(host_id, prompt, interrupted, on_session, **_):
+            job = runner.control.job(host_id)
+            (job / "snapshot" / "app.py").write_text("rejected work" if unsafe else "partial work")
+            (job / "account").mkdir(mode=0o700)
+            record_turn_deadline(job / "account", host_id if exact else "e" * 32)
+            if unsafe:
+                (job / "snapshot" / "unsafe").symlink_to("app.py")
+            raise RuntimeError("Generic transport failure")
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        with patch.object(runner, "cancellable", side_effect=fail), patch.object(runner.control, "call", return_value=absent):
+            for exact, unsafe, role, expected in ((False, False, "builder", FencedBuildFailure),
+                                                  (True, False, "repair", FencedBuildFailure),
+                                                  (True, False, "builder", FencedTurnDeadline),
+                                                  (True, True, "builder", RuntimeError)):
+                with self.subTest(exact=exact, unsafe=unsafe, role=role), self.assertRaises(expected) as error:
+                    runner.build(self.workspace, "Approved prompt", lambda: False, account=account, role=role)
+                self.assertIs(type(error.exception), expected)
+        self.assertEqual((self.workspace / "app.py").read_text(), "partial work")
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_continuation_preserves_the_account_stop_when_taking_over_the_fenced_workspace(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
+                                self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98), snapshot={"id": "codex"},
+        )
+        stopped = False
+
+        async def stop(host_id, prompt, interrupted, on_session, **_):
+            nonlocal stopped
+            job = runner.control.job(host_id)
+            (job / "snapshot" / "app.py").write_text("partial work")
+            account_dir = job / "account"
+            account_dir.mkdir(mode=0o700)
+            record_account_pause(account_dir, host_id, "quota")
+            stopped = takeover
+            if reject_snapshot:
+                (job / "snapshot" / "unsafe").symlink_to("app.py")
+            raise failure
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        for failure, reject_snapshot, takeover, fail_cleanup, capture in (
+            (RuntimeError("Model transport stopped"), False, True, False, True),
+            (Interrupted(), False, True, False, True), (Interrupted(), True, True, False, True),
+            (RuntimeError("Model transport stopped"), True, False, False, True),
+            (Interrupted(), False, True, False, False),
+            (RuntimeError("Model transport stopped"), True, False, True, True),
+        ):
+            stopped = False
+            (self.workspace / "app.py").write_text("retained checkpoint")
+            remove_tree = shutil.rmtree
+
+            def remove(path):
+                if fail_cleanup and Path(path).parent == self.spool:
+                    raise OSError("Fixture cleanup failed")
+                remove_tree(path)
+
+            with (self.subTest(failure=type(failure).__name__, reject_snapshot=reject_snapshot,
+                               takeover=takeover, fail_cleanup=fail_cleanup, capture=capture),
+                  patch.object(runner, "cancellable", side_effect=stop),
+                  patch.object(runner.control, "call", return_value=absent),
+                  patch("factory.omnigent_runner.shutil.rmtree", side_effect=remove), self.assertRaises(AccountPause)):
+                runner.build(self.workspace, "Approved prompt", lambda: stopped, account=account,
+                             continuation_deadline=time.time() + 20, capture_interrupted=lambda: capture)
+            self.assertEqual((self.workspace / "app.py").read_text(),
+                             "retained checkpoint" if reject_snapshot else "partial work")
+            self.assertEqual(len(list(self.spool.iterdir())), int(fail_cleanup))
+
+    def test_cleanup_failure_does_not_discard_a_validated_continuation_handback(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
+                                self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98), snapshot={"id": "codex"},
+        )
+        stopped = False
+        remove_tree = shutil.rmtree
+
+        def remove(path):
+            if Path(path).parent == self.spool:
+                raise OSError("Fixture cleanup failed")
+            remove_tree(path)
+
+        async def finish(host_id, prompt, interrupted, on_session, **_):
+            nonlocal stopped
+            job = runner.control.job(host_id)
+            (job / "snapshot" / "app.py").write_text("validated handback")
+            if outcome is FencedTurnDeadline:
+                (job / "account").mkdir(mode=0o700)
+                record_turn_deadline(job / "account", host_id)
+                raise RuntimeError("Fixture turn failed")
+            if outcome is Interrupted:
+                stopped = True
+                raise Interrupted()
+            return {}
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        for outcome in (None, Interrupted, FencedTurnDeadline):
+            stopped = False
+            expires = None if outcome is FencedTurnDeadline else time.time() + 20
+            with (self.subTest(outcome=outcome), patch.object(runner, "cancellable", side_effect=finish),
+                  patch.object(runner.control, "call", return_value=absent),
+                  patch("factory.omnigent_runner.shutil.rmtree", side_effect=remove)):
+                if outcome is None:
+                    self.assertEqual(runner.build(self.workspace, "Approved prompt", lambda: stopped, account=account,
+                                                  continuation_deadline=expires, capture_interrupted=lambda: True), {})
+                else:
+                    with self.assertRaises(outcome):
+                        runner.build(self.workspace, "Approved prompt", lambda: stopped, account=account,
+                                     continuation_deadline=expires, capture_interrupted=lambda: True)
+            self.assertEqual((self.workspace / "app.py").read_text(), "validated handback")
+            retained, = self.spool.iterdir()
+            self.assertEqual(runner.control.state(retained)["state"], "fenced")
+            remove_tree(retained)
+
+    def test_continuation_uses_remaining_time_for_spool_and_runner(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
+                                self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98),
+        )
+        remaining = time.time() + 20
+
+        async def complete(host_id, prompt, interrupted, on_session, *, expires_at, **_):
+            state = runner.control.state(runner.control.job(host_id))
+            self.assertEqual(expires_at, remaining)
+            self.assertEqual(state["expires"], remaining)
+            self.assertLess(state["turn_deadline_at"], state["expires"])
+            return {}
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        with patch.object(runner, "cancellable", side_effect=complete), patch.object(runner.control, "call", return_value=absent):
+            self.assertEqual(runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                                          continuation_deadline=remaining), {})
+            with self.assertRaisesRegex(RuntimeError, "remaining project time"):
+                runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                             continuation_deadline=time.time() + 2)
+            self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_first_turn_keeps_its_normal_timeout_when_the_project_cannot_fit_a_continuation(self):
+        runner = OmnigentRunner({**self.config, "split_codex": "subscription", "timeout_seconds": 30},
+                                self.live, client_factory=object)
+        account = SimpleNamespace(
+            route=SimpleNamespace(id="codex", kind="subscription", workspace_id="workspace",
+                                  user_id="user", broker=SimpleNamespace(allow_prepaid_credits=False)),
+            model="fixture-codex", policy=SimpleNamespace(low_percent=98),
+        )
+
+        async def complete(host_id, prompt, interrupted, on_session, **options):
+            state = runner.control.state(runner.control.job(host_id))
+            self.assertNotIn("turn_deadline_at", state)
+            self.assertNotIn("expires_at", options)
+            return {}
+
+        absent = SimpleNamespace(returncode=1, stderr="No such object")
+        with patch.object(runner, "cancellable", side_effect=complete), patch.object(runner.control, "call", return_value=absent):
+            self.assertEqual(runner.build(self.workspace, "Approved prompt", lambda: False, account=account,
+                                          project_deadline=time.time() + 25), {})
 
     def test_split_codex_rejects_oversized_prompt_before_launch(self):
         runner = OmnigentRunner({**self.config, "split_codex": True}, self.live,

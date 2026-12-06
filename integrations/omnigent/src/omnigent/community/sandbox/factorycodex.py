@@ -261,6 +261,10 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
             "job_id": job.name, "prompt_sha256": prompt_sha256,
             "timeout_seconds": account.timeout_seconds,
         }
+        if state.get("deadline_receipt") is True:
+            binding["deadline_receipt"] = True
+        if "turn_deadline_at" in state:
+            binding.update(expires_at=state["expires"], turn_deadline_at=state["turn_deadline_at"])
         if state.get("no_delegation"):
             binding["no_delegation"] = state["no_delegation"]
         if state.get("continuity") is True:

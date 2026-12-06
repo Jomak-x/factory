@@ -84,7 +84,8 @@ class WorkerControl:
         return path
 
     def create(self, host_id, expires, *, read_only=False, split_route=None, prompt_sha256=None,
-               split_subscription=None, public_research=False, neon=None, no_delegation=False, continuity=False):
+               split_subscription=None, public_research=False, neon=None, no_delegation=False, continuity=False,
+               turn_deadline_at=None, deadline_receipt=False):
         job = self.job(host_id)
         state = {"state": "prepared", "expires": expires, "read_only": read_only}
         if split_route is not None:
@@ -110,6 +111,15 @@ class WorkerControl:
             raise ValueError("Continuity belongs to a split Codex builder or reviewer")
         if continuity:
             state["continuity"] = True
+        if deadline_receipt:
+            if (read_only or split_subscription is None or not split_subscription.get("model")
+                    or split_subscription.get("allow_prepaid_credits")):
+                raise ValueError("A turn deadline receipt requires an included writable split Codex job")
+            state["deadline_receipt"] = True
+        if turn_deadline_at is not None:
+            if not deadline_receipt or not turn_deadline_at < expires:
+                raise ValueError("Invalid assigned split Codex turn deadline")
+            state["turn_deadline_at"] = turn_deadline_at
         if neon is not None:
             if split_route is not None or not isinstance(neon, dict) or set(neon) - {"gateway_retries_429"} != {
                 "model", "worker_origin", "key", "context_tokens", "output_tokens",

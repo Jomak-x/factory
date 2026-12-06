@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -20,9 +21,9 @@ if RequestError:
     from omnigent_factory_extension.codex_split_acp import Binding, FactoryCodexAgent
     from omnigent_factory_extension.codex_split_appserver import (
         CodexAccountExpectation, CodexAccountPreflightFailed, CodexToolEvent, CodexToolEventLimit, CodexTurnFailed,
-        CodexTurnResult, _tool_event,
+        CodexTurnDeadlineExceeded, CodexTurnResult, _tool_event,
     )
-    from omnigent_factory_extension.codex_split_pause import read_account_pause, read_public_search
+    from omnigent_factory_extension.codex_split_pause import read_account_pause, read_public_search, read_turn_deadline
 
 
 @unittest.skipUnless(RequestError, "Install the pinned codex-split extra")
@@ -46,6 +47,26 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def text(value):
         return [TextContentBlock(type="text", text=value)]
+
+    async def test_does_not_issue_a_deadline_receipt_without_a_factory_job_grant(self):
+        self.client.turn.side_effect = CodexTurnDeadlineExceeded()
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "omnigent_factory_extension.codex_split_acp.CONTROL", Path(temporary),
+        ):
+            with self.assertRaises(RequestError):
+                await self.agent.prompt(self.session, self.text(self.prompt))
+            self.assertFalse(read_turn_deadline(Path(temporary), self.agent.binding.job_id))
+
+    async def test_records_the_exact_job_turn_deadline(self):
+        self.agent.binding = replace(self.agent.binding, deadline_receipt=True)
+        self.client.turn.side_effect = CodexTurnDeadlineExceeded()
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "omnigent_factory_extension.codex_split_acp.CONTROL", Path(temporary),
+        ):
+            with self.assertRaises(RequestError):
+                await self.agent.prompt(self.session, self.text(self.prompt))
+            self.assertTrue(read_turn_deadline(Path(temporary), self.agent.binding.job_id))
+            self.assertFalse(read_turn_deadline(Path(temporary), "e" * 32))
 
     async def test_accepts_only_the_pinned_prompt_once_and_forwards_safe_events(self):
         with self.assertRaises(RequestError):
@@ -181,6 +202,25 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
             (directory / "factory-job.json").write_text(json.dumps(binding))
             with self.assertRaisesRegex(ValueError, "Invalid Codex job binding"):
                 Binding.load(directory)
+
+    async def test_broker_requires_an_included_model_and_ordered_job_deadlines(self):
+        job_id = "d" * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "job-id").write_text(f"{job_id}\n")
+            binding_file = directory / "factory-job.json"
+            binding = {"job_id": job_id, "prompt_sha256": self.digest, "egress_proxy": "http://codex-egress:3128",
+                       "subscription": {"workspace_id": "workspace", "user_id": "user", "pause_at_used_percent": 90,
+                                        "model": "fixture-model"},
+                       "expires_at": 120.0, "turn_deadline_at": 112.0, "deadline_receipt": True}
+            binding_file.write_text(json.dumps(binding))
+            loaded = Binding.load(directory)
+            self.assertEqual((loaded.expires_at, loaded.turn_deadline_at), (120.0, 112.0))
+            for changes in ({"expires_at": None}, {"turn_deadline_at": 120.0}, {"deadline_receipt": False},
+                            {"subscription": {**binding["subscription"], "allow_prepaid_credits": True}}):
+                binding_file.write_text(json.dumps({**binding, **changes}))
+                with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "Invalid split Codex job deadline"):
+                    Binding.load(directory)
 
     async def test_broker_subscription_binding_checks_identity_before_dispatch(self):
         job_id = "d" * 32

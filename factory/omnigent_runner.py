@@ -3,6 +3,7 @@ import asyncio
 from contextlib import aclosing, suppress
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -20,12 +21,25 @@ from .gitops import Interrupted, WorkerFenceError
 from .neon_budget import BudgetDenied, NeonGatewayUnavailable
 
 
+LOGGER = logging.getLogger(__name__)
+# Account for AppServer termination before the broker publishes the receipt.
+CODEX_TURN_RECEIPT_MARGIN_SECONDS = 8
+
+
 class OmnigentFenceError(WorkerFenceError):
     """The managed worker could not be fenced and needs operator attention."""
 
 
 class FencedBuildFailure(RuntimeError):
     """A failed builder returned a validated workspace after the writer stopped."""
+
+
+class FencedTurnDeadline(FencedBuildFailure):
+    """The trusted split Codex broker attested a turn deadline and the workspace was sealed."""
+
+    def __init__(self, host_id):
+        super().__init__("The split Codex builder reached its turn deadline.")
+        self.host_id = host_id
 
 
 class MissingNeonUsage(RuntimeError):
@@ -615,14 +629,15 @@ class OmnigentRunner:
                     "message": "Omnigent finished on its fenced disposable workspace."}
 
     async def cancellable(self, host_id, prompt, interrupted, on_session, account=None, role="builder",
-                          *, poll_activity=None, **placement):
+                          *, poll_activity=None, expires_at=None, **placement):
         task = asyncio.create_task(self.create_and_run(
             host_id, prompt, on_session, account, role, interrupted=interrupted, **placement,
         ))
         next_check = time.monotonic() + 20
         activity_poll_at = 0
         try:
-            async with asyncio.timeout(self.timeout):
+            timeout = self.timeout if expires_at is None else min(self.timeout, expires_at - time.time())
+            async with asyncio.timeout(max(0, timeout)):
                 while not task.done():
                     if poll_activity and time.monotonic() >= activity_poll_at:
                         poll_activity()
@@ -659,7 +674,8 @@ class OmnigentRunner:
 
     def build(self, workspace, instructions, interrupted, on_session=None, *, account=None,
               role="builder", read_only=False, capture_interrupted=None, source_chat=None, task_title=None,
-              public_research=False, on_activity=None, sendoff_labels=None, worker_context=None, on_context_resume=None):
+              public_research=False, on_activity=None, sendoff_labels=None, worker_context=None,
+              on_context_resume=None, continuation_deadline=None, project_deadline=None, deadline_recovery=True):
         if interrupted():
             raise Interrupted()
         binding = {}
@@ -671,11 +687,18 @@ class OmnigentRunner:
             if worker_context:
                 context = self.worker_context_path(worker_context, account)
                 binding["continuity"] = True
+        marker = self.subscription_marker(account)
+        deadline_receipt = (
+            deadline_recovery and binding.get("split_route") and marker and marker.get("model")
+            and not marker.get("allow_prepaid_credits")
+            and role == "builder" and not read_only
+        )
+        if continuation_deadline is not None and not deadline_receipt:
+            raise ValueError("Continuation requires an included writable split Codex builder")
         if role == "helper":
             if not (read_only and binding.get("split_route")):
                 raise ValueError("An approved helper requires a read-only split Codex worker")
             binding["no_delegation"] = True
-        marker = self.subscription_marker(account)
         if marker:
             binding["split_subscription"] = marker
         if public_research:
@@ -697,21 +720,36 @@ class OmnigentRunner:
                 raise AccountPause("paid_cap", account.snapshot) from None
         result = self._build(host_id, workspace, instructions, interrupted, on_session, account,
                              role, read_only, capture_interrupted, binding, source_chat, task_title,
-                             on_activity=on_activity, sendoff_labels=sendoff_labels, context=context)
+                             on_activity=on_activity, sendoff_labels=sendoff_labels, context=context,
+                             continuation_deadline=continuation_deadline, deadline_receipt=deadline_receipt,
+                             project_deadline=project_deadline)
         if on_context_resume and result.get("context_resumed"):
             on_context_resume(result["session_url"])
         return result
 
     def _build(self, host_id, workspace, instructions, interrupted, on_session, account,
                role, read_only, capture_interrupted, binding, source_chat, task_title, *,
-               lease=None, on_activity=None, sendoff_labels=None, context=None):
+               lease=None, on_activity=None, sendoff_labels=None, context=None, continuation_deadline=None,
+               deadline_receipt=False, project_deadline=None):
         from .live import copy_tree, workspace_handoff
 
         if interrupted():
             raise Interrupted()
         if lease:
             binding = {**binding, "neon": lease.worker_config()}
-        job = self.control.create(host_id, expires=time.time() + self.timeout, read_only=read_only, **binding)
+        expires_at = time.time() + self.timeout
+        if continuation_deadline is not None:
+            expires_at = min(expires_at, continuation_deadline)
+            if expires_at <= time.time() + CODEX_TURN_RECEIPT_MARGIN_SECONDS:
+                raise RuntimeError("The remaining project time cannot fit a Codex continuation.")
+        reserve_receipt_time = deadline_receipt and (
+            continuation_deadline is not None or project_deadline is None or project_deadline > expires_at
+        )
+        if deadline_receipt:
+            binding = {**binding, "deadline_receipt": True}
+        if reserve_receipt_time:
+            binding["turn_deadline_at"] = expires_at - CODEX_TURN_RECEIPT_MARGIN_SECONDS
+        job = self.control.create(host_id, expires=expires_at, read_only=read_only, **binding)
         worker = f"Omnigent {role}" if role in {"builder", "reviewer", "researcher", "helper"} else "Omnigent worker"
         last_activity = {}
 
@@ -748,8 +786,23 @@ class OmnigentRunner:
                 pass
             return activity
 
+        def split_account_pause():
+            if not binding.get("split_route"):
+                return None
+            from omnigent_factory_extension.codex_split_pause import read_account_pause
+
+            reason = read_account_pause(job / "account", host_id)
+            if not reason:
+                return None
+            changes = {"authorization": {"status": "unexpected_account"}, "account_busy": {"status": "busy"},
+                       "quota": {"limit_status": "low"}, "quota_unknown": {"limit_status": "unknown"}}
+            return AccountPause(reason, {**account.snapshot, **changes[reason]})
+
         monitor = bool(on_activity and (lease or binding.get("split_route")))
         pause = None
+        continuation_pause = None
+        deadline_attested = False
+        handback_validated = False
         failure = None
         stopped = False
         seeded = False
@@ -782,6 +835,10 @@ class OmnigentRunner:
                         options["sendoff_labels"] = sendoff_labels
                 if monitor:
                     options["poll_activity"] = poll_activity
+                if reserve_receipt_time:
+                    if continuation_deadline is not None and time.time() >= binding["turn_deadline_at"]:
+                        raise TimeoutError("The remaining budget expired before Codex could start.")
+                    options["expires_at"] = expires_at
                 result = asyncio.run(self.cancellable(host_id, instructions, interrupted, on_session, **options))
                 if lease:
                     usage = account.policy.neon_budget.lease_usage(lease)
@@ -793,11 +850,6 @@ class OmnigentRunner:
             except Interrupted:
                 stopped = True
             except Exception as error:
-                reason = None
-                if binding.get("split_route"):
-                    from omnigent_factory_extension.codex_split_pause import read_account_pause
-
-                    reason = read_account_pause(job / "account", host_id)
                 gateway_ready = True
                 if lease:
                     budget = account.policy.neon_budget
@@ -807,11 +859,8 @@ class OmnigentRunner:
                 elif lease and not account.policy.neon_budget.affords(account.budget_scope, account.model,
                                                                      account.neon_cap_cents, **self.neon_grant(account)):
                     pause = AccountPause("paid_cap", account.snapshot)
-                elif reason:
-                    changes = {"authorization": {"status": "unexpected_account"},
-                               "account_busy": {"status": "busy"},
-                               "quota": {"limit_status": "low"}, "quota_unknown": {"limit_status": "unknown"}}
-                    pause = AccountPause(reason, {**account.snapshot, **changes[reason]})
+                elif account_pause := split_account_pause():
+                    pause = account_pause
                 elif isinstance(error, (MissingNeonUsage, MissingPiTerminalReceiptSupport)):
                     failure = error
                 elif isinstance(error, TimeoutError):
@@ -821,6 +870,16 @@ class OmnigentRunner:
                     failure = RuntimeError(f"The {worker} failed. Inspect its session.")
             finally:
                 self.fence(host_id)
+            worker_state = self.control.state(job)
+            fenced = worker_state.get("state") == "fenced"
+            if fenced and continuation_deadline is not None:
+                if not pause and (stopped or failure):
+                    pause = split_account_pause()
+                continuation_pause = pause
+            if fenced and failure is not None and deadline_receipt and worker_state.get("deadline_receipt") is True:
+                from omnigent_factory_extension.codex_split_pause import read_turn_deadline
+
+                deadline_attested = read_turn_deadline(job / "account", host_id)
             if monitor:
                 final_activity = poll_activity(stopped=True)
                 if final_activity and failure is None and pause is None and not stopped:
@@ -831,10 +890,12 @@ class OmnigentRunner:
                              if key in ("input_tokens", "output_tokens", "total_tokens")):
                         result["usage"] = reported_usage(final_activity)
             stopped = stopped or interrupted()
-            if stopped and (not seeded or read_only or not capture_interrupted or not capture_interrupted()):
-                raise Interrupted()
+            if stopped and (not seeded or read_only or (
+                not continuation_pause and (not capture_interrupted or not capture_interrupted())
+            )):
+                raise continuation_pause or Interrupted()
             if failure is not None and not stopped and (
-                read_only or role not in {"builder", "repair"} or not seeded or self.control.state(job).get("state") != "fenced"
+                read_only or role not in {"builder", "repair"} or not seeded or not fenced
             ):
                 raise failure from None
             if read_only:
@@ -847,28 +908,45 @@ class OmnigentRunner:
                 return completed(result)
             sealed = job / "sealed"
             if not sealed.is_dir():
+                if continuation_pause:
+                    raise continuation_pause
                 if stopped:
                     raise Interrupted()
                 if failure:
                     raise failure from None
                 raise RuntimeError("No fenced Omnigent candidate workspace was returned")
-            with workspace_handoff(workspace) as staged:
-                try:
-                    copy_tree(sealed, staged)
-                except (OSError, ValueError):
-                    if failure and not stopped:
-                        raise failure from None
-                    raise
-            if stopped:
+            try:
+                with workspace_handoff(workspace) as staged:
+                    try:
+                        copy_tree(sealed, staged)
+                    except (OSError, ValueError):
+                        if failure and not stopped:
+                            raise failure from None
+                        raise
+            except (RuntimeError, OSError, ValueError):
+                # An invalid handback must leave the seed untouched without losing the confirmed account stop.
+                if continuation_pause:
+                    raise continuation_pause from None
+                raise
+            handback_validated = True
+            if stopped and not continuation_pause:
                 raise Interrupted()
             if pause:
                 raise pause
+            if deadline_attested:
+                raise FencedTurnDeadline(host_id) from None
             if failure:
                 raise FencedBuildFailure(str(failure)) from None
             return completed(result)
         finally:
-            if self.control.state(job).get("state") == "fenced":
-                shutil.rmtree(job)
+            try:
+                if self.control.state(job).get("state") == "fenced":
+                    shutil.rmtree(job)
+            except OSError:
+                recovery_handback = handback_validated and (continuation_deadline is not None or deadline_attested)
+                if not (continuation_pause or recovery_handback):
+                    raise
+                LOGGER.warning("Could not clean up the fenced Codex job. Startup cleanup can retry.")
 
     def attach_pr(self, pr_url):
         """Attach an already-published draft to the configured online review chat."""

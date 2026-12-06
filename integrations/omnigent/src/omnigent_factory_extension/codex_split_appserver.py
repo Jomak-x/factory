@@ -68,6 +68,14 @@ class CodexProtocolError(RuntimeError):
     """The selected AppServer did not confirm this job's expected protocol."""
 
 
+class CodexDeadlineExceeded(TimeoutError):
+    """The local AppServer clock expired."""
+
+
+class CodexTurnDeadlineExceeded(TimeoutError):
+    """The local clock expired after the AppServer accepted the turn."""
+
+
 class CodexCancelled(RuntimeError):
     """The caller cancelled the job and its AppServer attachment was closed."""
 
@@ -504,7 +512,7 @@ class CodexSplitAppServer:
             raise CodexCancelled("Codex job cancelled")
         elapsed = deadline - time.monotonic()
         if elapsed <= 0:
-            raise TimeoutError("Codex AppServer deadline elapsed")
+            raise CodexDeadlineExceeded("Codex AppServer deadline elapsed")
         return elapsed
 
     def _wait(self, selector, deadline):
@@ -773,7 +781,8 @@ class CodexSplitAppServer:
 
     def turn(self, prompt: str, *,
              on_event: Callable[[CodexToolEvent], None] | None = None,
-             on_usage: Callable[[dict[str, int]], None] | None = None) -> CodexTurnResult:
+             on_usage: Callable[[dict[str, int]], None] | None = None,
+             deadline_at: float | None = None) -> CodexTurnResult:
         if self._thread_id is None:
             raise CodexProtocolError("Start the isolated Codex thread before prompting")
         if (
@@ -782,7 +791,9 @@ class CodexSplitAppServer:
         ):
             raise ValueError("Codex requires one nonempty bounded text prompt")
         with self._operation():
-            deadline = time.monotonic() + self.timeout
+            timeout = self.timeout if deadline_at is None else min(self.timeout, deadline_at - time.time())
+            deadline = time.monotonic() + timeout
+            self._remaining(deadline)
             pending = []
             result = self._request("turn/start", {
                 **self._scope(), "threadId": self._thread_id,
@@ -793,7 +804,10 @@ class CodexSplitAppServer:
             turn_id = turn.get("id")
             if not _identifier(turn_id):
                 raise CodexProtocolError("Codex returned an invalid turn ID")
-            return self._finish_turn(turn_id, iter(pending), deadline, on_event, on_usage)
+            try:
+                return self._finish_turn(turn_id, iter(pending), deadline, on_event, on_usage)
+            except CodexDeadlineExceeded:
+                raise CodexTurnDeadlineExceeded("Codex AppServer turn deadline elapsed") from None
 
     def _finish_turn(self, turn_id, pending, deadline, on_event, on_usage):
         text, final_text, totals = "", None, {}

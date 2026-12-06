@@ -1,0 +1,538 @@
+"""Exercise deadline recovery with the normal controller, Git and SQLite."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import time
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from evidence_fixture import write_fixture_evidence
+from factory import demo
+from factory.accounts import AccountPause, Route
+from factory.chat import ChatFactory
+from factory.engine import CONTINUATION_PROJECT_HOLD, Conflict, Controller, deadline
+from factory.gitops import Interrupted, WorkerFenceError, git
+from factory.live import FactoryLive
+from factory.omnigent_runner import CODEX_TURN_RECEIPT_MARGIN_SECONDS, FencedBuildFailure, FencedTurnDeadline
+from test_parallel_verification import OfflineLive
+
+
+class ContinuationTests(TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        seed = Controller(root)
+        seed.telemetry.close()
+        self.live = OfflineLive(seed.repo, parallel=False)
+        self.live.repository_write_reservations = True
+        self.live.omnigent = SimpleNamespace(split_codex=True, split_prompt_bytes=lambda prompt: prompt.encode())
+        self.live.builder_instructions = FactoryLive.builder_instructions
+        self.live.build = self.build
+        self.starts = []
+        self.first_error = FencedTurnDeadline("a" * 32)
+        self.first_edit = "orders.py"
+        self.after_first = lambda: None
+        self.continue_result = lambda work: {}
+        self.route = Route("codex", "Fixture Codex", "subscription", "split", user_id="user", workspace_id="workspace")
+        self.account = SimpleNamespace(
+            route=self.route, model="fixture-codex", options={}, check=lambda: {"ordinary_usage_allowed": True},
+        )
+        self.controller = Controller(root, self.live)
+        self.attach(self.controller)
+        self.controller.save_policy("global", 0, {"publish": "ask"})
+        self.chat = ChatFactory(self.controller, "source")
+        self.chat.stage({"title": "Fix totals", "goal": "Preserve totals across continuation", "mode": "pr",
+                         "tasks": [{**demo.TASKS[0], "write_paths": ["orders.py"]}]})
+        project, = self.chat.state()["projects"]
+        self.project = project["id"]
+        with self.assertRaises(Conflict):
+            self.chat.action("send", self.project, project["revision"] + 1)
+        self.assertEqual(self.starts, [])
+        self.chat.action("send", self.project, project["revision"])
+        project, = self.chat.state()["projects"]
+        self.run = project["tasks"][0]["run"]["id"]
+        self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["run"]["state"], "build")
+
+    def attach(self, controller):
+        self.addCleanup(controller.telemetry.close)
+        controller.chat_fixture_model = True
+        controller.accounts.routes[self.route.id] = self.route
+        controller.account_binding = lambda _: self.account
+
+    def current(self):
+        return self.controller.run_record(self.run)
+
+    def receipts(self, kind):
+        return [event["data"] for event in self.current()["events"] if event["kind"] == kind]
+
+    def build(self, work, task, prompt, interrupted, *, account, continuation_deadline=None, capture_interrupted=None, **_):
+        self.starts.append((git(work, "rev-parse", "HEAD"), account, continuation_deadline, prompt))
+        if len(self.starts) == 1:
+            if self.first_edit:
+                (work / self.first_edit).write_text("def total(items):\n    return sum(items or [])\n")
+            self.after_first()
+            raise self.first_error
+        self.capture_interrupted = capture_interrupted
+        if self.controller.repository_write_reservations:
+            with self.controller.connect() as db:
+                writer, = self.controller.repository_writers(db)
+                self.assertEqual((writer["run_id"], writer["paths"]), (self.run, ["orders.py"]))
+        self.assertEqual((work / "orders.py").read_text(), "def total(items):\n    return sum(items or [])\n")
+        write_fixture_evidence(work, prompt)
+        return self.continue_result(work)
+
+    def advance(self, state):
+        for _ in range(12):
+            if self.current()["run"]["state"] == state:
+                return self.current()["run"]
+            if not self.controller.step():
+                break
+        self.fail(self.current()["run"])
+
+    def takeover(self):
+        self.controller.run_action(self.run, "takeover")
+        self.advance("taken_over")
+        receipt, = self.receipts("taken_over")
+        return Path(receipt["workspace"])
+
+    def test_exact_checkpoint_goes_through_verification_and_explicit_publication(self):
+        original = self.current()
+        ready = self.advance("ready_to_publish")
+        checkpoint, = self.receipts("build_deadline_checkpoint")
+        decision, = self.receipts("build_continuation_dispatch")
+        outcome, = self.receipts("build_continuation_outcome")
+        base, first_account, first_limit, _ = self.starts[0]
+        resumed, second_account, second_limit, prompt = self.starts[1]
+        self.assertEqual(base, original["run"]["base_sha"])
+        self.assertEqual(resumed, checkpoint["workspace_sha"])
+        self.assertIn(resumed, prompt)
+        self.assertEqual(decision["workspace_sha"], resumed)
+        self.assertEqual((decision["attempt"], decision["round"], decision["candidate_sha"]),
+                         (original["run"]["attempt"], original["run"]["round"], original["run"]["candidate_sha"]))
+        self.assertIs(first_account, second_account)
+        self.assertIsNone(first_limit)
+        self.assertEqual(second_limit, deadline(original["project"]))
+        candidate = ready["candidate_sha"]
+        self.assertEqual(outcome["candidate_sha"], candidate)
+        self.assertIn(("totals", candidate), self.live.checked)
+        self.assertEqual(self.live.published, [])
+        with self.assertRaises(Conflict):
+            self.controller.approve_user_publication("source", self.project, self.run, base)
+        self.controller.approve_user_publication("source", self.project, self.run, candidate)
+        draft = self.advance("draft")["pr"]
+        self.assertEqual(draft["commit"], candidate)
+        self.assertTrue(draft["is_draft"])
+
+    def test_second_deadline_retains_latest_valid_changes_and_stops(self):
+        def another_deadline(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# second partial edit\n")
+            raise FencedTurnDeadline("b" * 32)
+
+        self.continue_result = another_deadline
+        self.advance("needs_you")
+        self.assertEqual(len(self.starts), 2)
+        self.assertEqual(len(self.receipts("build_continuation_dispatch")), 1)
+        workspace = self.takeover()
+        self.assertIn("# second partial edit", (workspace / "orders.py").read_text())
+        self.assertEqual(self.live.checked, [])
+        self.assertEqual(self.live.published, [])
+
+    def test_resumed_account_pause_leaves_only_operator_recovery(self):
+        def pause(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# latest checkpoint before quota pause\n")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = pause
+        self.controller.repository_write_reservations = False
+        self.advance("needs_you")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertIn("Take over", self.current()["run"]["error"])
+        self.assertFalse(self.controller.step())
+        self.assertEqual(len(self.starts), 2)
+        self.assertIn("# latest checkpoint before quota pause", (self.takeover() / "orders.py").read_text())
+
+    def test_account_stop_that_crosses_expiry_still_pauses_the_project(self):
+        def account_stop(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# checkpoint at project expiry\n")
+            raise AccountPause("authorization", {"id": "codex"})
+
+        initial_save = self.controller.fenced_build_checkpoint
+
+        def finish_after_expiry(work, run, paths, name, **options):
+            saved = initial_save(work, run, paths, name, **options)
+            if name == "continuation-pause":
+                with self.controller.connect(True) as db:
+                    db.execute("UPDATE projects SET approved_at=? WHERE id=?", (time() - 7200, self.project))
+            return saved
+
+        self.continue_result = account_stop
+        with patch.object(self.controller, "fenced_build_checkpoint", side_effect=finish_after_expiry):
+            self.advance("needs_you")
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.assertIn("# checkpoint at project expiry", (self.takeover() / "orders.py").read_text())
+
+    def test_account_stop_pauses_the_project_when_takeover_is_already_requested(self):
+        def stop(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# latest edit at handback\n")
+            self.controller.run_action(self.run, "takeover")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("taken_over")
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertEqual(self.receipts("account_pause"), [])
+        receipt, = self.receipts("taken_over")
+        self.assertIn("# latest edit at handback", (Path(receipt["workspace"]) / "orders.py").read_text())
+
+    def test_account_stop_pauses_siblings_without_overriding_run_cancellation(self):
+        def stop(_):
+            self.controller.run_action(self.run, "cancel")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("cancelled")
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.assertEqual(len(self.starts), 2)
+        self.assertEqual(self.live.checked, [])
+
+    def test_shutdown_keeps_a_confirmed_continuation_account_stop(self):
+        def stop(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# retained during controller shutdown\n")
+            self.controller.halt.set()
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("needs_you")
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.controller.halt.clear()
+        self.assertIn("# retained during controller shutdown", (self.takeover() / "orders.py").read_text())
+
+    def test_account_stop_is_recorded_during_a_manual_project_pause(self):
+        def stop(_):
+            self.controller.project_action(self.project, "pause")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("needs_you")
+        project = self.current()["project"]
+        self.assertEqual((project["status"], project["account_pause_owner"]), ("paused", CONTINUATION_PROJECT_HOLD))
+        self.assertTrue(any(entry.get("reason") == "quota" for entry in self.receipts("error")))
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.controller.project_action(self.project, "resume")
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertFalse(self.controller.step())
+
+    def test_sibling_account_resume_cannot_release_a_confirmed_continuation_hold(self):
+        with self.controller.connect(True) as db:
+            sibling_id = self.controller.queue(db, self.project, demo.TASKS[1])
+
+        def stop(_):
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET status='paused',account_pause_owner=? WHERE id=?",
+                           (sibling_id, self.project))
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        self.advance("needs_you")
+        with self.controller.connect(True) as db:
+            sibling = self.controller.row(db, "runs", sibling_id)
+            project = self.controller.row(db, "projects", self.project)
+            self.controller.resume_checkpoint_project(db, sibling, project, {})
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertFalse(self.controller.step())
+        self.controller.project_action(self.project, "resume")
+        self.assertEqual(self.current()["project"]["status"], "active")
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+
+    def test_account_stop_is_recorded_while_a_different_project_is_fenced(self):
+        other = self.controller.create({"title": "Other fixture", "goal": "Hold an unrelated writer", "mode": "pr",
+                                        "tasks": demo.TASKS[:1]})
+        self.controller.project_action(other["id"], "approve", other["revision"])
+
+        def stop(_):
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE runs SET worker_fence='docker' WHERE project_id=?", (other["id"],))
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = stop
+        with patch.object(self.controller, "side_executor", object()):
+            self.advance("needs_you")
+            self.assertFalse(self.controller.step())
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertTrue(any(entry.get("reason") == "quota" for entry in self.receipts("error")))
+
+    def test_account_pause_during_preflight_preserves_the_first_checkpoint(self):
+        def pause():
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.account.check = pause
+        self.advance("needs_you")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+        self.assertEqual(len(self.starts), 1)
+        checkpoint, = self.receipts("build_deadline_checkpoint")
+        self.assertEqual(git(self.takeover(), "rev-parse", "HEAD"), checkpoint["workspace_sha"])
+
+    def test_late_takeover_keeps_a_new_checkpoint_when_the_worker_asks_a_question(self):
+        def question(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# latest checkpoint during takeover\n")
+            return {"reply": {"question": "Fixture question"}}
+
+        original_save = self.controller.fenced_build_checkpoint
+
+        def stop_before_recording(work, run, paths, name, **options):
+            saved = original_save(work, run, paths, name, **options)
+            if name == "continuation-result":
+                self.controller.run_action(self.run, "takeover")
+            return saved
+
+        self.continue_result = question
+        with patch.object(self.controller, "fenced_build_checkpoint", side_effect=stop_before_recording):
+            self.advance("taken_over")
+        receipt, = self.receipts("taken_over")
+        self.assertIn("# latest checkpoint during takeover", (Path(receipt["workspace"]) / "orders.py").read_text())
+
+    def test_account_stop_survives_restart_before_the_new_checkpoint_receipt(self):
+        class LostController(BaseException):
+            pass
+
+        def pause(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# retained through account-stop restart\n")
+            raise AccountPause("quota", {"id": "codex"})
+
+        self.continue_result = pause
+        with (patch.object(self.controller, "build_continuation_checkpoint", side_effect=LostController),
+              patch.object(self.controller, "finish_build_continuations"), self.assertRaises(LostController)):
+            self.controller.step()
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        self.controller.recover_repository_writer()
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertEqual(self.receipts("account_pause"), [])
+        self.assertIn("# retained through account-stop restart", (self.takeover() / "orders.py").read_text())
+
+    def test_validated_reversion_is_retained_for_takeover_without_verification(self):
+        base = self.current()["run"]["base_sha"]
+
+        def revert(work):
+            git(work, "add", "--all")
+            git(work, "restore", "--source", base, "--staged", "--worktree", ".")
+            return {}
+
+        self.continue_result = revert
+        self.advance("needs_you")
+        self.assertEqual(self.live.checked, [])
+        self.assertEqual(self.live.published, [])
+        workspace = self.takeover()
+        self.assertEqual(git(workspace, "rev-parse", "HEAD^{tree}"), git(workspace, "rev-parse", f"{base}^{{tree}}"))
+
+    def test_invalid_continuation_preserves_first_checkpoint(self):
+        def outside_scope(work):
+            (work / "outside.py").write_text("Outside the approved edit claim\n")
+            return {}
+
+        self.continue_result = outside_scope
+        self.advance("needs_you")
+        workspace = self.takeover()
+        checkpoint, = self.receipts("build_deadline_checkpoint")
+        self.assertEqual(git(workspace, "rev-parse", "HEAD"), checkpoint["workspace_sha"])
+        self.assertFalse((workspace / "outside.py").exists())
+
+    def test_paused_continuation_saves_fenced_edits_before_any_takeover_request(self):
+        def pause(work):
+            self.controller.project_action(self.project, "pause")
+            if self.capture_interrupted():
+                with (work / "orders.py").open("a") as source:
+                    source.write("# fenced edits at plain project pause\n")
+            raise Interrupted()
+
+        self.continue_result = pause
+        self.advance("needs_you")
+        self.assertIn("# fenced edits at plain project pause", (self.takeover() / "orders.py").read_text())
+
+    def test_mayhem_exit_still_allows_admitted_verification_to_drain(self):
+        with self.controller.connect(True) as db:
+            db.execute("""UPDATE projects SET mode='mayhem', status='complete', mayhem_exited=1,
+                account_pause_owner=? WHERE id=?""", (CONTINUATION_PROJECT_HOLD, self.project))
+            db.execute("UPDATE runs SET state='verify' WHERE id=?", (self.run,))
+        item = self.controller.next_run()
+        self.assertIsNotNone(item)
+        self.assertEqual(item[0]["state"], "verify")
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE runs SET state='queued' WHERE id=?", (self.run,))
+        self.assertIsNone(self.controller.next_run())
+
+    def test_generic_fenced_failure_does_not_continue(self):
+        self.first_error = FencedBuildFailure("Fixture transport failed")
+        self.advance("needs_you")
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+
+    def test_unapproved_checkpoint_does_not_continue(self):
+        self.first_edit = "outside.py"
+        self.advance("needs_you")
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
+        self.assertFalse((self.takeover() / "outside.py").exists())
+
+    def test_expiry_prevents_dispatch(self):
+        def expire():
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET approved_at=? WHERE id=?", (time() - 7200, self.project))
+
+        self.account.check = lambda: (expire() or {"ordinary_usage_allowed": True})
+        self.advance("needs_you")
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+        self.assertIn("sum(items or [])", (self.takeover() / "orders.py").read_text())
+
+    def test_receipt_time_margin_does_not_admit_a_hopeless_dispatch(self):
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET approved_at=? WHERE id=?",
+                       (time() - 30 * 60 + CODEX_TURN_RECEIPT_MARGIN_SECONDS, self.project))
+        self.advance("needs_you")
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+        self.assertIn("sum(items or [])", (self.takeover() / "orders.py").read_text())
+
+    def test_crash_after_the_first_git_save_recovers_the_original_checkpoint(self):
+        class LostController(BaseException):
+            pass
+
+        with patch.object(self.controller, "record_build_deadline", side_effect=LostController), self.assertRaises(LostController):
+            self.controller.step()
+        self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+
+        def failed_ref_read(path, *args):
+            if args[0] in {"for-each-ref", "rev-parse"} and "turn-deadline-" in args[-1]:
+                raise RuntimeError("Fixture Git ref read failed")
+            return git(path, *args)
+
+        with patch("factory.engine.git", side_effect=failed_ref_read), self.assertRaisesRegex(RuntimeError, "Git ref read failed"):
+            self.controller.recover_repository_writer()
+        self.assertEqual(self.receipts("build_deadline_checkpoint"), [])
+        self.controller.recover_repository_writer()
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertFalse(self.controller.step())
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.receipts("build_continuation_dispatch"), [])
+        saved, = self.receipts("build_deadline_checkpoint")
+        workspace = self.takeover()
+        self.assertEqual(git(workspace, "rev-parse", "HEAD"), saved["workspace_sha"])
+        self.assertIn("sum(items or [])", (workspace / "orders.py").read_text())
+
+    def test_crash_between_git_save_and_ledger_reconciles_the_latest_checkpoint(self):
+        class LostController(BaseException):
+            pass
+
+        def add_more(work):
+            with (work / "orders.py").open("a") as source:
+                source.write("# saved to Git before the ledger write\n")
+            return {}
+
+        self.continue_result = add_more
+        with (patch.object(self.controller, "build_continuation_checkpoint", side_effect=LostController),
+              patch.object(self.controller, "finish_build_continuations"), self.assertRaises(LostController)):
+            self.controller.step()
+        self.assertEqual(self.receipts("build_continuation_checkpoint"), [])
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        self.controller.recover_repository_writer()
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertFalse(self.controller.step())
+        self.assertEqual(len(self.starts), 2)
+        outcome, = self.receipts("build_continuation_outcome")
+        legacy_checkpoint, = self.receipts("error")
+        self.assertEqual(legacy_checkpoint["workspace_sha"], outcome["workspace_sha"])
+        workspace = self.takeover()
+        self.assertEqual(git(workspace, "rev-parse", "HEAD"), outcome["workspace_sha"])
+        self.assertIn("# saved to Git before the ledger write", (workspace / "orders.py").read_text())
+
+    def test_quarantined_stop_race_keeps_siblings_paused_after_fence_recovery(self):
+        def cannot_stop(_):
+            self.controller.run_action(self.run, "takeover")
+            raise WorkerFenceError("unconfirmed fixture stop")
+
+        self.continue_result = cannot_stop
+        with patch.object(self.controller, "side_executor", object()):
+            self.assertTrue(self.controller.step())
+        record = self.current()
+        self.assertEqual(record["run"]["state"], "stopping")
+        self.assertEqual(record["run"]["worker_fence"], "docker")
+        self.assertEqual(record["project"]["status"], "paused")
+        self.controller.recover_fences(("docker",))
+        self.controller.recover_repository_writer()
+        self.advance("taken_over")
+        self.assertEqual(self.current()["project"]["status"], "paused")
+
+    def test_failed_stop_keeps_writer_quarantined(self):
+        def no_fence(_):
+            raise WorkerFenceError("unconfirmed fixture stop")
+
+        self.continue_result = no_fence
+        blocked = self.advance("needs_you")
+        self.assertEqual(blocked["worker_fence"], "docker")
+        self.assertEqual(self.receipts("build_continuation_outcome")[0]["outcome"], "quarantined")
+        with self.controller.connect() as db:
+            writer, = self.controller.repository_writers(db)
+            self.assertEqual(writer["run_id"], self.run)
+        with self.assertRaises(Conflict):
+            self.controller.run_action(self.run, "takeover")
+
+    def test_restart_holds_unfinalized_dispatch_already_stopped_for_operator_review(self):
+        def fail(_):
+            raise RuntimeError("Fixture transport stopped without a terminal receipt")
+
+        self.continue_result = fail
+        with patch.object(self.controller, "finish_build_continuations"):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertEqual(self.current()["project"]["status"], "active")
+        self.assertEqual(self.receipts("build_continuation_outcome"), [])
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        self.controller.recover_repository_writer()
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertFalse(self.controller.step())
+        self.assertEqual(len(self.starts), 2)
+
+    def test_restart_does_not_replay_a_dispatch_with_unknown_outcome(self):
+        class LostController(BaseException):
+            pass
+
+        def lose_connection(_):
+            raise LostController()
+
+        self.continue_result = lose_connection
+        with patch.object(self.controller, "finish_build_continuations"), self.assertRaises(LostController):
+            self.controller.step()
+        self.assertEqual(self.current()["run"]["state"], "build")
+        self.assertEqual(len(self.receipts("build_continuation_dispatch")), 1)
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        self.controller.recover_repository_writer()
+        outcome, = self.receipts("build_continuation_outcome")
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertTrue(outcome["dispatched"])
+        self.assertTrue(outcome["restarted"])
+        self.assertEqual(self.current()["project"]["status"], "paused")
+        self.assertFalse(self.controller.step())
+        self.assertEqual(len(self.starts), 2)
+        checkpoint, = self.receipts("build_deadline_checkpoint")
+        self.assertEqual(git(self.takeover(), "rev-parse", "HEAD"), checkpoint["workspace_sha"])

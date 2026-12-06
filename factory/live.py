@@ -795,7 +795,8 @@ class FactoryLive:
 
     def build(self, workspace: Path, task: dict, prompt: str, interrupted, on_session=None, *,
               account=None, capture_interrupted=None, source_chat=None, sendoff_labels=None,
-              on_activity=None, role="builder", worker_context=None, on_context_resume=None):
+              on_activity=None, role="builder", worker_context=None, on_context_resume=None,
+              continuation_deadline=None, project_deadline=None, deadline_recovery=True):
         instructions = self.builder_instructions(task, prompt, role, account)
         placement = {"source_chat": source_chat, "task_title": task["title"]} if source_chat else {}
         if sendoff_labels:
@@ -806,6 +807,12 @@ class FactoryLive:
             placement.update(worker_context=worker_context, on_context_resume=on_context_resume)
         if role != "builder":
             placement["role"] = role
+        if continuation_deadline is not None:
+            placement["continuation_deadline"] = continuation_deadline
+        if project_deadline is not None:
+            placement["project_deadline"] = project_deadline
+        if not deadline_recovery:
+            placement["deadline_recovery"] = False
         if account:
             if not self.omnigent:
                 raise RuntimeError("The approved model route requires a managed Omnigent worker")

@@ -1128,13 +1128,14 @@ class Controller:
             if project["status"] not in {"queued", "queue_blocked", "active", "paused", "complete"}:
                 raise Conflict("Only queued, active or paused projects may be stopped")
             db.execute("UPDATE projects SET status='complete',queue_error=NULL WHERE id=?", (project_id,))
-            for entry in db.execute("SELECT id,state,worker_fence FROM runs WHERE project_id=?", (project_id,)):
+            for entry in db.execute("SELECT id,state,stop_action,worker_fence FROM runs WHERE project_id=?", (project_id,)):
                 if entry["worker_fence"]:
                     continue
                 if entry["state"] in {"queued", "ready_to_publish"}:
                     db.execute("UPDATE runs SET state='cancelled' WHERE id=?", (entry["id"],))
                     self.event(db, entry["id"], "cancelled", "Operator stopped the project")
-                elif entry["state"] in (WORKING - {"stopping"}) | {"needs_you"}:
+                elif (entry["state"] in (WORKING - {"stopping"}) | {"needs_you"}
+                      or self.pending_continuation_takeover(db, entry)):
                     db.execute("UPDATE runs SET state='stopping',stop_action='cancel' WHERE id=?", (entry["id"],))
                     self.event(db, entry["id"], "stop", "Operator stopped the project")
             db.execute("""DELETE FROM repository_reservations WHERE run_id IN (
@@ -2317,7 +2318,9 @@ class Controller:
                     infra_retries=0, attempt=attempt+1 WHERE id=?""", (run_id,))
                 self.event(db, run_id, "retry", "Retry requested")
             else:
-                if state not in (WORKING - {"stopping", "publish"}) | {"needs_you", "ready_to_publish"}:
+                supersedes_takeover = action == "cancel" and self.pending_continuation_takeover(db, run)
+                if (state not in (WORKING - {"stopping", "publish"}) | {"needs_you", "ready_to_publish"}
+                        and not supersedes_takeover):
                     raise Conflict("This run has no active work to stop")
                 if action == "takeover" and not run["base_sha"]:
                     raise Conflict("Wait for the run to pin a base before taking over")
@@ -3588,14 +3591,18 @@ class Controller:
             (run_id,) if run_id is not None else (),
         ).fetchall()
 
-    def reconcile_idle_continuations(self, running):
+    def pending_continuation_takeover(self, db, run):
+        return (run["state"] == "stopping" and run["stop_action"] == "takeover"
+                and bool(self.pending_build_continuations(db, run["id"])))
+
+    def reconcile_idle_continuations(self, running, *, restarted=False):
         busy = {stage.run_id for stage in running}
         with self.connect() as db:
             idle = [receipt for receipt in self.pending_build_continuations(db) if receipt["run_id"] not in busy]
         for receipt in idle:
             try:
                 with self.connect(True) as db:
-                    self.finish_build_continuations(db, receipt["run_id"], uncertain=True)
+                    self.finish_build_continuations(db, receipt["run_id"], restarted=restarted, uncertain=True)
                     run = self.row(db, "runs", receipt["run_id"])
                     saved = json.loads(receipt["data"])
                     if (self.repository_write_reservations and not run["worker_fence"]
@@ -5300,14 +5307,16 @@ class Controller:
         """Run only after startup has confirmed worker cleanup on the original runtime."""
         with self.connect(True) as db:
             self.recover_unrecorded_build_deadlines(db)
-            self.finish_build_continuations(db, restarted=True)
+        self.reconcile_idle_continuations((), restarted=True)
+        with self.connect(True) as db:
+            pending = [receipt["run_id"] for receipt in self.pending_build_continuations(db)]
             db.execute("""UPDATE repository_reservations SET kind='takeover' WHERE kind='builder' AND EXISTS (
                 SELECT 1 FROM runs WHERE runs.id=repository_reservations.run_id AND runs.attempt=repository_reservations.attempt
                     AND runs.state='taken_over'
             )""")
             db.execute("""DELETE FROM repository_reservations WHERE kind='builder' AND EXISTS (
                 SELECT 1 FROM runs WHERE runs.id=repository_reservations.run_id AND runs.worker_fence IS NULL
-            )""")
+            ) AND run_id NOT IN (SELECT value FROM json_each(?))""", (json_dump(pending),))
             db.execute("""DELETE FROM repository_reservations WHERE kind='takeover' AND NOT EXISTS (
                 SELECT 1 FROM runs WHERE runs.id=repository_reservations.run_id
                     AND runs.attempt=repository_reservations.attempt AND runs.state='taken_over'

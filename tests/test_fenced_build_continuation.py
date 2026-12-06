@@ -109,6 +109,26 @@ class ContinuationTests(TestCase):
 
         return patch.object(self.controller, "event", side_effect=event)
 
+    def unreadable_continuation_ref(self):
+        original = self.controller.checkpoint_at_ref
+
+        def read_ref(ref):
+            if "/continuation-" in ref:
+                raise RuntimeError("Fixture continuation ref unreadable")
+            return original(ref)
+
+        return patch.object(self.controller, "checkpoint_at_ref", side_effect=read_ref)
+
+    def leave_continuation_pending(self):
+        def fail(_):
+            raise RuntimeError("Fixture transport stopped without a terminal receipt")
+
+        self.continue_result = fail
+        with patch.object(self.controller, "finish_build_continuations"):
+            self.assertTrue(self.controller.step())
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertEqual(self.receipts("build_continuation_outcome"), [])
+
     def test_exact_checkpoint_goes_through_verification_and_explicit_publication(self):
         original = self.current()
         ready = self.advance("ready_to_publish")
@@ -730,6 +750,43 @@ class ContinuationTests(TestCase):
         self.advance("taken_over")
         receipt, = self.receipts("taken_over")
         self.assertIn("# newest fenced checkpoint", (Path(receipt["workspace"]) / "orders.py").read_text())
+
+    def test_run_cancel_can_supersede_takeover_waiting_for_reconciliation(self):
+        self.leave_continuation_pending()
+        self.controller.run_action(self.run, "takeover")
+        with self.unreadable_continuation_ref():
+            self.assertFalse(self.controller.step())
+            self.controller.run_action(self.run, "cancel")
+            self.advance("cancelled")
+        self.assertEqual(self.receipts("taken_over"), [])
+        self.assertEqual(len(self.starts), 2)
+
+    def test_project_stop_can_supersede_takeover_waiting_for_reconciliation(self):
+        self.leave_continuation_pending()
+        self.controller.run_action(self.run, "takeover")
+        with self.unreadable_continuation_ref():
+            self.assertFalse(self.controller.step())
+            self.controller.stop_project(self.project)
+            self.advance("cancelled")
+        self.assertEqual(self.receipts("taken_over"), [])
+        self.assertEqual(len(self.starts), 2)
+
+    def test_unreadable_recorded_continuation_does_not_block_startup_for_other_projects(self):
+        self.leave_continuation_pending()
+        other = self.controller.create({"title": "Other project", "goal": "Schedule after restart", "mode": "pr",
+                                        "tasks": [{**demo.TASKS[0], "write_paths": ["unrelated.py"]}]})
+        self.controller.project_action(other["id"], "approve", other["revision"])
+        self.controller = Controller(self.controller.root, self.live)
+        self.attach(self.controller)
+        with self.unreadable_continuation_ref():
+            self.controller.recover_repository_writer()
+            self.assertTrue(self.controller.step())
+        with self.controller.connect() as db:
+            self.assertEqual(db.execute("SELECT state FROM runs WHERE project_id=?", (other["id"],)).fetchone()[0], "build")
+            pending, = self.controller.pending_build_continuations(db, self.run)
+        self.assertTrue(pending["dispatched"])
+        self.assertEqual(self.current()["run"]["state"], "needs_you")
+        self.assertEqual(len(self.starts), 2)
 
     def test_retry_keeps_the_original_attempt_until_its_receipt_is_reconciled(self):
         def fail(_):

@@ -2560,7 +2560,7 @@ class RequiredCILifecycleTests(TestCase):
                     self.controller.fit_operator_answers(task, evidence, prefix + "a", "a" + original, role, account)
         self.assertEqual(len(evidence["recorded_operator_answers"]["exchanges"]), 3)
 
-    def test_split_ci_repair_stops_before_dispatch_when_latest_answer_cannot_fit(self):
+    def refuse_split_answer_repair(self):
         repair, runner, _ = self.stage_split_codex_repair(routed=True)
         receipt = {"recorded_operator_answers": {"exchanges": [{"question_id": "abc", "operator_answer": "🦉" * 2500}]}}
         real_wrapper = self.live.builder_instructions
@@ -2572,13 +2572,40 @@ class RequiredCILifecycleTests(TestCase):
               patch.object(self.live, "builder_instructions", side_effect=wrapped)):
             self.assertTrue(self.controller.step())
         runner._build.assert_not_called()
+        return repair
+
+    def test_split_ci_repair_stops_before_dispatch_when_latest_answer_cannot_fit(self):
+        repair = self.refuse_split_answer_repair()
         current = self.run_row()
-        self.assertEqual((current["state"], current["repair_round"], current["repair_attempt"]), ("needs_you", None, None))
+        self.assertEqual((current["state"], current["repair_round"], current["repair_attempt"]), ("awaiting_ci", None, None))
         self.assertIn("complete answer to question abc", current["error"])
         self.assertIn("Start a new Send off", current["error"])
         visible = ChatFactory(self.controller, "conv_split_codex_repair").state()["projects"][0]["tasks"][0]["run"]
         self.assertIn("latest complete operator answer", visible["error"])
         self.assertIn("Start a new Send off", visible["error"])
+        self.assertFalse(any(event["kind"] == "ci_repair_dispatched" for event in self.controller.detail(repair["id"])["events"]))
+
+        for status, conclusion in (("completed", "failure"), ("in_progress", None), ("completed", "failure")):
+            self.forge.report = lambda commit: [check_run(commit, id=44, status=status, conclusion=conclusion)]
+            self.controller.merge_or_sync(repair["id"], "sync", active_only=True)
+            self.assertEqual((self.run_row()["state"], self.run_row()["error"]), ("awaiting_ci", current["error"]))
+        self.forge.report = lambda commit: [check_run(commit, id=45)]
+        self.sync()
+        ready = self.run_row()
+        self.assertEqual((ready["state"], ready["pr"]["ci"], ready["pr"]["commit"], ready["error"]),
+                         ("draft", "passed", repair["candidate_sha"], None))
+        self.assertEqual(ready["round"], repair["round"] - 1)
+        self.assertEqual(self.forge.writes, ["POST"])
+        self.assertFalse(any(event["kind"] == "ci_repair_dispatched" for event in self.controller.detail(repair["id"])["events"]))
+
+    def test_split_answer_refusal_cannot_record_green_for_a_moved_head(self):
+        repair = self.refuse_split_answer_repair()
+        self.forge.report = lambda commit: [check_run(commit, id=45)]
+        head = self.run_row()["pr"]["head"]
+        self.forge.after_read = lambda: git(self.forge.bare, "update-ref", f"refs/heads/{head}", self.base)
+        self.controller.merge_or_sync(repair["id"], "sync", active_only=True)
+        current = self.run_row()
+        self.assertEqual((current["state"], current["pr"]["ci"]), ("needs_you", "stale"))
         self.assertFalse(any(event["kind"] == "ci_repair_dispatched" for event in self.controller.detail(repair["id"])["events"]))
 
     def test_oversize_final_codex_prompt_does_not_dispatch_ci_repair(self):
@@ -2840,13 +2867,13 @@ class RequiredCILifecycleTests(TestCase):
                 return {"rebuttal": "The implementation already meets the requested behavior."}
             return build(work, task, prompt, interrupted, **options)
 
+        answer = "Use the maintained order fixture from the approved source."
         self.live.critique.side_effect = [{"verdict": "challenge", "finding": "Confirm the fixture source."},
-                                         {"verdict": "accept", "finding": "Checked."}]
+                                         {"verdict": "accept", "finding": f"Verified the owner decision: {answer}"}]
         with patch.object(self.live, "build", side_effect=respond):
             self.advance("needs_you")
             run = self.run_row()
             question = next(event["data"] for event in self.controller.detail(run["id"])["events"] if event["kind"] == "question")
-            answer = "Use the maintained order fixture from the approved source."
             chat.action("answer", project["id"], run_id=run["id"], question_id=question["question_id"], answer=answer)
             self.advance("awaiting_ci")
         self.assertEqual(len(prompts), 3)
@@ -2859,6 +2886,10 @@ class RequiredCILifecycleTests(TestCase):
             self.assertIn(question["question_id"], evidence)
             self.assertIn(json.dumps({"worker_question": question["question"]})[1:-1], evidence)
             self.assertIn(json.dumps({"operator_answer": answer})[1:-1], evidence)
+
+        self.assertIn(answer, json.dumps(chat.state()))
+        self.assertNotIn(answer, json.dumps(ChatFactory(self.controller, "conv_other_owner_chat").state()))
+        self.assertNotIn(answer, self.forge.pull["body"])
 
     def test_explicit_quota_resume_and_answer_continue_the_same_dispatched_round(self):
         self.configure_independent_subscriptions(pin_roles=True)

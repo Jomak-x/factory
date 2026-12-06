@@ -576,7 +576,7 @@ class ChatFactory:
             or error.endswith((PUBLICATION_RECOVERY_GUIDANCE, PUBLICATION_LOOKUP_RETRY_GUIDANCE))
         ):
             output["error"] = error
-        if run["state"] == "needs_you" and error.endswith(SPLIT_ANSWER_GUIDANCE):
+        if run["state"] in {"needs_you", "awaiting_ci"} and error.endswith(SPLIT_ANSWER_GUIDANCE):
             output["error"] = SPLIT_ANSWER_GUIDANCE
         if run["state"] == "awaiting_ci" and error == STALE_CI_REPAIR_ERROR:
             output["error"] = error

@@ -4284,9 +4284,13 @@ class Controller:
             if ((current["repair_round"], current["repair_attempt"]) == (run["round"], run["attempt"])
                     and self.last_ci_repair_dispatch(db, current, reservation_id) is None):
                 db.execute("UPDATE runs SET repair_round=NULL,repair_attempt=NULL WHERE id=?", (run["id"],))
-            db.execute("""UPDATE runs SET state='needs_you',error=?,infra_retries=0,retry_after=NULL,capacity_wait=0
-                WHERE id=?""", (error, run["id"]))
-            self.event(db, run["id"], "error", "Stage stopped for operator review")
+            watch_draft = error.endswith(SPLIT_ANSWER_GUIDANCE)
+            state = "awaiting_ci" if watch_draft else "needs_you"
+            db.execute("""UPDATE runs SET state=?,round=?,error=?,infra_retries=0,retry_after=NULL,capacity_wait=0
+                WHERE id=?""", (state, run["round"] - 1 if watch_draft else run["round"], error, run["id"]))
+            message = ("Repair stopped. Watching required checks on the published draft." if watch_draft
+                       else "Stage stopped for operator review")
+            self.event(db, run["id"], "error", message)
 
     def apply_ci_repair_observation(self, run, project, receipt, reservation, dispatch_id, may_dispatch):
         if reservation is None:
@@ -4380,6 +4384,8 @@ class Controller:
             elif project["status"] == "active" and time.time() >= deadline(project):
                 state, kind, message, error = "needs_you", "budget", BUDGET_ERROR, BUDGET_ERROR
                 changes["budget_stage"] = "awaiting_ci"
+            elif run["state"] == "awaiting_ci" and (run["error"] or "").endswith(SPLIT_ANSWER_GUIDANCE):
+                error = run["error"]
             elif receipt["ci"] == "failed" and project["mayhem_exited"]:
                 state, kind, message = "draft", "ci_blocked", "Required CI failed after Mayhem exited"
                 error = message

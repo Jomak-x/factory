@@ -95,7 +95,7 @@ In the plan panel's **Board** tab, a read-only investigation records findings fr
 
 **Pause queue** holds future stages while the stage already in progress can finish. Select **Take over** and confirm **Stop worker and take over** to stop and fence a pinned worker. When the checkout appears, edit it over private SSH as the Factory host user. The retained worker changes are already a Git commit, so inspect them with `git show --stat HEAD`. Choose **Reverify workspace** in the original chat to submit an exact new candidate. If you paused the queue, choose **Resume queue** to run verification. A retry leaves each prior handback available in its own checkout.
 
-If a managed builder fails after making changes, Factory fences the worker and saves valid source edits as a checkpoint. When the run reports saved partial changes, choose **Take over** to inspect or finish them in the checkout. Choose **Reverify workspace** to run fresh checks against the approved base and the submitted commit. Renew the work window if it expired.
+If a managed builder fails after making changes, Factory fences the worker and saves valid source edits as a checkpoint. Control reports the saved checkpoint. Open the source chat and confirm **Take over** on that run to inspect or finish the edits in its checkout. Choose **Reverify workspace** to run fresh checks against the approved base and the submitted commit. Renew the work window if it expired.
 
 ## Verify the integration
 

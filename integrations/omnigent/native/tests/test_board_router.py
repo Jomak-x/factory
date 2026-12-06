@@ -535,11 +535,15 @@ class RouterTests(unittest.TestCase):
         def agent(body, chat="conv_first"):
             return self.client.post(f"/v1/extensions/factory-orbit/{chat}/draft", json=body,
                                     headers={"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"})
+        def owner(body, chat="conv_first", origin=ORIGIN):
+            return self.client.post(f"/v1/extensions/factory-chat/{chat}", json=body,
+                                    headers={"Origin": origin, "X-Omnigent-Factory-Chat": "1"})
+
         def browser(body):
-            response = self.client.post("/v1/extensions/factory-chat/conv_first", json=body,
-                                        headers={"Origin": ORIGIN, "X-Omnigent-Factory-Chat": "1"})
+            response = owner(body)
             self.assertEqual(response.status_code, 200, response.text)
             return response.json()
+
         plan = {"title": "Fix totals", "goal": "Preserve totals", "tasks": [
             {"key": "totals", "title": "Totals", "description": "Handle empty totals", "depends": [], "write_paths": ["orders.py"]}]}
         draft = agent({"plan": plan}).json()
@@ -559,16 +563,27 @@ class RouterTests(unittest.TestCase):
                  base_sha=run["base_sha"], candidate_sha=run["candidate_sha"])
 
         overview = agent({"view": "control", "project_id": project}).json()["send_offs"][0]["runs"][0]
-        self.assertIn("request_handback", overview["recovery"])
-        request = overview["recovery"]["request_handback"]
-        self.assertEqual(request["workspace_sha"], checkpoint)
-        for override in ({"attempt": 1}, {"revision": 2}, {"workspace_sha": "a"*40}, {"checkpoint_event_id": 1}):
-            self.assertEqual(agent({**request, **override}).status_code, 409)
-        self.assertEqual(agent({**request, "view": "drafts"}).status_code, 422)
-        self.assertEqual(agent(request, "d"*32).status_code, 404)
+        self.assertEqual(overview["recovery"]["workspace_sha"], checkpoint)
+        self.assertIn("confirm Take over", overview["recovery"]["next_step"])
+        self.assertNotIn("request_handback", overview["recovery"])
+        self.assertNotIn("failed_build_handback", overview)
+        owner_run = browser({"action": "state"})["projects"][0]["tasks"][0]["run"]
+        pins = owner_run["failed_build_handback"]
+        request = {"action": "takeover", **target, **pins}
+        model_request = {"view": "control", "recovery": "handback", **target, **pins, "workspace_sha": checkpoint}
+        self.assertEqual(agent(model_request).status_code, 422)
+        self.assertEqual(owner(request, origin=RUNNER_ORIGIN).status_code, 403)
+        self.assertEqual(owner({"action": "takeover", **target, "attempt": request["attempt"]}).status_code, 422)
+        for override in ({"attempt": 1}, {"revision": 2}, {"checkpoint_event_id": 1}):
+            self.assertEqual(owner({**request, **override}).status_code, 409)
+        self.assertEqual(owner(request, "d"*32).status_code, 404)
         self.client.cookies.set("actor", "different-owner")
-        self.assertEqual(agent(request).status_code, 403)
+        self.assertEqual(owner(request).status_code, 403)
         self.client.cookies.set("actor", OWNER)
+        untouched = agent({"view": "control", **target}).json()["run"]
+        self.assertEqual(untouched["state"], "needs_you")
+        with c.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM repository_reservations WHERE run_id=?", (run_id,)).fetchone())
 
         other = c.create({**plan, "mode": "pr"}, source_session="conv_hidden")
         c.project_action(other["id"], "approve", other["revision"])
@@ -578,13 +593,14 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(blocker_project["id"], other["id"])
         self.assertTrue(c.reserve_stage_writer(blocker, blocker_project))
         for _ in range(2):
-            response = agent(request)
+            browser(request)
+            response = agent({"view": "control", **target})
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json()["run"]["state"], "stopping")
             status = response.json()["run"]["recovery"]
             stop, = [event["data"] for event in response.json()["events"] if event["kind"] == "stop"]
             self.assertEqual((stop["source"], stop["plan_revision"], stop["checkpoint_event_id"]),
-                             ("orbit_control", draft["revision"], request["checkpoint_event_id"]))
+                             ("owner_chat", draft["revision"], pins["checkpoint_event_id"]))
             self.assertEqual((status["cause"], status["blocked_paths"], status["workspace_sha"]),
                              ("claim_wait", ["orders.py"], checkpoint))
             self.assertNotIn(blocker["id"], response.text)
@@ -604,12 +620,15 @@ class RouterTests(unittest.TestCase):
         self.assertEqual((handed["state"], handed["attempt"]), ("taken_over", request["attempt"]))
         self.assertEqual(git(c.takeover_path(run_id), "rev-parse", "HEAD"), checkpoint)
         self.assertTrue(handed["recovery"]["repository_reserved"])
+        browser(request)
         browser({"action": "release", "attempt": handed["attempt"], **target})
+        browser(request)
         self.assertEqual(git(c.takeover_path(run_id), "rev-parse", "HEAD"), checkpoint)
         self.assertFalse(agent({"view": "control", **target}).json()["run"]["recovery"]["repository_reserved"])
         browser({"action": "reverify", **target})
         verified = agent({"view": "control", **target}).json()["run"]
         self.assertEqual((verified["state"], verified["candidate_sha"]), ("verify", checkpoint))
+        self.assertEqual(owner(request).status_code, 409)
         with c.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM events WHERE run_id=? AND kind='stop'", (run_id,)).fetchone()[0], 1)
             self.assertIsNone(db.execute("SELECT 1 FROM repository_reservations WHERE run_id=?", (run_id,)).fetchone())

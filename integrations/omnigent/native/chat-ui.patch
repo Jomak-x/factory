@@ -690,10 +690,10 @@ index 0000000..d747934
 +});
 diff --git a/web/src/components/factory/FactoryChatFrame.tsx b/web/src/components/factory/FactoryChatFrame.tsx
 new file mode 100644
-index 0000000..bb0d475
+index 0000000..e698ada
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatFrame.tsx
-@@ -0,0 +1,1593 @@
+@@ -0,0 +1,1594 @@
 +import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 +import {
 +  ArrowUpRightIcon,
@@ -1740,11 +1740,12 @@ index 0000000..bb0d475
 +        onReview={() => {
 +          if (mobile && activeRoute.current.route === route) close();
 +        }}
-+        onTakeover={() =>
++        onTakeover={(handback) =>
 +          act({
 +            action: "takeover",
 +            project_id: current.id,
 +            run_id: run.id,
++            ...handback,
 +          })
 +        }
 +      />
@@ -2289,7 +2290,7 @@ index 0000000..bb0d475
 +}
 diff --git a/web/src/components/factory/FactoryChatRuns.tsx b/web/src/components/factory/FactoryChatRuns.tsx
 new file mode 100644
-index 0000000..28e4140
+index 0000000..6ccdf4a
 --- /dev/null
 +++ b/web/src/components/factory/FactoryChatRuns.tsx
 @@ -0,0 +1,716 @@
@@ -2637,7 +2638,7 @@ index 0000000..28e4140
 +  demo: boolean;
 +  busy: boolean;
 +  accounts?: FactoryAccounts | undefined;
-+  onTakeover: () => void;
++  onTakeover: (handback?: FactoryRun["failed_build_handback"]) => void;
 +  answerDraft: AnswerDraft | undefined;
 +  onAnswerDraftChange: (questionId: string, answer: string) => void;
 +  onAnswer: (questionId: string, answer: string) => void;
@@ -2658,7 +2659,7 @@ index 0000000..28e4140
 +  queueCheckpoint?: { title: string; open: () => void };
 +  onApproveMerge?: () => void;
 +}) {
-+  const [confirmTakeover, setConfirmTakeover] = useState(false);
++  const [confirmTakeover, setConfirmTakeover] = useState<{ pins: FactoryRun["failed_build_handback"] } | null>(null);
 +  const draftIssue = useFactoryDraftIssue(demo ? undefined : chatId, run);
 +  const candidate = verificationForCandidate(run);
 +  const research = run.events?.findLast(
@@ -2989,7 +2990,7 @@ index 0000000..28e4140
 +          </Button>
 +        )}
 +        {canTakeOver(run) && !confirmTakeover && (
-+          <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmTakeover(true)}>
++          <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmTakeover({ pins: run.failed_build_handback })}>
 +            Take over
 +          </Button>
 +        )}
@@ -2998,10 +2999,10 @@ index 0000000..28e4140
 +      {canTakeOver(run) && confirmTakeover && (
 +        <div className="space-y-2 rounded-lg border border-border p-2 text-sm">
 +          <p>Stop the background worker and hand back the current candidate.</p>
-+          <Button type="button" size="sm" variant="destructive" loading={busy} onClick={onTakeover}>
++          <Button type="button" size="sm" variant="destructive" loading={busy} onClick={() => onTakeover(confirmTakeover.pins)}>
 +            Stop worker and take over
 +          </Button>
-+          <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmTakeover(false)}>
++          <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmTakeover(null)}>
 +            Keep running
 +          </Button>
 +        </div>
@@ -6137,10 +6138,10 @@ index 0000000..07150de
 +}
 diff --git a/web/src/components/factory/factoryChatApi.ts b/web/src/components/factory/factoryChatApi.ts
 new file mode 100644
-index 0000000..92324af
+index 0000000..3170742
 --- /dev/null
 +++ b/web/src/components/factory/factoryChatApi.ts
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,496 @@
 +// The Omnigent host owns authentication and forwards only finite Factory operations.
 +import { authenticatedFetch } from "@/lib/identity";
 +
@@ -6295,6 +6296,7 @@ index 0000000..92324af
 +  repository_blocker_run_ids?: (string | null)[];
 +  repository_reserved?: boolean;
 +  retry_claim?: boolean;
++  failed_build_handback?: { revision: number; attempt: number; checkpoint_event_id: number };
 +  retry_publication?: { attempt: number; candidate_sha: string };
 +  session_url?: string | null;
 +  review_session_id?: string | null;
@@ -6483,7 +6485,8 @@ index 0000000..92324af
 +  | { action: "follow_up"; project_id: string; plan: PlanDraft; request_id?: string }
 +  | { action: "intake"; project_id: string; intake: TaskIntake }
 +  | { action: "pause" | "resume" | "stop" | "cancel_queue"; project_id: string }
-+  | { action: "takeover" | "sync" | "reverify"; project_id: string; run_id: string }
++  | { action: "takeover"; project_id: string; run_id: string; revision?: number; attempt?: number; checkpoint_event_id?: number }
++  | { action: "sync" | "reverify"; project_id: string; run_id: string }
 +  | { action: "retry_claim" | "retry_publication"; project_id: string; run_id: string; attempt: number; candidate_sha: string }
 +  | { action: "release"; project_id: string; run_id: string; attempt: number }
 +  | { action: "publish_as_user" | "approve_merge"; project_id: string; run_id: string; candidate_sha: string }
@@ -8954,10 +8957,10 @@ index 0cef1cd..5dcc512 100644
          return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
 diff --git a/omnigent/tools/factory_orbit.py b/omnigent/tools/factory_orbit.py
 new file mode 100644
-index 0000000..3869d15
+index 0000000..13d6e3b
 --- /dev/null
 +++ b/omnigent/tools/factory_orbit.py
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,224 @@
 +"""Orbit's session-bound plan tool for Omnigent runners."""
 +
 +import json
@@ -8999,8 +9002,8 @@ index 0000000..3869d15
 +            "Read recovery for the blocking cause, approved edit paths, saved checkpoint and next step. "
 +            "A claim_wait continues automatically. Keep the existing attempt, and let the owning worker or editor release its paths. "
 +            "Report a worker fence or obsolete claim to the operator for confirmed cleanup. "
-+            "For a failed builder, if the owner asks to recover its saved edits, send the exact request_handback from the receipt. "
-+            "Report the same run's handback status and direct the owner to review, reverify, or release its checkout when finished. "
++            "For a failed builder, direct the owner to open that run and confirm Take over in Send offs. "
++            "Report the run's handback status and direct the owner to review, reverify, or release its checkout when finished. "
 +            "For a paused run, read account_pause for the reason, account, and recovery action. "
 +            "To investigate what happened, read the run event history with project_id and run_id. "
 +            "Follow next_after_event until you have the relevant history. Report status and review "
@@ -9083,12 +9086,8 @@ index 0000000..3869d15
 +                },
 +                "project_id": {"type": "string", "description": "An existing draft or Send off ID in this chat."},
 +                "run_id": {"type": "string", "description": "The run ID of this Send off in Control."},
-+                "recovery": {"type": "string", "enum": ["handback"], "description": "Request the exact saved failed-builder handback offered by Control when the owner asks to recover it."},
-+                "attempt": {"type": "integer", "minimum": 0},
-+                "checkpoint_event_id": {"type": "integer", "minimum": 1},
-+                "workspace_sha": {"type": "string", "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"},
 +                "after_event": {"type": "integer", "minimum": 0, "description": "Event history continuation cursor."},
-+                "revision": {"type": "integer", "description": "Existing draft revision or the approved revision in the recovery receipt."},
++                "revision": {"type": "integer", "description": "Existing draft revision."},
 +                "stack": {"type": "boolean", "description": "Choose stacked PRs when creating a draft."},
 +                "mayhem": {"type": "boolean", "description": "Save dependent, non-stacked Mayhem milestones."},
 +                "request_id": {

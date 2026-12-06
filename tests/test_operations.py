@@ -207,9 +207,8 @@ class OperationsTest(unittest.TestCase):
         self.assertEqual(receipt["events"][-1]["data"]["workspace_sha"], failure["workspace_sha"])
         recovery = chat.control_run(project["id"], failed["id"], 0)["run"]["recovery"]
         self.assertEqual((recovery["cause"], recovery["workspace_sha"]), ("builder_failed", failure["workspace_sha"]))
-        request = recovery["request_handback"]
-        chat.request_failed_handback(project["id"], failed["id"], request["revision"], request["attempt"],
-                                     request["checkpoint_event_id"], request["workspace_sha"])
+        self.assertNotIn("request_handback", recovery)
+        chat.action("takeover", project["id"], run_id=failed["id"], **receipt["failed_build_handback"])
         self.assertTrue(self.controller.step())
         workspace = self.controller.takeover_path(failed["id"])
         self.assertEqual((workspace / "orders.py").read_text(), replacement)

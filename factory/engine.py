@@ -2790,7 +2790,13 @@ class Controller:
         data = {}
         if takeover:
             with self.connect() as db:
-                checkpoint = self.takeover_checkpoint(db, run)
+                stop = db.execute("""SELECT data FROM events WHERE run_id=? AND kind='stop'
+                    ORDER BY idx DESC LIMIT 1""", (run["id"],)).fetchone()
+                request = json.loads(stop["data"]) if stop else {}
+                if request.get("source") == "owner_chat" and request.get("attempt") == run["attempt"]:
+                    checkpoint = request["workspace_sha"]
+                else:
+                    checkpoint = self.takeover_checkpoint(db, run)
             source = checkpoint or run["candidate_sha"] or run["base_sha"]
         else:
             source = None

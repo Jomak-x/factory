@@ -65,7 +65,7 @@ def account_receipt(snapshot):
 def event_receipt(event):
     data = event["data"]
     public = pick(data, EVENT_FIELDS)
-    if event["kind"] == "stop" and data.get("source") == "orbit_control":
+    if event["kind"] == "stop" and data.get("source") == "owner_chat":
         public.update(pick(data, ("action", "source", "checkpoint_event_id")))
     if event["kind"] == "infra_retry":
         public.pop("reason", None)
@@ -341,7 +341,7 @@ class ChatFactory:
             return {"checkpoint_event_id": row["idx"], "workspace_sha": row["sha"]}
         return None
 
-    def request_failed_handback(self, project_id, run_id, revision, attempt, checkpoint_event_id, workspace_sha):
+    def request_owner_handback(self, project_id, run_id, revision, attempt, checkpoint_event_id):
         with self.svc.connect(True) as db:
             project = self.svc.row(db, "projects", project_id)
             run = self.svc.row(db, "runs", run_id)
@@ -349,14 +349,21 @@ class ChatFactory:
                 raise KeyError("Run is not in this chat")
             if not self.handback_project_current(project) or revision != project["approved_revision"] or attempt != run["attempt"]:
                 raise Conflict("The approved Sendoff changed. Read its current recovery status.")
-            checkpoint = {"checkpoint_event_id": checkpoint_event_id, "workspace_sha": workspace_sha}
-            if self.failed_build_checkpoint(db, run) != checkpoint or self.svc.takeover_checkpoint(db, run) != workspace_sha:
+            checkpoint = self.failed_build_checkpoint(db, run)
+            if (not checkpoint or checkpoint["checkpoint_event_id"] != checkpoint_event_id
+                    or self.svc.takeover_checkpoint(db, run) != checkpoint["workspace_sha"]):
                 raise Conflict("The saved builder checkpoint changed. Read this run again.")
-            if run["state"] == "stopping" and run["stop_action"] == "takeover":
-                return
+            if run["state"] in {"stopping", "taken_over"} and run["stop_action"] == "takeover":
+                recorded = db.execute("""SELECT 1 FROM events WHERE run_id=? AND kind='stop'
+                    AND json_extract(data,'$.source')='owner_chat'
+                    AND json_extract(data,'$.plan_revision')=? AND json_extract(data,'$.attempt')=?
+                    AND json_extract(data,'$.checkpoint_event_id')=? LIMIT 1""",
+                    (run_id, revision, attempt, checkpoint_event_id)).fetchone()
+                if recorded:
+                    return
             if run["state"] != "needs_you" or self.svc.worker_fenced(db):
                 raise Conflict("This run is no longer eligible for a saved workspace handback.")
-            self.svc.request_stop(db, run_id, "takeover", source="orbit_control", plan_revision=revision,
+            self.svc.request_stop(db, run_id, "takeover", source="owner_chat", plan_revision=revision,
                                   attempt=attempt, **checkpoint)
         self.svc.wakeup.set()
 
@@ -376,12 +383,6 @@ class ChatFactory:
             if checkpoint:
                 receipt["workspace_sha"] = checkpoint
         failed = self.failed_build_checkpoint(db, run) if receipt.get("workspace_sha") else None
-        if failed and failed["workspace_sha"] == receipt["workspace_sha"] and (
-            state == "needs_you" or state == "stopping" and run["stop_action"] == "takeover"
-        ) and self.handback_project_current(project) and not fenced:
-            receipt["request_handback"] = {"view": "control", "recovery": "handback", "project_id": project["id"],
-                                           "run_id": run["id"], "revision": project["revision"],
-                                           "attempt": run["attempt"], **failed}
         if fenced:
             cause = "worker_fence"
             step = "The controller must confirm worker termination on its original runtime before recovery."
@@ -429,7 +430,8 @@ class ChatFactory:
             step = "Answer the pending question in this run to continue its saved attempt."
         elif state == "needs_you" and failed:
             cause = "builder_failed"
-            step = "Take over the saved workspace, review the changes, and submit them for independent verification."
+            step = ("Open this run in the source chat and confirm Take over. Then review the saved changes and "
+                    "choose Reverify workspace or release editing access.")
         elif state == "needs_you" and run["candidate_sha"] and (
             self.control_evidence(db, run).get("review", {}).get("verdict") == "challenge"
         ):
@@ -652,12 +654,20 @@ class ChatFactory:
             self.svc.retry_publication_lookup(run_id, attempt=options["attempt"], candidate_sha=options["candidate_sha"])
         elif action == "approve_merge":
             self.svc.merge_with_policy(run_id, candidate=options["candidate_sha"], chat_id=self.chat_id)
+        elif action == "takeover" and options.get("checkpoint_event_id") is not None:
+            self.request_owner_handback(project_id, run_id, revision, options["attempt"], options["checkpoint_event_id"])
         elif action in {"takeover", "sync", "reverify"}:
             self.svc.run_action(run_id, action)
 
     def run_receipt(self, db, row, project, writers, *, neon_health):
         run = self.svc.run_with_duration(db, row)
         output = {**pick(run, RUN_FIELDS), **repository_writes.run_status(row, task_paths(project, row), writers)}
+        if run["state"] == "needs_you" and self.handback_project_current(project):
+            checkpoint = self.failed_build_checkpoint(db, run)
+            if (checkpoint and self.svc.takeover_checkpoint(db, run) == checkpoint["workspace_sha"]
+                    and not self.svc.worker_fenced(db)):
+                output["failed_build_handback"] = {"revision": project["revision"], "attempt": run["attempt"],
+                                                   "checkpoint_event_id": checkpoint["checkpoint_event_id"]}
         if project["status"] == "active" and not run["worker_fence"] and self.svc.rejected_claim(db, run):
             output["retry_claim"] = True
         if checkpoint := self.svc.publication_lookup_checkpoint(db, run, project):

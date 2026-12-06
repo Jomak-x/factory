@@ -670,6 +670,12 @@ class RoutingTests(unittest.TestCase):
         self.assert_state(run_id, "review")
 
     def test_failed_checks_resume_the_same_paid_reviewer_for_reproduction(self):
+        self.check_failed_review_resume(draining=False)
+
+    def test_exited_mayhem_resumes_only_the_funded_admitted_reviewer(self):
+        self.check_failed_review_resume(draining=True)
+
+    def check_failed_review_resume(self, *, draining):
         self.configure_account_pool()
         budget = self.engine.accounts.neon_budget
         self.config["send_off_model_choices"]["reviewer"].append({"route": "paid", "model": "neon/fixture"})
@@ -677,9 +683,11 @@ class RoutingTests(unittest.TestCase):
         self.configure()
         self.engine.accounts.neon_budget = budget
         chat = ChatFactory(self.engine, "conv_failed_review")
-        project = chat.stage({"title": "Fix initials", "goal": "Correct initials", "mode": "pr",
+        if draining:
+            self.engine.set_mayhem(chat.chat_id, True)
+        project = chat.stage({"title": "Fix initials", "goal": "Correct initials", "mode": "mayhem" if draining else "pr",
                               "send_off_account_pool": ["codex", "paid", "alternate"], "tasks": [demo.TASKS[1]]})
-        chat.action("send", project["id"], project["revision"])
+        chat.action("start_mayhem" if draining else "send", project["id"], project["revision"])
         run_id = chat.state()["projects"][0]["tasks"][0]["run"]["id"]
         original = self.engine.demo_checks
         def failing(*args, **kwargs):
@@ -690,17 +698,26 @@ class RoutingTests(unittest.TestCase):
                 self.assert_state(run_id, expected)
             with patch.object(self.engine, "review_finding", side_effect=AccountPause("paid_cap", {"id": "paid"})):
                 self.assertTrue(self.engine.step())
+            if draining:
+                self.engine.set_mayhem(chat.chat_id, False)
             with self.engine.connect() as db:
                 run = self.engine.row(db, "runs", run_id)
                 project = self.engine.row(db, "projects", project["id"])
                 history = self.engine.account_history(db, run)
                 pause = history["account_pause"]
+                self.assertEqual(bool(project["mayhem_exited"]), draining)
+                self.assertEqual(project["status"], "complete" if draining else "paused")
                 self.assertIs(pause["checks_passed"], False)
                 self.assertEqual(self.engine.reviewer_checkpoint_fallbacks(db, run, project, history), [])
                 offer = self.engine.neon_checkpoint_offer(db, project, run, pause)
                 self.assertIsNotNone(offer)
                 self.assertEqual((offer["model"], offer["increase_cents"]), ("neon/fixture", 0))
-            self.engine.resume_account(run_id, "paid", chat_id=chat.chat_id, revision=project["revision"],
+                with patch.object(budget, "affords", return_value=False):
+                    self.assertIsNone(self.engine.neon_checkpoint_offer(db, project, run, pause))
+            with self.assertRaises(Conflict):
+                self.engine.resume_account(run_id, "paid", model="stale-model", chat_id=chat.chat_id,
+                                           revision=project["revision"], checkpoint_event_id=pause["event_id"])
+            self.engine.resume_account(run_id, "paid", model=offer["model"], chat_id=chat.chat_id, revision=project["revision"],
                                        checkpoint_event_id=pause["event_id"])
             self.assert_state(run_id, "review")
             with patch.object(self.engine, "review_finding", return_value={"verdict": "accept"}):
@@ -755,15 +772,20 @@ class RoutingTests(unittest.TestCase):
                 self.engine.resume_checkpoint_project(db, paused_run, legacy, pause, allow_paid_sibling=True)
                 self.assertEqual(self.engine.row(db, "projects", project["id"])["status"], "paused")
                 db.execute("UPDATE projects SET account_pause_owner=? WHERE id=?", (runs[0]["id"], project["id"]))
-            with self.engine.connect() as db:
+            with self.engine.connect(True) as db:
                 model = budget.config.models["fixture"]
                 with patch.object(type(model), "price", return_value=25_000_000):
                     expensive = self.engine.neon_checkpoint_offer(db, paused_project, paused_run, pause)
                     self.assertEqual(expensive["approved_cap_cents"], 2_501)
                 with patch.object(type(model), "price", return_value=100_000_000):
                     self.assertIsNone(self.engine.neon_checkpoint_offer(db, paused_project, paused_run, pause))
-                missing_workspace = {**pause, "workspace_sha": "a" * 40}
+                db.execute("SAVEPOINT missing_workspace")
+                db.execute("UPDATE events SET data=json_set(data,'$.workspace_sha',?) WHERE idx=?",
+                           ("a" * 40, pause["event_id"]))
+                missing_workspace = self.engine.account_history(db, paused_run)["account_pause"]
                 self.assertIsNone(self.engine.neon_checkpoint_offer(db, paused_project, paused_run, missing_workspace))
+                db.execute("ROLLBACK TO missing_workspace")
+                db.execute("RELEASE missing_workspace")
             self.engine.set_mayhem(owner, True)
             with self.engine.connect() as db:
                 mayhem_project = {**paused_project, "mode": "mayhem"}
@@ -788,10 +810,22 @@ class RoutingTests(unittest.TestCase):
                 checkpoints[runs[0]["id"]] = self.engine.account_history(db, runs[0])["account_pause"]["event_id"]
 
             def approve(run, **overrides):
-                args = {"previous_cap_cents": 1, "route_id": "paid", "approved_cap_cents": 2_001, "chat_id": owner,
+                args = {"model": choice["model"], "policy_scope": "native:owner", "previous_cap_cents": 1, "route_id": "paid", "approved_cap_cents": 2_001, "chat_id": owner,
                         "revision": 1, "checkpoint_event_id": checkpoints[run["id"]]}
                 return self.engine.resume_account(run["id"], **{**args, **overrides})
 
+            with self.engine.connect(True) as db:
+                db.execute("UPDATE projects SET policy_scope=? WHERE id=?", ("native:owner", project["id"]))
+            lookup = self.engine.neon_checkpoint_offer
+            def move_scope(*args):
+                offer = lookup(*args)
+                with self.engine.connect(True) as writer:
+                    writer.execute("UPDATE projects SET policy_scope=? WHERE id=?", ("native:moved", project["id"]))
+                return offer
+            with patch.object(self.engine, "neon_checkpoint_offer", side_effect=move_scope), self.assertRaises(Conflict):
+                approve(runs[0])
+            with self.engine.connect(True) as db:
+                db.execute("UPDATE projects SET policy_scope=? WHERE id=?", ("native:owner", project["id"]))
             with patch.object(budget, "gateway_health", return_value=(True, False, False)):
                 with self.assertRaises(Conflict):
                     approve(runs[0])
@@ -800,7 +834,8 @@ class RoutingTests(unittest.TestCase):
                     approve(runs[0])
             with self.engine.connect() as db:
                 self.assertEqual(self.engine.effective_neon_cap(db, project), 1)
-            for changes in ({"previous_cap_cents": 5}, {"chat_id": "conv_other"}, {"route_id": "codex"}, {"revision": 2},
+            for changes in ({"model": None}, {"model": "neon/wrong"}, {"policy_scope": "native:moved"},
+                            {"previous_cap_cents": 5}, {"chat_id": "conv_other"}, {"route_id": "codex"}, {"revision": 2},
                             {"approved_cap_cents": 1}, {"approved_cap_cents": 2_002},
                             {"checkpoint_event_id": checkpoints[runs[1]["id"]]}):
                 with self.subTest(changes=changes), self.assertRaises(Conflict):
@@ -843,7 +878,7 @@ class RoutingTests(unittest.TestCase):
                 other_pause = self.engine.account_history(db, other)["account_pause"]
                 funded = self.engine.neon_checkpoint_offer(db, saved, other, other_pause)
                 self.assertEqual((funded["increase_cents"], funded["approved_cap_cents"]), (0, 2_001))
-            self.engine.resume_account(other["id"], "paid", chat_id=owner, revision=1,
+            self.engine.resume_account(other["id"], "paid", model=funded["model"], policy_scope="native:owner", chat_id=owner, revision=1,
                                        checkpoint_event_id=other_pause["event_id"])
             with self.engine.connect() as db:
                 self.assertTrue(self.engine.account_history(db, other)["account_resume"]["funded_checkpoint"])

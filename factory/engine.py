@@ -1607,15 +1607,26 @@ class Controller:
         """, (project["id"], project["approved_revision"], routing["sha256"])).fetchone()
         return max(original, row[0] or original)
 
+    @staticmethod
+    def checkpoint_scope_current(db, project, policy_scope):
+        bound = project.get("policy_scope") or ""
+        if bound.startswith("native:"):
+            return policy_scope == bound
+        return (not policy_scope or policy_scope == bound
+                or effective_policy(db, policy_scope) == policy_settings(project.get("policy_snapshot")))
+
     def neon_checkpoint_offer(self, db, project, run, pause):
         routing = project["routing"] or {}
         original = routing.get("neon_cap_cents")
         ceiling = self.accounts.neon_cap_cents
         route = self.accounts.routes.get(pause.get("route_id"))
+        history = self.account_history(db, run)
+        draining = (project["mode"] == "mayhem" and pause["stage"] == "review"
+                    and self.mayhem_account_may_resume(project, run, history))
         if (not original or not ceiling or not route or route.provider != "neon"
                 or not project["source_session"] or project["approved_revision"] != project["revision"]
-                or project["status"] not in {"paused", "active"} or project["mayhem_exited"]
-                or (project["mode"] == "mayhem" and not self.mayhem_enabled(db, project["source_session"]))
+                or not draining and (project["status"] not in {"paused", "active"} or project["mayhem_exited"]
+                                     or project["mode"] == "mayhem" and not self.mayhem_enabled(db, project["source_session"]))
                 or not project["chat_snapshot"] or project["worker_cleanup_started_at"]
                 or pause["reason"] != "paid_cap" or pause["stage"] not in {"build", "review"}
                 or run["state"] != "needs_you" or run["error"] != pause["message"]
@@ -1625,7 +1636,6 @@ class Controller:
                 or time.time() >= deadline(project) or not self.routing_is_current(project)
                 or self.approval_context_changed(project)):
             return None
-        history = self.account_history(db, run)
         if (history.get("account_pause") != pause
                 or history.get("account_resume", {}).get("event_id", 0) >= pause["event_id"]
                 or db.execute("""SELECT 1 FROM events WHERE run_id=? AND idx>? AND
@@ -1641,6 +1651,12 @@ class Controller:
             verification = self.review_checkpoint_verification(db, run, passed=pause.get("checks_passed"))
             if workspace != run["candidate_sha"] or not verification or verification >= pause["event_id"]:
                 return None
+            if draining:
+                admitted = history.get("account_route") or {}
+                if (admitted.get("role") != "reviewer" or admitted.get("route_id") != route.id
+                        or admitted.get("round") != run["round"]
+                        or not verification < admitted["event_id"] < pause["event_id"]):
+                    return None
         elif workspace not in {run["base_sha"], run["candidate_sha"]}:
             ref = f"refs/heads/evidence/{run['id']}/checkpoint-{workspace}"
             if execute(["git", "show-ref", "--verify", "--hash", ref], cwd=self.repo) != (0, workspace + "\n"):
@@ -1649,14 +1665,15 @@ class Controller:
             return None
         budget = self.accounts.neon_budget
         current = self.effective_neon_cap(db, project)
-        if not budget or (current > original and not budget.supports_cap_extension()):
+        if not budget:
             return None
+        use_original = draining or (current > original and not budget.supports_cap_extension())
         stage = {**run, "state": pause["stage"]}
         try:
-            account, _ = self.bind_workload(project, stage, cap=current, required_route=route.id)
+            account, _ = self.bind_workload(project, stage, cap=original if use_original else current, required_route=route.id)
             target = current
         except AccountPause as exc:
-            if exc.reason != "paid_cap" or current >= ceiling or not budget.supports_cap_extension():
+            if use_original or exc.reason != "paid_cap" or current >= ceiling or not budget.supports_cap_extension():
                 return None
             try:
                 account, _ = self.bind_workload(project, stage, cap=ceiling, required_route=route.id)
@@ -1668,7 +1685,7 @@ class Controller:
             target = min(ceiling, current + max(NEON_CHECKPOINT_INCREASE_CENTS, (shortfall + 9_999) // 10_000))
         except ValueError:
             return None
-        if account.route.id != route.id:
+        if account.route.id != route.id or draining and account.model != admitted.get("model"):
             return None
         return {"route_id": route.id, "model": account.model, "revision": project["approved_revision"],
                 "checkpoint_event_id": pause["event_id"], "previous_cap_cents": current,
@@ -1683,13 +1700,18 @@ class Controller:
         if role == "builder" and run["repair_round"] == run["round"] and run["repair_attempt"] == run["attempt"]:
             role = "repair"
         receipt = project["routing"]
-        if receipt.get("neon_cap_cents") is not None:
+        scope = {"project_id": project["id"], "revision": project["approved_revision"], "run_id": run["id"]}
+        original = receipt.get("neon_cap_cents")
+        if original is not None:
+            if project["mode"] == "mayhem" and project["mayhem_exited"] and role == "reviewer":
+                cap = original
+            elif cap is not None and cap > original:
+                scope["require_raised"] = True
             if cap is None:
                 with self.connect() as db:
                     cap = self.effective_neon_cap(db, project)
-            if cap != receipt["neon_cap_cents"]:
-                receipt = {**receipt, "original_neon_cap_cents": receipt["neon_cap_cents"], "neon_cap_cents": cap}
-        scope = {"project_id": project["id"], "revision": project["approved_revision"], "run_id": run["id"]}
+            if cap != original:
+                receipt = {**receipt, "original_neon_cap_cents": original, "neon_cap_cents": cap}
         detail = {"role": role, "round": run["round"]}
         ci_repair = bool(project["required_ci"] and run["pr"] and run["pr"].get("ci") == "failed"
                          and run["pr"].get("commit") == run["candidate_sha"])
@@ -1943,7 +1965,7 @@ class Controller:
         return {"id": run_id, "route_id": route_id}
 
     def resume_account(self, run_id, route_id=None, approved_cap_cents=None, *, chat_id=None,
-                       revision=None, checkpoint_event_id=None, previous_cap_cents=None):
+                       revision=None, checkpoint_event_id=None, previous_cap_cents=None, model=None, policy_scope=None):
         if self.accounts.fixture:
             raise Conflict("This controller has no authorized account routes")
         with self.connect() as db:
@@ -1957,11 +1979,11 @@ class Controller:
             if checkpoint_event_id is not None:
                 if (not pause or not chat_id or project["source_session"] != chat_id
                         or revision != project["approved_revision"] or checkpoint_event_id != pause["event_id"]
-                        or route_id != pause["route_id"]):
+                        or route_id != pause["route_id"] or not self.checkpoint_scope_current(db, project, policy_scope)):
                     raise Conflict("This checkpoint cannot authorize the requested resume")
                 offer = self.neon_checkpoint_offer(db, project, run, pause)
                 extension = approved_cap_cents is not None
-                if (not offer or extension != bool(offer["increase_cents"])
+                if (not offer or offer["model"] != model or extension != bool(offer["increase_cents"])
                         or extension and (type(approved_cap_cents) is not int or approved_cap_cents != offer["approved_cap_cents"]
                                           or type(previous_cap_cents) is not int or previous_cap_cents != offer["previous_cap_cents"])
                         or not extension and previous_cap_cents is not None):
@@ -2017,7 +2039,8 @@ class Controller:
             budget_receipt = {}
             if offer:
                 if (any(latest[key] != project[key] for key in STAGE_APPROVAL)
-                        or latest["source_session"] != chat_id
+                        or latest["source_session"] != chat_id or latest["policy_scope"] != project["policy_scope"]
+                        or not self.checkpoint_scope_current(db, latest, policy_scope)
                         or self.neon_checkpoint_offer(db, latest, current, pause) != offer
                         or account.model != offer["model"]):
                     raise Conflict("The Send off budget or checkpoint changed before resuming")

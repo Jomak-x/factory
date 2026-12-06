@@ -685,6 +685,30 @@ class RouterTests(unittest.TestCase):
         self.assertEqual((after["status"], after["deadline_at"]), ("queue_blocked", None))
         self.assertIn("policy changed", after["queue_error"])
 
+    def test_orbit_plan_edit_explains_when_a_saved_account_is_unavailable(self):
+        path = "/v1/extensions/factory-orbit/conv_first/draft"
+        headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}
+        plan = {"title": "Fix totals", "goal": "Preserve totals", "tasks": [
+            {"key": "totals", "title": "Check totals", "description": "Cover empty orders."}
+        ]}
+        saved = self.client.post(path, headers=headers, json={"plan": plan})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        project_id = saved.json()["id"]
+        unavailable = "private-retired-account"
+        with self.factory.state.service.connect(True) as db:
+            db.execute("UPDATE projects SET model_account=? WHERE id=?", (unavailable, project_id))
+
+        edit = {"project_id": project_id, "revision": 1, "plan": {**plan, "goal": "Cover missing totals"}}
+        rejected = self.client.post(path, headers=headers, json=edit)
+        self.assertEqual(rejected.status_code, 422)
+        self.assertNotIn(unavailable, rejected.text)
+        current = self.client.post(path, headers=headers, json={"project_id": project_id}).json()["drafts"][0]
+        self.assertEqual((current["revision"], current["goal"]), (1, plan["goal"]))
+        self.assertEqual(rejected.json(), {"detail": (
+            "A saved Codex account is no longer available. Choose configured included Codex accounts "
+            "in the source chat, then retry the edit."
+        )})
+
     def test_orbit_plan_can_retry_when_policy_changes_during_save(self):
         path = "/v1/extensions/factory-orbit/conv_first/draft"
         headers = {"Origin": RUNNER_ORIGIN, "X-Omnigent-Factory-Orbit": "1"}

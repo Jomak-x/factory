@@ -41,7 +41,7 @@ from .gitops import (DraftBaseMoved, Interrupted, RequiredOutputLines, Transient
                      execute, git, git_prefix, safe_ref)
 from .profiles import check_applies, check_identity, select_checks
 from .remote_verifier import RemoteVerifier
-from .required_ci import check_receipt, combined_state, required_checks
+from .required_ci import check_receipt, coderabbit_result, combined_state, required_checks
 from .review_feedback import github_timeout, read_feedback
 
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -1309,11 +1309,29 @@ class FactoryLive:
             checks = {"ci": self.checks_rollup(commit, token)}
         else:
             receipts = []
+            rabbit_result = None
             for rule in rules:
                 query = urlencode({"filter": "latest", "per_page": 100, "check_name": rule["name"], "app_id": rule["app_id"]})
                 page = self.github.request("GET", f"{self.github.repo_api}/commits/{commit}/check-runs?{query}", token)
-                receipts.append(check_receipt(rule, page, commit))
+                receipt = check_receipt(rule, page, commit)
+                receipts.append(receipt)
+                if rule == {"name": "CodeRabbit", "app_id": 347564}:
+                    rabbit_result = coderabbit_result(receipt, page, current)
             checks = {"ci": combined_state(receipts), "ci_checks": receipts}
+            if rabbit_result in {"skipped", "unknown"}:
+                checks["external_review"] = {"state": rabbit_result}
+                if checks["ci"] == "passed":
+                    checks["ci"] = "blocked"
+            elif checks["ci"] == "passed" and rabbit_result == "completed":
+                review = {"state": "unknown"}
+                try:
+                    review = read_feedback(self, number, expected_commit=commit, validate_sha=sha,
+                                           login_pattern=GITHUB_LOGIN, gate_token=token)
+                except (RuntimeError, ValueError, TypeError, KeyError, AttributeError, IndexError, OSError):
+                    pass  # Keep the check receipts while the review read is unavailable.
+                checks["external_review"] = review
+                if review["state"] != "clear":
+                    checks["ci"] = "blocked"
         current = observe()
         if current["state"] == "open" and current["ci"] != "stale":
             current.update(checks)

@@ -14,6 +14,7 @@ from .engine import (
 from .gitops import TransientFailure
 from .live import GitHubError
 from .policies import SkillRegistration, effective_policy, policy_settings
+from .required_ci import external_review_message
 from .review_feedback import StaleReviewFeedback
 
 RUN_FIELDS = (
@@ -22,7 +23,7 @@ RUN_FIELDS = (
 )
 PR_FIELDS = (
     "url", "number", "title", "state", "is_draft", "base", "base_sha", "head", "commit", "ci",
-    "ci_required", "ci_checks",
+    "ci_required", "ci_checks", "external_review",
     "author_login", "author_id",
     "review_session_id", "review_session_url", "review_error",
 )
@@ -584,6 +585,8 @@ class ChatFactory:
             output["error"] = SPLIT_ANSWER_GUIDANCE
         if run["state"] == "awaiting_ci" and error == STALE_CI_REPAIR_ERROR:
             output["error"] = error
+        if run["state"] == "awaiting_ci" and (message := external_review_message(run["pr"] or {})):
+            output.setdefault("error", message)
         if run["state"] == "draft" and not self.svc.policy_merge_error(db, run, project, candidate=run["candidate_sha"]):
             output["merge_approval"] = {"candidate_sha": run["candidate_sha"]}
         return output

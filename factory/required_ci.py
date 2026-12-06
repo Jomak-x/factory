@@ -75,3 +75,45 @@ def repeated_failed_check(previous, current):
             return None
         proof = {"name": new["name"], "app_id": new["app_id"], "run_ids": [old["run_id"], new["run_id"]]}
     return proof
+
+
+def coderabbit_result(receipt, page, pr):
+    """A successful check reports completion even when the review itself has findings."""
+    if receipt["state"] not in {"passed", "blocked"}:
+        return None
+    run = next(r for r in page["check_runs"] if r["id"] == receipt["run_id"]
+               and r["name"] == receipt["name"] and r["app"]["id"] == receipt["app_id"])
+    linked = run.get("pull_requests")
+    if not isinstance(linked, list) or not any(
+        isinstance(item, dict) and type(item.get("number")) is int and item["number"] == pr["number"]
+        and isinstance(item.get("head"), dict) and item["head"].get("sha") == pr["commit"]
+        and isinstance(item.get("base"), dict) and item["base"].get("sha") == pr["base_sha"]
+        for item in linked
+    ):
+        return "unknown"
+    output = run.get("output")
+    if not isinstance(output, dict):
+        output = {}
+    title, summary = output.get("title"), output.get("summary")
+    if receipt.get("conclusion") == "skipped" or title in (
+        "Review skipped", "Review paused", "No files to review", "Too many files to review", "Incremental review skipped",
+    ):
+        return "skipped"
+    if (receipt["state"] == "passed" and title == "Finished" and isinstance(summary, str)
+            and summary.partition("\n")[0].rstrip() == "Result: Success - Review completed"):
+        return "completed"
+    return "unknown"
+
+
+def external_review_message(pr):
+    review = pr.get("external_review") or {}
+    if pr.get("ci") != "blocked":
+        return None
+    state = review.get("state")
+    if state == "findings":
+        return (f"CodeRabbit reported actionable findings on {pr['commit'][:12]}. "
+                f"Review and resolve them, then sync {pr['url']}#pullrequestreview-{review['review_id']}.")
+    if state in {"skipped", "unknown"}:
+        status = "skipped its review" if state == "skipped" else "has no confirmed review result"
+        return f"CodeRabbit {status} for {pr['commit'][:12]}. Check or rerun its review, then sync {pr['url']}."
+    return None

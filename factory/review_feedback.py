@@ -84,14 +84,74 @@ def inline_path(value):
             and not any(ord(char) < 32 or char == "\\" for char in value))
 
 
-def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern, retrospective=False):
+# REST review comments have no resolution flag. Match GitHub's thread roots to the
+# exact review/comment IDs already checked by the REST reader.
+THREADS = """query($owner:String!, $repo:String!, $number:Int!) {
+  repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
+    headRefOid reviewThreads(last:100) { nodes {
+      isResolved comments(first:1) { nodes { id } }
+    } }
+  } }
+}"""
+INLINE_ROW = re.compile(r"<li><!-- actionable-inline:[0-9a-f]{64} -->")
+ARCHITECTURE_ROW = "<li><!-- actionable-architecture-row:start -->"
+LAYOUT = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->\n\n## Actionable comments"
+
+
+def external_review(live, number, commit, token, deadline, reviews, comments, truncated):
+    """Summarize machine-marked findings without retaining or dispatching review prose."""
+    unknown = {"state": "unknown"}
+    roots = {}
+    incomplete = truncated
+    for rid, (raw, author, _) in reviews.items():
+        if author[0] != "coderabbit":
+            continue
+        body = raw.get("body")
+        if not isinstance(body, str) or len(body) > MAX_TEXT_BYTES:
+            incomplete = True
+            continue
+        # Generated fix prompts and footer examples are outside the actionable layout.
+        body = RABBIT_PROMPT.sub("", body).split("<details><summary>Review info", 1)[0].strip()
+        marked = body.startswith(LAYOUT)
+        if raw["state"] == "CHANGES_REQUESTED" or (marked and ARCHITECTURE_ROW in body):
+            return {"state": "findings", "review_id": rid}
+        thread_ids = [item.get("node_id") for item, actor, _ in comments.values()
+                      if actor[0] == "coderabbit" and item.get("pull_request_review_id") == rid
+                      and item.get("in_reply_to_id") is None]
+        count = len(INLINE_ROW.findall(body)) if marked else 0
+        if count:
+            matched = {t for t in thread_ids if isinstance(t, str) and t}
+            incomplete |= len(matched) != count or len(matched) != len(thread_ids)
+            roots.update((t, rid) for t in matched)
+        elif thread_ids or marked or (raw["state"] != "APPROVED" and body):
+            incomplete = True
+    if roots:
+        owner, repo = live.repository.split("/")
+        data = live.github.request("POST", "/graphql", token, {
+            "query": THREADS, "variables": {"owner": owner, "repo": repo, "number": number},
+        }, deadline=deadline)
+        pr = object_field(object_field(object_field(data, "data"), "repository"), "pullRequest")
+        if data.get("errors") or pr.get("headRefOid") != commit:
+            return unknown
+        for thread in pr["reviewThreads"]["nodes"]:
+            nodes = thread["comments"]["nodes"]
+            root = nodes[0]["id"] if len(nodes) == 1 else None
+            if root in roots and type(thread.get("isResolved")) is bool:
+                rid = roots.pop(root)
+                if not thread["isResolved"]:
+                    return {"state": "findings", "review_id": rid}
+    return unknown if incomplete or roots else {"state": "clear"}
+
+
+def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern, retrospective=False, gate_token=None):
     if not valid_id(number):
         raise ValueError("Invalid pull request number")
     if expected_commit is not None:
         validate_sha(expected_commit)
     github = live.github
     deadline = monotonic() + REVIEW_TIMEOUT
-    token = github.token("status", deadline=deadline)
+    gate = gate_token is not None
+    token = gate_token if gate else github.token("status", deadline=deadline)
     endpoint = f"{github.repo_api}/pulls/{number}"
     url = f"https://github.com/{live.repository}/pull/{number}"
     truncated = False
@@ -140,6 +200,8 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
                 raise RuntimeError("GitHub returned an invalid pull request review page")
             ordered = reversed(batch) if total is not None else batch
             for entry in ordered:
+                if gate and (not isinstance(entry, dict) or not valid_id(entry.get("id"))):
+                    truncated = True
                 if isinstance(entry, dict) and valid_id(entry.get("id")):
                     if total is None:
                         entries[entry["id"]] = entry
@@ -151,8 +213,9 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
             truncated |= total is None
         return entries.values()
 
-    pinned = observe()
-    commit = pinned[0]
+    # The gate's caller brackets all checks and review reads with stricter PR/ref observations.
+    pinned = None if gate else observe()
+    commit = expected_commit if gate else pinned[0]
     if not retrospective and expected_commit is not None and commit != expected_commit:
         raise StaleReviewFeedback("The pull request head no longer matches the selected commit")
 
@@ -160,6 +223,14 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
     for raw in list_endpoint("reviews"):
         author = identity(object_field(raw, "user"), login_pattern)
         review_commit = raw.get("commit_id")
+        if gate and author and author[0] == "coderabbit":
+            try:
+                validate_sha(review_commit)
+            except ValueError:
+                truncated = True
+            if (review_commit == commit and raw.get("state") != "DISMISSED"
+                    and (raw.get("state") not in REVIEW_STATES or not raw.get("submitted_at"))):
+                truncated = True
         if retrospective:
             try:
                 review_commit = validate_sha(review_commit)
@@ -184,6 +255,9 @@ def read_feedback(live, number, *, expected_commit, validate_sha, login_pattern,
         if raw.get("original_commit_id") != review_commit or (review_commit == commit and raw.get("commit_id") != commit):
             continue
         comments[raw["id"]] = (raw, author, review_commit)
+
+    if gate:
+        return external_review(live, number, commit, token, deadline, reviews, comments, truncated)
 
     if observe(recheck=True) != pinned:
         raise StaleReviewFeedback("The pull request changed while reading its reviews")

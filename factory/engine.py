@@ -26,7 +26,7 @@ from .omnigent_runner import FencedBuildFailure, OmnigentRunner
 from .policies import effective_policy, limits, policy_settings, saved_policy
 from .profiles import (LEGACY_DEFAULT_SIGNATURE, MAX_SKILL_BYTES, Profiles, check_applies, check_identity,
                        select_checks, skill_identity, skill_instructions)
-from .required_ci import repeated_failed_check
+from .required_ci import external_review_message, repeated_failed_check
 from .research import research_receipt
 from .sqlite_snapshot import read_stopped_database
 from .telemetry import Telemetry
@@ -4464,6 +4464,8 @@ class Controller:
                 error = hold["error"]
             elif run["state"] == "awaiting_ci" and (run["error"] or "").endswith(SPLIT_ANSWER_GUIDANCE):
                 error = run["error"]
+            elif review_message := external_review_message(receipt):
+                message = error = review_message
             elif receipt["ci"] == "failed" and project["mayhem_exited"]:
                 state, kind, message = "draft", "ci_blocked", "Required CI failed after Mayhem exited"
                 error = message

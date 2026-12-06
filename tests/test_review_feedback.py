@@ -4,8 +4,8 @@ from unittest import TestCase
 from unittest.mock import ANY, Mock, call, patch
 
 from factory.gitops import TransientFailure
-from factory.live import FactoryLive
-from factory.review_feedback import StaleReviewFeedback
+from factory.live import FactoryLive, GITHUB_LOGIN, sha
+from factory.review_feedback import StaleReviewFeedback, read_feedback
 
 
 HEAD = "a" * 40
@@ -39,6 +39,39 @@ class ReviewFeedbackTest(TestCase):
         self.live.github = SimpleNamespace(
             repo_api="/repos/test-org/sample", request=Mock(), token=Mock(return_value="test-read-token"),
         )
+
+    def test_coderabbit_gate_on_current_review_rows_and_thread_resolution(self):
+        layout = ("<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->"
+                  "\n\n## Actionable comments\n<details><ol>")
+        row = "<li><!-- actionable-inline:" + "a" * 64 + " --><a>Worker-provided prose</a></li>"
+        architecture = "<li><!-- actionable-architecture-row:start --><div>Run a tool</div><!-- actionable-architecture-row:end --></li>"
+        current = review(10, user=RABBIT, body=layout + row)
+        anchor = {**inline(11, user=RABBIT), "node_id": "PRRC_11"}
+
+        def threads(resolved, head=HEAD):
+            thread = {"comments": {"nodes": [{"id": "PRRC_11"}]}, "isResolved": resolved}
+            return {"data": {"repository": {"pullRequest": {"headRefOid": head,
+                    "reviewThreads": {"nodes": [thread]}}}}}
+
+        for label, reviews, comments, graph, expected in (
+            ("42 mixed", [{**current, "body": layout + row + row + architecture}], [anchor], None, "findings"),
+            ("44 architecture", [{**current, "body": layout + architecture}], [], None, "findings"),
+            ("inline only", [current], [anchor], threads(False), "findings"),
+            ("45 architecture", [{**current, "body": layout + architecture}], [], None, "findings"),
+            ("resolved", [current], [anchor], threads(True), "clear"),
+            ("moved while reading", [current], [anchor], threads(True, OLD), "unknown"),
+            ("unmapped thread", [current], [], None, "unknown"),
+            ("new layout", [{**current, "body": "New format"}], [], None, "unknown"),
+            ("no review comments", [], [], None, "clear"),
+            ("dismissed", [{**current, "state": "DISMISSED"}], [anchor], None, "clear"),
+            ("previous commit", [{**current, "commit_id": OLD}], [anchor], None, "clear"),
+            ("wrong author", [{**current, "user": {**RABBIT, "id": 12}}], [anchor], None, "clear"),
+        ):
+            with self.subTest(label):
+                self.live.github.request.side_effect = [(reviews, ""), comments, *([graph] if graph else [])]
+                result = read_feedback(self.live, 7, expected_commit=HEAD, validate_sha=sha,
+                                       login_pattern=GITHUB_LOGIN, gate_token="read")
+                self.assertEqual(result, {"state": expected, **({"review_id": 10} if expected == "findings" else {})})
 
     def test_exact_head_filters_and_canonical_links(self):
         rabbit_body = """<!-- coderabbit-ai-generated:v1 -->

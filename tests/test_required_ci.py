@@ -284,6 +284,49 @@ class RequiredCILifecycleTests(TestCase):
         with patch("factory.engine.change_evidence.inspect_evidence", side_effect=OSError("unavailable")):
             self.assertIsNone(chat.state()["projects"][0]["tasks"][0]["run"]["publish_review"])
 
+    def test_configured_coderabbit_blocks_green_handoff_without_arming_repair(self):
+        self.approve()
+        rule = {"name": "CodeRabbit", "app_id": 347564}
+        with self.controller.connect(True) as db:
+            db.execute("UPDATE projects SET required_ci=? WHERE id=?", (json.dumps([rule]), self.project_id))
+        self.live.required_ci_checks = [rule]
+        original = self.forge.request
+        report = {"title": "Finished", "summary": "Result: Success - Review completed\nDetails"}
+        linked = {"number": 1, "head": {"sha": self.run_row()["candidate_sha"]}, "base": {"sha": self.base}}
+
+        def request(method, url, token, data=None):
+            if "/check-runs?" in url:
+                entry = {**check_run(self.run_row()["candidate_sha"]), "name": "CodeRabbit",
+                         "app": {"id": 347564}, "output": report, "pull_requests": [linked]}
+                return {"total_count": 1, "check_runs": [entry]}
+            return original(method, url, token, data)
+        with patch.object(self.forge, "request", side_effect=request), patch("factory.live.read_feedback") as read:
+            read.return_value = {"state": "findings", "review_id": 6209813016}
+            self.sync()
+            run = self.run_row()
+            self.assertEqual((run["state"], run["pr"]["ci"], run["pr"]["ci_checks"][0]["state"]),
+                             ("awaiting_ci", "blocked", "passed"))
+            self.assertIn("#pullrequestreview-6209813016", run["error"])
+            self.assertEqual(run["round"], 0)
+            report["title"] = "Review skipped"
+            self.sync()
+            self.assertEqual(self.run_row()["pr"]["external_review"], {"state": "skipped"})
+            read.assert_called_once()
+            report["title"] = "Finished"
+            linked["number"] = 2
+            self.sync()
+            self.assertEqual(self.run_row()["pr"]["external_review"], {"state": "unknown"})
+            read.assert_called_once()
+            linked["number"] = 1
+            read.side_effect = RuntimeError("unavailable")
+            self.sync()
+            self.assertEqual(self.run_row()["pr"]["external_review"], {"state": "unknown"})
+            read.side_effect = None
+            read.return_value = {"state": "clear"}
+            self.sync()
+            self.assertEqual(self.run_row()["state"], "draft")
+            self.assertEqual(len(self.build_prompts), 1)
+
     def test_restored_research_recovers_the_already_written_draft_without_new_writes(self):
         profiles, _, run = self.stage_legacy_publication(merge="auto")
         approved_profiles = self.controller.profiles

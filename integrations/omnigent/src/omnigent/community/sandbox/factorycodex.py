@@ -16,7 +16,7 @@ from omnigent.community.sandbox.factorydocker import FactoryDockerLauncher, Prov
 from omnigent_factory_extension.codex_continuity import seed_context
 from omnigent_factory_extension.codex_split_broker import prepare_tunnel
 from omnigent_factory_extension.split_executor import prepare_bridge, prepare_claim_directory
-from omnigent_factory_extension.worker_control import SPLIT_PROVIDER as PROVIDER, account_proxy_address
+from omnigent_factory_extension.worker_control import JOB_DEADLINE_FILE, SPLIT_PROVIDER as PROVIDER, account_proxy_address
 
 ACCOUNT_DIRECTORY = "/run/factory-account"
 EXEC_DIRECTORY = "/run/factory-exec"
@@ -259,7 +259,7 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
         codex.mkdir(mode=0o700)
         binding = {
             "job_id": job.name, "prompt_sha256": prompt_sha256,
-            "timeout_seconds": account.timeout_seconds, "expires": state["expires"],
+            "timeout_seconds": account.timeout_seconds,
         }
         if state.get("no_delegation"):
             binding["no_delegation"] = state["no_delegation"]
@@ -272,6 +272,8 @@ class FactoryCodexLauncher(FactoryDockerLauncher):
         if models is not None:
             _write_private(directory / "models.json", models)
         _write_private(directory / "factory-job.json", _json_bytes(binding))
+        # Older worker images reject unknown fields in factory-job.json.
+        _write_private(directory / JOB_DEADLINE_FILE, _json_bytes({"job_id": job.name, "expires": state["expires"]}))
         _write_private(host_config / "config.yaml", _json_bytes({"acp": {"agents": [{
             "name": "Factory Codex Split",
             "command": " ".join([PYTHON, *self._broker_command("connect", job.name)]),

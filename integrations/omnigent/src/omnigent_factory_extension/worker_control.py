@@ -15,6 +15,7 @@ from pathlib import Path
 PROVIDER = "factorydocker"
 SPLIT_PROVIDER = "factorycodex"
 HOST_ID = re.compile(r"[0-9a-f]{32}")
+JOB_DEADLINE_FILE = "job-deadline.json"
 LABEL = "private-factory-omnigent"
 CREDENTIAL_DIRECTORY = "/run/factory-credentials"
 ACCOUNT_RESOLVER = b"nameserver 127.0.0.1\noptions timeout:1 attempts:1\n"

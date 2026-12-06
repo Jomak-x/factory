@@ -348,6 +348,30 @@ class SplitCodexAgentTests(unittest.IsolatedAsyncioTestCase):
         self.client.turn.assert_not_called()
         self.connection.session_update.assert_not_called()
 
+    async def test_job_deadline_is_optional_but_must_match_the_exact_binding(self):
+        job_id = "d" * 32
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "job-id").write_text(f"{job_id}\n")
+            binding = {"job_id": job_id, "prompt_sha256": self.digest}
+            binding_file = directory / "factory-job.json"
+            binding_file.write_text(json.dumps(binding))
+            sidecar = directory / "job-deadline.json"
+            self.assertIsNone(Binding.load(directory).expires)
+
+            sidecar.write_text(json.dumps({"job_id": job_id, "expires": 123.0}))
+            sidecar.chmod(0o600)
+            self.assertEqual(Binding.load(directory).expires, 123.0)
+
+            binding_file.write_text(json.dumps({**binding, "expires": 124.0}))
+            with self.assertRaisesRegex(ValueError, "Invalid Codex job deadline"):
+                Binding.load(directory)
+            binding_file.write_text(json.dumps(binding))
+
+            sidecar.write_text(json.dumps({"job_id": "e" * 32, "expires": 123.0}))
+            with self.assertRaisesRegex(ValueError, "Invalid Codex job deadline"):
+                Binding.load(directory)
+
     async def test_missing_credentials_pause_exact_job_without_spawning_app_server(self):
         self.agent.binding = Binding(
             "d" * 32, self.digest, 90, "http://127.0.0.1:3128",

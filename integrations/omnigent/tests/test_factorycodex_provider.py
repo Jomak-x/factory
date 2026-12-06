@@ -123,7 +123,6 @@ class FactoryCodexProviderTests(unittest.TestCase):
         account_dir = job / "account"
         self.assertEqual(json.loads((account_dir / "factory-job.json").read_text()), {
             "job_id": HOST, "prompt_sha256": PROMPT_DIGEST, "timeout_seconds": 180,
-            "expires": self.launcher.control.state(job)["expires"],
         })
         [agent] = self.acp_agents(json.loads((job / "omni" / "config.yaml").read_text()))
         self.assertEqual(agent.slug, "factory-codex-split")
@@ -243,7 +242,6 @@ class FactoryCodexProviderTests(unittest.TestCase):
         self.assertEqual(state["state"], "running")
         binding = json.loads((job / "account/factory-job.json").read_text())
         self.assertEqual(binding, {"job_id": HOST, "prompt_sha256": PROMPT_DIGEST, "timeout_seconds": 180,
-                                   "expires": state["expires"],
                                    "subscription": SUBSCRIPTION, "egress_proxy": "http://10.213.77.2:3128"})
         settings = tomllib.loads((job / "account/codex/config.toml").read_text())
         self.assertEqual(settings["model_provider"], "openai")
@@ -292,8 +290,12 @@ class FactoryCodexProviderTests(unittest.TestCase):
         self.assertEqual(config["web_search"], "live")
         binding = json.loads((job / "account/factory-job.json").read_text())
         self.assertEqual(binding, {"job_id": HOST, "prompt_sha256": PROMPT_DIGEST, "timeout_seconds": 180,
-                                   "expires": self.launcher.control.state(job)["expires"],
                                    "subscription": SUBSCRIPTION, "egress_proxy": "http://10.213.77.2:3128"})
+        deadline = job / "account/job-deadline.json"
+        self.assertEqual(deadline.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(deadline.read_text()), {
+            "job_id": HOST, "expires": self.launcher.control.state(job)["expires"],
+        })
 
     def test_subscription_model_allowlist_reaches_per_job_config_and_account_binding(self):
         self.configure_live(allowed_models=["fixture-repair"])

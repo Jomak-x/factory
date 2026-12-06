@@ -7,8 +7,10 @@ import hashlib
 import hmac
 import json
 import math
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from threading import Event
 import time
@@ -33,7 +35,7 @@ from .codex_split_appserver import (
 from .codex_split_pause import (
     TURN_DEADLINE_MESSAGE, record_account_pause, record_public_search, record_turn_deadline, record_worker_activity,
 )
-from .worker_control import validate_split_subscription
+from .worker_control import JOB_DEADLINE_FILE, validate_split_subscription
 
 
 CONTROL = Path("/run/factory-account")
@@ -53,6 +55,29 @@ SUBAGENT_LABELS = {"spawnAgent": "Start Codex subagent", "sendInput": "Send work
 SUBAGENT_ACTIVITY_LABELS = {"started": "Started Codex subagent", "interacted": "Messaged Codex subagent",
                             "interrupted": "Interrupted Codex subagent", "completed": "Completed Codex subagent"}
 COMMAND_LABELS = {"read": "Read repository file", "listFiles": "List repository files", "search": "Search repository"}
+
+
+def _valid_expiry(value):
+    return type(value) in (int, float) and 0 < value < math.inf
+
+
+def _read_job_deadline(directory, job_id):
+    try:
+        descriptor = os.open(directory / JOB_DEADLINE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as receipt:
+            info = os.fstat(receipt.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or not 0 < info.st_size <= 256):
+                raise ValueError("Invalid Codex job deadline")
+            data = json.loads(receipt.read(256))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("Invalid Codex job deadline") from None
+    if (not isinstance(data, dict) or data.keys() != {"job_id", "expires"}
+            or data["job_id"] != job_id or not _valid_expiry(data["expires"])):
+        raise ValueError("Invalid Codex job deadline")
+    return data["expires"]
 
 
 @dataclass(frozen=True)
@@ -89,7 +114,7 @@ class Binding:
                 or (directory / "job-id").read_text() != f"{job_id}\n"
                 or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
                 or type(timeout) is not int or not 10 <= timeout <= 1800
-                or (expires is not None and (type(expires) not in (int, float) or not 0 < expires < math.inf))
+                or (expires is not None and not _valid_expiry(expires))
                 or type(no_delegation) is not bool or type(continuity) is not bool
                 or (continuity and no_delegation) or (context is not None and not continuity)):
             raise ValueError("Invalid Codex job binding")
@@ -102,6 +127,11 @@ class Binding:
             if not proxy:
                 raise ValueError("A Codex subscription job requires approved account routing")
             account = CodexAccountExpectation(**subscription)
+        deadline = _read_job_deadline(directory, job_id)
+        if deadline is not None:
+            if expires is not None and deadline != expires:
+                raise ValueError("Invalid Codex job deadline")
+            expires = deadline
         return cls(job_id, digest, timeout, proxy, account, no_delegation, continuity, context, expires)
 
     def start_app_server(self, *, credential_lease=None):

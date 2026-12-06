@@ -497,7 +497,8 @@ class RoutingTests(unittest.TestCase):
         scope = f"{project['id']}:1"
         with budget.lease(scope, "neon/fixture", 1, time.time() + 30) as lease:
             while budget.affords(scope, "neon/fixture", 1):
-                budget.reserve(lease.key, "fixture", 128)
+                _, charge, maximum = budget.reserve(lease.key, "fixture", 128)
+                budget.settle(scope, charge, "fixture", maximum, None, lease_key=lease.key)
         self.assertTrue(self.engine.step())
         self.assertTrue(self.engine.step())
         current, = chat.state()["projects"]
@@ -809,7 +810,8 @@ class RoutingTests(unittest.TestCase):
                 scope = f"{project['id']}:1"
                 with budget.lease(scope, "neon/fixture", 5, time.time() + 60) as lease:
                     while budget.affords(scope, "neon/fixture", 5):
-                        budget.reserve(lease.key, "fixture", 128)
+                        _, charge, maximum = budget.reserve(lease.key, "fixture", 128)
+                        budget.settle(scope, charge, "fixture", maximum, None, lease_key=lease.key)
                 with self.engine.connect() as db:
                     run = self.engine.row(db, "runs", run_id)
                     pause = self.engine.account_history(db, run)["account_pause"]
@@ -1054,7 +1056,8 @@ class RoutingTests(unittest.TestCase):
         scope = f"{draft['id']}:1"
         with budget.lease(scope, "neon/fixture", 1, time.time() + 60) as lease:
             while budget.affords(scope, "neon/fixture", 1):
-                budget.reserve(lease.key, "fixture", 128)
+                _, charge, maximum = budget.reserve(lease.key, "fixture", 128)
+                budget.settle(scope, charge, "fixture", maximum, None, lease_key=lease.key)
         self.report["ordinary_usage_allowed"] = False
         self.engine.step()
         self.engine.step()

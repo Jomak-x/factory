@@ -229,6 +229,49 @@ class ReleaseLifecycleTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT kind FROM repository_reservations").fetchone(), ("takeover",))
         self.assertEqual((self.factory / "workspaces/repair-1/orders.py").read_text(), "operator edits")
 
+    def test_failed_health_protects_a_new_post_merge_handback_without_a_claim(self):
+        self.check_private_handback_rollback("merged", released=False)
+
+    def test_failed_health_restores_snapshot_after_post_merge_handback_was_released(self):
+        self.check_private_handback_rollback("merged", released=True)
+
+    def test_failed_health_keeps_open_unreserved_checkout_until_released(self):
+        self.check_private_handback_rollback("awaiting_ci", released=False)
+
+    def test_failed_health_restores_after_unreserved_draft_checkout_was_released(self):
+        self.check_private_handback_rollback("draft", released=True)
+
+    def check_private_handback_rollback(self, state, *, released):
+        services = Mock()
+        release.stage(self.bundle(), self.directory, MAIN, DIGEST, installer=Mock())
+
+        def fail_health():
+            if self.pin.resolve() != self.directory:
+                return
+            database, edits = self.private_workspace(state)
+            with sqlite3.connect(database) as db:
+                db.execute("DELETE FROM repository_reservations")
+                db.execute("ALTER TABLE runs ADD COLUMN candidate_sha TEXT")
+                db.execute("UPDATE runs SET candidate_sha=?", (MAIN,))
+                db.execute("CREATE TABLE events (idx INTEGER PRIMARY KEY, run_id TEXT, kind TEXT, data TEXT)")
+                db.execute("INSERT INTO events(run_id,kind,data) VALUES ('repair','ci_repair_takeover',?)",
+                           (json.dumps({"attempt": 1, "candidate_sha": MAIN, "workspace": str(edits.parent)}),))
+                if released:
+                    db.execute("INSERT INTO events(run_id,kind,data) VALUES ('repair','repository_released','{}')")
+            raise RuntimeError("candidate failed health")
+
+        services.healthy.side_effect = fail_health
+        with self.assertRaisesRegex((ValueError, RuntimeError), "candidate failed health" if released else "private repair workspace"):
+            release.activate(self.config, services, self.directory, self.github)
+        self.assertEqual(self.pin.resolve(), self.previous if released else self.directory)
+        self.assertEqual((self.root / "promotion.json").exists(), not released)
+        edits = self.factory / "workspaces/repair-1/orders.py"
+        if released:
+            self.assertFalse(edits.exists())
+            self.assertTrue(list(self.path.glob(".factory-rollback-*/attempt/workspaces/repair-1/orders.py")))
+        else:
+            self.assertEqual(edits.read_text(), "operator edits")
+
     def test_main_advancing_before_promotion_restarts_previous(self):
         services = Mock()
         self.github.main.return_value = PREVIOUS

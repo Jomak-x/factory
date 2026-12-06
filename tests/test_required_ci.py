@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from fastapi.testclient import TestClient
 
+from deploy.release.main_release import ensure_private_workspaces_released
 from evidence_fixture import write_fixture_evidence
 
 from factory.accounts import AccountPause, AccountRoutes
@@ -2994,11 +2995,52 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.controller.detail(repair["id"])["run"].get("ci_repair_workspace"), identity)
         self.controller.run_action(repair["id"], "takeover", **identity)
         run = self.controller.detail(repair["id"])["run"]
-        self.assertIn(partial, (Path(run["ci_repair_workspace"]["workspace"]) / "orders.py").read_text())
+        workspace = Path(run["ci_repair_workspace"]["workspace"])
+        self.assertIn(partial, (workspace / "orders.py").read_text())
+        (workspace / "operator.txt").write_text("Save this private follow-up")
         self.assertFalse(run.get("repository_reserved"))
         with self.assertRaises(Conflict):
             self.controller.run_action(repair["id"], "reverify", **identity)
         self.assertEqual(self.run_row()["state"], "merged")
+
+        with self.assertRaisesRegex(ValueError, "private repair workspace"):
+            ensure_private_workspaces_released(self.controller.root)
+        self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])
+        ensure_private_workspaces_released(self.controller.root)
+        self.assertNotIn("ci_repair_workspace", self.controller.detail(repair["id"])["run"])
+        with self.assertRaises(Conflict):
+            self.controller.run_action(repair["id"], "takeover", **identity)
+        self.assertEqual((workspace / "operator.txt").read_text(), "Save this private follow-up")
+
+    def test_unreserved_open_handback_blocks_release_until_owner_finishes(self):
+        repair, _ = self.refuse_dispatched_split_repair()
+        self.controller.repository_write_reservations = False
+        identity = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
+        self.controller.run_action(repair["id"], "takeover", **identity)
+        workspace = self.controller.takeover_path(repair["id"], repair["attempt"])
+        (workspace / "operator.txt").write_text("unfinished operator edits")
+        restarted = Controller(self.controller.root, self.live, profiles=self.controller.profiles)
+        restarted.repository_write_reservations = False
+        restarted.recover_repository_writer()
+        with self.controller.connect() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM repository_reservations WHERE run_id=?", (repair["id"],)).fetchone())
+        with self.assertRaisesRegex(ValueError, "private repair workspace"):
+            ensure_private_workspaces_released(self.controller.root)
+        self.forge.report = lambda commit: [check_run(commit, id=45)]
+        self.sync()
+        run = self.controller.detail(repair["id"])["run"]
+        self.assertEqual((run["state"], run["ci_repair_workspace"]["workspace"]), ("draft", str(workspace)))
+        self.assertFalse(run.get("repository_reserved"))
+        with self.assertRaisesRegex(ValueError, "private repair workspace"):
+            ensure_private_workspaces_released(self.controller.root)
+        with self.assertRaises(Conflict):
+            restarted.run_action(repair["id"], "release", attempt=repair["attempt"] + 1)
+        restarted.run_action(repair["id"], "release", attempt=repair["attempt"])
+        ensure_private_workspaces_released(self.controller.root)
+        self.assertNotIn("ci_repair_workspace", restarted.detail(repair["id"])["run"])
+        with self.assertRaises(Conflict):
+            restarted.run_action(repair["id"], "reverify", **identity)
+        self.assertEqual((workspace / "operator.txt").read_text(), "unfinished operator edits")
 
     def test_expired_private_claim_and_released_ordinary_handback(self):
         repair, _ = self.refuse_dispatched_split_repair()
@@ -3021,8 +3063,14 @@ class RequiredCILifecycleTests(TestCase):
         self.assertEqual(self.run_row()["state"], "verify")
 
     def test_prerequisite_invalidation_retains_private_edits_until_release(self):
+        self.check_invalidated_private_handback(reserved=True)
+
+    def test_prerequisite_invalidation_retains_unreserved_handback_until_release(self):
+        self.check_invalidated_private_handback(reserved=False)
+
+    def check_invalidated_private_handback(self, *, reserved):
         repair, _ = self.refuse_dispatched_split_repair()
-        self.controller.repository_write_reservations = True
+        self.controller.repository_write_reservations = reserved
         identity = {"attempt": repair["attempt"], "candidate_sha": repair["candidate_sha"]}
         self.controller.run_action(repair["id"], "takeover", **identity)
         workspace = self.controller.takeover_path(repair["id"], repair["attempt"])
@@ -3037,7 +3085,9 @@ class RequiredCILifecycleTests(TestCase):
         current = self.controller.detail(repair["id"])["run"]
         self.assertEqual((current["state"], current["attempt"]), ("needs_you", repair["attempt"]))
         self.assertEqual(current["ci_repair_workspace"]["workspace"], str(workspace))
-        self.assertTrue(current["repository_reserved"])
+        self.assertEqual(bool(current.get("repository_reserved")), reserved)
+        with self.assertRaisesRegex(ValueError, "private repair workspace"):
+            ensure_private_workspaces_released(self.controller.root)
         with self.assertRaises(Conflict):
             self.controller.run_action(repair["id"], "reverify", **identity)
         self.controller.run_action(repair["id"], "release", attempt=repair["attempt"])

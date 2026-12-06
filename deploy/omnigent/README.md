@@ -192,9 +192,14 @@ access with approval policy `never`, Claude Code `bypassPermissions`, or Goose
 authorized session. Existing session and agent permission settings take
 precedence, including a configured `permission_mode` or `yolo: false`. Orbit
 and Factory role restrictions take precedence as well. The server binds the
-grant to the owner, session, host, agent, and harness. Removing the owner from
-the allowlist revokes the default on the next launch. Factory still
-requires the separate human publication action.
+grant to the owner, session, host, agent, harness and issuing server process.
+Each launch checks the current grant. A server restart or observed change to
+the trust settings expires existing grants. Restoring the previous settings
+requires fresh sessions to receive the elevated default. A request served by
+another process uses ordinary defaults for grants issued elsewhere. Apply
+trust-setting changes by restarting the service so even a session unopened
+during revocation loses its grant. Factory still requires the separate human
+publication action.
 
 To roll back, set `FACTORY_TRUSTED_NATIVE_TOOLS=0` or remove it, restart the
 Omnigent server, and stop any elevated CLI processes that are still running.

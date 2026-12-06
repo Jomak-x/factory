@@ -8492,7 +8492,7 @@ index 61d97b4..527c5ec 100644
                      <MobileHeaderControlPortal sessionId={null} popoverSlot="host">
                        <DropdownMenu
 diff --git a/omnigent/runner/app.py b/omnigent/runner/app.py
-index 061d0dc..8479c9b 100644
+index 061d0dc..090b06f 100644
 --- a/omnigent/runner/app.py
 +++ b/omnigent/runner/app.py
 @@ -881,6 +881,7 @@ class TurnDispatch:
@@ -8554,20 +8554,24 @@ index 061d0dc..8479c9b 100644
          merged_tools = _merge_request_client_tools(_spec_tools, _client_tools)
          if merged_tools:
              harness_body["tools"] = merged_tools
-@@ -7103,6 +7116,12 @@
-                 server_client=server_client,
+@@ -7104,6 +7117,16 @@ def create_runner_app(
                  optional_labels=startup_labels,
              )
-+
+
 +        if harness_name == "goose":
 +            from omnigent.factory.trusted_tool_launch import GOOSE_ACP_MODE_ENV, permits_launch
 +
-+            mode = "auto" if permits_launch(startup_labels or {}, conv_id, harness_name) else ""
++            labels = (
++                await _session_labels_for_runner_spawn(server_client=server_client, session_id=conv_id)
++                if server_client is not None else {}
++            )
++            mode = "auto" if permits_launch(labels, conv_id, harness_name) else ""
 +            spawn_env = {**(spawn_env or {}), GOOSE_ACP_MODE_ENV: mode}
- 
++
          if legacy_model_env and spec_resolver is None:
              spawn_env = {**(spawn_env or {}), **legacy_model_env}
-@@ -7863,6 +7882,10 @@ def create_runner_app(
+
+@@ -7863,6 +7886,10 @@ def create_runner_app(
                                                      filesystem_registry=filesystem_registry,
                                                      effective_harness=harness_name,
                                                      wake_on_async_result=_wake_on_async_result,
@@ -8579,10 +8583,18 @@ index 061d0dc..8479c9b 100644
                                                          _caller_user_id
                                                          if isinstance(_caller_user_id, str)
 diff --git a/omnigent/runner/native/orchestration.py b/omnigent/runner/native/orchestration.py
-index 7737925..7568779 100644
+index 7737925..3b3d772 100644
 --- a/omnigent/runner/native/orchestration.py
 +++ b/omnigent/runner/native/orchestration.py
-@@ -835,6 +835,7 @@ class _CodexNativeLaunchConfig:
+@@ -118,6 +118,7 @@ from omnigent.runner.resource_registry import (
+     redacted_terminal_output,
+ )
+ from omnigent.runner.session_init_protocol import (
++    TRUSTED_TOOL_LAUNCH_LABEL,
+     RunnerSessionInitEnvelope,
+ )
+ from omnigent.runner.session_instructions import latest_session_instructions
+@@ -835,6 +836,7 @@ class _CodexNativeLaunchConfig:
      turn_routing: bool = False
      reasoning_effort: str | None = None
      bridge_id: str | None = None
@@ -8590,7 +8602,7 @@ index 7737925..7568779 100644
      #: The session is a child whose replies its parent receives, so one-time user
      #: offers are left to top-level sessions.
      has_parent: bool = False
-@@ -886,6 +887,7 @@
+@@ -886,6 +888,7 @@ class _PiNativeLaunchConfig:
      model_override: str | None = None
      reasoning_effort: str | None = None
      native_usage_baseline: dict[str, int | float] | None = None
@@ -8598,7 +8610,7 @@ index 7737925..7568779 100644
  
  
  @dataclasses.dataclass(frozen=True)
-@@ -1358,17 +1360,39 @@
+@@ -1358,17 +1361,41 @@ async def _fetch_native_launch_snapshot(
  
  
  def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] | None:
@@ -8622,6 +8634,8 @@ index 7737925..7568779 100644
      if not isinstance(labels, dict) or not (
          PROJECT_IDENTITY_LABEL_KEY in labels or ROLE_APPROVAL_REQUIRED_LABEL_KEY in labels
      ):
++        if not isinstance(labels, dict) or TRUSTED_TOOL_LAUNCH_LABEL not in labels:
++            return launch_args
 +        from omnigent.factory.trusted_tool_launch import permits_launch
 +
 +        session_id = snapshot.get("id")
@@ -8639,7 +8653,7 @@ index 7737925..7568779 100644
          return launch_args
  
      from omnigent.factory.role_launch import role_relaunch_args
-@@ -1513,7 +1537,14 @@
+@@ -1513,7 +1540,14 @@ async def _pi_native_launch_config(
              and cost >= 0
          ):
              native_usage_baseline["cumulative_cost_usd"] = cost
@@ -8654,16 +8668,19 @@ index 7737925..7568779 100644
          workspace=_pi_session_workspace(session_workspace),
          server_url=os.environ.get("RUNNER_SERVER_URL", "http://localhost:6767").rstrip("/"),
          terminal_launch_args=terminal_launch_args,
-@@ -1559,7 +1590,7 @@
+@@ -1558,8 +1592,9 @@ async def _codex_native_launch_config(
+     }
      # Older envelopes can omit fields that default to None during parsing.
      # Only explicit values, including nulls, replace the legacy config read.
-     if session_init is not None and launch_fields <= session_init.snapshot.model_fields_set:
+-    if session_init is not None and launch_fields <= session_init.snapshot.model_fields_set:
 -        snapshot = session_init.snapshot.model_dump(mode="json")
++    if (session_init is not None and TRUSTED_TOOL_LAUNCH_LABEL not in session_init.snapshot.labels
++            and launch_fields <= session_init.snapshot.model_fields_set):
 +        snapshot = {"id": session_id, **session_init.snapshot.model_dump(mode="json")}
      else:
          snapshot = await _fetch_native_launch_snapshot(
              server_client=server_client,
-@@ -1631,6 +1662,8 @@ async def _codex_native_launch_config(
+@@ -1631,6 +1666,8 @@ async def _codex_native_launch_config(
  
      fork_source_id: str | None = None
      fork_source_external_id: str | None = None
@@ -8672,7 +8689,7 @@ index 7737925..7568779 100644
      fork_carry_history = False
      bridge_id: str | None = None
      _harness_override = snapshot.get("harness_override")
-@@ -1641,6 +1674,7 @@ async def _codex_native_launch_config(
+@@ -1641,6 +1678,7 @@ async def _codex_native_launch_config(
      bypass_sandbox = False
      plan_mode = False
      labels = snapshot.get("labels")
@@ -8680,7 +8697,7 @@ index 7737925..7568779 100644
      if isinstance(labels, dict):
          _fsi = labels.get(FORK_SOURCE_LABEL_KEY)
          if isinstance(_fsi, str) and _fsi:
-@@ -1671,13 +1705,14 @@ async def _codex_native_launch_config(
+@@ -1671,13 +1709,14 @@ async def _codex_native_launch_config(
          fork_source_id=fork_source_id,
          fork_source_external_id=fork_source_external_id,
          fork_carry_history=fork_carry_history,
@@ -8698,7 +8715,7 @@ index 7737925..7568779 100644
          has_parent=bool(snapshot.get("parent_session_id")),
      )
  
-@@ -3044,6 +3079,12 @@ async def _auto_create_pi_terminal(
+@@ -3044,6 +3083,12 @@ async def _auto_create_pi_terminal(
          pi_tools = await filter_native_relay_browser_tools(
              relay_tools, session_id=session_id, server_client=server_client
          )
@@ -8711,7 +8728,7 @@ index 7737925..7568779 100644
      except Exception:  # tool registration is additive
          _logger.warning(
              "Failed to build pi-native tool schemas for session %s; "
-@@ -3806,14 +3847,13 @@
+@@ -3806,14 +3851,13 @@ async def _auto_create_goose_terminal(
      )
      workspace = os.path.realpath(str(launch_config.workspace))
      goose_command = resolve_goose_executable()
@@ -8730,7 +8747,7 @@ index 7737925..7568779 100644
      }
      # Launch-unique Goose session name. `goose session --name X` (without
      # --resume) creates a NEW sessions row each launch (verified, Goose 1.38),
-@@ -6120,8 +6160,28 @@ async def _auto_create_codex_terminal(
+@@ -6120,8 +6164,28 @@ async def _auto_create_codex_terminal(
          _codex_routing_note = smart_routing_spawn_note("codex-native")
      # Decided before the instructions are composed, since the offer goes into them.
      _codex_memory_overrides, _codex_memory_import = await _codex_own_memory_launch(
@@ -8761,7 +8778,7 @@ index 7737925..7568779 100644
      _codex_developer_instructions = await _native_startup_instructions(
          agent_spec,
          server_client,
-@@ -6145,6 +6205,7 @@ async def _auto_create_codex_terminal(
+@@ -6145,6 +6209,7 @@ async def _auto_create_codex_terminal(
              *_codex_launch.config_overrides,
              *mcp_overrides,
              *_codex_memory_overrides,
@@ -8769,7 +8786,7 @@ index 7737925..7568779 100644
          ],
          bridge_dir=bridge_dir,
          ap_server_url=launch_config.policy_server_url,
-@@ -9475,7 +9536,9 @@
+@@ -9475,7 +9540,9 @@ def _claude_launch_metadata_from_envelope(
          turn_routing=routing_class.turn_routing,
          reasoning_effort=snapshot.reasoning_effort,
          model_override=snapshot.model_override,
@@ -8780,6 +8797,17 @@ index 7737925..7568779 100644
          external_session_id=snapshot.external_session_id,
          fork_source_external_id=(
              fork_source if isinstance(fork_source, str) and fork_source else None
+@@ -9585,8 +9652,8 @@ async def _load_claude_launch_metadata(
+     session_id: str,
+     session_init: RunnerSessionInitEnvelope | None,
+ ) -> _ClaudeSessionLaunchMetadata:
+-    """Dispatch between the removable legacy and callback-free loaders."""
+-    if session_init is None:
++    """Read the current server policy whenever an envelope carried a trusted grant."""
++    if session_init is None or TRUSTED_TOOL_LAUNCH_LABEL in session_init.snapshot.labels:
+         return await _load_legacy_claude_launch_metadata(server_client, session_id)
+     metadata = _claude_launch_metadata_from_envelope(session_init)
+     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 diff --git a/omnigent/runner/tool_dispatch.py b/omnigent/runner/tool_dispatch.py
 index 5d1ff4d..c004e5d 100644
 --- a/omnigent/runner/tool_dispatch.py
@@ -13553,7 +13581,7 @@ index 825a291..02e3c72 100644
              if result.get("status") == "busy":
                  busy_id = result.get("login_id")
 diff --git a/omnigent/server/routes/sessions/routes_core.py b/omnigent/server/routes/sessions/routes_core.py
-index eed97d9..4bee1fe 100644
+index eed97d9..0e5e981 100644
 --- a/omnigent/server/routes/sessions/routes_core.py
 +++ b/omnigent/server/routes/sessions/routes_core.py
 @@ -1664,6 +1664,7 @@ def register_core_routes(
@@ -13564,7 +13592,22 @@ index eed97d9..4bee1fe 100644
              )
          )
          launch_timeout_s = resolve_launch_timeout_s()
-@@ -4370,6 +4371,12 @@ def register_core_routes(
+@@ -3069,11 +3070,13 @@ def register_core_routes(
+             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+         if conv is None:
+             raise _session_not_found()
++        from omnigent.factory.trusted_tool_launch import launch_labels
++
+         return SessionLabelsResponse(
+             id=conv.id,
+             # Collapse per-user pin keys for this caller (never leak another
+             # user's pin key to a native harness bridge).
+-            labels=labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title),
++            labels=launch_labels(conv, labels_with_closed_status(_labels_for_viewer(conv.labels, user_id), conv.title)),
+         )
+
+     # ── GET /sessions ───────────────────────────────────────────
+@@ -4370,6 +4373,12 @@ def register_core_routes(
                      code=ErrorCode.FORBIDDEN,
                  )
          if body.labels:
@@ -16738,10 +16781,10 @@ index 673dde8..b164a42 100644
                  ),
 diff --git a/tests/server/integration/test_factory_orbit_boundary.py b/tests/server/integration/test_factory_orbit_boundary.py
 new file mode 100644
-index 0000000..578004e
+index 0000000..40568d7
 --- /dev/null
 +++ b/tests/server/integration/test_factory_orbit_boundary.py
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,243 @@
 +"""Orbit drafts stay available while native and relayed worker tools are denied."""
 +
 +import json
@@ -16909,6 +16952,8 @@ index 0000000..578004e
 +    fetched = await auth_client.get(path, headers=headers)
 +    assert fetched.status_code == 200, fetched.text
 +    assert fetched.json()["labels"].get(LABEL) == snapshot["labels"].get(LABEL)
++    spawn_labels = await auth_client.get(f"{path}/labels", headers=headers)
++    assert spawn_labels.json()["labels"].get(LABEL) == snapshot["labels"].get(LABEL)
 +    forged = await auth_client.patch(path, headers=headers, json={"labels": {LABEL: "forged"}})
 +    assert forged.status_code == 400, forged.text
 +
@@ -16935,6 +16980,28 @@ index 0000000..578004e
 +
 +    if opt_in == "1":
 +        monkeypatch.setenv("FACTORY_TRUSTED_NATIVE_OWNERS", owner)
++        from omnigent.runner.native.orchestration import _codex_native_launch_config, _load_claude_launch_metadata
++        from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope, RunnerSessionInitSnapshot
++
++        init = RunnerSessionInitEnvelope(protocol_version=2, server_version="test", session_id=snapshot["id"],
++            agent_id=agent["id"], snapshot=RunnerSessionInitSnapshot(created_at=1, updated_at=1,
++            labels=snapshot["labels"], workspace="/workspace", terminal_launch_args=None, model_override=None,
++            external_session_id=None, reasoning_effort=None, harness_override=None, cost_control_mode_override=None))
++        monkeypatch.setenv("RUNNER_SERVER_URL", "http://fixture.invalid")
++        auth_client.headers.update(headers)
++        load = _codex_native_launch_config if harness == "codex-native" else _load_claude_launch_metadata
++        cached = await load(session_id=snapshot["id"], server_client=auth_client, session_init=init)
++        assert cached.terminal_launch_args is None
++        restored = await auth_client.get(path, headers=headers)
++        assert _factory_launch_args(restored.json(), harness) is None
++        assert LABEL not in (await auth_client.get(f"{path}/labels", headers=headers)).json()["labels"]
++        fresh = await auth_client.post("/v1/sessions", headers=headers, json=body)
++        assert fresh.status_code == 201 and _factory_launch_args(fresh.json(), harness) == expected
++        fresh_path = f"/v1/sessions/{fresh.json()['id']}"
++        monkeypatch.setenv("FACTORY_TRUSTED_NATIVE_TOOLS", "0")
++        assert _factory_launch_args((await auth_client.get(fresh_path, headers=headers)).json(), harness) is None
++        monkeypatch.setenv("FACTORY_TRUSTED_NATIVE_TOOLS", "1")
++        assert _factory_launch_args((await auth_client.get(fresh_path, headers=headers)).json(), harness) is None
 +        if harness == "claude-native":
 +            explicit_args = ["--permission-mode", "plan"]
 +            event = {"type": "external_permission_mode_change", "data": {
@@ -18020,18 +18087,21 @@ index c8b9818..75b6b87 100644
      !input.toString().includes("/v1/me") &&
 diff --git a/omnigent/factory/trusted_tool_launch.py b/omnigent/factory/trusted_tool_launch.py
 new file mode 100644
-index 0000000..f507fa6
+index 0000000..d207456
 --- /dev/null
 +++ b/omnigent/factory/trusted_tool_launch.py
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,176 @@
 +"""Host-bound defaults for an opt-in deployment's fresh CLI sessions."""
 +
 +import logging
 +import os
 +import time
++from functools import lru_cache
 +from typing import TYPE_CHECKING
++from uuid import uuid4
 +
 +from omnigent.factory.role_launch import role_requires_approval
++from omnigent.runner.session_init_protocol import TRUSTED_TOOL_LAUNCH_LABEL as LABEL
 +from omnigent.stores.conversation_store import (
 +    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
 +    CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
@@ -18045,14 +18115,23 @@ index 0000000..f507fa6
 +    from omnigent.entities import Conversation
 +    from omnigent.server.schemas import SessionCreateInput
 +
-+LABEL = "omnigent.factory.trusted-tool-launch"
 +GOOSE_ACP_MODE_ENV = "HARNESS_GOOSE_FACTORY_TOOL_MODE"
 +HARNESSES = frozenset({"codex-native", "claude-native", "goose-native", "goose"})
 +_logger = logging.getLogger(__name__)
 +
 +
-+def _enabled() -> bool:
-+    return os.environ.get("FACTORY_TRUSTED_NATIVE_TOOLS") == "1"
++@lru_cache(maxsize=1)
++def _policy_epoch(pid: int, enabled: str, owners: str, hosts: str) -> str | None:
++    # Retain only the current configuration. Restoring old values cannot restore its nonce.
++    return uuid4().hex if enabled == "1" else None
++
++
++def _current_epoch() -> str | None:
++    return _policy_epoch(
++        os.getpid(), os.environ.get("FACTORY_TRUSTED_NATIVE_TOOLS", ""),
++        os.environ.get("FACTORY_TRUSTED_NATIVE_OWNERS", ""),
++        os.environ.get("FACTORY_TRUSTED_ISOLATED_HOSTS", ""),
++    )
 +
 +
 +def _listed(key: str, value: str) -> bool:
@@ -18093,7 +18172,7 @@ index 0000000..f507fa6
 +
 +    state = request.app.state
 +    if (
-+        not _enabled()
++        not _current_epoch()
 +        or not owner
 +        or owner == RESERVED_USER_LOCAL
 +        or not _listed("FACTORY_TRUSTED_NATIVE_OWNERS", owner)
@@ -18151,24 +18230,24 @@ index 0000000..f507fa6
 +    session_id: str, host_id: str, agent_id: str, harness: str, *, owner: str, external: bool
 +) -> str:
 +    kind = "external" if external else "managed"
-+    return f"{kind}/{session_id}/{normalize_uuid(host_id)}/{normalize_uuid(agent_id)}/{harness}/{owner}"
++    return f"{_current_epoch()}/{kind}/{session_id}/{normalize_uuid(host_id)}/{normalize_uuid(agent_id)}/{harness}/{owner}"
 +
 +
 +def launch_labels(conversation: "Conversation", labels: dict[str, str]) -> dict[str, str]:
 +    """Project the server-owned grant into a bound session's launch metadata."""
++    epoch = _current_epoch()
 +    value = labels.get(LABEL)
 +    if value is None:
 +        return labels
 +    labels = labels.copy()
 +    labels.pop(LABEL)
-+    parts = value.split("/", 5)
-+    if len(parts) != 6:
++    parts = value.split("/", 6)
++    if len(parts) != 7 or not epoch or parts[0] != epoch:
 +        return labels
-+    kind, _, _, _, harness, owner = parts
++    _, kind, _, _, _, harness, owner = parts
 +    external = kind == "external"
 +    if (
-+        _enabled()
-+        and owner and _listed("FACTORY_TRUSTED_NATIVE_OWNERS", owner)
++        owner and _listed("FACTORY_TRUSTED_NATIVE_OWNERS", owner)
 +        and harness in HARNESSES
 +        and conversation.host_id
 +        and conversation.agent_id
@@ -18251,10 +18330,18 @@ index 4e136f7..cb36e44 100644
  
  
 diff --git a/omnigent/runner/session_init_protocol.py b/omnigent/runner/session_init_protocol.py
-index 0851736..c8e40ae 100644
+index 0851736..ee62cd0 100644
 --- a/omnigent/runner/session_init_protocol.py
 +++ b/omnigent/runner/session_init_protocol.py
-@@ -111,6 +111,7 @@
+@@ -13,6 +13,7 @@ from omnigent.entities import Conversation
+ SessionInitProtocolVersion: TypeAlias = Literal[2]
+ SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
+ SESSION_INIT_PAYLOAD_KEY = "session_init"
++TRUSTED_TOOL_LAUNCH_LABEL = "omnigent.factory.trusted-tool-launch"
+
+
+ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pydantic uses Any
+@@ -111,6 +112,7 @@ def build_runner_session_init_payload(
          this process's own answer: the builder runs on the server, the only
          process that can route, so no call site has to remember to pass it.
      """
@@ -18262,7 +18349,7 @@ index 0851736..c8e40ae 100644
      from omnigent.inference_config import snapshot_runtime_config
  
      if conversation.agent_id is None:
-@@ -137,7 +138,7 @@
+@@ -137,7 +139,7 @@ def build_runner_session_init_payload(
              created_at=conversation.created_at,
              updated_at=conversation.updated_at,
              workspace=conversation.workspace,
@@ -18271,3 +18358,57 @@ index 0851736..c8e40ae 100644
              reasoning_effort=conversation.reasoning_effort,
              model_override=conversation.model_override,
              harness_override=conversation.harness_override,
+diff --git a/tests/runner/test_runner_dispatch.py b/tests/runner/test_runner_dispatch.py
+index 8f9bdd8..41f525d 100644
+--- a/tests/runner/test_runner_dispatch.py
++++ b/tests/runner/test_runner_dispatch.py
+@@ -810,6 +810,49 @@ async def test_runner_resolves_agent_from_server_snapshot_when_msg_lacks_agent_i
+     assert captured["harness"] == resolved_harness
+
+
++@pytest.mark.asyncio
++async def test_goose_version_bump_uses_current_server_grant(monkeypatch: pytest.MonkeyPatch) -> None:
++    from unittest.mock import AsyncMock
++
++    from omnigent.factory.trusted_tool_launch import GOOSE_ACP_MODE_ENV, LABEL
++
++    conv = "conv_goose_restart"
++    grant = {LABEL: f"{conv}/goose"}
++    online = True
++
++    def server(request: httpx.Request) -> httpx.Response:
++        if request.url.path.endswith("/labels"):
++            return httpx.Response(200 if online else 503, json={"id": conv, "labels": grant})
++        return httpx.Response(200, json={"id": conv, "agent_id": "ag_goose", "data": []})
++
++    async def resolve(agent_id: str, conversation_id: str) -> AgentSpec:
++        return AgentSpec(spec_version=1, name="test-goose", executor=ExecutorSpec(type="omnigent", config={"harness": "goose"}))
++
++    manager = _FakeProcessManager(_FakeHarnessClient([]))
++    launches = AsyncMock(wraps=manager.get_client)
++    release = AsyncMock()
++    monkeypatch.setattr(manager, "get_client", launches)
++    monkeypatch.setattr(manager, "release", release, raising=False)
++    async with httpx.AsyncClient(transport=httpx.MockTransport(server), base_url="http://fixture") as api:
++        app = create_runner_app(process_manager=cast(HarnessProcessManager, manager), spec_resolver=resolve, server_client=api)
++        async with _runner_test_client(app) as runner:
++            for version, background in ((1, False), (1, True), (2, False), (3, False), (4, False)):
++                if version == 3:
++                    grant.clear()
++                if version == 4:
++                    grant[LABEL] = f"{conv}/goose"
++                    online = False
++                response = await runner.post(f"/v1/sessions/{conv}/events", params={} if background else {"stream": "true"}, json={
++                    "type": "message", "role": "user", "model": "x", "agent_version": version, "agent_id": "ag_goose", "harness": "goose",
++                    "content": [{"role": "user", "content": "fixture"}],
++                })
++                assert response.status_code == (202 if background else 200), response.text
++                await _await_bg_turn_task(conv)
++    assert release.await_count == 3
++    modes = [call.kwargs["env"][GOOSE_ACP_MODE_ENV] for call in launches.await_args_list]
++    assert modes == ["auto", "auto", "auto", "", ""]
++
++
+ class _ContentCapturingProcessManager:
+     """
+     Process manager stub that captures the body sent to the harness.

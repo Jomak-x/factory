@@ -374,10 +374,26 @@ class RequiredCILifecycleTests(TestCase):
             chat.action("sync", project_id, run_id=parent)
             self.assertEqual(run(parent)["state"], "awaiting_ci")
             self.assertEqual(run(child), pinned)
+
+            with self.controller.connect(True) as db:
+                db.execute("UPDATE projects SET budget_renewed_at=? WHERE id=?", (time.time() - 86401, project_id))
+            self.assertTrue(self.controller.step())
+            paused = run(child)
+            self.assertEqual((paused["state"], paused["budget_stage"], paused["base_sha"]),
+                             ("needs_you", "build", pinned["base_sha"]))
             review.update(state="findings", review_id=10)
             chat.action("sync", project_id, run_id=parent)
-        self.assertEqual((run(child)["state"], run(child)["attempt"], run(child)["base_sha"]),
-                         ("queued", pinned["attempt"] + 1, None))
+            stale = run(child)
+            with self.subTest("invalidation"):
+                self.assertEqual((stale["state"], stale["attempt"], stale["base_sha"], stale["budget_stage"]),
+                                 ("queued", pinned["attempt"] + 1, None, None))
+                self.assertIn("prerequisite failed", self.controller.detail(child)["events"][-1]["message"])
+            chat.action("renew", project_id, minutes=5, only_if_expired=True)
+            chat.action("sync", project_id, run_id=parent)
+            self.assertEqual(run(parent)["pr"]["external_review"], review)
+            with self.subTest("renewal"):
+                self.assertEqual(run(child), stale)
+                self.assertIsNone(self.controller.next_run())
 
     def test_auto_merge_rechecks_prewrite_review_failure_but_never_repeats_uncertain_write(self):
         rabbit = {"name": "CodeRabbit", "app_id": 347564}

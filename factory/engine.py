@@ -4512,7 +4512,8 @@ class Controller:
             was_ready = run["state"] == "draft" or (run["state"] == "awaiting_ci" and awaiting_review_read(previous))
             read_hold = awaiting_review_read(receipt)
             if kind == "stale" or (was_ready and state != "draft" and not read_hold):
-                self.invalidate_children(db, project, run["task_key"])
+                failed = receipt["ci"] == "failed" or (receipt.get("external_review") or {}).get("state") == "findings"
+                self.invalidate_children(db, project, run["task_key"], failed=failed)
             changes.update(state=state, error=error, pr=json_dump(receipt))
             db.execute("UPDATE runs SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=?",
                        (*changes.values(), run["id"]))
@@ -4795,7 +4796,7 @@ class Controller:
         ).fetchone():
             db.execute("UPDATE projects SET status='complete' WHERE id=?", (project["id"],))
 
-    def stale(self, db, run, message):
+    def stale(self, db, run, message, *, failed_prerequisite=False):
         if self.owns_takeover(db, run) and (hold := self.held_ci_repair(db, run)) and hold.get("workspace"):
             if not hold.get("invalidated"):
                 error = f"{message} Release the private repair workspace to rebuild against the new base."
@@ -4804,12 +4805,15 @@ class Controller:
                 self.event(db, run["id"], "ci_repair_invalidated", error, **hold, invalidated=message)
             return
         complete = self.row(db, "projects", run["project_id"])["status"] == "complete"
-        db.execute("""UPDATE runs SET state=?,error=?,base_sha=NULL,candidate_sha=NULL,
+        if failed_prerequisite and run["pr"]:
+            db.execute("UPDATE runs SET pr=? WHERE id=?",
+                       (json_dump({**run["pr"], "ci": "stale", "ci_checks": []}), run["id"]))
+        db.execute("""UPDATE runs SET state=?,error=?,base_sha=NULL,candidate_sha=NULL,budget_stage=NULL,
             round=0, infra_retries=0, retry_after=NULL, attempt=attempt+1 WHERE id=?""",
                    ("needs_you" if complete else "queued", message if complete else None, run["id"]))
         self.event(db, run["id"], "stale", message)
 
-    def invalidate_children(self, db, project, parent_key):
+    def invalidate_children(self, db, project, parent_key, *, failed=False):
         descendants = {parent_key}
         for task in project["tasks"]:
             if not descendants.intersection(task["depends"]):
@@ -4818,11 +4822,15 @@ class Controller:
             row = db.execute("SELECT * FROM runs WHERE project_id=? AND task_key=?",
                              (project["id"], task["key"])).fetchone()
             if row and (row["state"] not in TERMINAL | {"queued", "stopping", "needs_you"}
-                        or row["state"] == "needs_you" and self.owns_takeover(db, row)
+                        or row["state"] == "needs_you" and (self.owns_takeover(db, row) or (
+                            failed and row["budget_stage"] and row["base_sha"]
+                        ))
                         or row["error"] == STALE_BASE_ERROR and row["base_branch"] != (
                             self.live.base_branch if self.live else f"demo/{project['id']}"
                         )):
-                self.stale(db, decode(row, "pr"), "A prerequisite merged. Old evidence is stale.")
+                message = ("A prerequisite failed its required checks or review. Old evidence is stale." if failed
+                           else "A prerequisite merged. Old evidence is stale.")
+                self.stale(db, decode(row, "pr"), message, failed_prerequisite=failed)
 
     def replay(self, run_id=None):
         if not run_id and not self.live:

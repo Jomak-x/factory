@@ -1,5 +1,9 @@
 # Factory for Omnigent
 
+**Maintenance is paused.** Factory remains available for reference and self-hosted experiments. This project provides no hosted instance.
+
+Factory's original code and documentation are available under the [MIT License](LICENSE). Bundled third-party material retains its own licenses and notices.
+
 A cloud software factory with Plan, single or stacked PR, and bounded Auto. Work starts in an Omnigent chat. Edit the plan beside the conversation, review the pinned base and checks, and select **Send off**. The background run reports into the original chat while a private controller coordinates the work.
 
 Pin included Codex models by role and authorize one repair round per task. [Send off model routing](docs/send-off-routing.md)
